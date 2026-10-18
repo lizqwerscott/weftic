@@ -5,6 +5,7 @@ use anyhow::{Result, anyhow};
 use deadpool_sqlite::{Config, Hook, HookError, Manager, Pool, Runtime};
 use rusqlite::Connection;
 
+pub mod call_metrics;
 pub mod events;
 pub mod identities;
 pub mod transcript;
@@ -56,6 +57,7 @@ impl Database {
         database.init_schema().await?;
         database.init_identity_schema().await?;
         database.init_transcript_schema().await?;
+        database.init_call_metrics_schema().await?;
 
         Ok(database)
     }

@@ -1,8 +1,8 @@
 use std::fmt;
 
-use genai::chat::{ChatMessage, ChatRequest, StopReason, Usage};
+use genai::chat::{ChatMessage, ChatRequest};
 
-use crate::event::EventId;
+use crate::{event::EventId, session::metric::CallMetric};
 
 pub struct SessionStep {
     data: ChatMessage,
@@ -62,8 +62,7 @@ pub enum TurnStatus {
 pub struct SessionTurn {
     steps: Vec<SessionStep>,
     status: TurnStatus,
-    stop_reason: Option<StopReason>,
-    usage: Option<Usage>,
+    call_metrics: Vec<CallMetric>,
 }
 
 impl SessionTurn {
@@ -71,8 +70,7 @@ impl SessionTurn {
         chat_req: &ChatRequest,
         source_event_id: Option<EventId>,
         status: TurnStatus,
-        stop_reason: Option<StopReason>,
-        usage: Option<Usage>,
+        call_metrics: Vec<CallMetric>,
     ) -> Self {
         let mut steps: Vec<SessionStep> = chat_req
             .messages
@@ -90,8 +88,7 @@ impl SessionTurn {
         Self {
             steps,
             status,
-            stop_reason,
-            usage,
+            call_metrics,
         }
     }
 
@@ -106,8 +103,7 @@ impl SessionTurn {
         Self {
             steps,
             status: TurnStatus::Complete,
-            stop_reason: None,
-            usage: None,
+            call_metrics: Vec::new(),
         }
     }
 
@@ -115,10 +111,9 @@ impl SessionTurn {
         &self.steps
     }
 
-    fn to_chat_request(&self) -> ChatRequest {
-        let chat_message: Vec<ChatMessage> =
-            self.steps.iter().map(|step| step.data.clone()).collect();
-        ChatRequest::from_messages(chat_message)
+    /// One entry per model call this turn, oldest first.
+    pub fn call_metrics(&self) -> &[CallMetric] {
+        &self.call_metrics
     }
 }
 
@@ -192,7 +187,7 @@ mod tests {
             .append_message(ChatMessage::user("hi"))
             .append_message(ChatMessage::assistant(MessageContent::from_text("hello")));
 
-        let turn = SessionTurn::new(&chat, Some(EventId(7)), TurnStatus::Complete, None, None);
+        let turn = SessionTurn::new(&chat, Some(EventId(7)), TurnStatus::Complete, Vec::new());
 
         assert_eq!(turn.steps[0].source_event_id, Some(EventId(7)));
         assert_eq!(turn.steps[1].source_event_id, None);

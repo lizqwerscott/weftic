@@ -354,6 +354,17 @@ async fn run_session(
                             );
                         }
 
+                        if let Err(error) = database
+                            .append_call_metrics(session.key(), turn_idx, turn.call_metrics())
+                            .await
+                        {
+                            tracing::warn!(
+                                target: "usage",
+                                "persisting usage for `{}` turn {turn_idx} failed: {error:#}",
+                                session.key().as_str()
+                            );
+                        }
+
                         session.append_turn(turn);
 
                         let _ = reply.send(outcome);
@@ -380,7 +391,7 @@ mod tests {
     use crate::channel::registry::testing::MockRuntime;
     use crate::channel::{Channel, DeliveryTarget};
     use crate::config::channel::ChannelTemplates;
-    use crate::config::model_provider::testing::{ScriptedModel, text_events};
+    use crate::config::model_provider::testing::{ScriptedModel, text_events, tool_call_events};
     use crate::config::system_prompt::SystemPromptConfig;
     use crate::event::{ActorRef, DedupKey, Media, MediaHandle, Part};
     use crate::permissions::Permissions;
@@ -516,6 +527,35 @@ mod tests {
         assert!(outcome.is_ok(), "turn failed: {:?}", outcome.err());
         assert_eq!(sink.content(), "hello back");
         assert!(sink.finished());
+    }
+
+    #[tokio::test]
+    async fn a_turn_persists_one_metric_row_per_call() {
+        let model = ScriptedModel::text_reply("hello back");
+        let manager = session_manager(model).await;
+
+        let (reply, _sink) = enqueue(&manager, event("hello")).await;
+        assert!(reply.await.unwrap().is_ok());
+
+        let key = DeliveryTarget::direct(Channel::Webui, "default", "webui").to_session_key("main");
+        // One text reply = one model call.
+        assert_eq!(manager.database.call_metric_count(&key).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_tool_loop_persists_one_row_per_call() {
+        let model = ScriptedModel::new(vec![
+            tool_call_events("call_1", "read", serde_json::json!({"path": "nope.txt"})),
+            text_events("done"),
+        ]);
+        let manager = session_manager(model).await;
+
+        let (reply, _sink) = enqueue(&manager, event("please read")).await;
+        assert!(reply.await.unwrap().is_ok());
+
+        let key = DeliveryTarget::direct(Channel::Webui, "default", "webui").to_session_key("main");
+        // tool_call round + final reply = two model calls.
+        assert_eq!(manager.database.call_metric_count(&key).await, 2);
     }
 
     #[tokio::test]

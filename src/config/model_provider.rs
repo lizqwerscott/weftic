@@ -71,11 +71,18 @@ pub trait ChatModel: Send + Sync {
     fn vision(&self) -> bool {
         false
     }
+
+    /// The provider-side model id, recorded on each call's metrics.
+    fn model_id(&self) -> &str;
 }
 
 impl ChatModel for ResolvedModel {
     fn vision(&self) -> bool {
         self.vision
+    }
+
+    fn model_id(&self) -> &str {
+        &self.model_id
     }
 
     fn stream_chat<'a>(
@@ -646,6 +653,10 @@ pub mod testing {
     impl ChatModel for ScriptedModel {
         fn vision(&self) -> bool {
             self.vision
+        }
+
+        fn model_id(&self) -> &str {
+            "scripted"
         }
 
         fn stream_chat<'a>(

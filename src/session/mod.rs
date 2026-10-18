@@ -13,6 +13,7 @@ use crate::workspace::Workspace;
 
 pub mod history;
 pub mod manager;
+pub mod metric;
 pub mod resolver;
 pub mod spec;
 

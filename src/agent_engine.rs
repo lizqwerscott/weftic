@@ -11,12 +11,13 @@ use crate::{
     session::{
         Session,
         history::{SessionTurn, TurnError, TurnStatus},
+        metric::{CallMetric, StopKind},
     },
     system_prompt::SystemPromptManager,
 };
 
 use genai::chat::{
-    ChatMessage, ChatRequest, ChatStreamEvent, MessageContent, StopReason, ToolCall, Usage,
+    ChatMessage, ChatRequest, ChatStreamEvent, MessageContent, StopReason, ToolCall,
 };
 use tracing::{error, info};
 
@@ -30,7 +31,8 @@ use crate::tools::message::MessageTool;
 #[derive(Default)]
 struct TurnMeta {
     stop_reason: Option<StopReason>,
-    usage: Option<Usage>,
+    /// One entry per model call this turn (the tool loop makes several).
+    call_metrics: Vec<CallMetric>,
     /// Whether the outbound `message` tool ran this turn.
     delivered: bool,
     /// The final assistant text, when the turn ended with any.
@@ -156,8 +158,7 @@ impl AgentEngine {
             &state.steps,
             source_event_id,
             status,
-            state.meta.stop_reason,
-            state.meta.usage,
+            std::mem::take(&mut state.meta.call_metrics),
         ))
     }
 
@@ -207,9 +208,33 @@ impl AgentEngine {
                         state.sink.finish();
                         captured_reasoning = end.captured_reasoning_content;
                         assistant_content = end.captured_content;
-
                         state.meta.stop_reason = end.captured_stop_reason;
-                        state.meta.usage = end.captured_usage;
+
+                        // Record every call, and hand it to the sink.
+                        if let Some(usage) = &end.captured_usage {
+                            let stop_reason = stop_kind(state.meta.stop_reason.as_ref());
+                            let cached_tokens = usage
+                                .prompt_tokens_details
+                                .as_ref()
+                                .and_then(|details| details.cached_tokens)
+                                .unwrap_or(0);
+                            let reasoning_tokens = usage
+                                .completion_tokens_details
+                                .as_ref()
+                                .and_then(|details| details.reasoning_tokens)
+                                .unwrap_or(0);
+
+                            state.meta.call_metrics.push(CallMetric {
+                                call_idx: iteration as u32,
+                                prompt_tokens: usage.prompt_tokens.unwrap_or(0) as u64,
+                                completion_tokens: usage.completion_tokens.unwrap_or(0) as u64,
+                                cached_tokens: cached_tokens as u64,
+                                reasoning_tokens: reasoning_tokens as u64,
+                                model: self.model.model_id().to_string(),
+                                stop_reason,
+                            });
+                            state.sink.on_usage(usage, iteration);
+                        }
                     }
                     _ => {}
                 }
@@ -267,10 +292,6 @@ impl AgentEngine {
                 return Err(TurnError::EmptyResponse);
             }
 
-            if let Some(usage) = &state.meta.usage {
-                state.sink.on_usage(usage, iteration);
-            }
-
             let current = std::mem::take(&mut state.steps);
             state.steps = current.append_message(assistant_msg);
 
@@ -282,6 +303,18 @@ impl AgentEngine {
         Err(TurnError::MaxIterations {
             limit: self.max_iterations,
         })
+    }
+}
+
+fn stop_kind(reason: Option<&StopReason>) -> StopKind {
+    match reason {
+        Some(StopReason::Completed(_)) => StopKind::Completed,
+        Some(StopReason::MaxTokens(_)) => StopKind::MaxTokens,
+        Some(StopReason::ToolCall(_)) => StopKind::ToolCall,
+        Some(StopReason::ContentFilter(_)) => StopKind::ContentFilter,
+        Some(StopReason::StopSequence(_)) => StopKind::StopSequence,
+        Some(StopReason::Other(_)) => StopKind::Other,
+        None => StopKind::Unknown,
     }
 }
 
@@ -319,5 +352,34 @@ mod tests {
             error.to_string(),
             "system prompt render failed: template `webui` not found"
         );
+    }
+
+    #[test]
+    fn stop_reasons_map_to_stable_kinds() {
+        assert_eq!(
+            stop_kind(Some(&StopReason::Completed("stop".to_string()))).as_str(),
+            "completed"
+        );
+        assert_eq!(
+            stop_kind(Some(&StopReason::MaxTokens("length".to_string()))).as_str(),
+            "max_tokens"
+        );
+        assert_eq!(
+            stop_kind(Some(&StopReason::ToolCall("tool_use".to_string()))).as_str(),
+            "tool_call"
+        );
+        assert_eq!(
+            stop_kind(Some(&StopReason::ContentFilter("blocked".to_string()))).as_str(),
+            "content_filter"
+        );
+        assert_eq!(
+            stop_kind(Some(&StopReason::StopSequence("END".to_string()))).as_str(),
+            "stop_sequence"
+        );
+        assert_eq!(
+            stop_kind(Some(&StopReason::Other("cancelled".to_string()))).as_str(),
+            "other"
+        );
+        assert_eq!(stop_kind(None).as_str(), "unknown");
     }
 }
