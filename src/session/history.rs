@@ -32,6 +32,7 @@ pub enum TurnError {
     Stream(String),
     EmptyResponse,
     MaxIterations { limit: usize },
+    ContextExhausted { used: usize, limit: usize },
     Other(String),
 }
 
@@ -45,6 +46,9 @@ impl fmt::Display for TurnError {
             }
             TurnError::MaxIterations { limit } => {
                 write!(f, "agent did not finish within {limit} iterations")
+            }
+            TurnError::ContextExhausted { used, limit } => {
+                write!(f, "context budget exhausted ({used} >= {limit} tokens)")
             }
             TurnError::Other(message) => write!(f, "{message}"),
         }
@@ -171,6 +175,18 @@ mod tests {
         assert_eq!(
             TurnError::MaxIterations { limit: 100 }.to_string(),
             "agent did not finish within 100 iterations"
+        );
+    }
+
+    #[test]
+    fn context_exhausted_renders_its_numbers() {
+        assert_eq!(
+            TurnError::ContextExhausted {
+                used: 900,
+                limit: 800
+            }
+            .to_string(),
+            "context budget exhausted (900 >= 800 tokens)"
         );
     }
 

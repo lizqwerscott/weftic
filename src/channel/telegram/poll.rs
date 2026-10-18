@@ -480,6 +480,7 @@ mod tests {
             tool_router,
             system_prompt_manager,
             100,
+            crate::config::budget::BudgetConfig::default(),
         ));
 
         let mut templates = HashMap::new();

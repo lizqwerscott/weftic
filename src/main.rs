@@ -62,6 +62,7 @@ async fn main() -> Result<()> {
         tool_router,
         system_prompt_manager,
         config.engine.max_iterations,
+        config.budget.clone(),
     ));
     engine.init()?;
 

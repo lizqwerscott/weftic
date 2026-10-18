@@ -1,14 +1,17 @@
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use genai::chat::ChatRequest;
 
+use crate::budget::UsageAnchor;
 use crate::channel::SessionKey;
 use crate::channel::capabilities::ChannelCapabilities;
 use crate::channel::sender::ChannelSender;
+use crate::event::Timestamp;
 use crate::permissions::{Mode, Role};
 use crate::session::history::{SessionHistory, SessionTurn};
 use crate::session::spec::SessionSpec;
+use crate::session::window::turn_tokens as turn_token_count;
 use crate::workspace::Workspace;
 
 pub mod history;
@@ -16,6 +19,7 @@ pub mod manager;
 pub mod metric;
 pub mod resolver;
 pub mod spec;
+pub mod window;
 
 pub struct ChannelBinding {
     pub capabilities: ChannelCapabilities,
@@ -39,6 +43,9 @@ pub struct Session {
     mode: Mode,
     role: Role,
     binding: ChannelBinding,
+    turn_tokens: Mutex<Vec<usize>>,
+    anchor: Mutex<Option<UsageAnchor>>,
+    last_event_at: Mutex<Option<Timestamp>>,
 }
 
 impl Session {
@@ -47,6 +54,8 @@ impl Session {
     }
 
     pub fn new_with_history(spec: SessionSpec, history: SessionHistory) -> anyhow::Result<Self> {
+        let turn_tokens = history.turns.iter().map(turn_token_count).collect();
+
         Ok(Self {
             key: spec.key,
             history,
@@ -55,6 +64,9 @@ impl Session {
             mode: spec.mode,
             role: spec.role,
             binding: spec.binding,
+            turn_tokens: Mutex::new(turn_tokens),
+            anchor: Mutex::default(),
+            last_event_at: Mutex::default(),
         })
     }
 
@@ -67,7 +79,12 @@ impl Session {
     }
 
     pub fn append_turn(&mut self, turn: SessionTurn) {
+        let tokens = turn_token_count(&turn);
         self.history.turns.push(turn);
+        self.turn_tokens
+            .lock()
+            .expect("session turn-token mutex poisoned")
+            .push(tokens);
     }
 
     pub fn get_template(&self) -> &str {
@@ -76,6 +93,39 @@ impl Session {
 
     pub fn get_history(&self) -> ChatRequest {
         self.history.to_chat_request()
+    }
+
+    pub fn history(&self) -> &SessionHistory {
+        &self.history
+    }
+
+    pub fn turn_tokens(&self) -> Vec<usize> {
+        self.turn_tokens
+            .lock()
+            .expect("session turn-token mutex poisoned")
+            .clone()
+    }
+
+    pub fn anchor(&self) -> Option<UsageAnchor> {
+        *self.anchor.lock().expect("session anchor mutex poisoned")
+    }
+
+    pub fn set_anchor(&self, anchor: Option<UsageAnchor>) {
+        *self.anchor.lock().expect("session anchor mutex poisoned") = anchor;
+    }
+
+    pub fn last_event_at(&self) -> Option<Timestamp> {
+        *self
+            .last_event_at
+            .lock()
+            .expect("session last-event mutex poisoned")
+    }
+
+    pub fn set_last_event_at(&self, at: Option<Timestamp>) {
+        *self
+            .last_event_at
+            .lock()
+            .expect("session last-event mutex poisoned") = at;
     }
 
     /// How many turns this session has completed; the runtime-context turn id.

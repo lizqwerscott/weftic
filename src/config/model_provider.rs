@@ -876,6 +876,18 @@ pub mod testing {
             })
         }
 
+        pub fn with_context_window(
+            replies: Vec<Vec<ChatStreamEvent>>,
+            context_window: usize,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                replies: Mutex::new(replies.into()),
+                requests: Mutex::new(Vec::new()),
+                vision: false,
+                context_window,
+            })
+        }
+
         pub fn text_reply(text: &str) -> Arc<Self> {
             Self::new(vec![text_events(text)])
         }

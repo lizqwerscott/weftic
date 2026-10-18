@@ -1,25 +1,32 @@
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::StreamExt;
 
 use crate::{
-    config::model_provider::ChatModel,
-    event::EventId,
+    budget::{
+        Action, BudgetPolicy, Component, ComponentKind, CostClass, ModelWindow, STOP_RATIO,
+        UsageAnchor, cap_tool_result, estimate_tokens, overhead_fits, plan, tool_result_cap,
+    },
+    config::{budget::BudgetConfig, model_provider::ChatModel},
+    event::{EventId, Timestamp},
     media::MediaStore,
     output::OutputSink,
     session::{
         Session,
         history::{SessionTurn, TurnError, TurnStatus},
         metric::{CallMetric, StopKind},
+        window::{message_tokens, messages_tokens, project_messages, prune_results},
     },
     system_prompt::SystemPromptManager,
 };
 
 use genai::chat::{
-    ChatMessage, ChatRequest, ChatStreamEvent, MessageContent, StopReason, ToolCall, Usage,
+    ChatMessage, ChatRequest, ChatStreamEvent, MessageContent, StopReason, Tool as GenaiTool,
+    ToolCall, Usage,
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::channel::capabilities::ReplyMode;
 use crate::permissions::allowed_groups;
@@ -27,6 +34,8 @@ use crate::tools::Tool;
 use crate::tools::ToolContext;
 use crate::tools::ToolRouter;
 use crate::tools::message::MessageTool;
+
+const WRAP_UP_INSTRUCTION: &str = "上下文接近上限，停止探索，给出最终结论。";
 
 #[derive(Default)]
 struct TurnMeta {
@@ -43,11 +52,17 @@ struct TurnMeta {
 /// replayed against, the accumulating steps, and the tool/runtime handles.
 struct TurnState<'a> {
     system: String,
+    window: ModelWindow,
+    policy: BudgetPolicy,
     history: &'a ChatRequest,
     /// The turn's hidden `runtime-context` carrier, inserted before the batch
     /// but kept out of `steps` so it is never persisted.
     carrier: Option<ChatMessage>,
     steps: ChatRequest,
+    base_used: usize,
+    declaration_tokens: usize,
+    declarations: Vec<GenaiTool>,
+    wrapped: bool,
     sink: &'a Arc<dyn OutputSink>,
     meta: TurnMeta,
     router: &'a ToolRouter,
@@ -57,12 +72,17 @@ struct TurnState<'a> {
 #[derive(Debug, Clone)]
 pub enum TurnStartError {
     Render(String),
+    OverBudget { fixed: usize, window: usize },
 }
 
 impl fmt::Display for TurnStartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TurnStartError::Render(message) => write!(f, "system prompt render failed: {message}"),
+            TurnStartError::OverBudget { fixed, window } => write!(
+                f,
+                "fixed prompt overhead ({fixed}) fills the context window ({window})"
+            ),
         }
     }
 }
@@ -75,6 +95,10 @@ pub struct AgentEngine {
     tool_router: ToolRouter,
     max_iterations: usize,
     system_prompt_manager: SystemPromptManager,
+    policy: BudgetPolicy,
+    headroom: usize,
+    idle_turns: usize,
+    idle_after: Duration,
 }
 
 impl AgentEngine {
@@ -84,6 +108,7 @@ impl AgentEngine {
         tool_router: ToolRouter,
         system_prompt_manager: SystemPromptManager,
         max_iterations: usize,
+        budget: BudgetConfig,
     ) -> Self {
         AgentEngine {
             model,
@@ -91,6 +116,10 @@ impl AgentEngine {
             max_iterations,
             tool_router,
             system_prompt_manager,
+            policy: budget.policy(),
+            headroom: budget.headroom,
+            idle_turns: budget.idle_turns,
+            idle_after: budget.idle_after(),
         }
     }
 
@@ -111,6 +140,7 @@ impl AgentEngine {
         carrier: Option<ChatMessage>,
         source_event_id: Option<EventId>,
         sink: &Arc<dyn OutputSink>,
+        now: Timestamp,
     ) -> Result<SessionTurn, TurnStartError> {
         let router = self.tool_router.for_session(
             &allowed_groups(session.mode(), session.role()),
@@ -126,7 +156,68 @@ impl AgentEngine {
             )
             .map_err(|e| TurnStartError::Render(format!("{e:#}")))?;
 
-        let history = session.get_history();
+        let window = ModelWindow::new(
+            self.model.context_window(),
+            self.model.output_reserve() as usize,
+            self.headroom,
+        );
+
+        let declarations = router.declarations();
+        let system_tokens = estimate_tokens(&system);
+        let declaration_tokens: usize = declarations
+            .iter()
+            .map(|tool| match serde_json::to_string(tool) {
+                Ok(json) => estimate_tokens(&json),
+                Err(error) => {
+                    warn!(target: "budget", "serializing a tool declaration failed: {error:#}");
+                    0
+                }
+            })
+            .sum();
+        let carrier_tokens = carrier.as_ref().map_or(0, |carrier| {
+            estimate_tokens(&carrier.content.texts().join(""))
+        });
+        let fixed = system_tokens + declaration_tokens + carrier_tokens;
+
+        if !overhead_fits(&window, fixed) {
+            warn!(
+                target: "budget",
+                "fixed prompt overhead ({fixed}) leaves no room in the context window ({})",
+                window.w
+            );
+            return Err(TurnStartError::OverBudget {
+                fixed,
+                window: window.w,
+            });
+        }
+
+        let idle_ms = self.idle_after.as_millis() as i64;
+        let idle = idle_ms > 0
+            && session
+                .last_event_at()
+                .is_some_and(|prev| now.as_millis() - prev.as_millis() > idle_ms);
+        let floor = history_floor(session.history().turns.len(), idle, self.idle_turns);
+        session.set_last_event_at(Some(now));
+
+        let anchor = if floor > 0 {
+            None
+        } else {
+            session.anchor().map(|anchor| UsageAnchor {
+                prompt_tokens: anchor.prompt_tokens + message_tokens(&input) as u64,
+            })
+        };
+        let turn_tokens = session.turn_tokens();
+        let history_messages = project_messages(
+            &session.history().turns[floor..],
+            &turn_tokens[floor..],
+            &window,
+            &self.policy,
+            fixed,
+            anchor.as_ref(),
+        );
+
+        let history = ChatRequest::from_messages(history_messages);
+        let base_used = fixed + messages_tokens(&history.messages);
         let ctx = ToolContext {
             workspace: session.workspace(),
             media: self.media.clone(),
@@ -134,9 +225,15 @@ impl AgentEngine {
 
         let mut state = TurnState {
             system,
+            window,
+            policy: self.policy,
             history: &history,
             carrier,
             steps: ChatRequest::default().append_message(input),
+            base_used,
+            declaration_tokens,
+            declarations,
+            wrapped: false,
             sink,
             meta: TurnMeta::default(),
             router: &router,
@@ -160,6 +257,12 @@ impl AgentEngine {
         state.sink.on_usage(&total_usage(&state.meta.call_metrics));
         state.sink.finish();
 
+        if let Some(last) = state.meta.call_metrics.last() {
+            session.set_anchor(Some(UsageAnchor {
+                prompt_tokens: last.prompt_tokens,
+            }));
+        }
+
         Ok(SessionTurn::new(
             &state.steps,
             source_event_id,
@@ -169,21 +272,76 @@ impl AgentEngine {
     }
 
     async fn drive(&self, state: &mut TurnState<'_>) -> Result<(), TurnError> {
-        let chat_req = ChatRequest::from_system(state.system.clone())
-            .with_tools(state.router.declarations())
-            .append_messages(state.history.messages.clone());
+        let base = ChatRequest::from_system(state.system.clone());
 
-        // The carrier rides after history and before the batch; it never enters
-        // `steps`, so `SessionTurn::new` can never persist it.
-        let chat_req = match &state.carrier {
-            Some(carrier) => chat_req.append_message(carrier.clone()),
-            None => chat_req,
-        };
+        let mut steps_tokens = messages_tokens(&state.steps.messages);
+        let mut measured: Option<usize> = None;
+        let mut steps_at_call = 0usize;
 
         for iteration in 1..=self.max_iterations {
-            let chat_req = chat_req
-                .clone()
-                .append_messages(state.steps.messages.clone());
+            let mut used = used_tokens(state.base_used, measured, steps_at_call, steps_tokens);
+
+            let components = [Component {
+                kind: ComponentKind::Steps,
+                tokens: steps_tokens,
+                cost: CostClass::Prune,
+            }];
+            let mut prune_plan = plan(&components, &state.window, &state.policy, used);
+
+            if let Some((head, tail)) =
+                prune_plan
+                    .actions
+                    .iter()
+                    .find_map(|(_, action)| match action {
+                        Action::Prune { head, tail } => Some((*head, *tail)),
+                        _ => None,
+                    })
+            {
+                let end = state.steps.messages.len().saturating_sub(1);
+                prune_results(&mut state.steps.messages[..end], head, tail);
+                steps_tokens = messages_tokens(&state.steps.messages);
+                used = used_tokens(state.base_used, measured, steps_at_call, steps_tokens);
+                prune_plan = plan(&components, &state.window, &state.policy, used);
+            }
+
+            let fuse = iteration == self.max_iterations;
+            let fail = prune_plan
+                .actions
+                .iter()
+                .any(|(_, action)| matches!(action, Action::Fail));
+            let wrapping = state.wrapped || prune_plan.fill_ratio >= STOP_RATIO || fuse;
+
+            if fail {
+                let without_tools = used.saturating_sub(state.declaration_tokens);
+                if without_tools >= state.window.w {
+                    return Err(TurnError::ContextExhausted {
+                        used: without_tools,
+                        limit: state.window.w,
+                    });
+                }
+            }
+
+            if wrapping && !state.wrapped {
+                let current = std::mem::take(&mut state.steps);
+                state.steps = current.append_message(ChatMessage::user(WRAP_UP_INSTRUCTION));
+                steps_tokens += estimate_tokens(WRAP_UP_INSTRUCTION);
+                state.wrapped = true;
+            }
+
+            let mut chat_req = base.clone();
+            if !wrapping {
+                chat_req = chat_req.with_tools(state.declarations.clone());
+            }
+            chat_req = chat_req.append_messages(state.history.messages.clone());
+
+            // The carrier rides after history and before the batch; it never enters
+            // `steps`, so `SessionTurn::new` can never persist it.
+            if let Some(carrier) = &state.carrier {
+                chat_req = chat_req.append_message(carrier.clone());
+            }
+            chat_req = chat_req.append_messages(state.steps.messages.clone());
+
+            steps_at_call = steps_tokens;
 
             tracing::trace!(
                 target: "engine",
@@ -199,6 +357,7 @@ impl AgentEngine {
 
             let mut captured_reasoning: Option<String> = None;
             let mut assistant_content: Option<MessageContent> = None;
+            let mut prompt_tokens: Option<usize> = None;
 
             while let Some(result) = chat_stream.next().await {
                 match result.map_err(|e| TurnError::Stream(format!("{e:#}")))? {
@@ -214,6 +373,11 @@ impl AgentEngine {
                         captured_reasoning = end.captured_reasoning_content;
                         assistant_content = end.captured_content;
                         state.meta.stop_reason = end.captured_stop_reason;
+                        prompt_tokens = end
+                            .captured_usage
+                            .as_ref()
+                            .and_then(|usage| usage.prompt_tokens)
+                            .map(|tokens| tokens as usize);
 
                         // One row per call. The sink is told once, at turn end.
                         if let Some(usage) = &end.captured_usage {
@@ -244,6 +408,8 @@ impl AgentEngine {
                 }
             }
 
+            measured = prompt_tokens;
+
             let tool_calls: Vec<ToolCall> = assistant_content
                 .as_ref()
                 .map(|c| c.tool_calls().into_iter().cloned().collect())
@@ -264,7 +430,7 @@ impl AgentEngine {
 
             assistant_msg = assistant_msg.with_reasoning_content(captured_reasoning.take());
 
-            if !tool_calls.is_empty() {
+            if !tool_calls.is_empty() && !wrapping {
                 if tool_calls
                     .iter()
                     .any(|call| call.fn_name == MessageTool::NAME)
@@ -272,15 +438,34 @@ impl AgentEngine {
                     state.meta.delivered = true;
                 }
 
-                let tool_responses = state.router.dispatch_all(state.ctx, &tool_calls).await;
+                let mut tool_responses = state.router.dispatch_all(state.ctx, &tool_calls).await;
+                let cap = tool_result_cap(&state.window, &state.policy);
+                for response in &mut tool_responses {
+                    if let Some(capped) = cap_tool_result(&response.content, cap) {
+                        response.content = capped;
+                    }
+                }
                 state.sink.on_tool_calls(&tool_calls, &tool_responses);
+
+                let delta = message_tokens(&assistant_msg)
+                    + tool_responses
+                        .iter()
+                        .map(|response| estimate_tokens(&response.content))
+                        .sum::<usize>();
 
                 let current = std::mem::take(&mut state.steps);
                 state.steps = current
                     .append_message(assistant_msg)
                     .append_messages(tool_responses);
+                steps_tokens += delta;
 
                 continue;
+            }
+
+            if wrapping {
+                assistant_msg = ChatMessage::assistant(MessageContent::from_text(
+                    final_text.clone().unwrap_or_default(),
+                ));
             }
 
             if !has_text {
@@ -305,6 +490,21 @@ impl AgentEngine {
         Err(TurnError::MaxIterations {
             limit: self.max_iterations,
         })
+    }
+}
+
+fn history_floor(turns: usize, idle: bool, keep: usize) -> usize {
+    if idle { turns.saturating_sub(keep) } else { 0 }
+}
+
+fn used_tokens(base: usize, measured: Option<usize>, steps_at_call: usize, steps: usize) -> usize {
+    match measured {
+        Some(prompt) if prompt >= base => match steps.cmp(&steps_at_call) {
+            std::cmp::Ordering::Greater => prompt.saturating_add(steps - steps_at_call),
+            std::cmp::Ordering::Less => prompt.saturating_sub(steps_at_call - steps),
+            std::cmp::Ordering::Equal => prompt,
+        },
+        _ => base.saturating_add(steps),
     }
 }
 
@@ -371,6 +571,49 @@ mod tests {
             error.to_string(),
             "system prompt render failed: template `webui` not found"
         );
+    }
+
+    #[test]
+    fn over_budget_renders_its_numbers() {
+        let error = TurnStartError::OverBudget {
+            fixed: 900,
+            window: 800,
+        };
+        assert_eq!(
+            error.to_string(),
+            "fixed prompt overhead (900) fills the context window (800)"
+        );
+    }
+
+    #[test]
+    fn a_fresh_session_keeps_the_whole_history() {
+        assert_eq!(history_floor(10, false, 4), 0);
+    }
+
+    #[test]
+    fn an_idle_session_keeps_only_the_last_k_turns() {
+        assert_eq!(history_floor(10, true, 4), 6);
+        assert_eq!(history_floor(3, true, 4), 0);
+    }
+
+    #[test]
+    fn an_estimate_is_used_until_the_first_call_reports_usage() {
+        assert_eq!(used_tokens(1_000, None, 0, 200), 1_200);
+    }
+
+    #[test]
+    fn a_measured_prompt_plus_the_appended_delta_is_used() {
+        assert_eq!(used_tokens(1_000, Some(50_000), 200, 500), 50_300);
+    }
+
+    #[test]
+    fn pruning_below_the_last_call_shrinks_the_measured_size() {
+        assert_eq!(used_tokens(1_000, Some(50_000), 500, 200), 49_700);
+    }
+
+    #[test]
+    fn an_implausibly_small_measurement_falls_back_to_the_estimate() {
+        assert_eq!(used_tokens(1_000, Some(1), 0, 200), 1_200);
     }
 
     #[test]

@@ -14,6 +14,19 @@ max_send_attempts = 3
 [engine]
 max_iterations = 100
 
+[budget]
+# Headroom reserved below the window (capped at W/10). Default 65536.
+# headroom = 65536
+# Cap for a single tool result, in tokens. 0 = derive `min(64000, W/4)`.
+# tool_result_cap_tokens = 0
+# Tool-result prune bounds (code points). Default 4096 / 1024.
+# prune_head = 4096
+# prune_tail = 1024
+# Idle-segment trimming: after this many idle seconds keep only `idle_turns` turns.
+# 0 disables. `idle_turns` must be at least 1.
+# idle_after_secs = 86400
+# idle_turns = 4
+
 [storage]
 dir = "./data"
 

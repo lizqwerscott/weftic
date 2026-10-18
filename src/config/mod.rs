@@ -9,6 +9,7 @@ use figment::{
 use crate::access::AccessPolicy;
 use crate::clock::Clock;
 use crate::config::{
+    budget::BudgetConfig,
     channel::{ChannelConfig, ChannelTemplates},
     clock::ClockConfig,
     engine::EngineConfig,
@@ -19,6 +20,7 @@ use crate::config::{
 use crate::permissions::Permissions;
 use crate::{channel::Channel, config::workspace::WorkspaceConfig};
 
+pub mod budget;
 pub mod channel;
 pub mod clock;
 pub mod engine;
@@ -32,6 +34,7 @@ pub struct Config {
     pub system_prompt: SystemPromptConfig,
     pub channels: HashMap<String, ChannelConfig>,
     pub engine: EngineConfig,
+    pub budget: BudgetConfig,
     pub storage: StorageConfig,
     pub permissions: Permissions,
     pub access: AccessPolicy,
@@ -63,6 +66,13 @@ impl Config {
         };
         engine.validate()?;
 
+        let budget = if app_config.contains("budget") {
+            app_config.extract_inner("budget")?
+        } else {
+            BudgetConfig::default()
+        };
+        budget.validate()?;
+
         let storage = if app_config.contains("storage") {
             app_config.extract_inner("storage")?
         } else {
@@ -93,6 +103,7 @@ impl Config {
             system_prompt: app_config.extract_inner("system_prompt")?,
             channels: app_config.extract_inner("channels")?,
             engine,
+            budget,
             storage,
             permissions,
             access,

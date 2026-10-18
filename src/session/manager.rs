@@ -14,7 +14,7 @@ use crate::clock::Clock;
 use crate::context;
 use crate::database::Database;
 use crate::database::events::{AppendOutcome, StoredEvent};
-use crate::event::{Event, EventId, EventOrigin};
+use crate::event::{Event, EventId, EventOrigin, Timestamp};
 use crate::identity::ObservedIdentity;
 use crate::media::{self, ImageInliner, MEDIA_FETCH_TIMEOUT, MediaFetcher, MediaStore};
 use crate::output::OutputSink;
@@ -333,8 +333,23 @@ async fn run_session(
                     );
                 }
 
+                let now = events
+                    .iter()
+                    .find_map(|stored| match &stored.event.origin {
+                        EventOrigin::Platform(platform) => Some(platform.envelope.date),
+                        EventOrigin::Runtime(_) => None,
+                    })
+                    .unwrap_or_else(Timestamp::now);
+
                 match engine
-                    .run_turn(&session, message, carrier, Some(source_event_id), &sink)
+                    .run_turn(
+                        &session,
+                        message,
+                        carrier,
+                        Some(source_event_id),
+                        &sink,
+                        now,
+                    )
                     .await
                 {
                     Ok(turn) => {
@@ -396,11 +411,36 @@ mod tests {
     use crate::config::model_provider::testing::{ScriptedModel, text_events, tool_call_events};
     use crate::config::system_prompt::SystemPromptConfig;
     use crate::event::{ActorRef, DedupKey, Media, MediaHandle, Part};
-    use crate::permissions::Permissions;
+    use crate::permissions::{Permissions, ToolGroup};
     use crate::system_prompt::SystemPromptManager;
-    use crate::tools::ToolRouter;
+    use crate::tools::{BoxedFuture, Tool, ToolContext, ToolRouter};
 
     const LOCAL_SENDER: &str = "member_local";
+
+    struct BigTool;
+
+    impl Tool for BigTool {
+        type Args = serde_json::Value;
+
+        const NAME: &'static str = "big";
+        const GROUP: ToolGroup = ToolGroup::File;
+
+        fn description(&self) -> &str {
+            "Returns a large body of text."
+        }
+
+        fn system_description(&self) -> &str {
+            "Use `big` to fetch a large body of text."
+        }
+
+        fn call<'a>(
+            &'a self,
+            _args: serde_json::Value,
+            _ctx: ToolContext,
+        ) -> BoxedFuture<'a, anyhow::Result<String>> {
+            Box::pin(async move { Ok("y".repeat(200_000)) })
+        }
+    }
 
     #[derive(Default)]
     struct RecordingSink {
@@ -486,6 +526,15 @@ mod tests {
         model: Arc<ScriptedModel>,
         database: Arc<Database>,
     ) -> SessionManager {
+        session_manager_full(model, database, 100, false).await
+    }
+
+    async fn session_manager_full(
+        model: Arc<ScriptedModel>,
+        database: Arc<Database>,
+        max_iterations: usize,
+        big_tool: bool,
+    ) -> SessionManager {
         let config = SystemPromptConfig {
             character_path: PathBuf::from("./characters/default.md"),
         };
@@ -495,6 +544,9 @@ mod tests {
 
         let mut tool_router = ToolRouter::new();
         tool_router.register_builtin_tools().unwrap();
+        if big_tool {
+            tool_router.register(BigTool).unwrap();
+        }
 
         let media =
             Arc::new(MediaStore::new(crate::workspace::temp_base("media-manager")).unwrap());
@@ -504,7 +556,8 @@ mod tests {
             media.clone(),
             tool_router,
             system_prompt_manager,
-            100,
+            max_iterations,
+            crate::config::budget::BudgetConfig::default(),
         ));
 
         let mut templates = HashMap::new();
@@ -805,5 +858,77 @@ mod tests {
         let expected = MediaStore::uri(&MediaHandle("stable".to_string()), Some("image/jpeg"));
         assert_eq!(media.handle, MediaHandle("file".to_string()));
         assert_eq!(media.uri.as_deref(), Some(expected.as_str()));
+    }
+
+    #[tokio::test]
+    async fn a_tiny_window_rejects_the_turn_before_any_call() {
+        let model = ScriptedModel::with_context_window(vec![text_events("never")], 100);
+        let manager = session_manager(model.clone()).await;
+
+        let (reply, _sink) = enqueue(&manager, event("hello")).await;
+        let error = reply.await.unwrap().unwrap_err();
+
+        assert!(
+            error.to_string().contains("fills the context window"),
+            "{error}"
+        );
+        assert!(model.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_tool_result_is_pruned_before_the_next_call() {
+        let model = ScriptedModel::with_context_window(
+            vec![
+                tool_call_events("call_1", "big", serde_json::json!({})),
+                text_events("done"),
+            ],
+            20_000,
+        );
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let manager = session_manager_full(model.clone(), database, 100, true).await;
+
+        let (reply, _sink) = enqueue(&manager, event("please fetch")).await;
+        assert!(reply.await.unwrap().is_ok());
+
+        assert_eq!(model.requests().len(), 2);
+        let second = request_json(&model, 1);
+        assert!(
+            second.contains("[... tool result middle pruned ...]"),
+            "{second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_tool_loop_wraps_up_exactly_once() {
+        let model = ScriptedModel::new(vec![
+            tool_call_events("call_1", "read", serde_json::json!({"path": "nope.txt"})),
+            text_events("final answer"),
+        ]);
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let manager = session_manager_full(model.clone(), database, 2, false).await;
+
+        let (reply, sink) = enqueue(&manager, event("go")).await;
+        assert!(reply.await.unwrap().is_ok());
+
+        assert_eq!(model.requests().len(), 2);
+        assert!(!request_json(&model, 0).contains("上下文接近上限"));
+        assert!(request_json(&model, 1).contains("上下文接近上限"));
+        assert_eq!(sink.content(), "final answer");
+    }
+
+    #[tokio::test]
+    async fn an_input_larger_than_the_window_fails_the_turn() {
+        let model = ScriptedModel::with_context_window(vec![text_events("never")], 20_000);
+        let manager = session_manager(model.clone()).await;
+
+        let huge = "x".repeat(200_000);
+        let (reply, _sink) = enqueue(&manager, event(&huge)).await;
+        let error = reply.await.unwrap().unwrap_err();
+
+        assert!(
+            error.to_string().contains("context budget exhausted"),
+            "{error}"
+        );
+        assert!(model.requests().is_empty());
     }
 }

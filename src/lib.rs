@@ -18,6 +18,7 @@ use crate::{
 
 pub mod access;
 pub mod agent_engine;
+pub mod budget;
 pub mod channel;
 pub mod clock;
 pub mod config;
