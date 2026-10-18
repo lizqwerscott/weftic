@@ -17,7 +17,7 @@ use crate::{
 };
 
 use genai::chat::{
-    ChatMessage, ChatRequest, ChatStreamEvent, MessageContent, StopReason, ToolCall,
+    ChatMessage, ChatRequest, ChatStreamEvent, MessageContent, StopReason, ToolCall, Usage,
 };
 use tracing::{error, info};
 
@@ -154,6 +154,12 @@ impl AgentEngine {
             deliver_fallback(session, &state.meta).await;
         }
 
+        // The sink is turn-scoped: one stop reason, one rolled-up usage, one
+        // finish, however many calls the tool loop made.
+        state.sink.on_stop_reason(&state.meta.stop_reason);
+        state.sink.on_usage(&total_usage(&state.meta.call_metrics));
+        state.sink.finish();
+
         Ok(SessionTurn::new(
             &state.steps,
             source_event_id,
@@ -205,12 +211,11 @@ impl AgentEngine {
                         state.sink.on_reasoning(&chunk.content);
                     }
                     ChatStreamEvent::End(end) => {
-                        state.sink.finish();
                         captured_reasoning = end.captured_reasoning_content;
                         assistant_content = end.captured_content;
                         state.meta.stop_reason = end.captured_stop_reason;
 
-                        // Record every call, and hand it to the sink.
+                        // One row per call. The sink is told once, at turn end.
                         if let Some(usage) = &end.captured_usage {
                             let stop_reason = stop_kind(state.meta.stop_reason.as_ref());
                             let cached_tokens = usage
@@ -233,7 +238,6 @@ impl AgentEngine {
                                 model: self.model.model_id().to_string(),
                                 stop_reason,
                             });
-                            state.sink.on_usage(usage, iteration);
                         }
                     }
                     _ => {}
@@ -279,8 +283,6 @@ impl AgentEngine {
                 continue;
             }
 
-            state.sink.on_stop_reason(&state.meta.stop_reason);
-
             if !has_text {
                 if matches!(
                     state.meta.stop_reason,
@@ -304,6 +306,23 @@ impl AgentEngine {
             limit: self.max_iterations,
         })
     }
+}
+
+/// Roll the turn's per-call metrics into one `Usage` for the sink.
+fn total_usage(calls: &[CallMetric]) -> Usage {
+    let prompt: u64 = calls.iter().map(|call| call.prompt_tokens).sum();
+    let completion: u64 = calls.iter().map(|call| call.completion_tokens).sum();
+
+    Usage {
+        prompt_tokens: Some(saturate_i32(prompt)),
+        completion_tokens: Some(saturate_i32(completion)),
+        total_tokens: Some(saturate_i32(prompt.saturating_add(completion))),
+        ..Default::default()
+    }
+}
+
+fn saturate_i32(value: u64) -> i32 {
+    value.min(i32::MAX as u64) as i32
 }
 
 fn stop_kind(reason: Option<&StopReason>) -> StopKind {

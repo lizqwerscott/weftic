@@ -7,7 +7,7 @@ pub trait OutputSink: Send + Sync {
 
     fn on_tool_calls(&self, _calls: &[ToolCall], _responses: &[ToolResponse]) {}
 
-    fn on_usage(&self, _usage: &Usage, _iteration: usize) {}
+    fn on_usage(&self, _usage: &Usage) {}
 
     fn on_stop_reason(&self, _reason: &Option<StopReason>) {}
 

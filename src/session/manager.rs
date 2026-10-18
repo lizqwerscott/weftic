@@ -384,6 +384,8 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
+    use genai::chat::{StopReason, Usage};
+
     use super::*;
     use crate::access::AccessPolicy;
     use crate::agent_engine::AgentEngine;
@@ -404,6 +406,8 @@ mod tests {
     struct RecordingSink {
         content: Mutex<String>,
         finished: Mutex<bool>,
+        usages: Mutex<Vec<(Option<i32>, Option<i32>)>>,
+        stop_reasons: Mutex<usize>,
     }
 
     impl RecordingSink {
@@ -414,11 +418,31 @@ mod tests {
         fn finished(&self) -> bool {
             *self.finished.lock().unwrap()
         }
+
+        /// `(prompt_tokens, completion_tokens)` per `on_usage` call.
+        fn usages(&self) -> Vec<(Option<i32>, Option<i32>)> {
+            self.usages.lock().unwrap().clone()
+        }
+
+        fn stop_reasons(&self) -> usize {
+            *self.stop_reasons.lock().unwrap()
+        }
     }
 
     impl OutputSink for RecordingSink {
         fn on_content(&self, chunk: &str) {
             self.content.lock().unwrap().push_str(chunk);
+        }
+
+        fn on_usage(&self, usage: &Usage) {
+            self.usages
+                .lock()
+                .unwrap()
+                .push((usage.prompt_tokens, usage.completion_tokens));
+        }
+
+        fn on_stop_reason(&self, _reason: &Option<StopReason>) {
+            *self.stop_reasons.lock().unwrap() += 1;
         }
 
         fn finish(&self) {
@@ -556,6 +580,23 @@ mod tests {
         let key = DeliveryTarget::direct(Channel::Webui, "default", "webui").to_session_key("main");
         // tool_call round + final reply = two model calls.
         assert_eq!(manager.database.call_metric_count(&key).await, 2);
+    }
+
+    #[tokio::test]
+    async fn the_sink_hears_a_turn_once_with_its_rolled_up_usage() {
+        let model = ScriptedModel::new(vec![
+            tool_call_events("call_1", "read", serde_json::json!({"path": "nope.txt"})),
+            text_events("done"),
+        ]);
+        let manager = session_manager(model).await;
+
+        let (reply, sink) = enqueue(&manager, event("please read")).await;
+        assert!(reply.await.unwrap().is_ok());
+
+        // Two model calls, but the sink is told once: usage is the Σ, not per call.
+        assert_eq!(sink.usages(), vec![(Some(2), Some(2))]);
+        assert_eq!(sink.stop_reasons(), 1);
+        assert!(sink.finished());
     }
 
     #[tokio::test]
