@@ -33,10 +33,10 @@ async fn main() -> Result<()> {
     info!("loading config");
 
     let config = Config::load()?;
-    config.model_register.print_info();
 
-    let model: Arc<dyn ChatModel> = Arc::new(config.model_register.resolve()?);
-    config.model_register.check_health().await?;
+    let probe = config.model_register.probe().await?;
+    config.model_register.print_info(&probe);
+    let model: Arc<dyn ChatModel> = Arc::new(config.model_register.resolve(&probe)?);
 
     let media = Arc::new(MediaStore::new(config.storage.media_dir())?);
     let pruned = media.prune(MEDIA_TTL);

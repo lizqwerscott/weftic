@@ -7,8 +7,9 @@ name = "Deepseek"
 name = "deepseek-flash"
 model = "deepseek-flash"
 temperature = 0.7
-max_tokens = 8000
 reasoning_effort = "xhigh"
+# context_window = 1000000
+# max_tokens = 256000
 
 [providers.llamacpp]
 type = "openai"
@@ -21,7 +22,11 @@ api_key = "<WEFTIC_LLAMACPP_HOST_API_KEY>"
 [[providers.llamacpp.models]]
 name = "bonsai-27B"
 model = "Bonsai-27B-PQ2_0"
-# whether the model accepts image input; absent = false (fail-closed, see §11.5)
+# Context window in tokens. A custom endpoint is not in the known table, so
+# this is required unless its `/models` reports one (startup fails otherwise).
+context_window = 32768
+# whether the model accepts image input; absent falls back to the known native
+# table, then false (fail-closed, see §11.5)
 # vision = true
 
 [route]
