@@ -30,7 +30,7 @@ impl Tool for JobOutputTool {
     }
 
     fn system_description(&self) -> &str {
-        "Reads are incremental: each call returns only output you have not seen. A finished job is forgotten once its output has been read to the end."
+        "Reads are incremental: each call returns only output you have not seen. A finished job stays available (with the tail of its output) until retention prunes it."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -58,17 +58,25 @@ impl Tool for JobOutputTool {
                 .read(&args.job_id, owner, args.wait, budget)
                 .await
             else {
-                let Some((view, spill)) = jobs::global().read_persisted(&args.job_id, owner).await
+                let Some((view, ring, spill)) =
+                    jobs::global().read_persisted(&args.job_id, owner).await
                 else {
                     return Err(anyhow!("no {} for this session", args.job_id));
                 };
                 let mut out = format!(
                     "[job {} · {} · {}]
-(this job is from an earlier gateway run; only the status and output files remain)",
+(this job is from an earlier gateway run; output is the tail kept at settlement)",
                     view.id,
                     view.status.as_str(),
                     view.detail.as_deref().unwrap_or("no detail")
                 );
+                let body = ring.trim_end_matches('\n');
+                if body.is_empty() {
+                    out.push_str("\n(no retained output)");
+                } else {
+                    out.push('\n');
+                    out.push_str(body);
+                }
                 if !spill.is_empty() {
                     let paths: Vec<String> = spill
                         .iter()

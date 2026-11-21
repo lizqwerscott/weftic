@@ -218,6 +218,35 @@ pub struct WorkerView {
     pub turns: usize,
 }
 
+#[derive(Debug, Serialize)]
+pub struct JobView {
+    pub id: String,
+    pub owner: String,
+    pub label: String,
+    pub status: String,
+    pub detail: Option<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub spill: Vec<String>,
+}
+
+pub fn job_view(row: &crate::database::jobs::JobRecord) -> JobView {
+    JobView {
+        id: row.id.clone(),
+        owner: row.owner.clone(),
+        label: row.label.clone(),
+        status: row.status.clone(),
+        detail: row.detail.clone(),
+        started_at: iso(row.started_at as i64),
+        finished_at: row.finished_at.map(|at| iso(at as i64)),
+        spill: row
+            .spill
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
+    }
+}
+
 pub fn worker_view(row: &WorkerListRow) -> WorkerView {
     WorkerView {
         id: row.worker.id.clone(),

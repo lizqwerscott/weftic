@@ -19,6 +19,12 @@ use crate::spill::SpillStore;
 
 const RING_BYTES: usize = 256 * 1024;
 const NOTICE_BYTES: usize = 4096;
+/// How much of the ring is copied into the jobs table when the job settles.
+const RING_PERSIST_BYTES: usize = 64 * 1024;
+/// Grace between SIGTERM and SIGKILL when a job is stopped or lives too long.
+const KILL_GRACE: Duration = Duration::from_secs(5);
+/// Hard cap on a job's lifetime, promoted or backgrounded.
+const JOB_MAX_LIFETIME: Duration = Duration::from_secs(60 * 60);
 pub const DEFAULT_WAIT_MS: u64 = 30_000;
 pub const MAX_WAIT_MS: u64 = 600_000;
 
@@ -217,6 +223,10 @@ pub struct JobRegistry {
     seq: AtomicU64,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
     db: Mutex<Option<Database>>,
+    /// Identifies this process in the jobs table; a startup only interrupts
+    /// rows left by another instance.
+    instance: String,
+    max_lifetime: Duration,
 }
 
 impl Default for JobRegistry {
@@ -233,7 +243,15 @@ impl JobRegistry {
             seq: AtomicU64::new(0),
             jobs: Mutex::new(HashMap::new()),
             db: Mutex::new(None),
+            instance: format!("{:x}{:04x}", std::process::id(), now_ms() & 0xffff),
+            max_lifetime: JOB_MAX_LIFETIME,
         }
+    }
+
+    /// Override the hard lifetime cap (tests use a short one).
+    pub fn with_max_lifetime(mut self, max_lifetime: Duration) -> Self {
+        self.max_lifetime = max_lifetime;
+        self
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<JobEvent> {
@@ -248,8 +266,8 @@ impl JobRegistry {
         session_key: String,
     ) -> Result<String> {
         let id = format!(
-            "job-{:x}-{}",
-            std::process::id(),
+            "job-{}-{}",
+            self.instance,
             self.seq.fetch_add(1, Ordering::Relaxed) + 1
         );
         let (kill_tx, kill_rx) = oneshot::channel();
@@ -279,11 +297,27 @@ impl JobRegistry {
         let db = self.db.lock().unwrap().clone();
         if let Some(db) = db.clone() {
             let view = job.snapshot();
-            db.record_job_started(&view.id, &view.owner, &view.label, view.started_at)
-                .await?;
+            db.record_job_started(
+                &view.id,
+                &view.owner,
+                &view.label,
+                view.started_at,
+                &self.instance,
+            )
+            .await?;
         }
+        let max_lifetime = self.max_lifetime;
         tokio::spawn(async move {
-            run_process(job.clone(), command, workdir, spill, kill_rx, db).await;
+            run_process(
+                job.clone(),
+                command,
+                workdir,
+                spill,
+                kill_rx,
+                db,
+                max_lifetime,
+            )
+            .await;
             let view = job.snapshot();
             if job.notice.swap(false, Ordering::SeqCst) {
                 let text = notice_text(&job);
@@ -306,7 +340,9 @@ impl JobRegistry {
     pub async fn attach(&self, db: Database) -> Result<()> {
         *self.db.lock().unwrap() = Some(db.clone());
         let now = now_ms();
-        let _ = db.interrupt_running_jobs(now).await?;
+        let _ = db
+            .interrupt_running_jobs(&self.instance.clone(), now)
+            .await?;
         let _ = db.prune_jobs(now.saturating_sub(JOB_RETENTION_MS)).await?;
         Ok(())
     }
@@ -328,13 +364,18 @@ impl JobRegistry {
         views
     }
 
-    pub async fn read_persisted(&self, id: &str, owner: &str) -> Option<(JobView, Vec<PathBuf>)> {
+    /// Read a job from an earlier run. The row is kept: the same job can be
+    /// read again until retention prunes it.
+    pub async fn read_persisted(
+        &self,
+        id: &str,
+        owner: &str,
+    ) -> Option<(JobView, String, Vec<PathBuf>)> {
         let db = self.db.lock().unwrap().clone()?;
         let row = db.persisted_job(id, owner).await.ok()??;
         let view = view_from_record(&row);
         let spill = row.spill;
-        let _ = db.delete_job(id).await;
-        Some((view, spill))
+        Some((view, row.ring, spill))
     }
 
     pub fn list(&self, owner: &str) -> Vec<JobView> {
@@ -405,13 +446,9 @@ impl JobRegistry {
         let spilled = job.spill.lock().unwrap().clone();
         let collected = view.status.settled() && next >= job.end_offset();
         if collected {
+            // Drop the in-memory copy but keep the persisted row, so the model
+            // can come back for the tail after a restart (retention prunes it).
             self.jobs.lock().unwrap().remove(id);
-            if let Some(db) = self.db.lock().unwrap().clone() {
-                let id = id.to_owned();
-                tokio::spawn(async move {
-                    let _ = db.delete_job(&id).await;
-                });
-            }
         }
         Some((view, delta, lossy, collected, spilled))
     }
@@ -456,6 +493,7 @@ async fn run_process(
     spill: Option<SpillStore>,
     mut kill_rx: oneshot::Receiver<String>,
     db: Option<Database>,
+    max_lifetime: Duration,
 ) {
     let mut cmd = Command::new("bash");
     cmd.arg("-c")
@@ -473,7 +511,7 @@ async fn run_process(
         Ok(child) => child,
         Err(error) => {
             job.set_status(Status::Failed, Some(format!("spawn failed: {error}")));
-            persist_settled(db, &job);
+            persist_settled(db, &job).await;
             return;
         }
     };
@@ -498,38 +536,61 @@ async fn run_process(
         );
     });
 
-    let killed = tokio::select! {
+    let pid = child.id();
+    let lifetime = tokio::time::sleep(max_lifetime);
+    tokio::pin!(lifetime);
+    let mut exit: Option<std::process::ExitStatus> = None;
+    let mut killed: Option<String> = None;
+    tokio::select! {
         reason = &mut kill_rx => {
-            #[cfg(unix)]
-            if let Some(pid) = child.id() {
-                unsafe { libc::kill(-(pid as i32), libc::SIGKILL); }
-            }
-            let _ = child.kill().await;
-            Some(reason.unwrap_or_else(|_| "killed".to_owned()))
+            killed = Some(reason.unwrap_or_else(|_| "killed".to_owned()));
         }
-        _ = child.wait() => None,
-    };
-    if killed.is_some() {
-        let _ = child.wait().await;
+        _ = &mut lifetime => {
+            killed = Some(format!(
+                "exceeded the {}s lifetime cap",
+                max_lifetime.as_secs()
+            ));
+        }
+        status = child.wait() => {
+            exit = status.ok();
+        }
     }
-    let _ = pumps.await;
-    let code = child
-        .try_wait()
-        .ok()
-        .flatten()
-        .and_then(|status| status.code());
-    match killed {
-        Some(reason) => job.set_status(Status::Killed, Some(reason)),
-        None => job.set_status(
+    if let Some(reason) = killed {
+        // Ask politely first; a build or a child process may need a moment to
+        // release its locks. Only escalate after the grace period.
+        #[cfg(unix)]
+        if let Some(pid) = pid {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGTERM);
+            }
+        }
+        match tokio::time::timeout(KILL_GRACE, child.wait()).await {
+            Ok(_) => {}
+            Err(_) => {
+                #[cfg(unix)]
+                if let Some(pid) = pid {
+                    unsafe {
+                        libc::kill(-(pid as i32), libc::SIGKILL);
+                    }
+                }
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        }
+        job.set_status(Status::Killed, Some(reason));
+    } else {
+        let code = exit.and_then(|status| status.code());
+        job.set_status(
             Status::Completed,
             Some(
                 code.map(|code| format!("exit code: {code}"))
                     .unwrap_or_else(|| "exit code: unknown".to_owned()),
             ),
-        ),
+        );
     }
+    let _ = pumps.await;
     job.kill.lock().unwrap().take();
-    persist_settled(db, &job);
+    persist_settled(db, &job).await;
 }
 
 const JOB_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
@@ -553,21 +614,30 @@ fn view_from_record(row: &JobRecord) -> JobView {
     }
 }
 
-fn persist_settled(db: Option<Database>, job: &Arc<Job>) {
+async fn persist_settled(db: Option<Database>, job: &Arc<Job>) {
     let Some(db) = db else { return };
     let view = job.snapshot();
     let spill: Vec<PathBuf> = job.spill.lock().unwrap().clone();
-    tokio::spawn(async move {
-        let _ = db
-            .record_job_settled(
-                &view.id,
-                view.status.as_str(),
-                view.detail.as_deref(),
-                view.finished_at.unwrap_or_else(now_ms),
-                &spill,
-            )
-            .await;
-    });
+    // Keep the tail of the ring so a restart can still answer job_output with
+    // something better than a path to a file.
+    let (mut ring, _, _) = job.ring.lock().unwrap().read(0);
+    if ring.len() > RING_PERSIST_BYTES {
+        let mut cut = ring.len() - RING_PERSIST_BYTES;
+        while cut < ring.len() && !ring.is_char_boundary(cut) {
+            cut += 1;
+        }
+        ring = format!("[earlier output was evicted]\n{}", &ring[cut..]);
+    }
+    let _ = db
+        .record_job_settled(
+            &view.id,
+            view.status.as_str(),
+            view.detail.as_deref(),
+            view.finished_at.unwrap_or_else(now_ms),
+            &spill,
+            &ring,
+        )
+        .await;
 }
 
 fn stream_file(
@@ -702,7 +772,7 @@ mod tests {
     #[tokio::test]
     async fn attach_marks_orphaned_jobs_as_interrupted() {
         let db = Database::in_memory().await.unwrap();
-        db.record_job_started("job-9", "s1", "sleep 30", 1)
+        db.record_job_started("job-9", "s1", "sleep 30", 1, "other")
             .await
             .unwrap();
         let registry = JobRegistry::new();
@@ -716,6 +786,107 @@ mod tests {
             Some("interrupted by gateway restart")
         );
         let _ = db.delete_job("job-9").await;
+    }
+
+    #[tokio::test]
+    async fn persisted_ring_survives_a_restart() {
+        let db = Database::in_memory().await.unwrap();
+        let registry = JobRegistry::new();
+        registry.attach(db.clone()).await.unwrap();
+        let dir = scratch("ring");
+        let id = registry
+            .start("printf 'hello ring'", dir.clone(), None, "s1".to_owned())
+            .await
+            .unwrap();
+        assert!(settled(&registry, &id).await);
+        for _ in 0..200 {
+            if db
+                .persisted_job(&id, "s1")
+                .await
+                .unwrap()
+                .is_some_and(|row| row.status == "completed")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let restarted = JobRegistry::new();
+        restarted.attach(db.clone()).await.unwrap();
+        let (view, ring, _) = restarted
+            .read_persisted(&id, "s1")
+            .await
+            .expect("the persisted job");
+        assert_eq!(view.status, Status::Completed);
+        assert!(ring.contains("hello ring"), "{ring}");
+        assert!(
+            restarted.read_persisted(&id, "s1").await.is_some(),
+            "reading a persisted job must not delete it"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_job_is_killed_when_it_outlives_the_cap() {
+        let dir = scratch("cap");
+        let registry = JobRegistry::new().with_max_lifetime(Duration::from_millis(200));
+        let id = registry
+            .start("sleep 30", dir.clone(), None, "s1".to_owned())
+            .await
+            .unwrap();
+        assert!(settled(&registry, &id).await);
+        let view = registry.view(&id, "s1").expect("the job");
+        assert_eq!(view.status, Status::Killed);
+        assert!(
+            view.detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("lifetime cap"),
+            "{:?}",
+            view.detail
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stop_terminates_before_it_escalates() {
+        let dir = scratch("grace");
+        let registry = JobRegistry::new();
+        let id = registry
+            .start(
+                "trap 'exit 0' TERM; sleep 30 & wait",
+                dir.clone(),
+                None,
+                "s1".to_owned(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        registry.stop(&id, "s1", "test stop").unwrap();
+        assert!(settled(&registry, &id).await);
+        let view = registry.view(&id, "s1").expect("the job");
+        assert_eq!(view.status, Status::Killed);
+        assert_eq!(view.detail.as_deref(), Some("test stop"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn interrupt_leaves_a_live_peer_instance_alone() {
+        let db = Database::in_memory().await.unwrap();
+        db.record_job_started("job-a", "s1", "a", 1, "A")
+            .await
+            .unwrap();
+        db.record_job_started("job-b", "s1", "b", 1, "B")
+            .await
+            .unwrap();
+        db.interrupt_running_jobs("A", 2).await.unwrap();
+
+        let a = db.persisted_job("job-a", "s1").await.unwrap().unwrap();
+        let b = db.persisted_job("job-b", "s1").await.unwrap().unwrap();
+        assert_eq!(a.status, "running");
+        assert_eq!(b.status, "failed");
+        let _ = db.delete_job("job-a").await;
+        let _ = db.delete_job("job-b").await;
     }
 
     #[tokio::test]

@@ -18,8 +18,8 @@ use crate::{
 use super::{
     ApiError, AppState, ROUTER_SESSION_KEY,
     views::{
-        SessionView, TurnView, UsageView, call_view, event_view, message_view, report_view,
-        thread_view, tool_view, worker_view,
+        SessionView, TurnView, UsageView, call_view, event_view, job_view, message_view,
+        report_view, thread_view, tool_view, worker_view,
     },
 };
 
@@ -272,6 +272,27 @@ pub async fn workers(
     Ok(Json(json!({
         "total": total,
         "workers": rows.iter().map(worker_view).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct JobParams {
+    limit: Option<usize>,
+}
+
+pub async fn jobs(
+    State(state): State<AppState>,
+    Query(params): Query<JobParams>,
+) -> Result<Json<Value>, ApiError> {
+    let rows = state
+        .db
+        .all_jobs(clamp_limit(params.limit))
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "total": rows.len(),
+        "jobs": rows.iter().map(job_view).collect::<Vec<_>>(),
     })))
 }
 

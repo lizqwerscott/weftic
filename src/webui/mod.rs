@@ -87,6 +87,7 @@ pub fn router(db: Arc<Database>, token: impl Into<String>) -> Router {
             get(handlers::trajectory),
         )
         .route("/api/workers", get(handlers::workers))
+        .route("/api/jobs", get(handlers::jobs))
         .route("/api/reports", get(handlers::reports))
         .route("/api/{*rest}", any(api_not_found))
         .layer(middleware::from_fn_with_state(state.clone(), auth))
@@ -196,6 +197,31 @@ mod tests {
             .await
             .expect("body");
         serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    #[tokio::test]
+    async fn jobs_api_lists_persisted_jobs() {
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        db.record_job_started("job-1", "agent:main:worker:w1", "cargo test", 1, "inst")
+            .await
+            .expect("record");
+        let app = router(db, "secret-token");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/jobs")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["jobs"][0]["id"], "job-1");
+        assert_eq!(body["jobs"][0]["status"], "running");
     }
 
     async fn seeded_app() -> (Router, String) {
