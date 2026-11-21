@@ -1,0 +1,523 @@
+//! The read-only HTTP API the webui consumes.
+//!
+//! It is intentionally a leaf: no channel, engine or session mutation lives here.
+//! Every route is a read over the same SQLite the gateway writes, plus a bearer
+//! token check. Off unless \`[webui].enabled\`.
+
+pub mod handlers;
+pub mod views;
+
+use std::{path::PathBuf, sync::Arc};
+
+use anyhow::{Context, Result, bail};
+use axum::{
+    Json, Router,
+    extract::{Request, State},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{any, get},
+};
+use serde_json::json;
+use tower_http::services::ServeDir;
+
+use crate::{config::webui::WebuiConfig, database::Database};
+
+/// The single router session key (see \`src/router.rs\`).
+pub const ROUTER_SESSION_KEY: &str = "agent:main:router";
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Arc<Database>,
+    pub token: String,
+}
+
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub error: &'static str,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            error: "not_found",
+            message: message.into(),
+        }
+    }
+
+    pub fn internal(error: anyhow::Error) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            error: "internal",
+            message: error.to_string(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(json!({ "error": self.error, "message": self.message })),
+        )
+            .into_response()
+    }
+}
+
+/// Build the app without binding a port; tests drive it with \`oneshot\`.
+pub fn router(db: Arc<Database>, token: impl Into<String>) -> Router {
+    let state = AppState {
+        db,
+        token: token.into(),
+    };
+
+    Router::new()
+        .route("/api/health", get(handlers::health))
+        .route("/api/overview", get(handlers::overview))
+        .route("/api/events", get(handlers::events))
+        .route("/api/threads", get(handlers::threads))
+        .route("/api/threads/{id}", get(handlers::thread_detail))
+        .route("/api/sessions", get(handlers::sessions))
+        .route("/api/sessions/{key}", get(handlers::session_detail))
+        .route(
+            "/api/sessions/{key}/turns/{idx}/trajectory",
+            get(handlers::trajectory),
+        )
+        .route("/api/workers", get(handlers::workers))
+        .route("/api/reports", get(handlers::reports))
+        .route("/api/{*rest}", any(api_not_found))
+        .layer(middleware::from_fn_with_state(state.clone(), auth))
+        .with_state(state)
+}
+
+/// The API plus, when `assets` is set, the built webui on the same port.
+///
+/// The SPA is static: no token is needed to load it, and every data request it
+/// makes still goes through the API's bearer check.
+pub fn app(db: Arc<Database>, token: impl Into<String>, assets: Option<PathBuf>) -> Router {
+    let api = router(db, token);
+    match assets {
+        Some(dir) => api.fallback_service(ServeDir::new(dir)),
+        None => api,
+    }
+}
+
+async fn api_not_found() -> ApiError {
+    ApiError::not_found("no such api route")
+}
+
+/// Serve until the process is asked to stop.
+pub async fn serve(db: Arc<Database>, config: &WebuiConfig) -> Result<()> {
+    let token = config
+        .token
+        .clone()
+        .context("webui.token is required when webui.enabled")?;
+    let listener = tokio::net::TcpListener::bind(&config.bind)
+        .await
+        .with_context(|| format!("bind webui at {}", config.bind))?;
+    let app = match config.assets.clone() {
+        Some(dir) => {
+            if !dir.is_dir() {
+                bail!(
+                    "webui.assets `{}` is not a directory (build the webui first: pnpm build)",
+                    dir.display()
+                );
+            }
+            app(db, token, Some(dir))
+        }
+        None => app(db, token, None),
+    };
+
+    if config.assets.is_some() {
+        eprintln!(
+            "webui: serving the app and the api on http://{}",
+            config.bind
+        );
+    } else {
+        eprintln!("webui: listening on http://{}", config.bind);
+    }
+
+    axum::serve(listener, app).await.context("webui server")
+}
+
+async fn auth(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if request.uri().path() == "/api/health" {
+        return Ok(next.run(request).await);
+    }
+
+    let header_token = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim);
+    let query_token = request.uri().query().and_then(|query| {
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == "token").then_some(value)
+        })
+    });
+
+    if header_token == Some(state.token.as_str()) || query_token == Some(state.token.as_str()) {
+        Ok(next.run(request).await)
+    } else {
+        Err(ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            error: "unauthorized",
+            message: "missing or invalid bearer token".to_string(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+
+    use super::*;
+
+    async fn app() -> Router {
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        router(db, "secret-token")
+    }
+
+    async fn body_json(response: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    async fn seeded_app() -> (Router, String) {
+        use crate::channel::{Channel, DeliveryTarget};
+        use crate::database::events::AppendOutcome;
+        use crate::database::workers::WorkerRecord;
+        use crate::event::{ActorRef, Event, Timestamp};
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let target = DeliveryTarget::group(Channel::Telegram, "main", "dev");
+        let event = Event::platform_text(
+            target,
+            ActorRef::new("member_1"),
+            "u1".to_string(),
+            "@bot 登录 502，看下根因",
+        );
+        let AppendOutcome::Appended(id) = db.append_event(&event).await.expect("append") else {
+            panic!("first event must be appended");
+        };
+        let thread = db
+            .ensure_thread(&event)
+            .await
+            .expect("thread")
+            .expect("thread id");
+        db.mark_event_route(id, "router").await.expect("route");
+        db.create_worker(&WorkerRecord {
+            id: "w1".to_string(),
+            kind: "task".to_string(),
+            thread_id: thread.as_str().to_string(),
+            session_key: "agent:main:worker:w1".to_string(),
+            role: "ops".to_string(),
+            status: "running".to_string(),
+            brief: "定位登录 502".to_string(),
+            created_at: Timestamp::now().as_millis(),
+            finished_at: None,
+        })
+        .await
+        .expect("worker");
+        db.subscribe(&thread, "w1", "task")
+            .await
+            .expect("subscribe");
+        db.append_worker_report(
+            "w1",
+            &thread,
+            "done",
+            "CI is green",
+            &["event:1".to_string()],
+            Timestamp::now(),
+        )
+        .await
+        .expect("report");
+        db.finish_worker("w1", "done").await.expect("finish");
+
+        (router(db, "t"), thread.as_str().to_string())
+    }
+
+    #[tokio::test]
+    async fn threads_aggregate_events_workers_and_reports() {
+        let (app, thread_id) = seeded_app().await;
+        let response = app
+            .clone()
+            .oneshot(get("/api/threads?token=t"))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["total"], 1);
+        let thread = &body["threads"][0];
+        assert_eq!(thread["id"], thread_id);
+        assert_eq!(thread["label"], "dev");
+        assert_eq!(thread["event_count"], 1);
+        assert_eq!(thread["worker_count"], 1);
+        assert_eq!(thread["report_count"], 1);
+        assert_eq!(thread["subscribers"][0]["key"], "w1");
+        assert_eq!(thread["subscribers"][0]["kind"], "task");
+    }
+
+    #[tokio::test]
+    async fn thread_detail_carries_workers_and_reports() {
+        let (app, thread_id) = seeded_app().await;
+        let response = app
+            .oneshot(get(&format!("/api/threads/{thread_id}?token=t")))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["events"].as_array().expect("events").len(), 1);
+        assert_eq!(body["workers"][0]["id"], "w1");
+        assert_eq!(body["workers"][0]["status"], "done");
+        assert!(body["workers"][0]["finished_at"].is_string());
+        assert_eq!(body["reports"][0]["digest"], "CI is green");
+        assert_eq!(body["reports"][0]["refs"][0], "event:1");
+    }
+
+    #[tokio::test]
+    async fn events_filter_by_route() {
+        let (app, _) = seeded_app().await;
+        let router_events = app
+            .clone()
+            .oneshot(get("/api/events?route=router&token=t"))
+            .await
+            .expect("response");
+        let body = body_json(router_events).await;
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["events"][0]["route"], "router");
+        assert!(
+            body["events"][0]["text"]
+                .as_str()
+                .expect("text")
+                .contains("502")
+        );
+
+        let direct_events = app
+            .oneshot(get("/api/events?route=direct&token=t"))
+            .await
+            .expect("response");
+        assert_eq!(body_json(direct_events).await["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn sessions_list_the_router_and_the_worker() {
+        let (app, thread_id) = seeded_app().await;
+        let response = app
+            .clone()
+            .oneshot(get("/api/sessions?token=t"))
+            .await
+            .expect("response");
+        let body = body_json(response).await;
+        assert_eq!(body["total"], 2);
+        let sessions = body["sessions"].as_array().expect("sessions");
+        let worker = sessions
+            .iter()
+            .find(|session| session["kind"] == "task")
+            .expect("worker session");
+        assert_eq!(worker["key"], "agent:main:worker:w1");
+        assert_eq!(worker["thread_id"], thread_id);
+        assert_eq!(worker["status"], "idle");
+        assert_eq!(worker["role"], "ops");
+        assert_eq!(worker["template"], "worker_task.j2");
+        assert!(sessions.iter().any(|session| session["kind"] == "router"));
+
+        let detail = app
+            .oneshot(get("/api/sessions/agent%3Amain%3Aworker%3Aw1?token=t"))
+            .await
+            .expect("response");
+        assert_eq!(detail.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(detail).await["turns"]
+                .as_array()
+                .expect("turns")
+                .len(),
+            0
+        );
+    }
+
+    fn get(uri: &str) -> Request<Body> {
+        Request::builder()
+            .uri(uri)
+            .body(Body::empty())
+            .expect("request")
+    }
+
+    #[tokio::test]
+    async fn health_is_public() {
+        let response = app()
+            .await
+            .oneshot(get("/api/health"))
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await, serde_json::json!({ "ok": true }));
+    }
+
+    #[tokio::test]
+    async fn overview_requires_a_token() {
+        let response = app()
+            .await
+            .oneshot(get("/api/overview"))
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            body_json(response).await,
+            serde_json::json!({
+                "error": "unauthorized",
+                "message": "missing or invalid bearer token",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn overview_accepts_header_token() {
+        let request = Request::builder()
+            .uri("/api/overview")
+            .header(header::AUTHORIZATION, "Bearer secret-token")
+            .body(Body::empty())
+            .expect("request");
+        let response = app().await.oneshot(request).await.expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["counts"]["events"], 0);
+        assert_eq!(body["counts"]["sessions"], 1);
+        assert_eq!(body["router_batches"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn query_token_is_accepted() {
+        let response = app()
+            .await
+            .oneshot(get("/api/events?token=secret-token"))
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(response).await,
+            serde_json::json!({ "total": 0, "events": [] })
+        );
+    }
+
+    #[tokio::test]
+    async fn serves_over_tcp() {
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let app = router(db, "tcp-token");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let body = reqwest::get(format!("http://{address}/api/health"))
+            .await
+            .expect("request")
+            .text()
+            .await
+            .expect("body");
+        assert_eq!(body, r#"{"ok":true}"#);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn missing_trajectory_is_partial() {
+        let response = app()
+            .await
+            .oneshot(get(
+                "/api/sessions/agent%3Amain%3Arouter/turns/0/trajectory?token=secret-token",
+            ))
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["partial"], true);
+        assert_eq!(
+            body["partial_reason"],
+            "no prompt snapshot for this turn (it predates tracing)"
+        );
+        assert_eq!(body["calls"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn serves_the_built_spa_and_keeps_the_api_guarded() {
+        let dir = std::env::temp_dir().join(format!("weftic-webui-assets-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets")).expect("assets dir");
+        std::fs::write(
+            dir.join("index.html"),
+            "<!doctype html><title>spa shell</title>",
+        )
+        .expect("index");
+        std::fs::write(dir.join("assets/app.js"), "console.log('app')").expect("asset");
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let app = super::app(db, "secret-token", Some(dir));
+
+        let index = app.clone().oneshot(get("/")).await.expect("response");
+        assert_eq!(index.status(), StatusCode::OK);
+        assert_eq!(
+            index
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default(),
+            "text/html"
+        );
+
+        let asset = app
+            .clone()
+            .oneshot(get("/assets/app.js"))
+            .await
+            .expect("response");
+        assert_eq!(asset.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(asset.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(&body[..], b"console.log('app')");
+
+        let guarded = app
+            .clone()
+            .oneshot(get("/api/overview"))
+            .await
+            .expect("response");
+        assert_eq!(guarded.status(), StatusCode::UNAUTHORIZED);
+
+        let missing = app
+            .oneshot(get("/api/nope?token=secret-token"))
+            .await
+            .expect("response");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(missing).await["error"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn unknown_thread_is_404() {
+        let response = app()
+            .await
+            .oneshot(get("/api/threads/nope?token=secret-token"))
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(response).await["error"], "not_found");
+    }
+}

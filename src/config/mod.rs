@@ -17,6 +17,7 @@ use crate::config::{
     storage::StorageConfig,
     super_agent::SuperAgentConfig,
     system_prompt::SystemPromptConfig,
+    webui::WebuiConfig,
     worker::WorkerConfig,
 };
 use crate::permissions::Permissions;
@@ -30,6 +31,7 @@ pub mod model_provider;
 pub mod storage;
 pub mod super_agent;
 pub mod system_prompt;
+pub mod webui;
 pub mod worker;
 pub mod workspace;
 
@@ -46,6 +48,7 @@ pub struct Config {
     pub clock: Clock,
     pub super_agent: SuperAgentConfig,
     pub worker: WorkerConfig,
+    pub webui: WebuiConfig,
 }
 
 impl Config {
@@ -93,6 +96,18 @@ impl Config {
         };
         worker.validate()?;
 
+        let mut webui = if app_config.contains("webui") {
+            app_config.extract_inner("webui")?
+        } else {
+            WebuiConfig::default()
+        };
+        if webui.enabled
+            && let Some(token) = &webui.token
+        {
+            webui.token = Some(resolve_env(token)?);
+        }
+        webui.validate()?;
+
         let storage = if app_config.contains("storage") {
             app_config.extract_inner("storage")?
         } else {
@@ -131,6 +146,7 @@ impl Config {
             clock,
             super_agent,
             worker,
+            webui,
         })
     }
 
@@ -165,7 +181,7 @@ impl Config {
     }
 }
 
-fn resolve_env(value: &str) -> Result<String> {
+pub(crate) fn resolve_env(value: &str) -> Result<String> {
     match value
         .strip_prefix('<')
         .and_then(|rest| rest.strip_suffix('>'))

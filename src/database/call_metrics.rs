@@ -11,6 +11,30 @@ use crate::database::Database;
 use crate::event::Timestamp;
 use crate::session::metric::CallMetric;
 
+/// Token totals over any set of calls; the webui sums these into cards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct UsageTotals {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub calls: u64,
+}
+
+/// One persisted model call, read back for the trajectory view.
+#[derive(Debug, Clone)]
+pub struct CallMetricRow {
+    pub turn_idx: i64,
+    pub call_idx: u32,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub model: String,
+    pub stop_reason: String,
+    pub created_at: i64,
+}
+
 impl Database {
     pub(crate) async fn init_call_metrics_schema(&self) -> Result<()> {
         self.write(|conn| {
@@ -78,6 +102,85 @@ impl Database {
             }
             tx.commit()?;
             Ok(())
+        })
+        .await
+    }
+}
+
+impl Database {
+    /// Token totals across every recorded call.
+    pub async fn total_usage(&self) -> Result<UsageTotals> {
+        self.read(|conn| {
+            let totals = conn.query_row(
+                "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),
+                        COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(reasoning_tokens), 0),
+                        COUNT(*)
+                   FROM call_metrics",
+                [],
+                |row| {
+                    Ok(UsageTotals {
+                        prompt_tokens: row.get::<_, i64>(0)? as u64,
+                        completion_tokens: row.get::<_, i64>(1)? as u64,
+                        cached_tokens: row.get::<_, i64>(2)? as u64,
+                        reasoning_tokens: row.get::<_, i64>(3)? as u64,
+                        calls: row.get::<_, i64>(4)? as u64,
+                    })
+                },
+            )?;
+            Ok(totals)
+        })
+        .await
+    }
+
+    /// Token totals for one session.
+    pub async fn session_usage(&self, key: &SessionKey) -> Result<UsageTotals> {
+        let key = key.as_str().to_owned();
+        self.read(move |conn| {
+            let totals = conn.query_row(
+                "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),
+                        COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(reasoning_tokens), 0),
+                        COUNT(*)
+                   FROM call_metrics WHERE session_key = ?1",
+                params![key],
+                |row| {
+                    Ok(UsageTotals {
+                        prompt_tokens: row.get::<_, i64>(0)? as u64,
+                        completion_tokens: row.get::<_, i64>(1)? as u64,
+                        cached_tokens: row.get::<_, i64>(2)? as u64,
+                        reasoning_tokens: row.get::<_, i64>(3)? as u64,
+                        calls: row.get::<_, i64>(4)? as u64,
+                    })
+                },
+            )?;
+            Ok(totals)
+        })
+        .await
+    }
+
+    /// One session's calls, oldest first.
+    pub async fn session_calls(&self, key: &SessionKey) -> Result<Vec<CallMetricRow>> {
+        let key = key.as_str().to_owned();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT turn_idx, call_idx, prompt_tokens, completion_tokens, cached_tokens,
+                        reasoning_tokens, model, stop_reason, created_at
+                   FROM call_metrics WHERE session_key = ?1
+                  ORDER BY turn_idx, call_idx",
+            )?;
+            let rows = stmt.query_map(params![key], |row| {
+                Ok(CallMetricRow {
+                    turn_idx: row.get(0)?,
+                    call_idx: row.get::<_, i64>(1)? as u32,
+                    prompt_tokens: row.get::<_, i64>(2)? as u64,
+                    completion_tokens: row.get::<_, i64>(3)? as u64,
+                    cached_tokens: row.get::<_, i64>(4)? as u64,
+                    reasoning_tokens: row.get::<_, i64>(5)? as u64,
+                    model: row.get(6)?,
+                    stop_reason: row.get(7)?,
+                    created_at: row.get(8)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await
     }

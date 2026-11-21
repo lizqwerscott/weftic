@@ -20,6 +20,7 @@ pub mod manager;
 pub mod metric;
 pub mod resolver;
 pub mod spec;
+pub mod trace;
 pub mod window;
 
 pub struct ChannelBinding {

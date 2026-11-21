@@ -105,6 +105,7 @@ impl WorkerManager {
         let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
         self.database
             .create_worker(&WorkerRecord {
+                finished_at: None,
                 id: id.clone(),
                 kind: "task".to_string(),
                 thread_id: thread.as_str().to_string(),
@@ -212,6 +213,9 @@ impl WorkerManager {
                 let turn_idx = session.turn_count();
                 if let Err(error) = self.database.append_turn(&key, turn_idx, &turn).await {
                     warn!(target: "worker", "persisting worker {id} turn failed: {error:#}");
+                }
+                if let Err(error) = self.database.append_turn_meta(&key, turn_idx, &turn).await {
+                    warn!(target: "worker", "persisting worker {id} trace failed: {error:#}");
                 }
                 if let Err(error) = self
                     .database

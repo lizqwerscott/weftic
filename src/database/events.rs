@@ -9,12 +9,30 @@ use crate::database::Database;
 use crate::event::{DedupKey, Event, EventId, EventOrigin};
 use crate::thread::thread_of;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredEvent {
     pub id: EventId,
     pub event: Event,
+}
+
+/// One stored event plus the routing decision taken for it.
+#[derive(Debug, Clone)]
+pub struct EventRecord {
+    pub id: EventId,
+    pub event: Event,
+    pub thread_id: Option<String>,
+    pub route: String,
+}
+
+/// Filters for the webui event list. `None` means "any".
+#[derive(Debug, Clone, Default)]
+pub struct EventQuery {
+    pub route: Option<String>,
+    pub thread: Option<String>,
+    pub channel: Option<String>,
+    pub limit: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,8 +73,24 @@ impl Database {
             if threaded.is_none() {
                 conn.execute_batch("ALTER TABLE events ADD COLUMN thread_id TEXT;")?;
             }
+            // v2 databases predate routing observability: `route` records what
+            // the gateway did with the event, `channel` makes filtering cheap.
+            let routed: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM pragma_table_info('events') WHERE name = 'route'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if routed.is_none() {
+                conn.execute_batch(
+                    "ALTER TABLE events ADD COLUMN route TEXT NOT NULL DEFAULT 'queued';
+                     ALTER TABLE events ADD COLUMN channel TEXT;",
+                )?;
+            }
             conn.execute_batch(
-                "CREATE INDEX IF NOT EXISTS events_thread ON events(thread_id, id);",
+                "CREATE INDEX IF NOT EXISTS events_thread ON events(thread_id, id);
+                 CREATE INDEX IF NOT EXISTS events_route ON events(route, id);",
             )?;
 
             let existing: Option<String> = conn
@@ -99,13 +133,24 @@ impl Database {
         let platform = dedup.as_ref().map(|key| key.platform.to_string());
         let platform_event_id = dedup.as_ref().map(|key| key.platform_event_id.clone());
         let thread_id = thread_of(event).map(|thread| thread.as_str().to_string());
+        let channel = match &event.origin {
+            EventOrigin::Platform(platform) => Some(platform.target.channel().to_string()),
+            EventOrigin::Runtime(_) => None,
+        };
 
         self.write(move |conn| {
             let changed = conn.execute(
                 "INSERT OR IGNORE INTO events
-                     (platform, platform_event_id, thread_id, data, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![platform, platform_event_id, thread_id, data, now_millis()],
+                     (platform, platform_event_id, thread_id, channel, data, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    platform,
+                    platform_event_id,
+                    thread_id,
+                    channel,
+                    data,
+                    now_millis()
+                ],
             )?;
 
             if changed == 1 {
@@ -150,6 +195,93 @@ impl Database {
                 .with_context(|| format!("deserializing stored event {}", id.0))?;
 
             Ok(Some(StoredEvent { id, event }))
+        })
+        .await
+    }
+
+    /// Record what the gateway did with an event: blocked, router, direct, queued.
+    pub async fn mark_event_route(&self, id: EventId, route: &str) -> Result<()> {
+        let route = route.to_owned();
+        self.write(move |conn| {
+            conn.execute(
+                "UPDATE events SET route = ?1 WHERE id = ?2",
+                params![route, id.0 as i64],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// A filtered page of events, newest first, plus the total match count.
+    pub async fn list_events(&self, query: EventQuery) -> Result<(usize, Vec<EventRecord>)> {
+        let EventQuery {
+            route,
+            thread,
+            channel,
+            limit,
+        } = query;
+        self.read(move |conn| {
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM events
+                  WHERE (?1 IS NULL OR route = ?1)
+                    AND (?2 IS NULL OR thread_id = ?2)
+                    AND (?3 IS NULL OR channel = ?3)",
+                params![route, thread, channel],
+                |row| row.get(0),
+            )?;
+
+            let mut stmt = conn.prepare(
+                "SELECT id, data, thread_id, route FROM events
+                  WHERE (?1 IS NULL OR route = ?1)
+                    AND (?2 IS NULL OR thread_id = ?2)
+                    AND (?3 IS NULL OR channel = ?3)
+                  ORDER BY id DESC LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(params![route, thread, channel, limit as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+
+            let mut events = Vec::new();
+            for row in rows {
+                let (id, data, thread_id, route) = row?;
+                let event = serde_json::from_str(&data)
+                    .with_context(|| format!("deserializing stored event {id}"))?;
+                events.push(EventRecord {
+                    id: EventId(id as u64),
+                    event,
+                    thread_id,
+                    route,
+                });
+            }
+            Ok((total as usize, events))
+        })
+        .await
+    }
+
+    /// Newest events, route included.
+    pub async fn recent_events(&self, limit: usize) -> Result<Vec<EventRecord>> {
+        Ok(self
+            .list_events(EventQuery {
+                limit,
+                ..Default::default()
+            })
+            .await?
+            .1)
+    }
+
+    /// Event totals per route, for the overview cards.
+    pub async fn event_route_counts(&self) -> Result<Vec<(String, usize)>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare("SELECT route, COUNT(*) FROM events GROUP BY route")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await
     }

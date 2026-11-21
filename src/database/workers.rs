@@ -23,11 +23,21 @@ pub struct WorkerRecord {
     pub status: String,
     pub brief: String,
     pub created_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+/// A worker plus the aggregate counters the webui shows.
+#[derive(Debug, Clone)]
+pub struct WorkerListRow {
+    pub worker: WorkerRecord,
+    pub reports_count: usize,
+    pub turns: usize,
 }
 
 /// One `worker_reports` row.
 #[derive(Debug, Clone)]
 pub struct WorkerReport {
+    pub id: i64,
     pub worker_id: String,
     pub thread_id: String,
     pub intent: String,
@@ -68,6 +78,16 @@ impl Database {
                  );
                  CREATE INDEX IF NOT EXISTS worker_reports_worker ON worker_reports(worker_id);",
             )?;
+            let finished: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM pragma_table_info('worker_state') WHERE name = 'finished_at'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if finished.is_none() {
+                conn.execute_batch("ALTER TABLE worker_state ADD COLUMN finished_at INTEGER;")?;
+            }
             Ok(())
         })
         .await
@@ -78,8 +98,8 @@ impl Database {
         self.write(move |conn| {
             conn.execute(
                 "INSERT INTO worker_state
-                   (id, kind, thread_id, session_key, role, status, brief, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                   (id, kind, thread_id, session_key, role, status, brief, created_at, finished_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     worker.id,
                     worker.kind,
@@ -89,6 +109,7 @@ impl Database {
                     worker.status,
                     worker.brief,
                     worker.created_at,
+                    worker.finished_at,
                 ],
             )?;
             Ok(())
@@ -101,8 +122,8 @@ impl Database {
         let status = status.to_owned();
         self.write(move |conn| {
             conn.execute(
-                "UPDATE worker_state SET status = ?1 WHERE id = ?2",
-                params![status, id],
+                "UPDATE worker_state SET status = ?1, finished_at = ?3 WHERE id = ?2",
+                params![status, id, Timestamp::now().as_millis()],
             )?;
             Ok(())
         })
@@ -117,7 +138,7 @@ impl Database {
         self.read(move |conn| {
             Ok(conn
                 .query_row(
-                    "SELECT id, kind, thread_id, session_key, role, status, brief, created_at
+                    "SELECT id, kind, thread_id, session_key, role, status, brief, created_at, finished_at
                        FROM worker_state WHERE session_key = ?1",
                     params![key],
                     |row| {
@@ -130,6 +151,7 @@ impl Database {
                             status: row.get(5)?,
                             brief: row.get(6)?,
                             created_at: row.get(7)?,
+                            finished_at: row.get(8)?,
                         })
                     },
                 )
@@ -148,6 +170,7 @@ impl Database {
         now: Timestamp,
     ) -> Result<WorkerReport> {
         let report = WorkerReport {
+            id: 0,
             worker_id: worker_id.to_owned(),
             thread_id: thread_id.as_str().to_owned(),
             intent: intent.to_owned(),
@@ -157,8 +180,9 @@ impl Database {
         };
         let row = report.clone();
         let refs_json = serde_json::to_string(&row.refs)?;
-        self.write(move |conn| {
-            conn.execute(
+        let id = self
+            .write(move |conn| {
+                conn.execute(
                 "INSERT INTO worker_reports (worker_id, thread_id, intent, digest, refs, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
@@ -170,10 +194,12 @@ impl Database {
                     row.created_at
                 ],
             )?;
-            Ok(())
-        })
-        .await?;
+                Ok(conn.last_insert_rowid())
+            })
+            .await?;
 
+        let mut report = report;
+        report.id = id;
         Ok(report)
     }
 
@@ -226,19 +252,114 @@ impl Database {
         let thread = thread.as_str().to_owned();
         self.read(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT worker_id, thread_id, intent, digest, refs, created_at
+                "SELECT id, worker_id, thread_id, intent, digest, refs, created_at
                    FROM worker_reports WHERE thread_id = ?1 ORDER BY id",
             )?;
             let rows = stmt.query_map(params![thread], |row| {
-                let refs: String = row.get(4)?;
+                let refs: String = row.get(5)?;
                 Ok(WorkerReport {
-                    worker_id: row.get(0)?,
-                    thread_id: row.get(1)?,
-                    intent: row.get(2)?,
-                    digest: row.get(3)?,
+                    id: row.get(0)?,
+                    worker_id: row.get(1)?,
+                    thread_id: row.get(2)?,
+                    intent: row.get(3)?,
+                    digest: row.get(4)?,
                     refs: serde_json::from_str(&refs).unwrap_or_default(),
-                    created_at: row.get(5)?,
+                    created_at: row.get(6)?,
                 })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// Workers with their report/turn counts, newest first.
+    pub async fn list_workers(
+        &self,
+        status: Option<String>,
+        thread: Option<String>,
+        limit: usize,
+    ) -> Result<(usize, Vec<WorkerListRow>)> {
+        self.read(move |conn| {
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM worker_state
+                  WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR thread_id = ?2)",
+                params![status, thread],
+                |row| row.get(0),
+            )?;
+            let mut stmt = conn.prepare(
+                "SELECT w.id, w.kind, w.thread_id, w.session_key, w.role, w.status, w.brief,
+                        w.created_at, w.finished_at,
+                        (SELECT COUNT(*) FROM worker_reports r WHERE r.worker_id = w.id),
+                        (SELECT COUNT(DISTINCT m.turn_idx) FROM messages m
+                          WHERE m.session_key = w.session_key)
+                   FROM worker_state w
+                  WHERE (?1 IS NULL OR w.status = ?1) AND (?2 IS NULL OR w.thread_id = ?2)
+                  ORDER BY w.created_at DESC, w.id DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![status, thread, limit as i64], |row| {
+                Ok(WorkerListRow {
+                    worker: WorkerRecord {
+                        id: row.get(0)?,
+                        kind: row.get(1)?,
+                        thread_id: row.get(2)?,
+                        session_key: row.get(3)?,
+                        role: row.get(4)?,
+                        status: row.get(5)?,
+                        brief: row.get(6)?,
+                        created_at: row.get(7)?,
+                        finished_at: row.get(8)?,
+                    },
+                    reports_count: row.get::<_, i64>(9)? as usize,
+                    turns: row.get::<_, i64>(10)? as usize,
+                })
+            })?;
+            let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((total as usize, rows))
+        })
+        .await
+    }
+
+    /// Reports across threads (or one thread), newest first.
+    pub async fn list_reports(
+        &self,
+        thread: Option<String>,
+        limit: usize,
+    ) -> Result<(usize, Vec<WorkerReport>)> {
+        self.read(move |conn| {
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM worker_reports WHERE (?1 IS NULL OR thread_id = ?1)",
+                params![thread],
+                |row| row.get(0),
+            )?;
+            let mut stmt = conn.prepare(
+                "SELECT id, worker_id, thread_id, intent, digest, refs, created_at
+                   FROM worker_reports WHERE (?1 IS NULL OR thread_id = ?1)
+                  ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![thread, limit as i64], |row| {
+                let refs: String = row.get(5)?;
+                Ok(WorkerReport {
+                    id: row.get(0)?,
+                    worker_id: row.get(1)?,
+                    thread_id: row.get(2)?,
+                    intent: row.get(3)?,
+                    digest: row.get(4)?,
+                    refs: serde_json::from_str(&refs).unwrap_or_default(),
+                    created_at: row.get(6)?,
+                })
+            })?;
+            let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((total as usize, rows))
+        })
+        .await
+    }
+
+    pub async fn worker_status_counts(&self) -> Result<Vec<(String, usize)>> {
+        self.read(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT status, COUNT(*) FROM worker_state GROUP BY status")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
@@ -284,6 +405,7 @@ mod tests {
             status: "running".to_string(),
             brief: "fix CI".to_string(),
             created_at: 0,
+            finished_at: None,
         }
     }
 

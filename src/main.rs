@@ -48,6 +48,15 @@ async fn main() -> Result<()> {
     }
 
     let database = Arc::new(Database::new(config.storage.db_path()).await?);
+    let webui = config.webui.enabled.then(|| {
+        let db = database.clone();
+        let webui_config = config.webui.clone();
+        tokio::spawn(async move {
+            if let Err(error) = weftic::webui::serve(db, &webui_config).await {
+                tracing::error!(%error, "webui server stopped");
+            }
+        })
+    });
     let workers = config.super_agent.enabled.then(|| {
         WorkerManager::new(
             database.clone(),
@@ -96,6 +105,15 @@ async fn main() -> Result<()> {
     let registry = registry_channels(&config).await?;
 
     if registry.is_empty() {
+        if webui.is_some() {
+            warn!("no channel is running; serving the webui only (ctrl-c to stop)");
+            tokio::signal::ctrl_c().await?;
+            if let Some(server) = &webui {
+                server.abort();
+            }
+            database.close();
+            return Ok(());
+        }
         warn!(
             "no channel is running; nothing to do (enable one with `enabled = true` under [channels.*])"
         );
@@ -165,6 +183,9 @@ async fn main() -> Result<()> {
     drivers.shutdown().await;
     info!("draining in-flight turns");
     manager.shutdown().await;
+    if let Some(server) = &webui {
+        server.abort();
+    }
     info!("closing database");
     database.close();
 

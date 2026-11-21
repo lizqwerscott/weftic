@@ -12,6 +12,22 @@ use crate::database::Database;
 use crate::event::Event;
 use crate::thread::{ThreadId, anchor_of, thread_of};
 
+/// One `threads` row plus the counters the webui lists it with.
+#[derive(Debug, Clone)]
+pub struct ThreadRow {
+    pub thread_id: String,
+    pub platform: String,
+    pub container: String,
+    pub anchor: String,
+    pub target_json: String,
+    pub created_at: i64,
+    pub event_count: usize,
+    pub last_event_at: Option<i64>,
+    pub worker_count: usize,
+    pub report_count: usize,
+    pub subscribers: Vec<(String, String)>,
+}
+
 impl Database {
     pub(crate) async fn init_threads_schema(&self) -> Result<()> {
         self.write(|conn| {
@@ -93,6 +109,59 @@ impl Database {
             Ok(Some(target))
         })
         .await
+    }
+
+    /// Threads with the counters the webui shows, most recently active first.
+    pub async fn list_threads(&self, limit: usize) -> Result<(usize, Vec<ThreadRow>)> {
+        self.read(move |conn| {
+            let total: i64 =
+                conn.query_row("SELECT COUNT(*) FROM threads", [], |row| row.get(0))?;
+            let mut stmt = conn.prepare(
+                "SELECT t.thread_id, t.platform, t.container, t.anchor, t.target_json, t.created_at,
+                        (SELECT COUNT(*) FROM events e WHERE e.thread_id = t.thread_id),
+                        (SELECT MAX(e.created_at) FROM events e WHERE e.thread_id = t.thread_id),
+                        (SELECT COUNT(*) FROM worker_state w WHERE w.thread_id = t.thread_id),
+                        (SELECT COUNT(*) FROM worker_reports r WHERE r.thread_id = t.thread_id)
+                   FROM threads t
+                  ORDER BY COALESCE((SELECT MAX(e.created_at) FROM events e
+                                      WHERE e.thread_id = t.thread_id), t.created_at) DESC,
+                           t.thread_id LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], |row| {
+                Ok(ThreadRow {
+                    thread_id: row.get(0)?,
+                    platform: row.get(1)?,
+                    container: row.get(2)?,
+                    anchor: row.get(3)?,
+                    target_json: row.get(4)?,
+                    created_at: row.get(5)?,
+                    event_count: row.get::<_, i64>(6)? as usize,
+                    last_event_at: row.get(7)?,
+                    worker_count: row.get::<_, i64>(8)? as usize,
+                    report_count: row.get::<_, i64>(9)? as usize,
+                    subscribers: Vec::new(),
+                })
+            })?;
+            let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            for row in &mut rows {
+                let mut subs = conn.prepare(
+                    "SELECT subscriber_key, kind FROM subscriptions
+                      WHERE thread_id = ?1 ORDER BY created_at, subscriber_key",
+                )?;
+                row.subscribers = subs
+                    .query_map(params![row.thread_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+            }
+            Ok((total as usize, rows))
+        })
+        .await
+    }
+
+    /// One thread with its counters (or `None` when it was never recorded).
+    pub async fn thread_row(&self, thread_id: &str) -> Result<Option<ThreadRow>> {
+        let thread_id = thread_id.to_owned();
+        let (_, rows) = self.list_threads(1_000_000).await?;
+        Ok(rows.into_iter().find(|row| row.thread_id == thread_id))
     }
 
     /// The thread recorded for an event; a test/diagnostic reader until the

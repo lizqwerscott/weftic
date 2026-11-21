@@ -140,6 +140,7 @@ impl SessionManager {
                 self.record_identity(&event).await;
 
                 if admission == Admission::Denied {
+                    self.database.mark_event_route(event_id, "blocked").await?;
                     tracing::info!(target: "access", "dropped event for `{key}` (not admitted)");
                     return Ok(IngestOutcome::Ignored { event_id });
                 }
@@ -152,6 +153,7 @@ impl SessionManager {
 
                 if let Some(router) = &self.router {
                     router.submit(stored).await?;
+                    self.database.mark_event_route(event_id, "router").await?;
                     let _ = reply.send(Ok(()));
                     return Ok(IngestOutcome::Dispatched { event_id });
                 }
@@ -168,6 +170,7 @@ impl SessionManager {
                     },
                 )
                 .await?;
+                self.database.mark_event_route(event_id, "direct").await?;
 
                 Ok(IngestOutcome::Turn { event_id })
             }
@@ -391,6 +394,17 @@ async fn run_session(
                         }
 
                         if let Err(error) = database
+                            .append_turn_meta(session.key(), turn_idx, &turn)
+                            .await
+                        {
+                            tracing::warn!(
+                                target: "transcript",
+                                "persisting turn trace {turn_idx} for `{}` failed: {error:#}",
+                                session.key().as_str()
+                            );
+                        }
+
+                        if let Err(error) = database
                             .append_call_metrics(session.key(), turn_idx, turn.call_metrics())
                             .await
                         {
@@ -432,6 +446,7 @@ mod tests {
     use crate::config::channel::ChannelTemplates;
     use crate::config::model_provider::testing::{ScriptedModel, text_events, tool_call_events};
     use crate::config::system_prompt::SystemPromptConfig;
+    use crate::database::events::EventQuery;
     use crate::event::{ActorRef, DedupKey, Media, MediaHandle, Part};
     use crate::permissions::{Permissions, ToolGroup};
     use crate::system_prompt::SystemPromptManager;
@@ -626,6 +641,16 @@ mod tests {
         assert!(outcome.is_ok(), "turn failed: {:?}", outcome.err());
         assert_eq!(sink.content(), "hello back");
         assert!(sink.finished());
+
+        let (total, _) = manager
+            .database
+            .list_events(EventQuery {
+                route: Some("direct".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(total, 1, "a legacy turn marks its event as direct");
     }
 
     #[tokio::test]
@@ -1014,7 +1039,7 @@ mod tests {
         )
         .with_router(crate::router::spawn(
             engine,
-            database,
+            database.clone(),
             registry,
             &config,
             crate::workspace::temp_base("router-workspace"),
@@ -1041,6 +1066,15 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+
+        let (routed, _) = database
+            .list_events(EventQuery {
+                route: Some("router".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(routed, 3, "every dispatched event is marked as routed");
 
         let sent = sender.sent();
         assert_eq!(sent.len(), 1, "one outbound message for the batch");

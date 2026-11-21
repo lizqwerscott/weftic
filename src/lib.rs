@@ -36,6 +36,7 @@ pub mod session;
 pub mod system_prompt;
 pub mod thread;
 pub mod tools;
+pub mod webui;
 pub mod worker;
 mod workspace;
 

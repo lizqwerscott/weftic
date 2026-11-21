@@ -2,7 +2,10 @@ use std::fmt;
 
 use genai::chat::{ChatMessage, ChatRequest};
 
-use crate::{event::EventId, session::metric::CallMetric};
+use crate::{
+    event::EventId,
+    session::{metric::CallMetric, trace::TurnTrace},
+};
 
 pub struct SessionStep {
     data: ChatMessage,
@@ -67,6 +70,7 @@ pub struct SessionTurn {
     steps: Vec<SessionStep>,
     status: TurnStatus,
     call_metrics: Vec<CallMetric>,
+    trace: Option<TurnTrace>,
 }
 
 impl SessionTurn {
@@ -93,7 +97,19 @@ impl SessionTurn {
             steps,
             status,
             call_metrics,
+            trace: None,
         }
+    }
+
+    /// Attach the prompt/call snapshot. Observability only: never read back by
+    /// the runtime.
+    pub fn with_trace(mut self, trace: Option<TurnTrace>) -> Self {
+        self.trace = trace;
+        self
+    }
+
+    pub fn trace(&self) -> Option<&TurnTrace> {
+        self.trace.as_ref()
     }
 
     pub fn status(&self) -> &TurnStatus {
@@ -108,6 +124,7 @@ impl SessionTurn {
             steps,
             status: TurnStatus::Complete,
             call_metrics: Vec::new(),
+            trace: None,
         }
     }
 

@@ -23,6 +23,7 @@ use crate::config::super_agent::SuperAgentConfig;
 use crate::context;
 use crate::database::Database;
 use crate::database::events::StoredEvent;
+use crate::database::traces::RouterBatchRow;
 use crate::database::workers::WorkerReport;
 use crate::event::{EventOrigin, Timestamp};
 use crate::output::{NullSink, OutputSink};
@@ -204,6 +205,8 @@ async fn flush(
         return Ok(());
     }
 
+    let event_count = events.len();
+    let report_count = reports.len();
     let block = report_block(&reports);
     let (message, carrier, source_event_id, now) = if events.is_empty() {
         let text = block.unwrap_or_default();
@@ -262,6 +265,36 @@ async fn flush(
         .await
     {
         warn!(target: "usage", "persisting router usage failed: {error:#}");
+    }
+    let outbound = turn
+        .steps()
+        .iter()
+        .rev()
+        .find(|step| step.data().role.to_string() == "Assistant")
+        .map(|step| step.data().content.texts().join(""))
+        .unwrap_or_default();
+    let model = turn
+        .call_metrics()
+        .first()
+        .map(|metric| metric.model.clone())
+        .unwrap_or_default();
+
+    if let Err(error) = database
+        .append_turn_meta(session.key(), turn_idx, &turn)
+        .await
+    {
+        warn!(target: "transcript", "persisting router turn trace failed: {error:#}");
+    }
+    let batch = RouterBatchRow {
+        id: 0,
+        at: Timestamp::now().as_millis(),
+        event_count,
+        report_count,
+        outbound,
+        model,
+    };
+    if let Err(error) = database.append_router_batch(&batch).await {
+        warn!(target: "router", "persisting router batch failed: {error:#}");
     }
     session.append_turn(turn);
 

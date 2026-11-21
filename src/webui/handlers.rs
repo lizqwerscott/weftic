@@ -1,0 +1,489 @@
+//! HTTP handlers for the read-only webui API.
+
+use std::sync::Arc;
+
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{
+    channel::SessionKey,
+    database::{Database, call_metrics::CallMetricRow, events::EventQuery},
+    session::history::TurnStatus,
+};
+
+use super::{
+    ApiError, AppState, ROUTER_SESSION_KEY,
+    views::{
+        SessionView, TurnView, UsageView, call_view, event_view, message_view, report_view,
+        thread_view, tool_view, worker_view,
+    },
+};
+
+const DEFAULT_LIMIT: usize = 200;
+const MAX_LIMIT: usize = 1000;
+
+pub async fn health() -> Json<Value> {
+    Json(json!({ "ok": true }))
+}
+
+pub async fn overview(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let db = &state.db;
+    let (threads, _) = db.list_threads(1).await.map_err(ApiError::internal)?;
+    let mut keys = db.session_keys().await.map_err(ApiError::internal)?;
+    if !keys.iter().any(|key| key == ROUTER_SESSION_KEY) {
+        keys.push(ROUTER_SESSION_KEY.to_string());
+    }
+    let statuses = db
+        .worker_status_counts()
+        .await
+        .map_err(ApiError::internal)?;
+    let (reports, _) = db.list_reports(None, 1).await.map_err(ApiError::internal)?;
+    let events = db.event_count().await.map_err(ApiError::internal)?;
+    let workers_running: usize = statuses
+        .iter()
+        .find(|(status, _)| status == "running")
+        .map(|(_, count)| *count)
+        .unwrap_or_default();
+    let workers_failed: usize = statuses
+        .iter()
+        .find(|(status, _)| status == "failed")
+        .map(|(_, count)| *count)
+        .unwrap_or_default();
+    let spend = db.total_usage().await.map_err(ApiError::internal)?;
+    let batches = db
+        .recent_router_batches(20)
+        .await
+        .map_err(ApiError::internal)?;
+    let recent = db.recent_events(8).await.map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "counts": {
+            "events": events,
+            "threads": threads,
+            "sessions": keys.len(),
+            "workers_running": workers_running,
+            "workers_failed": workers_failed,
+            "reports": reports,
+        },
+        "spend": {
+            "prompt_tokens": spend.prompt_tokens,
+            "completion_tokens": spend.completion_tokens,
+            "calls": spend.calls,
+        },
+        "router_batches": batches.iter().map(|batch| json!({
+            "at": super::views::iso(batch.at),
+            "event_count": batch.event_count,
+            "report_count": batch.report_count,
+            "outbound": batch.outbound,
+            "model": batch.model,
+        })).collect::<Vec<_>>(),
+        "recent_events": recent.iter().map(event_view).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EventsParams {
+    route: Option<String>,
+    thread_id: Option<String>,
+    channel: Option<String>,
+    limit: Option<usize>,
+}
+
+pub async fn events(
+    State(state): State<AppState>,
+    Query(params): Query<EventsParams>,
+) -> Result<Json<Value>, ApiError> {
+    let (total, rows) = state
+        .db
+        .list_events(EventQuery {
+            route: params.route,
+            thread: params.thread_id,
+            channel: params.channel,
+            limit: clamp_limit(params.limit),
+        })
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "total": total,
+        "events": rows.iter().map(event_view).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PageParams {
+    limit: Option<usize>,
+}
+
+pub async fn threads(
+    State(state): State<AppState>,
+    Query(params): Query<PageParams>,
+) -> Result<Json<Value>, ApiError> {
+    let (total, rows) = state
+        .db
+        .list_threads(clamp_limit(params.limit))
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "total": total,
+        "threads": rows.iter().map(thread_view).collect::<Vec<_>>(),
+    })))
+}
+
+pub async fn thread_detail(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let db = &state.db;
+    let Some(thread) = db.thread_row(&id).await.map_err(ApiError::internal)? else {
+        return Err(ApiError::not_found(format!("thread {id} not found")));
+    };
+    let (_, events) = db
+        .list_events(EventQuery {
+            route: None,
+            thread: Some(id.clone()),
+            channel: None,
+            limit: MAX_LIMIT,
+        })
+        .await
+        .map_err(ApiError::internal)?;
+    let (_, workers) = db
+        .list_workers(None, Some(id.clone()), MAX_LIMIT)
+        .await
+        .map_err(ApiError::internal)?;
+    let (_, reports) = db
+        .list_reports(Some(id), MAX_LIMIT)
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "thread": thread_view(&thread),
+        "events": events.iter().map(event_view).collect::<Vec<_>>(),
+        "workers": workers.iter().map(worker_view).collect::<Vec<_>>(),
+        "reports": reports.iter().map(report_view).collect::<Vec<_>>(),
+    })))
+}
+
+pub async fn sessions(
+    State(state): State<AppState>,
+    Query(params): Query<PageParams>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = clamp_limit(params.limit);
+    let mut keys = state.db.session_keys().await.map_err(ApiError::internal)?;
+    if !keys.iter().any(|key| key == ROUTER_SESSION_KEY) {
+        keys.push(ROUTER_SESSION_KEY.to_string());
+    }
+
+    let mut views = Vec::new();
+    for key in &keys {
+        if let Some(view) = session_view(&state, key).await? {
+            views.push(view);
+        }
+    }
+    views.sort_by(|a, b| b.last_active_at.cmp(&a.last_active_at));
+
+    Ok(Json(json!({
+        "total": views.len(),
+        "sessions": views.into_iter().take(limit).collect::<Vec<_>>(),
+    })))
+}
+
+pub async fn session_detail(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let session = session_view(&state, &key)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("session {key} not found")))?;
+
+    let turns = session_turns(&state.db, &session.key).await?;
+    Ok(Json(json!({ "session": session, "turns": turns })))
+}
+
+pub async fn trajectory(
+    State(state): State<AppState>,
+    Path((key, idx)): Path<(String, i64)>,
+) -> Result<Json<Value>, ApiError> {
+    let db = &state.db;
+    if session_view(&state, &key).await?.is_none() {
+        return Err(ApiError::not_found(format!("session {key} not found")));
+    }
+    let session_key = SessionKey::from(key.as_str());
+
+    let Some(row) = db
+        .turn_trace(&session_key, idx)
+        .await
+        .map_err(ApiError::internal)?
+    else {
+        return Ok(Json(json!({
+            "session_key": key,
+            "turn_idx": idx,
+            "partial": true,
+            "partial_reason": "no prompt snapshot for this turn (it predates tracing)",
+            "assembled": { "system": "", "carrier": "", "tools": [], "messages": [] },
+            "calls": [],
+        })));
+    };
+
+    let tools: Vec<Value> =
+        serde_json::from_str(row.tools_json.as_deref().unwrap_or_default()).unwrap_or_default();
+    let assembled: Vec<genai::chat::ChatMessage> =
+        serde_json::from_str(row.assembled_json.as_deref().unwrap_or_default()).unwrap_or_default();
+    let calls: Vec<crate::session::trace::CallTrace> =
+        serde_json::from_str(row.calls_json.as_deref().unwrap_or_default()).unwrap_or_default();
+
+    Ok(Json(json!({
+        "session_key": key,
+        "turn_idx": idx,
+        "partial": false,
+        "partial_reason": null,
+        "assembled": {
+            "system": row.system.unwrap_or_default(),
+            "carrier": row.carrier.unwrap_or_default(),
+            "tools": tools.iter().map(tool_view).collect::<Vec<_>>(),
+            "messages": assembled.iter().map(message_view).collect::<Vec<_>>(),
+        },
+        "calls": calls.iter().map(call_view).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WorkerParams {
+    status: Option<String>,
+    thread_id: Option<String>,
+    limit: Option<usize>,
+}
+
+pub async fn workers(
+    State(state): State<AppState>,
+    Query(params): Query<WorkerParams>,
+) -> Result<Json<Value>, ApiError> {
+    let (total, rows) = state
+        .db
+        .list_workers(params.status, params.thread_id, clamp_limit(params.limit))
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "total": total,
+        "workers": rows.iter().map(worker_view).collect::<Vec<_>>(),
+    })))
+}
+
+pub async fn reports(
+    State(state): State<AppState>,
+    Query(params): Query<ThreadParams>,
+) -> Result<Json<Value>, ApiError> {
+    let (total, rows) = state
+        .db
+        .list_reports(params.thread_id, clamp_limit(params.limit))
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "total": total,
+        "reports": rows.iter().map(report_view).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ThreadParams {
+    thread_id: Option<String>,
+    limit: Option<usize>,
+}
+
+/// Build the session list/detail record. None means the key is unknown to the db
+/// and is neither the router nor a worker session.
+async fn session_view(state: &AppState, key: &str) -> Result<Option<SessionView>, ApiError> {
+    let db = &state.db;
+    let session_key = SessionKey::from(key);
+    let worker = db
+        .worker_by_session(&session_key)
+        .await
+        .map_err(ApiError::internal)?;
+    let is_router = key == ROUTER_SESSION_KEY;
+    let stats = db
+        .session_stats(&session_key)
+        .await
+        .map_err(ApiError::internal)?;
+
+    let known = is_router || worker.is_some() || stats.turn_count > 0;
+    if !known {
+        return Ok(None);
+    }
+
+    let (kind, label, thread_id, role, mode, template) = if is_router {
+        (
+            "router".to_string(),
+            "Router".to_string(),
+            None,
+            "owner".to_string(),
+            "chat".to_string(),
+            "router.j2".to_string(),
+        )
+    } else if let Some(worker) = &worker {
+        (
+            worker.kind.clone(),
+            clip(&worker.brief, 60),
+            Some(worker.thread_id.clone()),
+            worker.role.clone(),
+            "ops".to_string(),
+            format!("worker_{}.j2", worker.kind),
+        )
+    } else {
+        let label = session_key
+            .parse()
+            .map(|target| target.target_id().to_owned())
+            .unwrap_or_else(|| key.to_string());
+        (
+            "platform".to_string(),
+            label,
+            None,
+            "member".to_string(),
+            "chat".to_string(),
+            String::new(),
+        )
+    };
+
+    let usage = db
+        .session_usage(&session_key)
+        .await
+        .map_err(ApiError::internal)?;
+    let status = match &worker {
+        Some(worker) if worker.status == "running" => "live",
+        Some(_) => "idle",
+        None if recently_active(stats.last_active) => "live",
+        None => "idle",
+    };
+
+    Ok(Some(SessionView {
+        key: key.to_string(),
+        kind,
+        label,
+        thread_id,
+        role,
+        mode,
+        template,
+        turn_count: stats.turn_count,
+        last_active_at: stats.last_active.map(super::views::iso),
+        status: status.to_string(),
+        usage: UsageView::from_totals(usage),
+    }))
+}
+
+async fn session_turns(db: &Arc<Database>, key: &str) -> Result<Vec<TurnView>, ApiError> {
+    let session_key = SessionKey::from(key);
+    let traces = db
+        .list_turn_traces(&session_key)
+        .await
+        .map_err(ApiError::internal)?;
+    let calls = db
+        .session_calls(&session_key)
+        .await
+        .map_err(ApiError::internal)?;
+
+    if traces.is_empty() {
+        let history = db
+            .load_history(&session_key)
+            .await
+            .map_err(ApiError::internal)?;
+        let stats = db
+            .session_stats(&session_key)
+            .await
+            .map_err(ApiError::internal)?;
+        return Ok(history
+            .turns
+            .iter()
+            .enumerate()
+            .map(|(idx, turn)| TurnView {
+                turn_idx: idx as i64,
+                status: match turn.status() {
+                    TurnStatus::Failed(_) => "failed",
+                    _ => "complete",
+                }
+                .to_string(),
+                started_at: stats.last_active.map(super::views::iso).unwrap_or_default(),
+                duration_ms: 0,
+                source_event_id: turn
+                    .steps()
+                    .iter()
+                    .find_map(|step| step.source_event_id())
+                    .map(|id| id.0 as i64),
+                input_preview: turn
+                    .steps()
+                    .iter()
+                    .find(|step| matches!(step.data().role, genai::chat::ChatRole::User))
+                    .map(|step| clip(&step.data().content.texts().join("\n"), 120))
+                    .unwrap_or_default(),
+                step_count: turn.steps().len() as i64,
+                usage: UsageView::default(),
+            })
+            .collect());
+    }
+
+    let mut usage_by_turn: std::collections::BTreeMap<i64, UsageView> = Default::default();
+    for (turn, group) in &group_calls(&calls) {
+        let mut usage = UsageView::default();
+        for call in group {
+            usage.prompt_tokens += call.prompt_tokens;
+            usage.completion_tokens += call.completion_tokens;
+            usage.cached_tokens += call.cached_tokens;
+            usage.reasoning_tokens += call.reasoning_tokens;
+        }
+        usage_by_turn.insert(*turn, usage);
+    }
+
+    Ok(traces
+        .iter()
+        .map(|row| TurnView {
+            turn_idx: row.turn_idx,
+            status: row.status.clone(),
+            started_at: super::views::iso(row.started_at),
+            duration_ms: row.duration_ms,
+            source_event_id: row.source_event_id,
+            input_preview: row.input_preview.clone(),
+            step_count: row.step_count,
+            usage: usage_by_turn
+                .get(&row.turn_idx)
+                .copied()
+                .unwrap_or_default(),
+        })
+        .collect())
+}
+
+fn group_calls(calls: &[CallMetricRow]) -> Vec<(i64, Vec<&CallMetricRow>)> {
+    let mut groups: Vec<(i64, Vec<&CallMetricRow>)> = Vec::new();
+    for call in calls {
+        match groups.last_mut() {
+            Some((turn, group)) if *turn == call.turn_idx => group.push(call),
+            _ => groups.push((call.turn_idx, vec![call])),
+        }
+    }
+    groups
+}
+
+fn recently_active(last: Option<i64>) -> bool {
+    let Some(last) = last else { return false };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_default();
+    now - last <= 120_000
+}
+
+fn clamp_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
+}
+
+fn clip(text: &str, max: usize) -> String {
+    let mut out: String = text.chars().take(max).collect();
+    if text.chars().count() > max {
+        out.push('…');
+    }
+    out
+}

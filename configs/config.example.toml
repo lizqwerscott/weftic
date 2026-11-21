@@ -63,6 +63,18 @@ max_batch = 20
 # Prompt template under prompts/.
 template = "router"
 
+[webui]
+# Read-only HTTP API for the webui (events, threads, sessions, trajectories,
+# workers). Off by default; when on, `token` is mandatory (literal secret or
+# <ENV_NAME>) and every route except /api/health requires it as
+# `Authorization: Bearer <token>` or `?token=`.
+enabled = false
+bind = "127.0.0.1:8788"
+# token = "<WEBUI_TOKEN>"
+# Serve the built webui from the same port (pnpm build in weftic-webui).
+# The SPA itself is public; every /api call still needs the token.
+# assets = "../weftic-webui/dist"
+
 [worker]
 # Prompt template under prompts/ for task workers (no character, no message).
 template = "worker_task"

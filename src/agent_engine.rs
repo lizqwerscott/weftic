@@ -1,6 +1,6 @@
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 
@@ -17,6 +17,7 @@ use crate::{
         Session,
         history::{SessionTurn, TurnError, TurnStatus},
         metric::{CallMetric, StopKind},
+        trace::{CallTrace, TurnTrace},
         window::{message_tokens, messages_tokens, project_messages, prune_results},
     },
     system_prompt::SystemPromptManager,
@@ -45,6 +46,8 @@ struct TurnMeta {
     delivered: bool,
     /// The final assistant text, when the turn ended with any.
     final_text: Option<String>,
+    /// Prompt/call snapshots for the webui trajectory (observability only).
+    trace: Option<TurnTrace>,
 }
 
 /// Everything one turn operates on: the rendered prompt, the history it is
@@ -270,7 +273,8 @@ impl AgentEngine {
             source_event_id,
             status,
             std::mem::take(&mut state.meta.call_metrics),
-        ))
+        )
+        .with_trace(state.meta.trace.take()))
     }
 
     async fn drive(&self, state: &mut TurnState<'_>) -> Result<(), TurnError> {
@@ -345,6 +349,27 @@ impl AgentEngine {
 
             steps_at_call = steps_tokens;
 
+            let call_started_at = Timestamp::now().as_millis();
+            let call_timer = Instant::now();
+            if state.meta.trace.is_none() {
+                state.meta.trace = Some(TurnTrace {
+                    system: state.system.clone(),
+                    carrier: state
+                        .carrier
+                        .as_ref()
+                        .map(|carrier| carrier.content.texts().join("\n"))
+                        .unwrap_or_default(),
+                    tools: state
+                        .declarations
+                        .iter()
+                        .filter_map(|tool| serde_json::to_value(tool).ok())
+                        .collect(),
+                    assembled: chat_req.messages.clone(),
+                    calls: Vec::new(),
+                });
+            }
+            let request_snapshot = chat_req.clone();
+
             tracing::trace!(
                 target: "engine",
                 "chat request (iteration {iteration}):\n{}",
@@ -360,6 +385,8 @@ impl AgentEngine {
             let mut captured_reasoning: Option<String> = None;
             let mut assistant_content: Option<MessageContent> = None;
             let mut prompt_tokens: Option<usize> = None;
+            let mut call_usage: Option<CallMetric> = None;
+            let mut call_stop: Option<StopKind> = None;
 
             while let Some(result) = chat_stream.next().await {
                 match result.map_err(|e| TurnError::Stream(format!("{e:#}")))? {
@@ -395,7 +422,7 @@ impl AgentEngine {
                                 .and_then(|details| details.reasoning_tokens)
                                 .unwrap_or(0);
 
-                            state.meta.call_metrics.push(CallMetric {
+                            let metric = CallMetric {
                                 call_idx: iteration as u32,
                                 prompt_tokens: usage.prompt_tokens.unwrap_or(0) as u64,
                                 completion_tokens: usage.completion_tokens.unwrap_or(0) as u64,
@@ -403,7 +430,10 @@ impl AgentEngine {
                                 reasoning_tokens: reasoning_tokens as u64,
                                 model: self.model.model_id().to_string(),
                                 stop_reason,
-                            });
+                            };
+                            call_stop = Some(stop_reason);
+                            call_usage = Some(metric.clone());
+                            state.meta.call_metrics.push(metric);
                         }
                     }
                     _ => {}
@@ -449,6 +479,18 @@ impl AgentEngine {
                 }
                 state.sink.on_tool_calls(&tool_calls, &tool_responses);
 
+                record_call(
+                    &mut state.meta.trace,
+                    iteration as u32,
+                    self.model.model_id(),
+                    call_started_at,
+                    call_timer.elapsed().as_millis() as u64,
+                    call_stop,
+                    call_usage.take(),
+                    &request_snapshot,
+                    &assistant_msg,
+                );
+
                 let delta = message_tokens(&assistant_msg)
                     + tool_responses
                         .iter()
@@ -469,6 +511,18 @@ impl AgentEngine {
                     final_text.clone().unwrap_or_default(),
                 ));
             }
+
+            record_call(
+                &mut state.meta.trace,
+                iteration as u32,
+                self.model.model_id(),
+                call_started_at,
+                call_timer.elapsed().as_millis() as u64,
+                call_stop,
+                call_usage.take(),
+                &request_snapshot,
+                &assistant_msg,
+            );
 
             if !has_text {
                 if matches!(
@@ -493,6 +547,45 @@ impl AgentEngine {
             limit: self.max_iterations,
         })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_call(
+    trace: &mut Option<TurnTrace>,
+    call_idx: u32,
+    model: &str,
+    started_at: i64,
+    duration_ms: u64,
+    stop: Option<StopKind>,
+    usage: Option<CallMetric>,
+    request: &ChatRequest,
+    response: &ChatMessage,
+) {
+    let Some(trace) = trace.as_mut() else {
+        return;
+    };
+
+    let stop_reason = stop.unwrap_or(StopKind::Unknown);
+    let usage = usage.unwrap_or(CallMetric {
+        call_idx,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cached_tokens: 0,
+        reasoning_tokens: 0,
+        model: model.to_owned(),
+        stop_reason,
+    });
+
+    trace.calls.push(CallTrace {
+        call_idx,
+        model: model.to_owned(),
+        started_at,
+        duration_ms,
+        stop_reason: stop_reason.as_str().to_owned(),
+        usage,
+        request: request.clone(),
+        response: response.clone(),
+    });
 }
 
 fn history_floor(turns: usize, idle: bool, keep: usize) -> usize {
