@@ -14,6 +14,9 @@ use weftic::session::manager::SessionManager;
 use weftic::session::resolver::SessionResolver;
 use weftic::system_prompt::SystemPromptManager;
 use weftic::tools::ToolRouter;
+use weftic::tools::dispatch::DispatchTool;
+use weftic::tools::report::ReportTool;
+use weftic::worker::WorkerManager;
 
 /// Log to stderr, defaulting to `info`; override with `RUST_LOG`.
 fn init_logging() {
@@ -44,8 +47,23 @@ async fn main() -> Result<()> {
         info!("pruned {pruned} stale media file(s)");
     }
 
+    let database = Arc::new(Database::new(config.storage.db_path()).await?);
+    let workers = config.super_agent.enabled.then(|| {
+        WorkerManager::new(
+            database.clone(),
+            config.workspace.base.clone(),
+            config.worker.template.clone(),
+            config.worker.max_task_workers,
+            config.clock,
+        )
+    });
+
     let mut tool_router = ToolRouter::new();
     tool_router.register_builtin_tools()?;
+    if let Some(workers) = &workers {
+        tool_router.register(DispatchTool::new(workers.clone()))?;
+        tool_router.register(ReportTool::new(workers.clone()))?;
+    }
 
     let channel_templates = config.channel_templates()?;
 
@@ -55,6 +73,7 @@ async fn main() -> Result<()> {
         .collect();
     if config.super_agent.enabled {
         template_names.push(config.super_agent.template.clone());
+        template_names.push(config.worker.template.clone());
     }
 
     let system_prompt_manager = SystemPromptManager::new(&config.system_prompt, template_names)?;
@@ -68,6 +87,9 @@ async fn main() -> Result<()> {
         config.budget.clone(),
     ));
     engine.init()?;
+    if let Some(workers) = &workers {
+        workers.attach_engine(engine.clone())?;
+    }
 
     info!("model-facing timestamps use {}", config.clock.label());
 
@@ -87,7 +109,6 @@ async fn main() -> Result<()> {
         config.permissions.clone(),
         config.access.clone(),
     );
-    let database = Arc::new(Database::new(config.storage.db_path()).await?);
     let router = config.super_agent.enabled.then(|| {
         weftic::router::spawn(
             engine.clone(),
@@ -98,6 +119,9 @@ async fn main() -> Result<()> {
             config.clock,
         )
     });
+    if let (Some(workers), Some(router)) = (&workers, &router) {
+        workers.attach_router(router.clone())?;
+    }
 
     let mut manager = SessionManager::new(
         engine,

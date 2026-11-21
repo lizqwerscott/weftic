@@ -17,6 +17,7 @@ use crate::config::{
     storage::StorageConfig,
     super_agent::SuperAgentConfig,
     system_prompt::SystemPromptConfig,
+    worker::WorkerConfig,
 };
 use crate::permissions::Permissions;
 use crate::{channel::Channel, config::workspace::WorkspaceConfig};
@@ -29,6 +30,7 @@ pub mod model_provider;
 pub mod storage;
 pub mod super_agent;
 pub mod system_prompt;
+pub mod worker;
 pub mod workspace;
 
 pub struct Config {
@@ -43,6 +45,7 @@ pub struct Config {
     pub workspace: WorkspaceConfig,
     pub clock: Clock,
     pub super_agent: SuperAgentConfig,
+    pub worker: WorkerConfig,
 }
 
 impl Config {
@@ -83,6 +86,13 @@ impl Config {
         };
         super_agent.validate()?;
 
+        let worker = if app_config.contains("worker") {
+            app_config.extract_inner("worker")?
+        } else {
+            WorkerConfig::default()
+        };
+        worker.validate()?;
+
         let storage = if app_config.contains("storage") {
             app_config.extract_inner("storage")?
         } else {
@@ -120,6 +130,7 @@ impl Config {
             workspace: app_config.extract_inner("workspace")?,
             clock,
             super_agent,
+            worker,
         })
     }
 

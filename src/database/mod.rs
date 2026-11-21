@@ -10,6 +10,7 @@ pub mod events;
 pub mod identities;
 pub mod threads;
 pub mod transcript;
+pub mod workers;
 
 const PRAGMAS: &str = "
     PRAGMA journal_mode = WAL;
@@ -60,6 +61,7 @@ impl Database {
         database.init_transcript_schema().await?;
         database.init_call_metrics_schema().await?;
         database.init_threads_schema().await?;
+        database.init_workers_schema().await?;
 
         Ok(database)
     }

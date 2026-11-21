@@ -1051,4 +1051,159 @@ mod tests {
             assert!(first.contains(text), "batch missed {text}: {first}");
         }
     }
+
+    #[tokio::test]
+    async fn a_dispatched_worker_reports_and_the_router_relays() {
+        let sender = MockChannelSender::new();
+        let sample = event("sample");
+        let thread = crate::thread::thread_of(&sample).unwrap();
+
+        let router_model = ScriptedModel::new(vec![
+            tool_call_events(
+                "d1",
+                "dispatch",
+                serde_json::json!({"thread": thread.to_string(), "brief": "修复 CI"}),
+            ),
+            text_events("已派单"),
+            tool_call_events(
+                "m1",
+                "message",
+                serde_json::json!({
+                    "action": "send",
+                    "thread": thread.to_string(),
+                    "text": "CI 已修好"
+                }),
+            ),
+            text_events("done"),
+        ]);
+        let worker_model = ScriptedModel::new(vec![
+            tool_call_events(
+                "r1",
+                "report",
+                serde_json::json!({"intent": "done", "digest": "CI is green", "refs": ["event:42"]}),
+            ),
+            text_events("reported"),
+        ]);
+
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let media = Arc::new(MediaStore::new(crate::workspace::temp_base("p2-media")).unwrap());
+        let prompts = || {
+            SystemPromptManager::new(
+                &SystemPromptConfig {
+                    character_path: PathBuf::from("./characters/default.md"),
+                },
+                ["router".to_string(), "worker_task".to_string()],
+            )
+            .unwrap()
+        };
+        let workers = crate::worker::WorkerManager::new(
+            database.clone(),
+            crate::workspace::temp_base("p2-workers"),
+            "worker_task".to_string(),
+            4,
+            Clock::utc(),
+        );
+        let mut tools = ToolRouter::new();
+        tools.register_builtin_tools().unwrap();
+        tools
+            .register(crate::tools::dispatch::DispatchTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::report::ReportTool::new(workers.clone()))
+            .unwrap();
+
+        let router_engine = Arc::new(AgentEngine::new(
+            router_model.clone(),
+            media.clone(),
+            tools.clone(),
+            prompts(),
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+        let worker_engine = Arc::new(AgentEngine::new(
+            worker_model.clone(),
+            media.clone(),
+            tools,
+            prompts(),
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+        workers.attach_engine(worker_engine).unwrap();
+
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Webui, MockRuntime::outbound(sender.clone()));
+        let registry = Arc::new(registry);
+        let mut templates = HashMap::new();
+        templates.insert(Channel::Webui, ChannelTemplates::uniform("telegram_direct"));
+        let resolver = SessionResolver::new(
+            crate::workspace::temp_base("p2-session"),
+            templates,
+            registry.clone(),
+            Permissions::default(),
+            AccessPolicy::default(),
+        );
+        let config = crate::config::super_agent::SuperAgentConfig {
+            batch_window_ms: 50,
+            ..Default::default()
+        };
+        let router = crate::router::spawn(
+            router_engine.clone(),
+            database.clone(),
+            registry,
+            &config,
+            crate::workspace::temp_base("p2-router"),
+            Clock::utc(),
+        );
+        workers.attach_router(router.clone()).unwrap();
+
+        let manager = SessionManager::new(
+            router_engine,
+            resolver,
+            "main",
+            database.clone(),
+            media,
+            Clock::utc(),
+        )
+        .with_router(router);
+
+        let (reply, reply_rx) = oneshot::channel();
+        let outcome = manager
+            .ingest(
+                event_to("webui", "@bot 修 CI"),
+                Arc::new(RecordingSink::default()),
+                reply,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, IngestOutcome::Dispatched { .. }));
+        assert!(reply_rx.await.unwrap().is_ok());
+
+        for _ in 0..250 {
+            if !sender.sent().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let sent = sender.sent();
+        assert_eq!(sent.len(), 1, "router sends exactly one message");
+        assert_eq!(sent[0].text, "CI 已修好");
+
+        let reports = database.reports_for_thread(&thread).await.unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].intent, "done");
+        assert_eq!(reports[0].digest, "CI is green");
+        assert_eq!(reports[0].refs, vec!["event:42".to_string()]);
+
+        assert_eq!(
+            router_model.requests().len(),
+            4,
+            "dispatch, wrap-up, relay, wrap-up"
+        );
+        assert_eq!(worker_model.requests().len(), 2, "report, wrap-up");
+        assert!(
+            request_json(&router_model, 2).contains("CI is green"),
+            "the relay turn did not include the report"
+        );
+    }
 }

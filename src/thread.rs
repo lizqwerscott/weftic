@@ -71,6 +71,12 @@ impl From<String> for ThreadId {
     }
 }
 
+impl From<&str> for ThreadId {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
 /// The thread a platform event belongs to; `None` for runtime events, which
 /// have no delivery target yet.
 pub fn thread_of(event: &Event) -> Option<ThreadId> {

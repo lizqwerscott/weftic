@@ -62,3 +62,9 @@ batch_window_ms = 800
 max_batch = 20
 # Prompt template under prompts/.
 template = "router"
+
+[worker]
+# Prompt template under prompts/ for task workers (no character, no message).
+template = "worker_task"
+# Concurrent task workers; dispatch fails beyond this.
+max_task_workers = 4

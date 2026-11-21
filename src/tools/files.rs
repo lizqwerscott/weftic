@@ -466,6 +466,7 @@ mod tests {
         let ctx = ToolContext {
             workspace: crate::tools::test_context().workspace,
             media: std::sync::Arc::new(store),
+            session_key: crate::tools::test_context().session_key,
         };
 
         (

@@ -9,6 +9,7 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Result, anyhow};
+use genai::chat::ChatMessage;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
@@ -22,6 +23,7 @@ use crate::config::super_agent::SuperAgentConfig;
 use crate::context;
 use crate::database::Database;
 use crate::database::events::StoredEvent;
+use crate::database::workers::WorkerReport;
 use crate::event::{EventOrigin, Timestamp};
 use crate::output::{NullSink, OutputSink};
 use crate::permissions::{Mode, Role, ToolGroup};
@@ -30,16 +32,32 @@ use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::tools::outbound::ChannelOutbound;
 use crate::workspace::WorkspacePolicy;
 
+/// What the router is woken for: a platform event, or a worker report.
+enum RouterInput {
+    Event(StoredEvent),
+    Report(WorkerReport),
+}
+
 /// The queue in front of the router task. Ingest only enqueues; it never waits
 /// for the model.
+#[derive(Clone)]
 pub struct RouterHandle {
-    tx: mpsc::Sender<StoredEvent>,
+    tx: mpsc::Sender<RouterInput>,
 }
 
 impl RouterHandle {
     pub async fn submit(&self, event: StoredEvent) -> Result<()> {
         self.tx
-            .send(event)
+            .send(RouterInput::Event(event))
+            .await
+            .map_err(|_| anyhow!("the router task has stopped"))
+    }
+
+    /// Wake the router after a worker reported. The report is already in the
+    /// database; the queue only carries the wake-up.
+    pub async fn submit_report(&self, report: WorkerReport) -> Result<()> {
+        self.tx
+            .send(RouterInput::Report(report))
             .await
             .map_err(|_| anyhow!("the router task has stopped"))
     }
@@ -80,7 +98,7 @@ async fn run(
     template: String,
     window: Duration,
     max_batch: usize,
-    mut rx: mpsc::Receiver<StoredEvent>,
+    mut rx: mpsc::Receiver<RouterInput>,
 ) {
     let key = SessionKey::from("agent:main:router");
     let history = match database.load_history(&key).await {
@@ -127,7 +145,26 @@ async fn run(
             }
         }
 
-        if let Err(error) = flush(&engine, &database, &clock, &mut session, batch, &sink).await {
+        let mut events = Vec::new();
+        let mut reports = Vec::new();
+        for input in batch {
+            match input {
+                RouterInput::Event(event) => events.push(event),
+                RouterInput::Report(report) => reports.push(report),
+            }
+        }
+
+        if let Err(error) = flush(
+            &engine,
+            &database,
+            &clock,
+            &mut session,
+            events,
+            reports,
+            &sink,
+        )
+        .await
+        {
             warn!(target: "router", "flushing a batch failed: {error:#}");
         }
     }
@@ -135,44 +172,84 @@ async fn run(
     info!(target: "router", "router stopped");
 }
 
+fn report_block(reports: &[WorkerReport]) -> Option<String> {
+    if reports.is_empty() {
+        return None;
+    }
+    let mut lines = vec!["[worker reports]".to_string()];
+    for report in reports {
+        let mut line = format!(
+            "- {} (thread {}) intent={} digest={}",
+            report.worker_id, report.thread_id, report.intent, report.digest
+        );
+        if !report.refs.is_empty() {
+            line.push_str(&format!(" refs={}", report.refs.join(",")));
+        }
+        lines.push(line);
+    }
+    Some(lines.join("\n"))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn flush(
     engine: &Arc<AgentEngine>,
     database: &Arc<Database>,
     clock: &Clock,
     session: &mut Session,
     events: Vec<StoredEvent>,
+    reports: Vec<WorkerReport>,
     sink: &Arc<dyn OutputSink>,
 ) -> Result<()> {
-    let refs = projection::sender_refs(&events);
-    let roster = match database.current_names(&refs).await {
-        Ok(names) => Roster::from_names(names),
-        Err(error) => {
-            warn!(target: "router", "resolving sender names failed: {error:#}");
-            Roster::default()
-        }
-    };
-
-    let Projected {
-        message,
-        source_event_id,
-    } = projection::project_with(&events, &roster, None, clock);
-
-    let Some(source_event_id) = source_event_id else {
-        debug!(target: "router", "batch had nothing model-facing; dropped");
+    if events.is_empty() && reports.is_empty() {
         return Ok(());
-    };
+    }
 
-    let carrier = context::carrier(&events, &roster, session.turn_count(), clock);
-    let now = events
-        .iter()
-        .find_map(|stored| match &stored.event.origin {
-            EventOrigin::Platform(platform) => Some(platform.envelope.date),
-            EventOrigin::Runtime(_) => None,
-        })
-        .unwrap_or_else(Timestamp::now);
+    let block = report_block(&reports);
+    let (message, carrier, source_event_id, now) = if events.is_empty() {
+        let text = block.unwrap_or_default();
+        let now = Timestamp::from_millis(clock.now().unix_timestamp() * 1000);
+        (ChatMessage::user(text), None, None, now)
+    } else {
+        let refs = projection::sender_refs(&events);
+        let roster = match database.current_names(&refs).await {
+            Ok(names) => Roster::from_names(names),
+            Err(error) => {
+                warn!(target: "router", "resolving sender names failed: {error:#}");
+                Roster::default()
+            }
+        };
+
+        let Projected {
+            message,
+            source_event_id,
+        } = projection::project_with(&events, &roster, None, clock);
+
+        let Some(source_event_id) = source_event_id else {
+            debug!(target: "router", "batch had nothing model-facing; dropped");
+            return Ok(());
+        };
+
+        let carrier = context::carrier(&events, &roster, session.turn_count(), clock);
+        let now = events
+            .iter()
+            .find_map(|stored| match &stored.event.origin {
+                EventOrigin::Platform(platform) => Some(platform.envelope.date),
+                EventOrigin::Runtime(_) => None,
+            })
+            .unwrap_or_else(Timestamp::now);
+
+        let message = match block {
+            Some(block) => {
+                let text = format!("{}\n\n{block}", message.content.texts().join("\n"));
+                ChatMessage::user(text)
+            }
+            None => message,
+        };
+        (message, carrier, Some(source_event_id), now)
+    };
 
     let turn = engine
-        .run_turn(session, message, carrier, Some(source_event_id), sink, now)
+        .run_turn(session, message, carrier, source_event_id, sink, now)
         .await
         .map_err(|error| anyhow!("router turn failed: {error}"))?;
 

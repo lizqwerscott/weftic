@@ -1,9 +1,11 @@
 pub mod bash;
+pub mod dispatch;
 pub mod files;
 pub mod glob;
 pub mod grep;
 pub mod message;
 pub mod outbound;
+pub mod report;
 
 use std::{collections::HashMap, fmt, pin::Pin, sync::Arc};
 
@@ -69,6 +71,9 @@ impl std::error::Error for ToolRegisterError {}
 pub struct ToolContext {
     pub workspace: Arc<Workspace>,
     pub media: Arc<MediaStore>,
+    /// The session the tool call belongs to; tools that act on behalf of a
+    /// worker (report) or the router (message) resolve their identity here.
+    pub session_key: crate::channel::SessionKey,
 }
 
 /// An unconfined context rooted at `/`, for tests that operate on absolute
@@ -87,6 +92,7 @@ pub(crate) fn test_context() -> ToolContext {
             MediaStore::new(crate::workspace::temp_base("media-context"))
                 .expect("temp media store"),
         ),
+        session_key: crate::channel::SessionKey::from("agent:main:test"),
     }
 }
 
@@ -164,6 +170,7 @@ impl<T: Tool> DynTool for T {
     }
 }
 
+#[derive(Clone)]
 pub struct ToolRouter {
     index: HashMap<String, usize>,
     tools: Vec<Arc<dyn DynTool>>,

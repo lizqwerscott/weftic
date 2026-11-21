@@ -222,6 +222,7 @@ impl AgentEngine {
         let ctx = ToolContext {
             workspace: session.workspace(),
             media: self.media.clone(),
+            session_key: session.key().clone(),
         };
 
         let mut state = TurnState {
