@@ -99,7 +99,11 @@ impl WorkerManager {
         name: String,
     ) -> Result<(String, bool)> {
         let note = note.trim().to_string();
-        if let Some(id) = self.live_worker_for_brief(&thread, &note).await? {
+        if let Some(id) = self
+            .database
+            .live_worker_for_trigger(&thread, trigger.0 as i64)
+            .await?
+        {
             return Ok((id, true));
         }
         let stored = self
@@ -134,24 +138,8 @@ impl WorkerManager {
         } else {
             format!("{source}\n\n## 路由注记\n{note}")
         };
-        let id = self.spawn_task(thread, first, note, name).await?;
+        let id = self.spawn_task(thread, first, note, name, trigger).await?;
         Ok((id, false))
-    }
-
-    /// The live (`running` or `idle`) worker already handling this exact brief
-    /// on the thread, if any.
-    pub async fn live_worker_for_brief(
-        &self,
-        thread: &ThreadId,
-        brief: &str,
-    ) -> Result<Option<String>> {
-        let want = brief.trim();
-        for worker in self.database.live_workers_for(thread).await? {
-            if worker.brief.trim() == want {
-                return Ok(Some(worker.id));
-            }
-        }
-        Ok(None)
     }
 
     pub async fn spawn_task(
@@ -160,6 +148,7 @@ impl WorkerManager {
         first_message: String,
         brief: String,
         name: String,
+        trigger: EventId,
     ) -> Result<String> {
         if first_message.trim().is_empty() {
             bail!("a task worker needs a message");
@@ -201,6 +190,7 @@ impl WorkerManager {
                 status: "running".to_string(),
                 brief: brief.clone(),
                 name: short_name(&name, &brief),
+                trigger_event_id: Some(trigger.0 as i64),
                 created_at: now.as_millis(),
             })
             .await
@@ -221,6 +211,15 @@ impl WorkerManager {
         });
 
         Ok(id)
+    }
+
+    /// A test inbox that records what the fast path broadcasts, without a
+    /// worker turn or a second model script.
+    #[cfg(test)]
+    pub(crate) fn probe_inbox(&self, id: &str) -> mpsc::Receiver<WorkerInput> {
+        let (tx, rx) = mpsc::channel(8);
+        self.inboxes.lock().unwrap().insert(id.to_string(), tx);
+        rx
     }
 
     /// The fast path: a thread with live workers skips the router and every
@@ -471,9 +470,9 @@ fn source_block(
 }
 
 /// One unit of work for a live worker: the brief first, then direct events.
-struct WorkerInput {
-    text: String,
-    event_id: Option<EventId>,
+pub(crate) struct WorkerInput {
+    pub(crate) text: String,
+    pub(crate) event_id: Option<EventId>,
 }
 
 impl WorkerInput {
@@ -490,7 +489,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_second_dispatch_of_the_same_brief_reuses_the_live_worker() {
+    async fn a_second_dispatch_of_the_same_trigger_reuses_the_live_worker() {
         let database = Arc::new(Database::in_memory().await.unwrap());
         let workers = WorkerManager::new(
             database.clone(),
@@ -511,6 +510,7 @@ mod tests {
                 status: "running".to_string(),
                 brief: "修复 CI".to_string(),
                 name: "修 CI".to_string(),
+                trigger_event_id: Some(7),
                 created_at: 0,
                 finished_at: None,
             })
@@ -518,7 +518,8 @@ mod tests {
             .unwrap();
 
         let live = workers
-            .live_worker_for_brief(&thread, " 修复 CI ")
+            .database
+            .live_worker_for_trigger(&thread, 7)
             .await
             .unwrap();
         assert_eq!(live.as_deref(), Some("w1"));
@@ -526,7 +527,7 @@ mod tests {
         let (id, reused) = workers
             .dispatch_task(
                 thread,
-                EventId(1),
+                EventId(7),
                 " 修复 CI ".to_string(),
                 "修 CI".to_string(),
             )

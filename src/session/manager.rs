@@ -1719,7 +1719,9 @@ mod tests {
             "worker_task".to_string(),
             4,
             Clock::utc(),
-            std::time::Duration::from_secs(5),
+            // Both workers must stay live until the broadcast; a short idle
+            // timeout lets one of them exit while the test is still waiting.
+            std::time::Duration::from_secs(120),
         );
         let mut tools = ToolRouter::new();
         tools.register_builtin_tools().unwrap();
@@ -1812,15 +1814,26 @@ mod tests {
         }
         assert!(first_done, "w1 never reported");
 
-        workers
-            .spawn_task(
-                thread.clone(),
-                "第二件事".to_string(),
-                "第二件事".to_string(),
-                "w2".to_string(),
-            )
+        database
+            .create_worker(&crate::database::workers::WorkerRecord {
+                id: "w2".to_string(),
+                kind: "task".to_string(),
+                thread_id: thread.as_str().to_string(),
+                session_key: "agent:main:worker:w2".to_string(),
+                role: "ops".to_string(),
+                status: "running".to_string(),
+                brief: "第二件事".to_string(),
+                name: "第二件事".to_string(),
+                trigger_event_id: Some(2),
+                created_at: crate::event::Timestamp::now().as_millis(),
+                finished_at: None,
+            })
             .await
             .unwrap();
+        database.subscribe(&thread, "w2", "task").await.unwrap();
+        // A passive worker: the test only checks that the fast path reaches
+        // both live workers, without racing two turns on one model script.
+        let mut probe = workers.probe_inbox("w2");
         let mut two_live = false;
         for _ in 0..250 {
             if database.live_workers_for(&thread).await.unwrap().len() == 2 {
@@ -1858,25 +1871,22 @@ mod tests {
         let routed = events.iter().find(|record| record.id == second_id).unwrap();
         assert_eq!(routed.route, "direct");
 
-        // Delivery is a queue: the second worker may still be in its brief
-        // turn, so wait for both transcripts to catch up.
-        let mut seen = 0;
+        tokio::time::timeout(Duration::from_secs(2), probe.recv())
+            .await
+            .expect("w2 was never handed the broadcast")
+            .expect("the probe inbox closed");
+        let mut seen = false;
         for _ in 0..250 {
-            seen = 0;
-            for id in ["w1", "w2"] {
-                let history = database
-                    .load_history(&SessionKey::from(format!("agent:main:worker:{id}")))
-                    .await
-                    .unwrap();
-                if format!("{:?}", history.to_chat_request()).contains("广播测试") {
-                    seen += 1;
-                }
-            }
-            if seen == 2 {
+            let history = database
+                .load_history(&SessionKey::from("agent:main:worker:w1"))
+                .await
+                .unwrap();
+            if format!("{:?}", history.to_chat_request()).contains("广播测试") {
+                seen = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(seen, 2, "not every live worker saw the broadcast event");
+        assert!(seen, "w1 did not see the broadcast event");
     }
 }

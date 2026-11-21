@@ -35,7 +35,7 @@ impl Database {
             std::fs::create_dir_all(parent)?;
         }
 
-        Self::from_config(Config::new(path.to_path_buf())).await
+        Self::from_config(Config::new(path.to_path_buf()), false).await
     }
 
     /// A shared-cache in-memory database: unlike a plain `:memory:`, every
@@ -48,13 +48,23 @@ impl Database {
             std::process::id()
         );
 
-        Self::from_config(Config::new(uri)).await
+        Self::from_config(Config::new(uri), true).await
     }
 
-    async fn from_config(cfg: Config) -> Result<Self> {
+    /// Shared-cache in-memory databases return `SQLITE_LOCKED` (not `BUSY`)
+    /// when a reader overlaps a writer, and `busy_timeout` does not cover it.
+    /// Tests therefore share a single connection; file databases keep the
+    /// writer/reader split.
+    async fn from_config(cfg: Config, single_connection: bool) -> Result<Self> {
+        let (write_pool, read_pool) = if single_connection {
+            let pool = build_pool(&cfg, 1)?;
+            (pool.clone(), pool)
+        } else {
+            (build_pool(&cfg, 1)?, build_pool(&cfg, 4)?)
+        };
         let database = Self {
-            write_pool: build_pool(&cfg, 1)?,
-            read_pool: build_pool(&cfg, 4)?,
+            write_pool,
+            read_pool,
         };
 
         database.init_schema().await?;

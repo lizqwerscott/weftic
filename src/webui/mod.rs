@@ -229,6 +229,7 @@ mod tests {
             status: "running".to_string(),
             brief: "定位登录 502".to_string(),
             name: "定位 502".to_string(),
+            trigger_event_id: None,
             created_at: Timestamp::now().as_millis(),
             finished_at: None,
         })

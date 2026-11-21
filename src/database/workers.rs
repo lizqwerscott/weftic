@@ -24,6 +24,8 @@ pub struct WorkerRecord {
     pub brief: String,
     /// Short human label shown in session lists; falls back to the brief.
     pub name: String,
+    /// The event that asked for this work; one live worker per trigger.
+    pub trigger_event_id: Option<i64>,
     pub created_at: i64,
     pub finished_at: Option<i64>,
 }
@@ -60,6 +62,7 @@ impl Database {
                      role        TEXT NOT NULL,
                      status      TEXT NOT NULL,
                      brief       TEXT NOT NULL,
+                     trigger_event_id INTEGER,
                      created_at  INTEGER NOT NULL
                  );
                  CREATE TABLE IF NOT EXISTS worker_reports (
@@ -102,6 +105,18 @@ impl Database {
                     "ALTER TABLE worker_state ADD COLUMN name TEXT NOT NULL DEFAULT '';",
                 )?;
             }
+            let triggered: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM pragma_table_info('worker_state') WHERE name = 'trigger_event_id'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if triggered.is_none() {
+                conn.execute_batch(
+                    "ALTER TABLE worker_state ADD COLUMN trigger_event_id INTEGER;",
+                )?;
+            }
             Ok(())
         })
         .await
@@ -112,8 +127,9 @@ impl Database {
         self.write(move |conn| {
             conn.execute(
                 "INSERT INTO worker_state
-                   (id, kind, thread_id, session_key, role, status, brief, name, created_at, finished_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                   (id, kind, thread_id, session_key, role, status, brief, name,
+                    trigger_event_id, created_at, finished_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     worker.id,
                     worker.kind,
@@ -123,6 +139,7 @@ impl Database {
                     worker.status,
                     worker.brief,
                     worker.name,
+                    worker.trigger_event_id,
                     worker.created_at,
                     worker.finished_at,
                 ],
@@ -140,7 +157,7 @@ impl Database {
         self.read(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, kind, thread_id, session_key, role, status, brief, name,
-                        created_at, finished_at
+                        created_at, finished_at, trigger_event_id
                    FROM worker_state
                   WHERE thread_id = ?1 AND status IN ('running', 'idle')
                   ORDER BY created_at, id",
@@ -157,9 +174,32 @@ impl Database {
                     name: row.get(7)?,
                     created_at: row.get(8)?,
                     finished_at: row.get(9)?,
+                    trigger_event_id: row.get(10)?,
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// The live worker started for this trigger message, if any.
+    pub async fn live_worker_for_trigger(
+        &self,
+        thread: &ThreadId,
+        trigger: i64,
+    ) -> Result<Option<String>> {
+        let thread_id = thread.as_str().to_owned();
+        self.read(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id FROM worker_state
+                      WHERE thread_id = ?1 AND status IN ('running', 'idle')
+                        AND trigger_event_id = ?2
+                      ORDER BY created_at, id LIMIT 1",
+                    params![thread_id, trigger],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?)
         })
         .await
     }
@@ -229,7 +269,7 @@ impl Database {
             Ok(conn
                 .query_row(
                     "SELECT id, kind, thread_id, session_key, role, status, brief, name,
-                            created_at, finished_at
+                            created_at, finished_at, trigger_event_id
                        FROM worker_state WHERE session_key = ?1",
                     params![key],
                     |row| {
@@ -244,6 +284,7 @@ impl Database {
                             name: row.get(7)?,
                             created_at: row.get(8)?,
                             finished_at: row.get(9)?,
+                            trigger_event_id: row.get(10)?,
                         })
                     },
                 )
@@ -380,7 +421,7 @@ impl Database {
             )?;
             let mut stmt = conn.prepare(
                 "SELECT w.id, w.kind, w.thread_id, w.session_key, w.role, w.status, w.brief,
-                        w.name, w.created_at, w.finished_at,
+                        w.name, w.created_at, w.finished_at, w.trigger_event_id,
                         (SELECT COUNT(*) FROM worker_reports r WHERE r.worker_id = w.id),
                         (SELECT COUNT(DISTINCT m.turn_idx) FROM messages m
                           WHERE m.session_key = w.session_key)
@@ -401,9 +442,10 @@ impl Database {
                         name: row.get(7)?,
                         created_at: row.get(8)?,
                         finished_at: row.get(9)?,
+                        trigger_event_id: row.get(10)?,
                     },
-                    reports_count: row.get::<_, i64>(10)? as usize,
-                    turns: row.get::<_, i64>(11)? as usize,
+                    reports_count: row.get::<_, i64>(11)? as usize,
+                    turns: row.get::<_, i64>(12)? as usize,
                 })
             })?;
             let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -498,9 +540,40 @@ mod tests {
             status: "running".to_string(),
             brief: "fix CI".to_string(),
             name: "fix CI".to_string(),
+            trigger_event_id: None,
             created_at: 0,
             finished_at: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_live_worker_is_found_by_its_trigger() {
+        let db = db().await;
+        let thread = thread();
+        for (id, trigger) in [("w1", 11_i64), ("w2", 12)] {
+            let mut record = worker(id, &format!("agent:main:worker:{id}"));
+            record.trigger_event_id = Some(trigger);
+            db.create_worker(&record).await.unwrap();
+        }
+
+        assert_eq!(
+            db.live_worker_for_trigger(&thread, 11)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("w1")
+        );
+        assert_eq!(
+            db.live_worker_for_trigger(&thread, 12)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("w2")
+        );
+        assert_eq!(db.live_worker_for_trigger(&thread, 13).await.unwrap(), None);
+
+        db.finish_worker("w1", "done").await.unwrap();
+        assert_eq!(db.live_worker_for_trigger(&thread, 11).await.unwrap(), None);
     }
 
     #[tokio::test]

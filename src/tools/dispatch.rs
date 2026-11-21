@@ -48,22 +48,6 @@ pub(crate) fn trigger_id(raw: &str) -> Result<EventId> {
     Ok(EventId(id))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_batch_message_ids() {
-        assert_eq!(trigger_id("m108").unwrap().0, 108);
-        assert_eq!(trigger_id(" 108 ").unwrap().0, 108);
-        let error = trigger_id("call_1").unwrap_err().to_string();
-        assert_eq!(
-            error,
-            "trigger must be a message id like m108, got `call_1`"
-        );
-    }
-}
-
 impl Tool for DispatchTool {
     type Args = DispatchArgs;
     const NAME: &'static str = "dispatch";
@@ -90,7 +74,7 @@ impl Tool for DispatchTool {
             "properties": {
                 "thread": {"type": "string", "description": "thread id from runtime context"},
                 "trigger": {"type": "string", "description": "the message that asked for the work, e.g. m108"},
-                "note": {"type": "string", "maxLength": 60, "description": "at most 30 characters of routing context; never a plan or acceptance criteria"},
+                "note": {"type": "string", "maxLength": 30, "description": "at most 30 characters of routing context; never a plan or acceptance criteria"},
                 "name": {"type": "string", "description": "5-10 character label for the session list, e.g. 查 CCPE mod"}
             },
             "required": ["thread", "trigger"],
@@ -101,8 +85,8 @@ impl Tool for DispatchTool {
     fn call<'a>(&'a self, args: Self::Args, _ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
             let trigger = trigger_id(&args.trigger)?;
-            if args.note.chars().count() > 60 {
-                bail!("dispatch note must be at most 60 characters");
+            if args.note.chars().count() > 30 {
+                bail!("dispatch note must be at most 30 characters");
             }
             let thread = ThreadId::from(args.thread);
             let (id, reused) = self
@@ -121,5 +105,21 @@ impl Tool for DispatchTool {
                 ))
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_batch_message_ids() {
+        assert_eq!(trigger_id("m108").unwrap().0, 108);
+        assert_eq!(trigger_id(" 108 ").unwrap().0, 108);
+        let error = trigger_id("call_1").unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "trigger must be a message id like m108, got `call_1`"
+        );
     }
 }
