@@ -15,6 +15,35 @@ pub struct Event {
 }
 
 impl Event {
+    /// Best-effort plain text, for paths that do not render the full projection
+    /// (the fast path hands a live worker just the new event).
+    pub fn plain_text(&self) -> String {
+        let EventOrigin::Platform(platform) = &self.origin else {
+            return String::new();
+        };
+        platform
+            .parts
+            .iter()
+            .map(|part| match part {
+                Part::Text { text, .. } => text.clone(),
+                Part::Photo { caption, .. } => {
+                    caption.clone().unwrap_or_else(|| "[photo]".to_string())
+                }
+                Part::Voice { caption, .. } => {
+                    caption.clone().unwrap_or_else(|| "[voice]".to_string())
+                }
+                Part::Document {
+                    file_name, caption, ..
+                } => caption
+                    .clone()
+                    .or_else(|| file_name.clone())
+                    .unwrap_or_else(|| "[document]".to_string()),
+                Part::Sticker { .. } => "[sticker]".to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub fn platform_text(
         target: DeliveryTarget,
         sender: ActorRef,

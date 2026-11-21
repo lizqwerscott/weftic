@@ -64,6 +64,7 @@ async fn main() -> Result<()> {
             config.worker.template.clone(),
             config.worker.max_task_workers,
             config.clock,
+            std::time::Duration::from_secs(config.worker.idle_timeout_secs),
         )
     });
 
@@ -151,6 +152,9 @@ async fn main() -> Result<()> {
     );
     if let Some(router) = router {
         manager = manager.with_router(router);
+    }
+    if let Some(workers) = &workers {
+        manager = manager.with_workers(workers.clone());
     }
     let manager = Arc::new(manager);
 

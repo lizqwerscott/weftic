@@ -88,6 +88,8 @@ pub struct SessionManager {
     clock: Clock,
     /// When set, admitted events go to the router instead of a chat session.
     router: Option<RouterHandle>,
+    /// Live task workers; a subscribed thread's events bypass the router.
+    workers: Option<Arc<crate::worker::WorkerManager>>,
 }
 
 impl SessionManager {
@@ -108,12 +110,20 @@ impl SessionManager {
             agent_id: agent_id.into(),
             clock,
             router: None,
+            workers: None,
         }
     }
 
     /// Route every admitted event to the router instead of a per-chat session.
     pub fn with_router(mut self, router: RouterHandle) -> Self {
         self.router = Some(router);
+        self
+    }
+
+    /// Enable the fast path: events for a thread with a live worker go straight
+    /// to that worker instead of the router queue.
+    pub fn with_workers(mut self, workers: Arc<crate::worker::WorkerManager>) -> Self {
+        self.workers = Some(workers);
         self
     }
 
@@ -150,6 +160,17 @@ impl SessionManager {
                     .get_event(event_id)
                     .await?
                     .ok_or_else(|| anyhow!("event {event_id:?} vanished right after append"))?;
+
+                if let (Some(workers), Some(thread)) =
+                    (&self.workers, crate::thread::thread_of(&stored.event))
+                {
+                    let text = stored.event.plain_text();
+                    if workers.deliver(&thread, text, event_id).await {
+                        self.database.mark_event_route(event_id, "direct").await?;
+                        let _ = reply.send(Ok(()));
+                        return Ok(IngestOutcome::Dispatched { event_id });
+                    }
+                }
 
                 if let Some(router) = &self.router {
                     router.submit(stored).await?;
@@ -1136,6 +1157,7 @@ mod tests {
             "worker_task".to_string(),
             4,
             Clock::utc(),
+            std::time::Duration::from_secs(5),
         );
         let mut tools = ToolRouter::new();
         tools.register_builtin_tools().unwrap();
@@ -1238,6 +1260,203 @@ mod tests {
         assert!(
             request_json(&router_model, 2).contains("CI is green"),
             "the relay turn did not include the report"
+        );
+    }
+    #[tokio::test]
+    async fn a_live_worker_takes_the_thread_s_fast_path() {
+        use crate::database::events::EventQuery;
+
+        let sender = MockChannelSender::new();
+        let sample = event("sample");
+        let thread = crate::thread::thread_of(&sample).unwrap();
+
+        let router_model = ScriptedModel::new(vec![
+            tool_call_events(
+                "d1",
+                "dispatch",
+                serde_json::json!({"thread": thread.to_string(), "brief": "修 CI", "name": "修 CI"}),
+            ),
+            text_events("已派单"),
+            text_events("收到报告"),
+        ]);
+        let worker_model = ScriptedModel::new(vec![
+            text_events("先看日志"),
+            tool_call_events(
+                "r1",
+                "report",
+                serde_json::json!({"intent": "done", "digest": "fixed", "refs": []}),
+            ),
+            text_events("reported"),
+        ]);
+
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let media = Arc::new(MediaStore::new(crate::workspace::temp_base("fast-media")).unwrap());
+        let workers = crate::worker::WorkerManager::new(
+            database.clone(),
+            crate::workspace::temp_base("fast-workers"),
+            "worker_task".to_string(),
+            4,
+            Clock::utc(),
+            std::time::Duration::from_secs(5),
+        );
+        let mut tools = ToolRouter::new();
+        tools.register_builtin_tools().unwrap();
+        tools
+            .register(crate::tools::dispatch::DispatchTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::report::ReportTool::new(workers.clone()))
+            .unwrap();
+        let prompts = || {
+            SystemPromptManager::new(
+                &SystemPromptConfig {
+                    character_path: PathBuf::from("./characters/default.md"),
+                },
+                ["router".to_string(), "worker_task".to_string()],
+            )
+            .unwrap()
+        };
+        let router_engine = Arc::new(AgentEngine::new(
+            router_model.clone(),
+            media.clone(),
+            tools.clone(),
+            prompts(),
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+        let worker_engine = Arc::new(AgentEngine::new(
+            worker_model.clone(),
+            media.clone(),
+            tools,
+            prompts(),
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+        workers.attach_engine(worker_engine).unwrap();
+
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Webui, MockRuntime::outbound(sender.clone()));
+        let registry = Arc::new(registry);
+        let mut templates = HashMap::new();
+        templates.insert(Channel::Webui, ChannelTemplates::uniform("telegram_direct"));
+        let resolver = SessionResolver::new(
+            crate::workspace::temp_base("fast-session"),
+            templates,
+            registry.clone(),
+            Permissions::default(),
+            AccessPolicy::default(),
+        );
+        let config = crate::config::super_agent::SuperAgentConfig {
+            batch_window_ms: 50,
+            ..Default::default()
+        };
+        let router = crate::router::spawn(
+            router_engine.clone(),
+            database.clone(),
+            registry,
+            &config,
+            crate::workspace::temp_base("fast-router"),
+            Clock::utc(),
+        );
+        workers.attach_router(router.clone()).unwrap();
+
+        let manager = SessionManager::new(
+            router_engine,
+            resolver,
+            "main",
+            database.clone(),
+            media,
+            Clock::utc(),
+        )
+        .with_router(router)
+        .with_workers(workers.clone());
+
+        // No live worker yet: the first event goes to the router.
+        let (reply, reply_rx) = oneshot::channel();
+        let first = manager
+            .ingest(
+                event_to("webui", "@bot 修 CI"),
+                Arc::new(RecordingSink::default()),
+                reply,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(first, IngestOutcome::Dispatched { .. }));
+        assert!(reply_rx.await.unwrap().is_ok());
+
+        let mut live = false;
+        for _ in 0..250 {
+            if database.running_task_count().await.unwrap() == 1 {
+                live = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(live, "the router never dispatched a live worker");
+
+        // A second event in the same thread bypasses the router entirely.
+        let (reply, reply_rx) = oneshot::channel();
+        let second = manager
+            .ingest(
+                event_to("webui", "顺便看下别的"),
+                Arc::new(RecordingSink::default()),
+                reply,
+            )
+            .await
+            .unwrap();
+        let second_id = match second {
+            IngestOutcome::Dispatched { event_id } => event_id,
+            other => panic!("expected Dispatched, got {other:?}"),
+        };
+        assert!(reply_rx.await.unwrap().is_ok());
+
+        let (_, events) = database
+            .list_events(EventQuery {
+                route: None,
+                thread: Some(thread.as_str().to_string()),
+                channel: None,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        let routed = events
+            .iter()
+            .find(|record| record.id == second_id)
+            .expect("the second event is stored");
+        assert_eq!(
+            routed.route, "direct",
+            "the fast path did not take the event"
+        );
+
+        let mut reported = false;
+        for _ in 0..250 {
+            if !database
+                .reports_for_thread(&thread)
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                reported = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(reported, "the worker never reported");
+        let reports = database.reports_for_thread(&thread).await.unwrap();
+        assert_eq!(reports[0].digest, "fixed");
+
+        let history = database
+            .load_history(&SessionKey::from("agent:main:worker:w1"))
+            .await
+            .unwrap();
+        assert!(
+            format!("{:?}", history.to_chat_request()).contains("顺便看下别的"),
+            "the worker did not receive the direct event"
+        );
+        assert_eq!(
+            worker_model.requests().len(),
+            3,
+            "brief turn + report turn + wrap-up"
         );
     }
 }

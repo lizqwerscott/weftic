@@ -10,6 +10,9 @@ pub struct WorkerConfig {
     /// Concurrent task workers; dispatch fails beyond this.
     #[serde(default = "default_max_task_workers")]
     pub max_task_workers: usize,
+    /// How long a live worker waits for a follow-up event before it stops.
+    #[serde(default = "default_idle_timeout")]
+    pub idle_timeout_secs: u64,
 }
 
 fn default_template() -> String {
@@ -20,11 +23,16 @@ fn default_max_task_workers() -> usize {
     4
 }
 
+fn default_idle_timeout() -> u64 {
+    900
+}
+
 impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
             template: default_template(),
             max_task_workers: default_max_task_workers(),
+            idle_timeout_secs: default_idle_timeout(),
         }
     }
 }
@@ -36,6 +44,9 @@ impl WorkerConfig {
         }
         if self.max_task_workers == 0 {
             bail!("worker.max_task_workers must be greater than zero");
+        }
+        if self.idle_timeout_secs == 0 {
+            bail!("worker.idle_timeout_secs must be greater than zero");
         }
         Ok(())
     }

@@ -5,15 +5,18 @@
 //! character, and no access to the thread's history beyond its brief.
 
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::{Result, anyhow, bail};
 use genai::chat::ChatMessage;
+use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::agent_engine::AgentEngine;
@@ -22,7 +25,7 @@ use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode};
 use crate::clock::Clock;
 use crate::database::Database;
 use crate::database::workers::WorkerRecord;
-use crate::event::Timestamp;
+use crate::event::{EventId, Timestamp};
 use crate::output::{NullSink, OutputSink};
 use crate::permissions::{Mode, Role, ToolGroup};
 use crate::router::RouterHandle;
@@ -41,6 +44,10 @@ pub struct WorkerManager {
     seq: AtomicU64,
     engine: std::sync::OnceLock<Arc<AgentEngine>>,
     router: std::sync::OnceLock<RouterHandle>,
+    /// Live worker inboxes: the fast path enqueues thread events here.
+    inboxes: Mutex<HashMap<String, mpsc::Sender<WorkerInput>>>,
+    /// How long a worker waits for a follow-up before it stops.
+    idle_timeout: Duration,
 }
 
 impl WorkerManager {
@@ -50,6 +57,7 @@ impl WorkerManager {
         template: String,
         max_workers: usize,
         clock: Clock,
+        idle_timeout: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
             database,
@@ -60,6 +68,8 @@ impl WorkerManager {
             seq: AtomicU64::new(0),
             engine: std::sync::OnceLock::new(),
             router: std::sync::OnceLock::new(),
+            inboxes: Mutex::new(HashMap::new()),
+            idle_timeout,
         })
     }
 
@@ -124,13 +134,40 @@ impl WorkerManager {
             .await?;
         self.database.subscribe(&thread, &id, "task").await?;
 
+        let (tx, rx) = mpsc::channel::<WorkerInput>(32);
+        self.inboxes.lock().unwrap().insert(id.clone(), tx);
+
         let me = Arc::clone(self);
         let worker_id = id.clone();
         tokio::spawn(async move {
-            me.run_worker(engine, worker_id, thread, brief).await;
+            me.run_worker(engine, worker_id, thread, brief, rx).await;
         });
 
         Ok(id)
+    }
+
+    /// The fast path: a thread with a live worker skips the router. Returns
+    /// false when no worker is running or its inbox is full, so the caller can
+    /// fall back to the router queue.
+    pub async fn deliver(&self, thread: &ThreadId, text: String, event_id: EventId) -> bool {
+        let worker = match self.database.running_worker_for(thread).await {
+            Ok(Some(worker)) => worker,
+            Ok(None) => return false,
+            Err(error) => {
+                warn!(target: "worker", "looking up a live worker for {thread} failed: {error:#}");
+                return false;
+            }
+        };
+        let sender = self.inboxes.lock().unwrap().get(&worker.id).cloned();
+        match sender {
+            Some(sender) => sender
+                .try_send(WorkerInput {
+                    text,
+                    event_id: Some(event_id),
+                })
+                .is_ok(),
+            None => false,
+        }
     }
 
     /// Record a worker's report and wake the router.
@@ -171,6 +208,7 @@ impl WorkerManager {
         id: String,
         thread: ThreadId,
         brief: String,
+        mut rx: mpsc::Receiver<WorkerInput>,
     ) {
         let key = SessionKey::from(format!("agent:main:worker:{id}"));
         let spec = SessionSpec {
@@ -203,47 +241,85 @@ impl WorkerManager {
             Err(error) => {
                 warn!(target: "worker", "building worker {id} session failed: {error:#}");
                 self.finish(&id, "failed").await;
+                self.inboxes.lock().unwrap().remove(&id);
+                let _ = self.database.unsubscribe(&thread, &id).await;
                 return;
             }
         };
 
         let sink: Arc<dyn OutputSink> = Arc::new(NullSink);
-        let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
         info!(target: "worker", "worker {id} started for thread {thread}");
-        let result = engine
-            .run_turn(&session, ChatMessage::user(brief), None, None, &sink, now)
-            .await;
 
-        match result {
-            Ok(turn) => {
-                let turn_idx = session.turn_count();
-                if let Err(error) = self.database.append_turn(&key, turn_idx, &turn).await {
-                    warn!(target: "worker", "persisting worker {id} turn failed: {error:#}");
+        let mut next = Some(WorkerInput {
+            text: brief,
+            event_id: None,
+        });
+        let mut status = "done";
+        loop {
+            let input = match next.take() {
+                Some(input) => input,
+                None => match tokio::time::timeout(self.idle_timeout, rx.recv()).await {
+                    Ok(Some(input)) => input,
+                    Ok(None) => break,
+                    Err(_) => {
+                        info!(target: "worker", "worker {id} idle for {:?}, stopping", self.idle_timeout);
+                        break;
+                    }
+                },
+            };
+            let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
+            let result = engine
+                .run_turn(
+                    &session,
+                    ChatMessage::user(input.render()),
+                    None,
+                    None,
+                    &sink,
+                    now,
+                )
+                .await;
+            match result {
+                Ok(turn) => {
+                    let turn_idx = session.turn_count();
+                    if let Err(error) = self.database.append_turn(&key, turn_idx, &turn).await {
+                        warn!(target: "worker", "persisting worker {id} turn failed: {error:#}");
+                    }
+                    if let Err(error) = self.database.append_turn_meta(&key, turn_idx, &turn).await
+                    {
+                        warn!(target: "worker", "persisting worker {id} trace failed: {error:#}");
+                    }
+                    if let Err(error) = self
+                        .database
+                        .append_call_metrics(&key, turn_idx, turn.call_metrics())
+                        .await
+                    {
+                        warn!(target: "worker", "persisting worker {id} usage failed: {error:#}");
+                    }
+                    session.append_turn(turn);
                 }
-                if let Err(error) = self.database.append_turn_meta(&key, turn_idx, &turn).await {
-                    warn!(target: "worker", "persisting worker {id} trace failed: {error:#}");
+                Err(error) => {
+                    warn!(target: "worker", "worker {id} failed: {error}");
+                    status = "failed";
+                    break;
                 }
-                if let Err(error) = self
-                    .database
-                    .append_call_metrics(&key, turn_idx, turn.call_metrics())
-                    .await
-                {
-                    warn!(target: "worker", "persisting worker {id} usage failed: {error:#}");
-                }
-                session.append_turn(turn);
-                self.finish(&id, "done").await;
             }
-            Err(error) => {
-                warn!(target: "worker", "worker {id} failed: {error}");
-                self.finish(&id, "failed").await;
+            match self.database.report_count(&id).await {
+                Ok(0) => {}
+                Ok(_) => break,
+                Err(error) => {
+                    warn!(target: "worker", "checking worker {id} reports failed: {error:#}");
+                }
             }
         }
 
+        // Flip the status before dropping the inbox: a delivery that races us
+        // must see `done` and fall back to the router, not into a dead channel.
+        self.finish(&id, status).await;
+        self.inboxes.lock().unwrap().remove(&id);
         if let Err(error) = self.database.unsubscribe(&thread, &id).await {
             warn!(target: "worker", "unsubscribing worker {id} failed: {error:#}");
         }
     }
-
     async fn finish(&self, id: &str, status: &str) {
         if let Err(error) = self.database.finish_worker(id, status).await {
             warn!(target: "worker", "marking worker {id} {status} failed: {error:#}");
@@ -255,4 +331,18 @@ fn short_name(name: &str, brief: &str) -> String {
     let raw = if name.trim().is_empty() { brief } else { name };
     let one = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     one.chars().take(40).collect()
+}
+/// One unit of work for a live worker: the brief first, then direct events.
+struct WorkerInput {
+    text: String,
+    event_id: Option<EventId>,
+}
+
+impl WorkerInput {
+    fn render(&self) -> String {
+        match self.event_id {
+            Some(id) => format!("[thread event #{}] {}", id.0, self.text),
+            None => self.text.clone(),
+        }
+    }
 }
