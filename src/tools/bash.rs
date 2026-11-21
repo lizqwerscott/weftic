@@ -25,9 +25,18 @@ pub struct BashToolArgs {
     command: String,
     workdir: Option<String>,
     timeout_ms: Option<u64>,
+    #[serde(default)]
+    background: Option<bool>,
 }
 
 pub struct BashTool;
+
+pub struct BashStopTool;
+
+#[derive(Deserialize)]
+pub struct BashStopArgs {
+    job_id: String,
+}
 
 impl Tool for BashTool {
     type Args = BashToolArgs;
@@ -35,7 +44,7 @@ impl Tool for BashTool {
     const GROUP: ToolGroup = ToolGroup::Exec;
 
     fn description(&self) -> &str {
-        "Execute a bash command (`bash -c`) and return its stdout/stderr. Each call runs in a fresh shell; pass `workdir` instead of using `cd`. Long output is kept on disk under `.weftic/spill` and only its tail is returned; the footer gives the file path, which `read` and `grep` can open. Provide `description` before `command` in the arguments. Before any delete or move, verify that the resolved absolute target path is the intended one; never run it against a computed path you have not checked. An unset variable expands to an empty string, so guard variables in such paths with `${VAR:?}`."
+        "Execute a bash command (`bash -c`) and return its stdout/stderr. Each call runs in a fresh shell; pass `workdir` instead of using `cd`. Long output is kept on disk under `.weftic/spill` and only its tail is returned; the footer gives the file path, which `read` and `grep` can open. Set background: true for a long command: it keeps running after this turn and its result arrives as a new message; bash_stop kills it. Provide `description` before `command` in the arguments. Before any delete or move, verify that the resolved absolute target path is the intended one; never run it against a computed path you have not checked. An unset variable expands to an empty string, so guard variables in such paths with `${VAR:?}`."
     }
 
     fn system_description(&self) -> &str {
@@ -58,6 +67,10 @@ impl Tool for BashTool {
               "type": "number",
               "description": "Timeout in milliseconds for this command; defaults to the tool's built-in limit. The command is killed on expiry."
             },
+            "background": {
+              "type": "boolean",
+              "description": "Run the command in the background and return a job id immediately. The turn ends now; when the job finishes its output arrives as a new message. Use bash_stop to kill it."
+            },
             "workdir": {
               "type": "string",
               "description": "Working directory for this command. Optional; defaults to the workspace root. Relative paths resolve against the workspace root."
@@ -76,6 +89,45 @@ impl Tool for BashTool {
         ctx: ToolContext,
     ) -> super::BoxedFuture<'a, anyhow::Result<String>> {
         Box::pin(async move { bash(args, ctx).await })
+    }
+}
+
+impl Tool for BashStopTool {
+    type Args = BashStopArgs;
+    const NAME: &'static str = "bash_stop";
+    const GROUP: ToolGroup = ToolGroup::Exec;
+
+    fn description(&self) -> &str {
+        "Stop a background job started by bash with background: true. Returns the job id when the kill signal was delivered, or explains that the job is not running."
+    }
+
+    fn system_description(&self) -> &str {
+        "Only background jobs started by this session can be stopped; a finished job is no longer running."
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({
+          "type": "object",
+          "properties": {
+            "job_id": {
+              "type": "string",
+              "description": "The job id returned by a background bash call, for example job-3."
+            }
+          },
+          "required": ["job_id"]
+        })
+    }
+
+    fn call<'a>(
+        &'a self,
+        args: Self::Args,
+        _ctx: ToolContext,
+    ) -> super::BoxedFuture<'a, anyhow::Result<String>> {
+        Box::pin(async move {
+            crate::jobs::global()
+                .stop(&args.job_id)
+                .map_err(|error| anyhow!(error))
+        })
     }
 }
 
@@ -108,6 +160,19 @@ async fn bash(args: BashToolArgs, ctx: ToolContext) -> Result<String> {
         .timeout_ms
         .unwrap_or(BASH_DEFAULT_TIMEOUT_MS)
         .min(BASH_MAX_TIMEOUT_MS);
+
+    if args.background == Some(true) {
+        let job_id = crate::jobs::global().spawn(
+            &args.command,
+            workdir.clone(),
+            Some((*ctx.spill).clone()),
+            ctx.session_key.as_str().to_owned(),
+            timeout_ms,
+        );
+        return Ok(format!(
+            "started {job_id} in the background. This turn can end now; the job's output will arrive as a new message when it finishes (call bash_stop with job_id={job_id} to kill it)."
+        ));
+    }
 
     let mut cmd = Command::new("bash");
     cmd.arg("-c")
@@ -366,6 +431,7 @@ mod tests {
             command: "printf 'x%.0s' $(seq 1 70000)".to_owned(),
             workdir: None,
             timeout_ms: None,
+            background: None,
         };
         let out = bash(args, crate::tools::test_context())
             .await
@@ -385,6 +451,7 @@ mod tests {
             command: "printf 'partial-run\\n'; sleep 2".to_owned(),
             workdir: None,
             timeout_ms: Some(200),
+            background: None,
         };
         let out = bash(args, crate::tools::test_context())
             .await
@@ -400,4 +467,33 @@ mod tests {
         assert_eq!(out.matches('x').count(), BASH_MAX_OUTPUT_BYTES);
         assert!(out.ends_with("[output truncated; full output unavailable]"));
     }
+}
+
+#[tokio::test]
+async fn a_background_command_returns_a_job_and_reports_later() {
+    let ctx = crate::tools::test_context();
+    let mut events = crate::jobs::global().subscribe();
+    let args = BashToolArgs {
+        description: "background test".to_owned(),
+        command: "sleep 0.05; echo bg-done".to_owned(),
+        workdir: None,
+        timeout_ms: None,
+        background: Some(true),
+    };
+    let out = bash(args, ctx).await.expect("background bash starts");
+    assert!(out.starts_with("started job-"), "{out}");
+    let job_id = out.split_whitespace().nth(1).unwrap().to_owned();
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Ok(event) if event.job_id == job_id => return event,
+                Ok(_) => continue,
+                Err(_) => panic!("job channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("job event arrives");
+    assert!(event.text.contains("exit 0"), "{}", event.text);
+    assert!(event.text.contains("bg-done"), "{}", event.text);
 }

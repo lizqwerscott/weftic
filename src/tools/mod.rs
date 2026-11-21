@@ -21,7 +21,7 @@ use crate::channel::sender::ChannelSender;
 use crate::media::MediaStore;
 use crate::permissions::ToolGroup;
 use crate::tools::{
-    bash::BashTool,
+    bash::{BashStopTool, BashTool},
     files::{EditTool, ReadTool, WriteTool},
     glob::GlobTool,
     grep::GrepTool,
@@ -206,6 +206,7 @@ impl ToolRouter {
         self.register(GlobTool)?;
         self.register(GrepTool)?;
         self.register(BashTool)?;
+        self.register(BashStopTool)?;
 
         Ok(())
     }
@@ -335,7 +336,7 @@ mod tests {
 
         assert_eq!(
             view.names(),
-            vec!["read", "write", "edit", "glob", "grep", "bash"]
+            vec!["read", "write", "edit", "glob", "grep", "bash", "bash_stop"]
         );
     }
 
@@ -351,7 +352,16 @@ mod tests {
 
         assert_eq!(
             view.names(),
-            vec!["read", "write", "edit", "glob", "grep", "bash", "message"]
+            vec![
+                "read",
+                "write",
+                "edit",
+                "glob",
+                "grep",
+                "bash",
+                "bash_stop",
+                "message"
+            ]
         );
     }
 

@@ -27,6 +27,7 @@ pub mod database;
 pub mod event;
 pub mod identity;
 pub mod inbound;
+pub mod jobs;
 pub mod media;
 pub mod output;
 pub mod permissions;

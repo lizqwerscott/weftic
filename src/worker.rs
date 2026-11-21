@@ -366,18 +366,37 @@ impl WorkerManager {
             text: first_message,
             event_id: None,
         });
+        let mut jobs = crate::jobs::global().subscribe();
+        let worker_session = key.as_str().to_owned();
         let mut status = "done";
         loop {
             let input = match next.take() {
                 Some(input) => input,
-                None => match tokio::time::timeout(self.idle_timeout, rx.recv()).await {
-                    Ok(Some(input)) => input,
-                    Ok(None) => break,
-                    Err(_) => {
-                        info!(target: "worker", "worker {id} idle for {:?}, stopping", self.idle_timeout);
-                        break;
+                None => {
+                    let wait = async {
+                        loop {
+                            tokio::select! {
+                                maybe = rx.recv() => return maybe,
+                                event = jobs.recv() => match event {
+                                    Ok(event) if event.session_key == worker_session => {
+                                        return Some(WorkerInput { text: event.text, event_id: None });
+                                    }
+                                    Ok(_) => continue,
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                    Err(_) => return None,
+                                },
+                            }
+                        }
+                    };
+                    match tokio::time::timeout(self.idle_timeout, wait).await {
+                        Ok(Some(input)) => input,
+                        Ok(None) => break,
+                        Err(_) => {
+                            info!(target: "worker", "worker {id} idle for {:?}, stopping", self.idle_timeout);
+                            break;
+                        }
                     }
-                },
+                }
             };
             if let Err(error) = self.database.set_worker_status(&id, "running").await {
                 warn!(target: "worker", "marking worker {id} running failed: {error:#}");
