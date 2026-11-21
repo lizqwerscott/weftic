@@ -1167,6 +1167,9 @@ mod tests {
         tools
             .register(crate::tools::report::ReportTool::new(workers.clone()))
             .unwrap();
+        tools
+            .register(crate::tools::handback::HandbackTool::new(workers.clone()))
+            .unwrap();
 
         let router_engine = Arc::new(AgentEngine::new(
             router_model.clone(),
@@ -1307,6 +1310,9 @@ mod tests {
         tools
             .register(crate::tools::report::ReportTool::new(workers.clone()))
             .unwrap();
+        tools
+            .register(crate::tools::handback::HandbackTool::new(workers.clone()))
+            .unwrap();
         let prompts = || {
             SystemPromptManager::new(
                 &SystemPromptConfig {
@@ -1386,7 +1392,7 @@ mod tests {
 
         let mut live = false;
         for _ in 0..250 {
-            if database.running_task_count().await.unwrap() == 1 {
+            if !database.live_workers_for(&thread).await.unwrap().is_empty() {
                 live = true;
                 break;
             }
@@ -1458,5 +1464,401 @@ mod tests {
             3,
             "brief turn + report turn + wrap-up"
         );
+
+        // A report ends the task, not the subscription: the worker stays in
+        // the thread as an idle observer.
+        let mut idle = false;
+        for _ in 0..250 {
+            if database.worker_status("w1").await.unwrap().as_deref() == Some("idle") {
+                idle = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(idle, "the reporting worker did not stay subscribed as idle");
+        assert!(
+            database
+                .subscribers(&thread)
+                .await
+                .unwrap()
+                .iter()
+                .any(|id| id == "w1"),
+            "the subscription was dropped at report time"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_hands_the_thread_back_when_it_is_out_of_scope() {
+        let sender = MockChannelSender::new();
+        let sample = event("sample");
+        let thread = crate::thread::thread_of(&sample).unwrap();
+
+        let router_model = ScriptedModel::new(vec![
+            tool_call_events(
+                "d1",
+                "dispatch",
+                serde_json::json!({"thread": thread.to_string(), "brief": "修 CI", "name": "修 CI"}),
+            ),
+            text_events("已派单"),
+            text_events("收到 handback"),
+        ]);
+        let worker_model = ScriptedModel::new(vec![
+            tool_call_events(
+                "h1",
+                "handback",
+                serde_json::json!({"reason": "这条消息在问别的事"}),
+            ),
+            text_events("handed back"),
+        ]);
+
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let media = Arc::new(MediaStore::new(crate::workspace::temp_base("hb-media")).unwrap());
+        let prompts = || {
+            SystemPromptManager::new(
+                &SystemPromptConfig {
+                    character_path: PathBuf::from("./characters/default.md"),
+                },
+                ["router".to_string(), "worker_task".to_string()],
+            )
+            .unwrap()
+        };
+        let workers = crate::worker::WorkerManager::new(
+            database.clone(),
+            crate::workspace::temp_base("hb-workers"),
+            "worker_task".to_string(),
+            4,
+            Clock::utc(),
+            std::time::Duration::from_secs(5),
+        );
+        let mut tools = ToolRouter::new();
+        tools.register_builtin_tools().unwrap();
+        tools
+            .register(crate::tools::dispatch::DispatchTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::report::ReportTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::handback::HandbackTool::new(workers.clone()))
+            .unwrap();
+        let router_engine = Arc::new(AgentEngine::new(
+            router_model.clone(),
+            media.clone(),
+            tools.clone(),
+            prompts(),
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+        let worker_engine = Arc::new(AgentEngine::new(
+            worker_model.clone(),
+            media,
+            tools,
+            prompts(),
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+        workers.attach_engine(worker_engine).unwrap();
+
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Webui, MockRuntime::outbound(sender.clone()));
+        let registry = Arc::new(registry);
+        let mut templates = HashMap::new();
+        templates.insert(Channel::Webui, ChannelTemplates::uniform("telegram_direct"));
+        let resolver = SessionResolver::new(
+            crate::workspace::temp_base("hb-session"),
+            templates,
+            registry.clone(),
+            Permissions::default(),
+            AccessPolicy::default(),
+        );
+        let config = crate::config::super_agent::SuperAgentConfig {
+            batch_window_ms: 50,
+            ..Default::default()
+        };
+        let router = crate::router::spawn(
+            router_engine.clone(),
+            database.clone(),
+            registry,
+            &config,
+            crate::workspace::temp_base("hb-router"),
+            Clock::utc(),
+        );
+        workers.attach_router(router.clone()).unwrap();
+        let manager = SessionManager::new(
+            router_engine,
+            resolver,
+            "main",
+            database.clone(),
+            Arc::new(MediaStore::new(crate::workspace::temp_base("hb-media-2")).unwrap()),
+            Clock::utc(),
+        )
+        .with_router(router)
+        .with_workers(workers.clone());
+
+        let (reply, reply_rx) = oneshot::channel();
+        manager
+            .ingest(
+                event_to("webui", "@bot 修 CI"),
+                Arc::new(RecordingSink::default()),
+                reply,
+            )
+            .await
+            .unwrap();
+        assert!(reply_rx.await.unwrap().is_ok());
+
+        let mut handed_back = false;
+        for _ in 0..250 {
+            if database.worker_status("w1").await.unwrap().as_deref() == Some("handed_back") {
+                handed_back = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(handed_back, "the worker never handed the thread back");
+        assert!(
+            database.subscribers(&thread).await.unwrap().is_empty(),
+            "handback left the subscription behind"
+        );
+        let reports = database.reports_for_thread(&thread).await.unwrap();
+        assert_eq!(reports[0].intent, "handback");
+        assert!(reports[0].digest.contains("别的事"));
+
+        // The thread is the router's again.
+        let (reply, reply_rx) = oneshot::channel();
+        let third = manager
+            .ingest(
+                event_to("webui", "那换个问题：CI 咋样"),
+                Arc::new(RecordingSink::default()),
+                reply,
+            )
+            .await
+            .unwrap();
+        let third_id = match third {
+            IngestOutcome::Dispatched { event_id } => event_id,
+            other => panic!("expected Dispatched, got {other:?}"),
+        };
+        assert!(reply_rx.await.unwrap().is_ok());
+        let (_, events) = database
+            .list_events(EventQuery {
+                route: None,
+                thread: Some(thread.as_str().to_string()),
+                channel: None,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        let routed = events
+            .iter()
+            .find(|record| record.id == third_id)
+            .expect("the third event is stored");
+        assert_ne!(
+            routed.route, "direct",
+            "a handed-back thread still took the fast path"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_live_worker_on_a_thread_sees_the_event() {
+        let sample = event("sample");
+        let thread = crate::thread::thread_of(&sample).unwrap();
+        let sender = MockChannelSender::new();
+
+        let router_model = ScriptedModel::new(vec![
+            tool_call_events(
+                "d1",
+                "dispatch",
+                serde_json::json!({"thread": thread.to_string(), "brief": "修 CI", "name": "修 CI"}),
+            ),
+            text_events("已派单"),
+            text_events("收到报告"),
+        ]);
+        let worker_model = ScriptedModel::new(vec![
+            tool_call_events(
+                "r1",
+                "report",
+                serde_json::json!({"digest": "w1 done", "intent": "done"}),
+            ),
+            text_events("w1 reported"),
+            tool_call_events(
+                "r2",
+                "report",
+                serde_json::json!({"digest": "w2 done", "intent": "done"}),
+            ),
+            text_events("w2 reported"),
+            text_events("seen one"),
+            text_events("seen two"),
+        ]);
+
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let media = Arc::new(MediaStore::new(crate::workspace::temp_base("bc-media")).unwrap());
+        let prompts = || {
+            SystemPromptManager::new(
+                &SystemPromptConfig {
+                    character_path: PathBuf::from("./characters/default.md"),
+                },
+                ["router".to_string(), "worker_task".to_string()],
+            )
+            .unwrap()
+        };
+        let workers = crate::worker::WorkerManager::new(
+            database.clone(),
+            crate::workspace::temp_base("bc-workers"),
+            "worker_task".to_string(),
+            4,
+            Clock::utc(),
+            std::time::Duration::from_secs(5),
+        );
+        let mut tools = ToolRouter::new();
+        tools.register_builtin_tools().unwrap();
+        tools
+            .register(crate::tools::dispatch::DispatchTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::report::ReportTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::handback::HandbackTool::new(workers.clone()))
+            .unwrap();
+        let router_engine = Arc::new(AgentEngine::new(
+            router_model.clone(),
+            media.clone(),
+            tools.clone(),
+            prompts(),
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+        let worker_engine = Arc::new(AgentEngine::new(
+            worker_model.clone(),
+            media,
+            tools,
+            prompts(),
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+        workers.attach_engine(worker_engine).unwrap();
+
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Webui, MockRuntime::outbound(sender.clone()));
+        let registry = Arc::new(registry);
+        let mut templates = HashMap::new();
+        templates.insert(Channel::Webui, ChannelTemplates::uniform("telegram_direct"));
+        let resolver = SessionResolver::new(
+            crate::workspace::temp_base("bc-session"),
+            templates,
+            registry.clone(),
+            Permissions::default(),
+            AccessPolicy::default(),
+        );
+        let config = crate::config::super_agent::SuperAgentConfig {
+            batch_window_ms: 50,
+            ..Default::default()
+        };
+        let router = crate::router::spawn(
+            router_engine.clone(),
+            database.clone(),
+            registry,
+            &config,
+            crate::workspace::temp_base("bc-router"),
+            Clock::utc(),
+        );
+        workers.attach_router(router.clone()).unwrap();
+        let manager = SessionManager::new(
+            router_engine,
+            resolver,
+            "main",
+            database.clone(),
+            Arc::new(MediaStore::new(crate::workspace::temp_base("bc-media-2")).unwrap()),
+            Clock::utc(),
+        )
+        .with_router(router)
+        .with_workers(workers.clone());
+
+        let (reply, reply_rx) = oneshot::channel();
+        manager
+            .ingest(
+                event_to("webui", "@bot 修 CI"),
+                Arc::new(RecordingSink::default()),
+                reply,
+            )
+            .await
+            .unwrap();
+        assert!(reply_rx.await.unwrap().is_ok());
+
+        let mut first_done = false;
+        for _ in 0..250 {
+            if !database
+                .reports_for_thread(&thread)
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                first_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(first_done, "w1 never reported");
+
+        workers
+            .spawn_task(thread.clone(), "第二件事".to_string(), "w2".to_string())
+            .await
+            .unwrap();
+        let mut two_live = false;
+        for _ in 0..250 {
+            if database.live_workers_for(&thread).await.unwrap().len() == 2 {
+                two_live = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(two_live, "the second worker never subscribed");
+
+        let (reply, reply_rx) = oneshot::channel();
+        let second = manager
+            .ingest(
+                event_to("webui", "广播测试：这条两个人都该看到"),
+                Arc::new(RecordingSink::default()),
+                reply,
+            )
+            .await
+            .unwrap();
+        let second_id = match second {
+            IngestOutcome::Dispatched { event_id } => event_id,
+            other => panic!("expected Dispatched, got {other:?}"),
+        };
+        assert!(reply_rx.await.unwrap().is_ok());
+
+        let (_, events) = database
+            .list_events(EventQuery {
+                route: None,
+                thread: Some(thread.as_str().to_string()),
+                channel: None,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        let routed = events.iter().find(|record| record.id == second_id).unwrap();
+        assert_eq!(routed.route, "direct");
+
+        // Delivery is a queue: the second worker may still be in its brief
+        // turn, so wait for both transcripts to catch up.
+        let mut seen = 0;
+        for _ in 0..250 {
+            seen = 0;
+            for id in ["w1", "w2"] {
+                let history = database
+                    .load_history(&SessionKey::from(format!("agent:main:worker:{id}")))
+                    .await
+                    .unwrap();
+                if format!("{:?}", history.to_chat_request()).contains("广播测试") {
+                    seen += 1;
+                }
+            }
+            if seen == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(seen, 2, "not every live worker saw the broadcast event");
     }
 }

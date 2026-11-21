@@ -132,40 +132,68 @@ impl Database {
         .await
     }
 
-    /// The running worker subscribed to this thread, if any. This is the fast
-    /// path's lookup: a thread with a live worker bypasses the router.
-    pub async fn running_worker_for(&self, thread: &ThreadId) -> Result<Option<WorkerRecord>> {
+    /// Every live worker subscribed to this thread, oldest first. This is the
+    /// fast path's lookup: a thread with live workers bypasses the router and
+    /// broadcasts to all of them.
+    pub async fn live_workers_for(&self, thread: &ThreadId) -> Result<Vec<WorkerRecord>> {
         let thread_id = thread.as_str().to_owned();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, kind, thread_id, session_key, role, status, brief, name,
+                        created_at, finished_at
+                   FROM worker_state
+                  WHERE thread_id = ?1 AND status IN ('running', 'idle')
+                  ORDER BY created_at, id",
+            )?;
+            let rows = stmt.query_map(params![thread_id], |row| {
+                Ok(WorkerRecord {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    thread_id: row.get(2)?,
+                    session_key: row.get(3)?,
+                    role: row.get(4)?,
+                    status: row.get(5)?,
+                    brief: row.get(6)?,
+                    name: row.get(7)?,
+                    created_at: row.get(8)?,
+                    finished_at: row.get(9)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// Move a live worker between running and idle; terminal states are left
+    /// untouched so a late update cannot resurrect a finished worker.
+    pub async fn set_worker_status(&self, id: &str, status: &str) -> Result<()> {
+        let id = id.to_owned();
+        let status = status.to_owned();
+        self.write(move |conn| {
+            conn.execute(
+                "UPDATE worker_state SET status = ?2
+                  WHERE id = ?1 AND status IN ('running', 'idle')",
+                params![id, status],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn worker_status(&self, id: &str) -> Result<Option<String>> {
+        let id = id.to_owned();
         self.read(move |conn| {
             Ok(conn
                 .query_row(
-                    "SELECT id, kind, thread_id, session_key, role, status, brief, name,
-                            created_at, finished_at
-                       FROM worker_state
-                      WHERE thread_id = ?1 AND status = 'running'
-                      ORDER BY created_at DESC LIMIT 1",
-                    params![thread_id],
-                    |row| {
-                        Ok(WorkerRecord {
-                            id: row.get(0)?,
-                            kind: row.get(1)?,
-                            thread_id: row.get(2)?,
-                            session_key: row.get(3)?,
-                            role: row.get(4)?,
-                            status: row.get(5)?,
-                            brief: row.get(6)?,
-                            name: row.get(7)?,
-                            created_at: row.get(8)?,
-                            finished_at: row.get(9)?,
-                        })
-                    },
+                    "SELECT status FROM worker_state WHERE id = ?1",
+                    params![id],
+                    |row| row.get::<_, String>(0),
                 )
                 .optional()?)
         })
         .await
     }
 
-    /// How many reports this worker has filed; any report ends its task.
     pub async fn report_count(&self, worker_id: &str) -> Result<usize> {
         let id = worker_id.to_owned();
         let count: i64 = self

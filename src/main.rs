@@ -15,6 +15,7 @@ use weftic::session::resolver::SessionResolver;
 use weftic::system_prompt::SystemPromptManager;
 use weftic::tools::ToolRouter;
 use weftic::tools::dispatch::DispatchTool;
+use weftic::tools::handback::HandbackTool;
 use weftic::tools::report::ReportTool;
 use weftic::worker::WorkerManager;
 
@@ -73,6 +74,7 @@ async fn main() -> Result<()> {
     if let Some(workers) = &workers {
         tool_router.register(DispatchTool::new(workers.clone()))?;
         tool_router.register(ReportTool::new(workers.clone()))?;
+        tool_router.register(HandbackTool::new(workers.clone()))?;
     }
 
     let channel_templates = config.channel_templates()?;

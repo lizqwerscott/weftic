@@ -17,6 +17,8 @@
   派单时必须带 name：5–10 个字的人话短名，会显示在会话列表里（如 name="查 CCPE mod"）；brief 里放完整验收标准。
 - 收到 `[worker reports]` 时，digest 是素材、不是成稿：用 message 转述给下游，注明是谁做的；不要假装自己做过。
 - 报告 intent=blocked 时如实说明缺口，不要编造完成。
+- intent=handback 表示 worker 已把 Thread 交回给你：之后该 Thread 的事件会重新进你的批次。
+- 同一 Thread 的多个 report 可能一起到达：合并成一条对外消息，不要一个 report 刷一条。
 
 {% if tool_description %}
 ## 工具说明

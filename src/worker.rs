@@ -146,28 +146,64 @@ impl WorkerManager {
         Ok(id)
     }
 
-    /// The fast path: a thread with a live worker skips the router. Returns
-    /// false when no worker is running or its inbox is full, so the caller can
-    /// fall back to the router queue.
+    /// The fast path: a thread with live workers skips the router and every
+    /// live worker sees the event. Returns false when nothing could be
+    /// enqueued, so the caller falls back to the router queue.
     pub async fn deliver(&self, thread: &ThreadId, text: String, event_id: EventId) -> bool {
-        let worker = match self.database.running_worker_for(thread).await {
-            Ok(Some(worker)) => worker,
-            Ok(None) => return false,
+        let workers = match self.database.live_workers_for(thread).await {
+            Ok(workers) => workers,
             Err(error) => {
-                warn!(target: "worker", "looking up a live worker for {thread} failed: {error:#}");
+                warn!(target: "worker", "looking up live workers for {thread} failed: {error:#}");
                 return false;
             }
         };
-        let sender = self.inboxes.lock().unwrap().get(&worker.id).cloned();
-        match sender {
-            Some(sender) => sender
+        let mut delivered = 0;
+        for worker in workers {
+            let sender = self.inboxes.lock().unwrap().get(&worker.id).cloned();
+            let Some(sender) = sender else { continue };
+            if sender
                 .try_send(WorkerInput {
-                    text,
+                    text: text.clone(),
                     event_id: Some(event_id),
                 })
-                .is_ok(),
-            None => false,
+                .is_ok()
+            {
+                delivered += 1;
+                if let Err(error) = self.database.set_worker_status(&worker.id, "running").await {
+                    warn!(target: "worker", "marking worker {} running failed: {error:#}", worker.id);
+                }
+            }
         }
+        delivered > 0
+    }
+
+    /// A worker decides a thread event is outside its scope: it stops
+    /// listening, tells the router, and the thread falls back to the router.
+    pub async fn handback(&self, session_key: &SessionKey, reason: &str) -> Result<String> {
+        let worker = self
+            .database
+            .worker_by_session(session_key)
+            .await?
+            .ok_or_else(|| anyhow!("session `{session_key}` is not a worker"))?;
+        let thread = ThreadId::from(worker.thread_id.clone());
+        let reason = reason.trim();
+        let digest = if reason.is_empty() {
+            "handing the thread back to the router"
+        } else {
+            reason
+        };
+        let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
+        let report = self
+            .database
+            .append_worker_report(&worker.id, &thread, "handback", digest, &[], now)
+            .await?;
+        if let Some(router) = self.router.get() {
+            router.submit_report(report).await?;
+        }
+        self.database.unsubscribe(&thread, &worker.id).await?;
+        self.finish(&worker.id, "handed_back").await;
+        self.inboxes.lock().unwrap().remove(&worker.id);
+        Ok(worker.id)
     }
 
     /// Record a worker's report and wake the router.
@@ -267,6 +303,9 @@ impl WorkerManager {
                     }
                 },
             };
+            if let Err(error) = self.database.set_worker_status(&id, "running").await {
+                warn!(target: "worker", "marking worker {id} running failed: {error:#}");
+            }
             let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
             let result = engine
                 .run_turn(
@@ -303,15 +342,24 @@ impl WorkerManager {
                     break;
                 }
             }
-            match self.database.report_count(&id).await {
-                Ok(0) => {}
-                Ok(_) => break,
-                Err(error) => {
-                    warn!(target: "worker", "checking worker {id} reports failed: {error:#}");
+            match self.database.worker_status(&id).await {
+                Ok(Some(current)) if current == "handed_back" => {
+                    status = "handed_back";
+                    break;
                 }
+                Ok(_) => {}
+                Err(error) => {
+                    warn!(target: "worker", "reading worker {id} status failed: {error:#}");
+                }
+            }
+            if let Err(error) = self.database.set_worker_status(&id, "idle").await {
+                warn!(target: "worker", "marking worker {id} idle failed: {error:#}");
             }
         }
 
+        if status != "handed_back" {
+            self.finish(&id, status).await;
+        }
         // Flip the status before dropping the inbox: a delivery that races us
         // must see `done` and fall back to the router, not into a dead channel.
         self.finish(&id, status).await;
