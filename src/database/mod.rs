@@ -8,6 +8,7 @@ use rusqlite::Connection;
 pub mod call_metrics;
 pub mod events;
 pub mod identities;
+pub mod threads;
 pub mod transcript;
 
 const PRAGMAS: &str = "
@@ -58,6 +59,7 @@ impl Database {
         database.init_identity_schema().await?;
         database.init_transcript_schema().await?;
         database.init_call_metrics_schema().await?;
+        database.init_threads_schema().await?;
 
         Ok(database)
     }

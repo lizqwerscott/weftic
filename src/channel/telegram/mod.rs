@@ -84,6 +84,18 @@ impl TelegramAdapter {
             None
         };
 
+        // Forum topics are the first anchor; a plain reply's parent is the
+        // fallback. Direct chats stay one thread and need no hint.
+        let thread = matches!(message.chat.kind.as_str(), "group" | "supergroup")
+            .then(|| crate::thread::ThreadHint {
+                topic: message.message_thread_id.map(|id| id.to_string()),
+                reply_root: message
+                    .reply_to_message
+                    .as_deref()
+                    .map(|replied| replied.message_id.to_string()),
+            })
+            .filter(|hint| hint.topic.is_some() || hint.reply_root.is_some());
+
         let envelope = Envelope {
             sender,
             sender_platform_id: sender_id,
@@ -108,6 +120,7 @@ impl TelegramAdapter {
                 target: target_for(account, message),
                 envelope,
                 message_id: Some(message.message_id.to_string()),
+                thread,
                 parts,
                 dedup: Some(DedupKey {
                     platform: Channel::Telegram,
@@ -474,6 +487,8 @@ struct Message {
     caption: Option<String>,
     entities: Option<Vec<MessageEntity>>,
     reply_to_message: Option<Box<Message>>,
+    /// Forum topic id; set on the topic's messages in a supergroup.
+    message_thread_id: Option<i64>,
     external_reply: Option<ExternalReplyInfo>,
     quote: Option<TextQuote>,
     photo: Option<Vec<PhotoSize>>,
@@ -635,6 +650,7 @@ mod tests {
                 },
                 parts,
                 message_id: Some(message_id.to_string()),
+                thread: None,
                 dedup: Some(DedupKey {
                     platform: Channel::Telegram,
                     platform_event_id: dedup_id.to_string(),
@@ -877,6 +893,92 @@ mod tests {
                 snippet: Some("question".to_string()),
             })
         );
+    }
+
+    #[test]
+    fn a_forum_topic_is_recorded_as_a_thread_hint() {
+        let payload = json!({
+            "update_id": 150,
+            "message": {
+                "message_id": 30,
+                "from": {"id": 5, "is_bot": false, "first_name": "Dee"},
+                "date": 1_700_000_400,
+                "chat": {"id": -100, "type": "supergroup", "title": "dev"},
+                "message_thread_id": 42,
+                "text": "in topic"
+            }
+        });
+        let raw = RawUpdate::new(Channel::Telegram, payload);
+
+        let events = adapter().normalize(&raw).unwrap();
+
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+        assert_eq!(
+            platform.thread,
+            Some(crate::thread::ThreadHint {
+                topic: Some("42".to_string()),
+                reply_root: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_group_reply_records_its_parent_as_the_thread_hint() {
+        let payload = json!({
+            "update_id": 151,
+            "message": {
+                "message_id": 31,
+                "from": {"id": 5, "is_bot": false, "first_name": "Dee"},
+                "date": 1_700_000_400,
+                "chat": {"id": -100, "type": "supergroup", "title": "dev"},
+                "text": "answering in the group",
+                "reply_to_message": {
+                    "message_id": 7,
+                    "from": {"id": 7, "is_bot": false, "first_name": "Quinn"},
+                    "date": 1_700_000_000,
+                    "chat": {"id": -100, "type": "supergroup"},
+                    "text": "question"
+                }
+            }
+        });
+        let raw = RawUpdate::new(Channel::Telegram, payload);
+
+        let events = adapter().normalize(&raw).unwrap();
+
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+        assert_eq!(
+            platform.thread,
+            Some(crate::thread::ThreadHint {
+                topic: None,
+                reply_root: Some("7".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn a_direct_chat_carries_no_thread_hint() {
+        let payload = json!({
+            "update_id": 152,
+            "message": {
+                "message_id": 32,
+                "from": {"id": 5, "is_bot": false, "first_name": "Dee"},
+                "date": 1_700_000_400,
+                "chat": {"id": 5, "type": "private", "first_name": "Dee"},
+                "text": "direct"
+            }
+        });
+        let raw = RawUpdate::new(Channel::Telegram, payload);
+
+        let events = adapter().normalize(&raw).unwrap();
+
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+        assert!(platform.thread.is_none());
     }
 
     #[test]

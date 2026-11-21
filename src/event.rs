@@ -3,6 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::channel::{Channel, DeliveryTarget};
+use crate::thread::ThreadHint;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct EventId(pub u64);
@@ -40,6 +41,7 @@ impl Event {
                     reply_markup: None,
                 },
                 message_id: None,
+                thread: None,
                 parts: vec![Part::Text {
                     text: text.into(),
                     entities: vec![],
@@ -66,6 +68,10 @@ pub struct PlatformEvent {
     /// This message's own platform id — distinct from the dedup `update_id`.
     #[serde(default)]
     pub message_id: Option<String>,
+    /// The platform's own thread hints (forum topic, reply parent); absent on
+    /// events that predate threading.
+    #[serde(default)]
+    pub thread: Option<ThreadHint>,
     pub dedup: Option<DedupKey>,
     pub raw: Option<serde_json::Value>,
 }
@@ -380,6 +386,7 @@ mod tests {
                     entities: vec![],
                 }],
                 message_id: None,
+                thread: None,
                 dedup: None,
                 raw: None,
             })),

@@ -122,6 +122,7 @@ impl SessionManager {
         match self.database.append_event(&event).await? {
             AppendOutcome::Duplicate(event_id) => Ok(IngestOutcome::Duplicate { event_id }),
             AppendOutcome::Appended(event_id) => {
+                self.database.ensure_thread(&event).await?;
                 self.record_identity(&event).await;
 
                 if admission == Admission::Denied {
