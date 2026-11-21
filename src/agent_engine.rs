@@ -101,6 +101,7 @@ pub struct AgentEngine {
     headroom: usize,
     idle_turns: usize,
     idle_after: Duration,
+    spill: crate::spill::SpillSettings,
 }
 
 impl AgentEngine {
@@ -122,7 +123,15 @@ impl AgentEngine {
             headroom: budget.headroom,
             idle_turns: budget.idle_turns,
             idle_after: budget.idle_after(),
+            spill: crate::spill::SpillSettings::default(),
         }
+    }
+
+    /// Where tool output is spilled; defaults to on, rooted at the session
+    /// workspace.
+    pub fn with_spill(mut self, spill: crate::spill::SpillSettings) -> Self {
+        self.spill = spill;
+        self
     }
 
     /// Whether the active model accepts image input (§11.5).
@@ -222,8 +231,13 @@ impl AgentEngine {
 
         let history = ChatRequest::from_messages(history_messages);
         let base_used = fixed + messages_tokens(&history.messages);
+        let workspace = session.workspace();
         let ctx = ToolContext {
-            workspace: session.workspace(),
+            spill: Arc::new(crate::spill::SpillStore::new(
+                workspace.cwd().join(".weftic").join("spill"),
+                &self.spill,
+            )),
+            workspace,
             media: self.media.clone(),
             session_key: session.key().clone(),
         };

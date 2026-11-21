@@ -463,10 +463,12 @@ mod tests {
         store.save(&id, bytes).unwrap();
         let path = store.root().join(&id);
 
+        let base = crate::tools::test_context();
         let ctx = ToolContext {
-            workspace: crate::tools::test_context().workspace,
+            workspace: base.workspace,
             media: std::sync::Arc::new(store),
-            session_key: crate::tools::test_context().session_key,
+            spill: base.spill,
+            session_key: base.session_key,
         };
 
         (

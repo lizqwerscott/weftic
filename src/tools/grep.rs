@@ -1,4 +1,7 @@
-use std::{path::PathBuf, sync::Mutex};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use anyhow::{Result, anyhow};
 use grep::{
@@ -102,7 +105,7 @@ impl Tool for GrepTool {
     const GROUP: ToolGroup = ToolGroup::File;
 
     fn description(&self) -> &str {
-        "Search file contents with a ripgrep regex and return grouped matches."
+        "Search file contents with a ripgrep regex and return grouped matches. Past 250 matches only the first are shown; the complete result is written under .weftic/spill and the footer names the file."
     }
 
     fn system_description(&self) -> &str {
@@ -232,10 +235,41 @@ fn grep_dir(args: GrepToolArgs, tool_ctx: ToolContext) -> Result<String> {
         }
     }
 
-    Ok(format_matches(ctx.matches.into_inner().unwrap()))
+    let all = ctx.matches.into_inner().unwrap();
+    let seen: usize = all.iter().map(|file| file.hits.len()).sum();
+    let spill = if seen > GREP_MAX_MATCHES {
+        let text = full_matches(&all);
+        tool_ctx
+            .spill
+            .save_text("text", "grep", text.as_bytes())
+            .ok()
+            .map(|spill| spill.locator)
+    } else {
+        None
+    };
+
+    Ok(format_matches(all, spill.as_deref()))
 }
 
-fn format_matches(mut all: Vec<FileMatches>) -> String {
+/// The complete grouped result, written verbatim to spill so nothing is lost.
+fn full_matches(all: &[FileMatches]) -> String {
+    let mut sorted: Vec<&FileMatches> = all.iter().collect();
+    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    let seen: usize = sorted.iter().map(|file| file.hits.len()).sum();
+    let mut out = vec![format!("Found {seen} matches"), String::new()];
+    for file in sorted {
+        let Some(path) = file.path.to_str() else {
+            continue;
+        };
+        out.push(path.to_string());
+        for (lnum, line) in &file.hits {
+            out.push(format!("Line {lnum}: {line}"));
+        }
+    }
+    out.join("\n")
+}
+
+fn format_matches(mut all: Vec<FileMatches>, spill: Option<&Path>) -> String {
     all.sort_by(|a, b| a.path.cmp(&b.path));
 
     if all.is_empty() {
@@ -281,6 +315,12 @@ fn format_matches(mut all: Vec<FileMatches>) -> String {
             kept, seen
         ));
     }
+    if let Some(spill) = spill {
+        out.push(format!(
+            "(Full grep result stored at: {}. Use read or grep to search it.)",
+            spill.display()
+        ));
+    }
 
     format!("{header}\n\n{}", out.join("\n"))
 }
@@ -304,12 +344,12 @@ mod tests {
 
     #[test]
     fn no_matches_reports_plainly() {
-        assert_eq!(format_matches(Vec::new()), "No matches found");
+        assert_eq!(format_matches(Vec::new(), None), "No matches found");
     }
 
     #[test]
     fn under_cap_lists_every_match_without_footer() {
-        let out = format_matches(vec![file("b.rs", 2), file("a.rs", 1)]);
+        let out = format_matches(vec![file("b.rs", 2), file("a.rs", 1)], None);
         assert_eq!(
             out,
             "Found 3 matches\n\na.rs\nLine 1: line 1\nb.rs\nLine 1: line 1\nLine 2: line 2"
@@ -317,8 +357,20 @@ mod tests {
     }
 
     #[test]
+    fn over_cap_points_at_the_spilled_result() {
+        let total = GREP_MAX_MATCHES + 2;
+        let out = format_matches(
+            vec![file("a.rs", total)],
+            Some(Path::new("/w/.weftic/spill/grep-1.txt")),
+        );
+        assert!(out.ends_with(
+            "(Full grep result stored at: /w/.weftic/spill/grep-1.txt. Use read or grep to search it.)"
+        ));
+    }
+
+    #[test]
     fn exactly_at_cap_is_not_reported_as_truncated() {
-        let out = format_matches(vec![file("a.rs", GREP_MAX_MATCHES)]);
+        let out = format_matches(vec![file("a.rs", GREP_MAX_MATCHES)], None);
         assert!(out.starts_with(&format!("Found {} matches\n\n", GREP_MAX_MATCHES)));
         assert!(!out.contains("Only the first"));
     }
@@ -326,7 +378,7 @@ mod tests {
     #[test]
     fn over_cap_reports_kept_of_seen_and_footer() {
         let total = GREP_MAX_MATCHES + 5;
-        let out = format_matches(vec![file("a.rs", total)]);
+        let out = format_matches(vec![file("a.rs", total)], None);
         assert!(out.starts_with(&format!(
             "Found {} of {} matches\n\n",
             GREP_MAX_MATCHES, total
@@ -341,7 +393,7 @@ mod tests {
 
     #[test]
     fn cap_is_consumed_in_path_order() {
-        let out = format_matches(vec![file("a.rs", GREP_MAX_MATCHES), file("b.rs", 3)]);
+        let out = format_matches(vec![file("a.rs", GREP_MAX_MATCHES), file("b.rs", 3)], None);
         assert!(out.contains("a.rs"));
         assert!(!out.contains("b.rs"));
         assert!(out.starts_with(&format!(

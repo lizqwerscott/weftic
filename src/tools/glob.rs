@@ -14,7 +14,7 @@ use crate::permissions::ToolGroup;
 
 use super::{Tool, ToolContext};
 
-const GLOB_VCS_EXCLUDES: &[&str] = &[".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
+const GLOB_VCS_EXCLUDES: &[&str] = &[".git", ".svn", ".hg", ".bzr", ".jj", ".sl", ".weftic"];
 const GLOB_MAX_RESULTS: usize = 100;
 
 #[derive(Deserialize)]
@@ -33,14 +33,16 @@ impl Tool for GlobTool {
     fn description(&self) -> &str {
         "Find files whose path matches a glob pattern. Returns matching file paths only, never directories, \
          and includes hidden and ignored files (the VCS metadata directories are excluded). \
-         Results are sorted by modification time, newest first."
+         Results are sorted by modification time, newest first; past 100 matches only a sample is shown, and
+         the complete list is written under .weftic/spill (the footer names the file)."
     }
 
     fn system_description(&self) -> &str {
         "Use the glob tool — not shell find — to discover files by path pattern. A pattern with no \"/\" matches
   basenames at any depth, so \"*\" matches every file in the tree rather than its top level. Results are files
    only, never directories, and include hidden and ignored files: results come back in modification-time
-  order, newest first, and at most 100 paths are returned, with a footer reporting how many were omitted."
+  order, newest first, and at most 100 paths are returned; when more match, a sample is shown and the complete
+   sorted list is written under .weftic/spill, with the footer naming the file."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -161,10 +163,28 @@ fn glob_dir(args: GlobToolArgs, ctx: ToolContext) -> Result<String> {
         }
     }
 
-    Ok(format_paths(res, &path))
+    // Past the cap the model still needs the tail of the (mtime-ordered) list;
+    // the whole list goes to spill and the footer points at it.
+    let spill = if res.len() > GLOB_MAX_RESULTS {
+        let mut sorted = res.clone();
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let text = sorted
+            .iter()
+            .map(|(path, _)| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        ctx.spill
+            .save_text("text", "glob", text.as_bytes())
+            .ok()
+            .map(|spill| spill.locator)
+    } else {
+        None
+    };
+
+    Ok(format_paths(res, &path, spill.as_deref()))
 }
 
-fn format_paths(mut res: Vec<(PathBuf, SystemTime)>, root: &Path) -> String {
+fn format_paths(mut res: Vec<(PathBuf, SystemTime)>, root: &Path, spill: Option<&Path>) -> String {
     res.sort_by_key(|a| std::cmp::Reverse(a.1));
 
     if res.is_empty() {
@@ -221,6 +241,12 @@ fn format_paths(mut res: Vec<(PathBuf, SystemTime)>, root: &Path) -> String {
         }
         lines.push(format!("({footer})"));
     }
+    if let Some(spill) = spill {
+        lines.push(format!(
+            "Full sorted result stored at: {}. Use read or grep to search it.",
+            spill.display()
+        ));
+    }
 
     lines.join("\n")
 }
@@ -240,7 +266,10 @@ mod tests {
 
     #[test]
     fn empty_reports_none() {
-        assert_eq!(format_paths(Vec::new(), Path::new(".")), "No files found");
+        assert_eq!(
+            format_paths(Vec::new(), Path::new("."), None),
+            "No files found"
+        );
     }
 
     #[test]
@@ -248,8 +277,53 @@ mod tests {
         let out = format_paths(
             vec![entry("old.rs", 1), entry("new.rs", 9), entry("mid.rs", 5)],
             Path::new("."),
+            None,
         );
         assert_eq!(out, "new.rs\nmid.rs\nold.rs");
+    }
+
+    #[tokio::test]
+    async fn spill_files_are_not_listed() {
+        let dir = crate::workspace::temp_base("glob-spill-exclude");
+        std::fs::create_dir_all(dir.join(".weftic").join("spill")).expect("spill dir");
+        std::fs::write(dir.join(".weftic").join("spill").join("glob-1.txt"), "x")
+            .expect("spill file");
+        std::fs::write(dir.join("a.rs"), "x").expect("source file");
+
+        let policy =
+            crate::workspace::WorkspacePolicy::new(dir.clone(), crate::permissions::Role::Owner);
+        let mut ctx = crate::tools::test_context();
+        ctx.workspace =
+            std::sync::Arc::new(crate::workspace::Workspace::new(&policy).expect("temp workspace"));
+        let out = glob_dir(
+            GlobToolArgs {
+                pattern: "**/*".to_owned(),
+                path: None,
+            },
+            ctx,
+        )
+        .expect("glob runs");
+        assert!(out.contains("a.rs"));
+        assert!(
+            !out.contains(".weftic"),
+            "spill files must stay out of normal discovery: {out}"
+        );
+    }
+
+    #[test]
+    fn over_cap_points_at_the_spilled_list() {
+        let total = GLOB_MAX_RESULTS + 3;
+        let res = (0..total as u64)
+            .map(|i| entry(&format!("f{i}.rs"), i))
+            .collect();
+        let out = format_paths(
+            res,
+            Path::new("."),
+            Some(Path::new("/workspace/.weftic/spill/glob-1.txt")),
+        );
+        assert!(out.ends_with(
+            "Full sorted result stored at: /workspace/.weftic/spill/glob-1.txt. Use read or grep to search it."
+        ));
     }
 
     #[test]
@@ -257,7 +331,7 @@ mod tests {
         let res = (0..GLOB_MAX_RESULTS as u64)
             .map(|i| entry(&format!("f{i}.rs"), i))
             .collect();
-        let out = format_paths(res, Path::new("."));
+        let out = format_paths(res, Path::new("."), None);
         assert_eq!(out.lines().count(), GLOB_MAX_RESULTS);
         assert!(!out.contains("Showing"));
     }
@@ -268,7 +342,7 @@ mod tests {
         let res = (0..total as u64)
             .map(|i| entry(&format!("f{i}.rs"), i))
             .collect();
-        let out = format_paths(res, Path::new("."));
+        let out = format_paths(res, Path::new("."), None);
         assert_eq!(out.lines().count(), GLOB_MAX_RESULTS + 2);
         assert!(out.ends_with(&format!(
             "(Showing {} of {} paths; narrow pattern or path to see more.)",
@@ -285,7 +359,7 @@ mod tests {
             }
         }
 
-        let out = format_paths(res, Path::new("src"));
+        let out = format_paths(res, Path::new("src"), None);
         let lines: Vec<&str> = out.lines().collect();
 
         assert_eq!(lines.len(), GLOB_MAX_RESULTS + 2);
@@ -304,7 +378,7 @@ mod tests {
             res.push(entry(&format!("src/d{d}/f1.rs"), d * 2 + 1));
         }
 
-        let out = format_paths(res, Path::new("src"));
+        let out = format_paths(res, Path::new("src"), None);
         assert!(out.contains("sampled across 100 of the 150 top-level entries"));
         assert!(out.contains("Narrow path to inspect a specific subtree."));
     }

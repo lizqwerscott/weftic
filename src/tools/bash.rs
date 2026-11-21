@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow};
 use serde_json::json;
 use tokio::process::Command;
 
+use crate::spill::OutputCollector;
 use crate::{permissions::ToolGroup, tools::ToolContext};
 
 use super::Tool;
@@ -33,7 +34,7 @@ impl Tool for BashTool {
     const GROUP: ToolGroup = ToolGroup::Exec;
 
     fn description(&self) -> &str {
-        "Execute a bash command (`bash -c`) and return its stdout/stderr. Each call runs in a fresh shell; pass `workdir` instead of using `cd`. Long output is truncated to its tail. Provide `description` before `command` in the arguments. Before any delete or move, verify that the resolved absolute target path is the intended one; never run it against a computed path you have not checked. An unset variable expands to an empty string, so guard variables in such paths with `${VAR:?}`."
+        "Execute a bash command (`bash -c`) and return its stdout/stderr. Each call runs in a fresh shell; pass `workdir` instead of using `cd`. Long output is kept on disk under `.weftic/spill` and only its tail is returned; the footer gives the file path, which `read` and `grep` can open. Provide `description` before `command` in the arguments. Before any delete or move, verify that the resolved absolute target path is the intended one; never run it against a computed path you have not checked. An unset variable expands to an empty string, so guard variables in such paths with `${VAR:?}`."
     }
 
     fn system_description(&self) -> &str {
@@ -120,17 +121,25 @@ async fn bash(args: BashToolArgs, ctx: ToolContext) -> Result<String> {
     match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output()).await {
         Ok(result) => {
             let output = result?;
-            Ok(render_output(
-                &output.stdout,
-                &output.stderr,
+            let mut collector =
+                OutputCollector::new(Some((*ctx.spill).clone()), BASH_MAX_OUTPUT_BYTES);
+            collector.write_stdout(&output.stdout);
+            collector.write_stderr(&output.stderr);
+            Ok(render_collected(
+                collector.finish(),
                 Some(output.status),
                 None,
             ))
         }
-        Err(_) => Ok(render_output(&[], &[], None, Some(timeout_ms))),
+        Err(_) => Ok(render_collected(
+            OutputCollector::new(Some((*ctx.spill).clone()), BASH_MAX_OUTPUT_BYTES).finish(),
+            None,
+            Some(timeout_ms),
+        )),
     }
 }
 
+#[cfg(test)]
 fn tail(bytes: &[u8], max: usize) -> (String, bool) {
     if bytes.len() <= max {
         (String::from_utf8_lossy(bytes).into_owned(), false)
@@ -142,6 +151,7 @@ fn tail(bytes: &[u8], max: usize) -> (String, bool) {
     }
 }
 
+#[cfg(test)]
 fn render_output(
     stdout: &[u8],
     stderr: &[u8],
@@ -150,7 +160,70 @@ fn render_output(
 ) -> String {
     let (out_text, out_truncated) = tail(stdout, BASH_MAX_OUTPUT_BYTES);
     let (err_text, err_truncated) = tail(stderr, BASH_MAX_OUTPUT_BYTES);
+    render_parts(
+        out_text,
+        out_truncated,
+        err_text,
+        err_truncated,
+        status,
+        timeout_ms,
+        None,
+    )
+}
 
+/// What the model sees for a spilled run: the same tail, but the footer names
+/// the file that holds the rest instead of claiming it is gone.
+fn render_collected(
+    output: crate::spill::CollectedOutput,
+    status: Option<ExitStatus>,
+    timeout_ms: Option<u64>,
+) -> String {
+    let footer = truncation_footer(&output);
+    render_parts(
+        output.stdout_tail,
+        output.stdout_truncated,
+        output.stderr_tail,
+        output.stderr_truncated,
+        status,
+        timeout_ms,
+        footer,
+    )
+}
+
+fn truncation_footer(output: &crate::spill::CollectedOutput) -> Option<String> {
+    if !output.stdout_truncated && !output.stderr_truncated {
+        return None;
+    }
+    let mut paths = Vec::new();
+    if output.stdout_truncated
+        && let Some(path) = &output.stdout_spill
+    {
+        paths.push(path.display().to_string());
+    }
+    if output.stderr_truncated
+        && let Some(path) = &output.stderr_spill
+    {
+        paths.push(path.display().to_string());
+    }
+    if paths.is_empty() {
+        Some("\n[output truncated; full output unavailable]".to_owned())
+    } else {
+        Some(format!(
+            "\n[output truncated; full output: {}]",
+            paths.join(", ")
+        ))
+    }
+}
+
+fn render_parts(
+    out_text: String,
+    out_truncated: bool,
+    err_text: String,
+    err_truncated: bool,
+    status: Option<ExitStatus>,
+    timeout_ms: Option<u64>,
+    footer: Option<String>,
+) -> String {
     let mut body = String::new();
     if !out_text.is_empty() {
         body.push_str(&out_text);
@@ -166,7 +239,9 @@ fn render_output(
         body.push_str("(no output)");
     }
 
-    if out_truncated || err_truncated {
+    if let Some(footer) = footer {
+        body.push_str(&footer);
+    } else if out_truncated || err_truncated {
         body.push_str("\n[output truncated; full output unavailable]");
     }
 
@@ -246,6 +321,25 @@ mod tests {
     fn timeout_reports_the_limit() {
         let out = render_output(b"", b"", None, Some(1500));
         assert_eq!(out, "(no output)\n[timed out after 1500ms]");
+    }
+
+    #[tokio::test]
+    async fn oversized_output_is_spilled_and_the_tail_points_at_it() {
+        let args = BashToolArgs {
+            description: "spill test".to_owned(),
+            command: "printf 'x%.0s' $(seq 1 70000)".to_owned(),
+            workdir: None,
+            timeout_ms: None,
+        };
+        let out = bash(args, crate::tools::test_context())
+            .await
+            .expect("bash runs");
+        let marker = "[output truncated; full output: ";
+        let start = out.find(marker).expect("footer names the spill file") + marker.len();
+        let path = out[start..].split(']').next().expect("path ends at ]");
+        let bytes = std::fs::read(path).expect("spill file exists");
+        assert_eq!(bytes.len(), 70_000);
+        assert!(path.starts_with('/'));
     }
 
     #[test]

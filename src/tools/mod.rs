@@ -73,6 +73,9 @@ impl std::error::Error for ToolRegisterError {}
 pub struct ToolContext {
     pub workspace: Arc<Workspace>,
     pub media: Arc<MediaStore>,
+    /// Where over-budget tool output is spilled; the locator is a plain path
+    /// inside the workspace, so `read` / `grep` can read it back.
+    pub spill: Arc<crate::spill::SpillStore>,
     /// The session the tool call belongs to; tools that act on behalf of a
     /// worker (report) or the router (message) resolve their identity here.
     pub session_key: crate::channel::SessionKey,
@@ -94,6 +97,10 @@ pub(crate) fn test_context() -> ToolContext {
             MediaStore::new(crate::workspace::temp_base("media-context"))
                 .expect("temp media store"),
         ),
+        spill: Arc::new(crate::spill::SpillStore::new(
+            crate::workspace::temp_base("spill-context"),
+            &crate::spill::SpillSettings::default(),
+        )),
         session_key: crate::channel::SessionKey::from("agent:main:test"),
     }
 }

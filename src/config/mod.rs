@@ -14,6 +14,7 @@ use crate::config::{
     clock::ClockConfig,
     engine::EngineConfig,
     model_provider::{ModelRegister, load_model_config},
+    spill::SpillConfig,
     storage::StorageConfig,
     super_agent::SuperAgentConfig,
     system_prompt::SystemPromptConfig,
@@ -28,6 +29,7 @@ pub mod channel;
 pub mod clock;
 pub mod engine;
 pub mod model_provider;
+pub mod spill;
 pub mod storage;
 pub mod super_agent;
 pub mod system_prompt;
@@ -42,6 +44,7 @@ pub struct Config {
     pub engine: EngineConfig,
     pub budget: BudgetConfig,
     pub storage: StorageConfig,
+    pub spill: SpillConfig,
     pub permissions: Permissions,
     pub access: AccessPolicy,
     pub workspace: WorkspaceConfig,
@@ -114,6 +117,12 @@ impl Config {
             StorageConfig::default()
         };
 
+        let spill = if app_config.contains("spill") {
+            app_config.extract_inner("spill")?
+        } else {
+            SpillConfig::default()
+        };
+
         let permissions = if app_config.contains("permissions") {
             app_config.extract_inner("permissions")?
         } else {
@@ -140,6 +149,7 @@ impl Config {
             engine,
             budget,
             storage,
+            spill,
             permissions,
             access,
             workspace: app_config.extract_inner("workspace")?,

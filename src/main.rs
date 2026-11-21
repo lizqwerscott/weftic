@@ -96,14 +96,17 @@ async fn main() -> Result<()> {
 
     let system_prompt_manager = SystemPromptManager::new(&config.system_prompt, template_names)?;
 
-    let engine = Arc::new(AgentEngine::new(
-        model,
-        media.clone(),
-        tool_router,
-        system_prompt_manager,
-        config.engine.max_iterations,
-        config.budget.clone(),
-    ));
+    let engine = Arc::new(
+        AgentEngine::new(
+            model,
+            media.clone(),
+            tool_router,
+            system_prompt_manager,
+            config.engine.max_iterations,
+            config.budget.clone(),
+        )
+        .with_spill(config.spill.settings()),
+    );
     engine.init()?;
     if let Some(workers) = &workers {
         workers.attach_engine(engine.clone())?;

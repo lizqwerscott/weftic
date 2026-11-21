@@ -75,6 +75,16 @@ bind = "127.0.0.1:8788"
 # The SPA itself is public; every /api call still needs the token.
 # assets = "../weftic-webui/dist"
 
+[spill]
+# Long tool output is written under <workspace>/.weftic/spill and the model is
+# shown the tail plus the file's absolute path; it reads the rest with read/grep.
+# Off leaves the old lossy footers ("full output unavailable" / "narrow ...").
+enabled = true
+# Sub-directory for raw bash streams; empty keeps them in the same directory.
+stream_dir = "stream"
+# Delete spilled files older than this many days; 0 disables pruning.
+cleanup_days = 7
+
 [worker]
 # Prompt template under prompts/ for task workers (no character, no message).
 template = "worker_task"

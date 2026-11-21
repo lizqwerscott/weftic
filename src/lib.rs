@@ -33,6 +33,7 @@ pub mod permissions;
 pub mod projection;
 pub mod router;
 pub mod session;
+pub mod spill;
 pub mod system_prompt;
 pub mod thread;
 pub mod tools;
