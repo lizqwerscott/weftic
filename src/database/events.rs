@@ -213,6 +213,50 @@ impl Database {
     }
 
     /// A filtered page of events, newest first, plus the total match count.
+    /// The messages immediately before and after `id` on the same thread.
+    /// Chain-of-recall gives the model these neighbour ids for free so it can
+    /// walk the thread without loading all of it.
+    pub async fn neighbours(
+        &self,
+        thread: &str,
+        id: EventId,
+    ) -> Result<(Option<StoredEvent>, Option<StoredEvent>)> {
+        let thread = thread.to_string();
+        let rows = self
+            .read(move |conn| {
+                let one = |sql: &str, bound: i64| {
+                    conn.query_row(sql, params![thread, bound], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .optional()
+                };
+                let prev = one(
+                    "SELECT id, data FROM events
+                      WHERE thread_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT 1",
+                    id.0 as i64,
+                )?;
+                let next = one(
+                    "SELECT id, data FROM events
+                      WHERE thread_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT 1",
+                    id.0 as i64,
+                )?;
+                Ok((prev, next))
+            })
+            .await?;
+
+        let decode = |row: Option<(i64, String)>| -> Result<Option<StoredEvent>> {
+            let Some((id, data)) = row else {
+                return Ok(None);
+            };
+            let event = serde_json::from_str(&data).context("decoding a neighbouring event")?;
+            Ok(Some(StoredEvent {
+                id: EventId(id as u64),
+                event,
+            }))
+        };
+        Ok((decode(rows.0)?, decode(rows.1)?))
+    }
+
     pub async fn list_events(&self, query: EventQuery) -> Result<(usize, Vec<EventRecord>)> {
         let EventQuery {
             route,

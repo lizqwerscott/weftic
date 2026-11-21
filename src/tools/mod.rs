@@ -6,6 +6,7 @@ pub mod grep;
 pub mod handback;
 pub mod message;
 pub mod outbound;
+pub mod read;
 pub mod report;
 
 use std::{collections::HashMap, fmt, pin::Pin, sync::Arc};

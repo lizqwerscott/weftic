@@ -16,6 +16,7 @@ use weftic::system_prompt::SystemPromptManager;
 use weftic::tools::ToolRouter;
 use weftic::tools::dispatch::DispatchTool;
 use weftic::tools::handback::HandbackTool;
+use weftic::tools::read::{ReadThreadTool, ReadTriggerTool, ReadWorkerTool};
 use weftic::tools::report::ReportTool;
 use weftic::worker::WorkerManager;
 
@@ -75,6 +76,11 @@ async fn main() -> Result<()> {
         tool_router.register(DispatchTool::new(workers.clone()))?;
         tool_router.register(ReportTool::new(workers.clone()))?;
         tool_router.register(HandbackTool::new(workers.clone()))?;
+    }
+    if config.super_agent.enabled {
+        tool_router.register(ReadTriggerTool::new(database.clone()))?;
+        tool_router.register(ReadThreadTool::new(database.clone()))?;
+        tool_router.register(ReadWorkerTool::new(database.clone()))?;
     }
 
     let channel_templates = config.channel_templates()?;

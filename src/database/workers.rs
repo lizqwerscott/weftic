@@ -260,6 +260,66 @@ impl Database {
         .await
     }
 
+    pub async fn worker_by_id(&self, id: &str) -> Result<Option<WorkerRecord>> {
+        let id = id.to_string();
+        self.read(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id, kind, thread_id, session_key, role, status, brief, name,
+                            created_at, finished_at, trigger_event_id
+                       FROM worker_state WHERE id = ?1",
+                    params![id],
+                    |row| {
+                        Ok(WorkerRecord {
+                            id: row.get(0)?,
+                            kind: row.get(1)?,
+                            thread_id: row.get(2)?,
+                            session_key: row.get(3)?,
+                            role: row.get(4)?,
+                            status: row.get(5)?,
+                            brief: row.get(6)?,
+                            name: row.get(7)?,
+                            created_at: row.get(8)?,
+                            finished_at: row.get(9)?,
+                            trigger_event_id: row.get(10)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    pub async fn reports_by_worker(
+        &self,
+        worker_id: &str,
+        limit: usize,
+    ) -> Result<Vec<WorkerReport>> {
+        let worker_id = worker_id.to_string();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, worker_id, thread_id, intent, digest, refs, created_at
+                   FROM worker_reports WHERE worker_id = ?1
+                  ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![worker_id, limit as i64], |row| {
+                let refs_json: String = row.get(5)?;
+                Ok(WorkerReport {
+                    id: row.get(0)?,
+                    worker_id: row.get(1)?,
+                    thread_id: row.get(2)?,
+                    intent: row.get(3)?,
+                    digest: row.get(4)?,
+                    refs: serde_json::from_str(&refs_json).unwrap_or_default(),
+                    created_at: row.get(6)?,
+                })
+            })?;
+            let reports = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(reports)
+        })
+        .await
+    }
+
     pub async fn worker_by_session(
         &self,
         session_key: &SessionKey,
