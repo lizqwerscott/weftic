@@ -122,33 +122,42 @@ impl SpillStore {
         if ttl.is_zero() {
             return 0;
         }
-        let Ok(entries) = fs::read_dir(&self.root) else {
-            return 0;
-        };
-        let now = SystemTime::now();
-        let mut removed = 0;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !entry
-                .file_type()
-                .map(|kind| kind.is_file())
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
-                continue;
-            };
-            let expired = now
-                .duration_since(modified)
-                .map(|age| age > ttl)
-                .unwrap_or(false);
-            if expired && fs::remove_file(&path).is_ok() {
-                removed += 1;
-            }
+        let mut removed = prune_files(&self.root, ttl);
+        let stream = self.stream_root();
+        if stream != self.root {
+            removed += prune_files(&stream, ttl);
         }
         removed
     }
+}
+
+fn prune_files(root: &Path, ttl: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(root) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry
+            .file_type()
+            .map(|kind| kind.is_file())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        let expired = now
+            .duration_since(modified)
+            .map(|age| age > ttl)
+            .unwrap_or(false);
+        if expired && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Collapse an arbitrary label into one safe path segment. It is only a hint:
@@ -307,6 +316,21 @@ mod tests {
         let removed = store.prune(Duration::from_nanos(1));
         assert_eq!(removed, 1);
         assert!(!spilled.locator.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prune_also_sweeps_stream_output() {
+        let (store, root) = settings("spill-prune-stream");
+        let mut collector = OutputCollector::new(Some(store.clone()), 4);
+        collector.write_stdout(b"0123456789");
+        let finished = collector.finish();
+        let path = finished.stdout_spill.expect("stream output is spilled");
+        assert!(path.exists());
+
+        let removed = store.prune(Duration::from_nanos(1));
+        assert_eq!(removed, 1);
+        assert!(!path.exists());
         let _ = fs::remove_dir_all(root);
     }
 
