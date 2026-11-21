@@ -7,9 +7,10 @@ use serde::Deserialize;
 
 use anyhow::{Result, anyhow};
 use serde_json::json;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-use crate::spill::OutputCollector;
+use crate::spill::{CollectedOutput, StreamTail};
 use crate::{permissions::ToolGroup, tools::ToolContext};
 
 use super::Tool;
@@ -116,26 +117,61 @@ async fn bash(args: BashToolArgs, ctx: ToolContext) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let child = cmd.spawn()?;
+    let mut child = cmd.spawn()?;
+    let mut child_stdout = child.stdout.take().expect("stdout is piped");
+    let mut child_stderr = child.stderr.take().expect("stderr is piped");
+    let mut stdout = StreamTail::new(Some((*ctx.spill).clone()), BASH_MAX_OUTPUT_BYTES, "stdout");
+    let mut stderr = StreamTail::new(Some((*ctx.spill).clone()), BASH_MAX_OUTPUT_BYTES, "stderr");
 
-    match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output()).await {
-        Ok(result) => {
-            let output = result?;
-            let mut collector =
-                OutputCollector::new(Some((*ctx.spill).clone()), BASH_MAX_OUTPUT_BYTES);
-            collector.write_stdout(&output.stdout);
-            collector.write_stderr(&output.stderr);
-            Ok(render_collected(
-                collector.finish(),
-                Some(output.status),
-                None,
-            ))
+    let pump = async {
+        let (out, err) = tokio::join!(
+            pump_stream(&mut child_stdout, &mut stdout),
+            pump_stream(&mut child_stderr, &mut stderr),
+        );
+        out?;
+        err?;
+        Ok::<(), std::io::Error>(())
+    };
+
+    let timed_out = match tokio::time::timeout(Duration::from_millis(timeout_ms), pump).await {
+        Ok(Ok(())) => false,
+        Ok(Err(error)) => return Err(anyhow!("reading command output failed: {error}")),
+        Err(_) => true,
+    };
+    let status = if timed_out {
+        let _ = child.kill().await;
+        child.wait().await.ok()
+    } else {
+        child.wait().await.ok()
+    };
+
+    let (stdout_tail, stdout_truncated, stdout_spill) = stdout.finish();
+    let (stderr_tail, stderr_truncated, stderr_spill) = stderr.finish();
+    Ok(render_collected(
+        CollectedOutput {
+            stdout_tail,
+            stderr_tail,
+            stdout_truncated,
+            stderr_truncated,
+            stdout_spill,
+            stderr_spill,
+        },
+        status,
+        timed_out.then_some(timeout_ms),
+    ))
+}
+
+async fn pump_stream<R>(reader: &mut R, sink: &mut StreamTail) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(());
         }
-        Err(_) => Ok(render_collected(
-            OutputCollector::new(Some((*ctx.spill).clone()), BASH_MAX_OUTPUT_BYTES).finish(),
-            None,
-            Some(timeout_ms),
-        )),
+        sink.push(&buffer[..read]);
     }
 }
 
@@ -340,6 +376,21 @@ mod tests {
         let bytes = std::fs::read(path).expect("spill file exists");
         assert_eq!(bytes.len(), 70_000);
         assert!(path.starts_with('/'));
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_command_keeps_what_it_already_wrote() {
+        let args = BashToolArgs {
+            description: "timeout keeps output".to_owned(),
+            command: "printf 'partial-run\\n'; sleep 2".to_owned(),
+            workdir: None,
+            timeout_ms: Some(200),
+        };
+        let out = bash(args, crate::tools::test_context())
+            .await
+            .expect("bash runs");
+        assert!(out.contains("partial-run"), "partial output is kept: {out}");
+        assert!(out.ends_with("[timed out after 200ms]"), "{out}");
     }
 
     #[test]

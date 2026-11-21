@@ -8,8 +8,8 @@
 //! Files live under `<workspace>/.weftic/spill`; the locator is an ordinary
 //! absolute path inside the workspace, so no new resolver seam is introduced.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -117,6 +117,25 @@ impl SpillStore {
         })
     }
 
+    /// Open a fresh file in the stream directory and hand back the handle, so
+    /// a running command can write as it produces output instead of buffering
+    /// the whole stream first.
+    pub fn create_stream(&self, prefix: &str) -> Result<(File, PathBuf)> {
+        if !self.enabled {
+            bail!("spill is disabled");
+        }
+        fs::create_dir_all(self.stream_root())
+            .with_context(|| format!("creating {}", self.stream_root().display()))?;
+        let name = format!("{}-{}.log", safe_segment(prefix), unique_id());
+        let locator = self.stream_root().join(name);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&locator)
+            .with_context(|| format!("creating {}", locator.display()))?;
+        Ok((file, locator))
+    }
+
     /// Remove files older than `ttl`; returns how many were removed.
     pub fn prune(&self, ttl: Duration) -> usize {
         if ttl.is_zero() {
@@ -160,6 +179,45 @@ fn prune_files(root: &Path, ttl: Duration) -> usize {
     removed
 }
 
+/// Prune every workspace under `base` (depth-limited walk). Used at startup
+/// so directories of sessions that are never opened again do not keep their
+/// spill files forever.
+pub fn sweep_workspaces(base: &Path, settings: &SpillSettings) -> usize {
+    if !settings.enabled {
+        return 0;
+    }
+    let ttl = settings.ttl();
+    if ttl.is_zero() {
+        return 0;
+    }
+    let mut removed = 0;
+    let mut frontier = vec![(base.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = frontier.pop() {
+        if depth > 4 {
+            continue;
+        }
+        let root = dir.join(".weftic").join("spill");
+        if root.is_dir() {
+            let store = SpillStore {
+                root,
+                stream_dir: settings.stream_dir.clone(),
+                enabled: true,
+            };
+            removed += store.prune(ttl);
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                frontier.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    removed
+}
+
 /// Collapse an arbitrary label into one safe path segment. It is only a hint:
 /// separators, dots-only names and control characters are dropped.
 fn safe_segment(raw: &str) -> String {
@@ -191,15 +249,88 @@ fn unique_id() -> String {
     format!("{stamp}-{}-{counter}", std::process::id())
 }
 
-/// The raw-stream seam. Today bash hands over the complete stream in one go and
-/// this keeps only the tail in memory; when bash becomes streaming, only the
-/// internals here change.
+/// One output stream (stdout or stderr). It keeps the last `max_bytes` in
+/// memory and writes every chunk to disk as soon as the tail overflows, so a
+/// running command never has to be buffered in full.
 #[derive(Debug)]
-pub struct OutputCollector {
+pub struct StreamTail {
     spill: Option<SpillStore>,
     max_bytes: usize,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    prefix: String,
+    tail: Vec<u8>,
+    sink: Option<BufWriter<File>>,
+    locator: Option<PathBuf>,
+    truncated: bool,
+    spill_off: bool,
+}
+
+impl StreamTail {
+    pub fn new(spill: Option<SpillStore>, max_bytes: usize, prefix: &str) -> Self {
+        Self {
+            spill,
+            max_bytes,
+            prefix: prefix.to_owned(),
+            tail: Vec::with_capacity(max_bytes.min(8192)),
+            sink: None,
+            locator: None,
+            truncated: false,
+            spill_off: false,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.sink.is_none() && !self.spill_off && self.tail.len() + chunk.len() > self.max_bytes
+        {
+            self.open_sink();
+        }
+        if let Some(sink) = self.sink.as_mut()
+            && sink.write_all(chunk).is_err()
+        {
+            self.sink = None;
+            self.locator = None;
+            self.spill_off = true;
+        }
+        self.tail.extend_from_slice(chunk);
+        if self.tail.len() > self.max_bytes {
+            self.truncated = true;
+            let excess = self.tail.len() - self.max_bytes;
+            self.tail.drain(..excess);
+        }
+    }
+
+    fn open_sink(&mut self) {
+        self.truncated = true;
+        let Some(store) = &self.spill else {
+            self.spill_off = true;
+            return;
+        };
+        match store.create_stream(&self.prefix) {
+            Ok((file, path)) => {
+                let mut sink = BufWriter::new(file);
+                if sink.write_all(&self.tail).is_ok() {
+                    self.sink = Some(sink);
+                    self.locator = Some(path);
+                } else {
+                    self.spill_off = true;
+                }
+            }
+            Err(_) => self.spill_off = true,
+        }
+    }
+
+    pub fn finish(mut self) -> (String, bool, Option<PathBuf>) {
+        if let Some(mut sink) = self.sink.take() {
+            let _ = sink.flush();
+        }
+        (
+            String::from_utf8_lossy(&self.tail).into_owned(),
+            self.truncated,
+            self.locator,
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -212,29 +343,32 @@ pub struct CollectedOutput {
     pub stderr_spill: Option<PathBuf>,
 }
 
+/// The tests and any non-streaming caller get both streams behind one type.
+#[derive(Debug)]
+pub struct OutputCollector {
+    stdout: StreamTail,
+    stderr: StreamTail,
+}
+
 impl OutputCollector {
     pub fn new(spill: Option<SpillStore>, max_bytes: usize) -> Self {
         Self {
-            spill,
-            max_bytes,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
+            stdout: StreamTail::new(spill.clone(), max_bytes, "stdout"),
+            stderr: StreamTail::new(spill, max_bytes, "stderr"),
         }
     }
 
     pub fn write_stdout(&mut self, chunk: &[u8]) {
-        self.stdout.extend_from_slice(chunk);
+        self.stdout.push(chunk);
     }
 
     pub fn write_stderr(&mut self, chunk: &[u8]) {
-        self.stderr.extend_from_slice(chunk);
+        self.stderr.push(chunk);
     }
 
     pub fn finish(self) -> CollectedOutput {
-        let (stdout_tail, stdout_truncated, stdout_spill) =
-            self.finish_stream(&self.stdout, "stdout");
-        let (stderr_tail, stderr_truncated, stderr_spill) =
-            self.finish_stream(&self.stderr, "stderr");
+        let (stdout_tail, stdout_truncated, stdout_spill) = self.stdout.finish();
+        let (stderr_tail, stderr_truncated, stderr_spill) = self.stderr.finish();
         CollectedOutput {
             stdout_tail,
             stderr_tail,
@@ -243,19 +377,6 @@ impl OutputCollector {
             stdout_spill,
             stderr_spill,
         }
-    }
-
-    fn finish_stream(&self, bytes: &[u8], name: &str) -> (String, bool, Option<PathBuf>) {
-        if bytes.len() <= self.max_bytes {
-            return (String::from_utf8_lossy(bytes).into_owned(), false, None);
-        }
-        let tail = String::from_utf8_lossy(&bytes[bytes.len() - self.max_bytes..]).into_owned();
-        let spilled = self
-            .spill
-            .as_ref()
-            .and_then(|store| store.save_text("stream", name, bytes).ok())
-            .map(|spilled| spilled.locator);
-        (tail, true, spilled)
     }
 }
 
@@ -316,6 +437,46 @@ mod tests {
         let removed = store.prune(Duration::from_nanos(1));
         assert_eq!(removed, 1);
         assert!(!spilled.locator.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_stream_tail_writes_as_chunks_arrive() {
+        let (store, root) = settings("spill-stream-tail");
+        let mut tail = StreamTail::new(Some(store), 4, "stdout");
+        for chunk in [b"0123".as_slice(), b"4567", b"89"] {
+            tail.push(chunk);
+        }
+        let (text, truncated, path) = tail.finish();
+
+        assert_eq!(text, "6789");
+        assert!(truncated);
+        let path = path.expect("the stream is spilled");
+        assert_eq!(fs::read(&path).unwrap(), b"0123456789");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sweep_prunes_old_files_in_nested_workspaces() {
+        let root = crate::workspace::temp_base("spill-sweep");
+        let workspace = root.join("base/telegram/group/-100");
+        fs::create_dir_all(workspace.join(".weftic")).unwrap();
+        let store = SpillStore::new(workspace.join(".weftic/spill"), &SpillSettings::default());
+        let old = store.save_text("text", "old", b"x").unwrap();
+        let fresh = store.save_text("text", "fresh", b"y").unwrap();
+        let file = OpenOptions::new().write(true).open(&old.locator).unwrap();
+        file.set_times(
+            fs::FileTimes::new()
+                .set_modified(SystemTime::now() - Duration::from_secs(10 * 24 * 60 * 60)),
+        )
+        .unwrap();
+        drop(file);
+
+        let removed = sweep_workspaces(&root.join("base"), &SpillSettings::default());
+
+        assert_eq!(removed, 1);
+        assert!(!old.locator.exists());
+        assert!(fresh.locator.exists());
         let _ = fs::remove_dir_all(root);
     }
 

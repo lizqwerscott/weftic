@@ -49,6 +49,11 @@ async fn main() -> Result<()> {
         info!("pruned {pruned} stale media file(s)");
     }
 
+    let swept = weftic::spill::sweep_workspaces(&config.workspace.base, &config.spill.settings());
+    if swept > 0 {
+        info!("pruned {swept} stale spill file(s)");
+    }
+
     let database = Arc::new(Database::new(config.storage.db_path()).await?);
     let webui = config.webui.enabled.then(|| {
         let db = database.clone();
