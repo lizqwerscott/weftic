@@ -240,14 +240,18 @@ impl JobRegistry {
         self.tx.subscribe()
     }
 
-    pub fn start(
+    pub async fn start(
         &self,
         command: &str,
         workdir: PathBuf,
         spill: Option<SpillStore>,
         session_key: String,
     ) -> Result<String> {
-        let id = format!("job-{}", self.seq.fetch_add(1, Ordering::Relaxed) + 1);
+        let id = format!(
+            "job-{:x}-{}",
+            std::process::id(),
+            self.seq.fetch_add(1, Ordering::Relaxed) + 1
+        );
         let (kill_tx, kill_rx) = oneshot::channel();
         let job = Arc::new(Job {
             view: Mutex::new(JobView {
@@ -274,15 +278,9 @@ impl JobRegistry {
         let command = command.to_owned();
         let db = self.db.lock().unwrap().clone();
         if let Some(db) = db.clone() {
-            let (record_id, record_owner, label) = {
-                let view = job.snapshot();
-                (view.id, view.owner, view.label)
-            };
-            tokio::spawn(async move {
-                let _ = db
-                    .record_job_started(&record_id, &record_owner, &label, now_ms())
-                    .await;
-            });
+            let view = job.snapshot();
+            db.record_job_started(&view.id, &view.owner, &view.label, view.started_at)
+                .await?;
         }
         tokio::spawn(async move {
             run_process(job.clone(), command, workdir, spill, kill_rx, db).await;
@@ -351,13 +349,32 @@ impl JobRegistry {
     }
 
     pub fn arm_notice(&self, id: &str, owner: &str) -> bool {
-        if let Some(job) = self.jobs.lock().unwrap().get(id).cloned()
-            && job.snapshot().owner == owner
-        {
-            job.notice.store(true, Ordering::SeqCst);
-            return true;
+        let Some(job) = self.jobs.lock().unwrap().get(id).cloned() else {
+            return false;
+        };
+        let view = job.snapshot();
+        if view.owner != owner {
+            return false;
         }
-        false
+        job.notice.store(true, Ordering::SeqCst);
+        // The job may have settled between the caller's check and this line; the
+        // runner would have swapped the flag before we set it, so fire the
+        // notice here instead of dropping it.
+        if view.status.settled() && job.notice.swap(false, Ordering::SeqCst) {
+            let _ = self.tx.send(JobEvent {
+                session_key: view.owner,
+                job_id: view.id,
+                text: notice_text(&job),
+            });
+        }
+        true
+    }
+
+    pub fn has_live(&self, owner: &str) -> bool {
+        self.jobs.lock().unwrap().values().any(|job| {
+            let view = job.snapshot();
+            view.owner == owner && !view.status.settled()
+        })
     }
 
     pub async fn wait(&self, id: &str, owner: &str, budget: Option<Duration>) -> Option<JobView> {
@@ -619,8 +636,11 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
     use std::time::Duration;
+
+    fn alive(pid: i32) -> bool {
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("weftic-jobs-{}-{name}", std::process::id()));
@@ -651,6 +671,7 @@ mod tests {
         let dir = scratch("restart");
         let id = registry
             .start("echo persisted", dir.clone(), None, "s1".to_owned())
+            .await
             .unwrap();
         assert!(settled(&registry, &id).await);
 
@@ -705,6 +726,7 @@ mod tests {
         let command = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
         let id = registry
             .start(&command, dir.clone(), None, "s1".to_owned())
+            .await
             .unwrap();
 
         for _ in 0..200 {
@@ -718,18 +740,61 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        assert!(Path::new(&format!("/proc/{pid}")).exists());
+        assert!(alive(pid), "the child started");
 
         registry.stop(&id, "s1", "test").unwrap();
         let mut gone = false;
         for _ in 0..200 {
-            if !Path::new(&format!("/proc/{pid}")).exists() {
+            if !alive(pid) {
                 gone = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(gone, "grandchild {pid} survived the group kill");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn arming_after_settlement_still_notifies() {
+        let registry = JobRegistry::new();
+        let mut events = registry.subscribe();
+        let dir = scratch("arm");
+        let id = registry
+            .start("printf armed", dir.clone(), None, "s1".to_owned())
+            .await
+            .unwrap();
+        assert!(settled(&registry, &id).await);
+        assert!(registry.arm_notice(&id, "s1"));
+
+        let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("a notice arrives")
+            .expect("the channel is alive");
+        assert_eq!(event.job_id, id);
+        assert!(event.text.contains("completed"), "{}", event.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn has_live_tracks_settlement() {
+        let registry = JobRegistry::new();
+        let dir = scratch("live");
+        let id = registry
+            .start("sleep 5", dir.clone(), None, "s1".to_owned())
+            .await
+            .unwrap();
+        assert!(registry.has_live("s1"));
+        assert!(!registry.has_live("s2"));
+
+        registry.stop(&id, "s1", "test").unwrap();
+        for _ in 0..200 {
+            if !registry.has_live("s1") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!registry.has_live("s1"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

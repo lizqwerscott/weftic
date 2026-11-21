@@ -64,7 +64,7 @@ impl Tool for JobOutputTool {
                 };
                 let mut out = format!(
                     "[job {} · {} · {}]
-(the gateway restarted; only the status and output files remain)",
+(this job is from an earlier gateway run; only the status and output files remain)",
                     view.id,
                     view.status.as_str(),
                     view.detail.as_deref().unwrap_or("no detail")
@@ -190,6 +190,7 @@ mod tests {
                 None,
                 "agent:main:test".into(),
             )
+            .await
             .unwrap();
         let first = JobOutputTool
             .call(output_args(&id), test_context())
@@ -209,6 +210,7 @@ mod tests {
                 None,
                 "agent:main:test".into(),
             )
+            .await
             .unwrap();
         let mut other = test_context();
         other.session_key = SessionKey::from("agent:main:other");

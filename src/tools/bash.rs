@@ -96,12 +96,14 @@ async fn bash(args: BashToolArgs, ctx: ToolContext) -> Result<String> {
     }
 
     let owner = ctx.session_key.as_str().to_owned();
-    let job_id = jobs::global().start(
-        &args.command,
-        workdir,
-        Some((*ctx.spill).clone()),
-        owner.clone(),
-    )?;
+    let job_id = jobs::global()
+        .start(
+            &args.command,
+            workdir,
+            Some((*ctx.spill).clone()),
+            owner.clone(),
+        )
+        .await?;
 
     if args.background {
         jobs::global().arm_notice(&job_id, &owner);

@@ -392,6 +392,9 @@ impl WorkerManager {
                         Ok(Some(input)) => input,
                         Ok(None) => break,
                         Err(_) => {
+                            if crate::jobs::global().has_live(&worker_session) {
+                                continue;
+                            }
                             info!(target: "worker", "worker {id} idle for {:?}, stopping", self.idle_timeout);
                             break;
                         }
