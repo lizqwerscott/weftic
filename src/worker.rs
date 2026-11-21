@@ -25,7 +25,7 @@ use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode};
 use crate::clock::Clock;
 use crate::database::Database;
 use crate::database::workers::WorkerRecord;
-use crate::event::{EventId, Timestamp};
+use crate::event::{EventId, EventOrigin, PlatformEvent, Timestamp};
 use crate::output::{NullSink, OutputSink};
 use crate::permissions::{Mode, Role, ToolGroup};
 use crate::router::RouterHandle;
@@ -94,13 +94,47 @@ impl WorkerManager {
     pub async fn dispatch_task(
         self: &Arc<Self>,
         thread: ThreadId,
-        brief: String,
+        trigger: EventId,
+        note: String,
         name: String,
     ) -> Result<(String, bool)> {
-        if let Some(id) = self.live_worker_for_brief(&thread, &brief).await? {
+        let note = note.trim().to_string();
+        if let Some(id) = self.live_worker_for_brief(&thread, &note).await? {
             return Ok((id, true));
         }
-        let id = self.spawn_task(thread, brief, name).await?;
+        let stored = self
+            .database
+            .get_event(trigger)
+            .await?
+            .ok_or_else(|| anyhow!("no message #{} to dispatch", trigger.0))?;
+        if crate::thread::thread_of(&stored.event).as_ref() != Some(&thread) {
+            bail!("message #{} is not on thread {thread}", trigger.0);
+        }
+        let EventOrigin::Platform(platform) = &stored.event.origin else {
+            bail!("message #{} is not a platform message", trigger.0);
+        };
+        let sender = platform.envelope.sender.clone();
+        let names = self
+            .database
+            .current_names(std::slice::from_ref(&sender))
+            .await?;
+        let who = names
+            .get(&sender)
+            .map(String::as_str)
+            .or(platform.envelope.sender_name.as_deref());
+        let source = source_block(
+            trigger.0,
+            platform,
+            &stored.event.plain_text(),
+            who,
+            &self.clock,
+        );
+        let first = if note.is_empty() {
+            source
+        } else {
+            format!("{source}\n\n## 路由注记\n{note}")
+        };
+        let id = self.spawn_task(thread, first, note, name).await?;
         Ok((id, false))
     }
 
@@ -123,11 +157,12 @@ impl WorkerManager {
     pub async fn spawn_task(
         self: &Arc<Self>,
         thread: ThreadId,
+        first_message: String,
         brief: String,
         name: String,
     ) -> Result<String> {
-        if brief.trim().is_empty() {
-            bail!("a task worker needs a brief");
+        if first_message.trim().is_empty() {
+            bail!("a task worker needs a message");
         }
         let running = self.database.running_task_count().await?;
         if running >= self.max_workers {
@@ -181,7 +216,8 @@ impl WorkerManager {
         let me = Arc::clone(self);
         let worker_id = id.clone();
         tokio::spawn(async move {
-            me.run_worker(engine, worker_id, thread, brief, rx).await;
+            me.run_worker(engine, worker_id, thread, first_message, rx)
+                .await;
         });
 
         Ok(id)
@@ -284,7 +320,7 @@ impl WorkerManager {
         engine: Arc<AgentEngine>,
         id: String,
         thread: ThreadId,
-        brief: String,
+        first_message: String,
         mut rx: mpsc::Receiver<WorkerInput>,
     ) {
         let key = SessionKey::from(format!("agent:main:worker:{id}"));
@@ -328,7 +364,7 @@ impl WorkerManager {
         info!(target: "worker", "worker {id} started for thread {thread}");
 
         let mut next = Some(WorkerInput {
-            text: brief,
+            text: first_message,
             event_id: None,
         });
         let mut status = "done";
@@ -421,6 +457,19 @@ fn short_name(name: &str, brief: &str) -> String {
     let one = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     one.chars().take(40).collect()
 }
+/// The worker's first message: the original trigger, not a rewritten brief.
+fn source_block(
+    id: u64,
+    platform: &PlatformEvent,
+    text: &str,
+    sender: Option<&str>,
+    clock: &Clock,
+) -> String {
+    let who = sender.unwrap_or("unknown");
+    let when = clock.format_stamp(platform.envelope.date.as_millis());
+    format!("## 来源\n消息 #{id} · {who} · {when}\n\n{}\n", text.trim())
+}
+
 /// One unit of work for a live worker: the brief first, then direct events.
 struct WorkerInput {
     text: String,
@@ -475,7 +524,12 @@ mod tests {
         assert_eq!(live.as_deref(), Some("w1"));
 
         let (id, reused) = workers
-            .dispatch_task(thread, "修复 CI".to_string(), "修 CI".to_string())
+            .dispatch_task(
+                thread,
+                EventId(1),
+                " 修复 CI ".to_string(),
+                "修 CI".to_string(),
+            )
             .await
             .unwrap();
         assert!(reused);

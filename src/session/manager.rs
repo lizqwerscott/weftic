@@ -1117,7 +1117,7 @@ mod tests {
             tool_call_events(
                 "d1",
                 "dispatch",
-                serde_json::json!({"thread": thread.to_string(), "brief": "修复 CI", "name": "修 CI"}),
+                serde_json::json!({"thread": thread.to_string(), "trigger": "m1", "note": "修复 CI", "name": "修 CI"}),
             ),
             text_events("已派单"),
             tool_call_events(
@@ -1260,6 +1260,19 @@ mod tests {
             "dispatch, wrap-up, relay, wrap-up"
         );
         assert_eq!(worker_model.requests().len(), 2, "report, wrap-up");
+        let first = request_json(&worker_model, 0);
+        assert!(
+            first.contains("## 来源"),
+            "the worker did not receive the source block: {first}"
+        );
+        assert!(
+            first.contains("@bot 修 CI"),
+            "the worker did not receive the original message: {first}"
+        );
+        assert!(
+            first.contains("## 路由注记") && first.contains("修复 CI"),
+            "the worker did not receive the routing note: {first}"
+        );
         assert!(
             request_json(&router_model, 2).contains("CI is green"),
             "the relay turn did not include the report"
@@ -1277,7 +1290,7 @@ mod tests {
             tool_call_events(
                 "d1",
                 "dispatch",
-                serde_json::json!({"thread": thread.to_string(), "brief": "修 CI", "name": "修 CI"}),
+                serde_json::json!({"thread": thread.to_string(), "trigger": "m1", "note": "修 CI", "name": "修 CI"}),
             ),
             text_events("已派单"),
             text_events("收到报告"),
@@ -1497,7 +1510,7 @@ mod tests {
             tool_call_events(
                 "d1",
                 "dispatch",
-                serde_json::json!({"thread": thread.to_string(), "brief": "修 CI", "name": "修 CI"}),
+                serde_json::json!({"thread": thread.to_string(), "trigger": "m1", "note": "修 CI", "name": "修 CI"}),
             ),
             text_events("已派单"),
             text_events("收到 handback"),
@@ -1667,7 +1680,7 @@ mod tests {
             tool_call_events(
                 "d1",
                 "dispatch",
-                serde_json::json!({"thread": thread.to_string(), "brief": "修 CI", "name": "修 CI"}),
+                serde_json::json!({"thread": thread.to_string(), "trigger": "m1", "note": "修 CI", "name": "修 CI"}),
             ),
             text_events("已派单"),
             text_events("收到报告"),
@@ -1800,7 +1813,12 @@ mod tests {
         assert!(first_done, "w1 never reported");
 
         workers
-            .spawn_task(thread.clone(), "第二件事".to_string(), "w2".to_string())
+            .spawn_task(
+                thread.clone(),
+                "第二件事".to_string(),
+                "第二件事".to_string(),
+                "w2".to_string(),
+            )
             .await
             .unwrap();
         let mut two_live = false;

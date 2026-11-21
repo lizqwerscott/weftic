@@ -114,6 +114,22 @@ impl Clock {
             .unwrap_or_else(|_| "--:--:--".to_string())
     }
 
+    /// A worker-facing stamp: date and time in this clock's zone.
+    pub fn format_stamp(&self, millis: i64) -> String {
+        let Ok(datetime) =
+            OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
+        else {
+            return "unknown time".to_string();
+        };
+
+        datetime
+            .to_offset(self.offset)
+            .format(format_description!(
+                "[year]-[month]-[day] [hour]:[minute]:[second]"
+            ))
+            .unwrap_or_else(|_| "unknown time".to_string())
+    }
+
     /// `UTC`, `UTC+08:00`, `UTC-05:30`.
     pub fn label(&self) -> String {
         let minutes = self.offset.whole_minutes();
