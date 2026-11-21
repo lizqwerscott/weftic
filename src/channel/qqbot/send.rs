@@ -8,9 +8,11 @@ use tokio::time::sleep;
 use tracing::warn;
 
 use crate::channel::DeliveryTarget;
-use crate::channel::qqbot::api::{ApiClient, message_body};
+use crate::channel::qqbot::api::{
+    ApiClient, MediaFileType, MessageFormat, media_message_body, message_body,
+};
 use crate::channel::qqbot::msgid::MsgIdCache;
-use crate::channel::sender::{BoxedSendFuture, ChannelSender, SentMessage};
+use crate::channel::sender::{BoxedSendFuture, ChannelSender, OutboundFile, SentMessage};
 
 /// QQ rejects longer content; anything longer is split into several messages.
 pub const MAX_MESSAGE_CHARS: usize = 4000;
@@ -22,6 +24,7 @@ pub struct QqbotSender {
     target: DeliveryTarget,
     msgid: Arc<MsgIdCache>,
     max_attempts: u32,
+    format: MessageFormat,
 }
 
 impl QqbotSender {
@@ -30,13 +33,36 @@ impl QqbotSender {
         target: DeliveryTarget,
         msgid: Arc<MsgIdCache>,
         max_attempts: u32,
+        markdown: bool,
     ) -> Self {
         Self {
             api,
             target,
             msgid,
             max_attempts,
+            format: if markdown {
+                MessageFormat::Markdown
+            } else {
+                MessageFormat::Text
+            },
         }
+    }
+}
+
+/// Classify a file the way QQ wants. Voice is silk-only on this platform, so
+/// ordinary audio (wav, mp3) goes up as a document instead of being rejected.
+pub fn file_type_for(mime: Option<&str>, file_name: &str) -> MediaFileType {
+    let mime = mime.unwrap_or_default().to_ascii_lowercase();
+    let file_name = file_name.to_ascii_lowercase();
+
+    if mime.starts_with("image/") {
+        MediaFileType::Image
+    } else if mime.starts_with("video/") {
+        MediaFileType::Video
+    } else if mime.contains("silk") || file_name.ends_with(".silk") {
+        MediaFileType::Voice
+    } else {
+        MediaFileType::File
     }
 }
 
@@ -55,7 +81,7 @@ impl ChannelSender for QqbotSender {
                 // Take one passive slot per message: each chunk is a reply to
                 // the same inbound message, and QQ allows a handful of those.
                 let passive = self.msgid.take(&self.target).await;
-                let body = message_body(&chunk, passive.as_ref());
+                let body = message_body(&chunk, passive.as_ref(), self.format);
 
                 last = Some(self.post(body).await?);
             }
@@ -71,9 +97,56 @@ impl ChannelSender for QqbotSender {
     ) -> BoxedSendFuture<'a, Result<()>> {
         Box::pin(async move { anyhow::bail!("qq does not support editing messages") })
     }
+
+    fn supports_files(&self) -> bool {
+        true
+    }
+
+    fn send_file<'a>(&'a self, file: OutboundFile<'a>) -> BoxedSendFuture<'a, Result<SentMessage>> {
+        Box::pin(async move {
+            let file_type = file_type_for(file.mime, file.file_name);
+            let file_info = self.upload(file_type, file.file_name, file.bytes).await?;
+
+            // A media message is one passive reply like any other text one.
+            let passive = self.msgid.take(&self.target).await;
+            let body = media_message_body(&file_info, file.caption, passive.as_ref());
+
+            self.post(body).await
+        })
+    }
 }
 
 impl QqbotSender {
+    async fn upload(
+        &self,
+        file_type: MediaFileType,
+        file_name: &str,
+        bytes: &[u8],
+    ) -> Result<String> {
+        let mut attempt = 0;
+
+        loop {
+            match self
+                .api
+                .upload_media(&self.target, file_type, file_name, bytes)
+                .await
+            {
+                Ok(file_info) => return Ok(file_info),
+                Err(error) if error.retryable && attempt + 1 < self.max_attempts => {
+                    attempt += 1;
+                    warn!(
+                        target: "qq",
+                        "upload failed (attempt {attempt}/{}): {}",
+                        self.max_attempts,
+                        error
+                    );
+                    sleep(RETRY_BACKOFF).await;
+                }
+                Err(error) => return Err(error.source),
+            }
+        }
+    }
+
     async fn post(&self, body: serde_json::Value) -> Result<SentMessage> {
         let mut attempt = 0;
 

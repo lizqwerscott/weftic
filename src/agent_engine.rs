@@ -166,6 +166,7 @@ impl AgentEngine {
             .render(
                 session.get_template(),
                 &router.get_tool_system_descriptions(),
+                session.binding().capabilities.markdown,
             )
             .map_err(|e| TurnStartError::Render(format!("{e:#}")))?;
 

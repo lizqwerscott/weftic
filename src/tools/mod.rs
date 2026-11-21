@@ -9,6 +9,7 @@ pub mod message;
 pub mod outbound;
 pub mod read;
 pub mod report;
+pub mod send_file;
 
 use std::{collections::HashMap, fmt, pin::Pin, sync::Arc};
 
@@ -28,6 +29,7 @@ use crate::tools::{
     grep::GrepTool,
     job::{JobKillTool, JobListTool, JobOutputTool},
     message::MessageTool,
+    send_file::SendFileTool,
 };
 use crate::workspace::Workspace;
 
@@ -249,7 +251,12 @@ impl ToolRouter {
             } else if reply == ReplyMode::MessageTool
                 && let Some(sender) = sender
             {
-                let _ = view.register(MessageTool::new(sender));
+                let files = sender.supports_files();
+                let _ = view.register(MessageTool::new(sender.clone()));
+
+                if files {
+                    let _ = view.register(SendFileTool::new(sender));
+                }
             }
         }
 
@@ -376,17 +383,31 @@ mod tests {
                 "job_output",
                 "job_list",
                 "job_kill",
-                "message"
+                "message",
+                "send_file"
             ]
         );
     }
 
     #[test]
-    fn a_member_view_only_gets_the_message_tool() {
+    fn a_member_view_only_gets_the_outbound_tools() {
         let view = catalog().for_session(
             &[ToolGroup::Outbound],
             ReplyMode::MessageTool,
             Some(MockChannelSender::new()),
+            true,
+            None,
+        );
+
+        assert_eq!(view.names(), vec!["message", "send_file"]);
+    }
+
+    #[test]
+    fn a_text_only_channel_gets_no_send_file_tool() {
+        let view = catalog().for_session(
+            &[ToolGroup::Outbound],
+            ReplyMode::MessageTool,
+            Some(MockChannelSender::text_only()),
             true,
             None,
         );

@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.104"
 arc-swap = "1.9.2"
+base64 = "0.22"
 libc = "0.2"
 axum = "0.8.6"
 colored = "3.1.1"

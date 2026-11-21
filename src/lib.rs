@@ -91,11 +91,11 @@ pub async fn registry_channels(config: &Config) -> Result<Arc<ChannelRegistry>> 
 
     if config.is_channel_enabled("qq") {
         if let Some((app_id, app_secret)) = config.channel_credentials("qq")? {
-            let attempts = config
+            let (attempts, markdown) = config
                 .channels
                 .get("qq")
-                .map(|channel| channel.max_send_attempts)
-                .unwrap_or(DEFAULT_MAX_SEND_ATTEMPTS);
+                .map(|channel| (channel.max_send_attempts, channel.markdown))
+                .unwrap_or((DEFAULT_MAX_SEND_ATTEMPTS, false));
             let api = ApiClient::new(TokenManager::new(app_id, app_secret));
 
             // One discovery call proves the credentials and the network path
@@ -107,7 +107,7 @@ pub async fn registry_channels(config: &Config) -> Result<Arc<ChannelRegistry>> 
             let gateway = Gateway::new(api.clone(), DEFAULT_INTENTS);
             registry.register(
                 Channel::QQ,
-                QqbotRuntime::new(api, gateway, "default", attempts),
+                QqbotRuntime::new(api, gateway, "default", attempts, markdown),
             );
             info!(target: "qq", "channel registered (account `default`)");
         } else {

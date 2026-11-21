@@ -3119,6 +3119,7 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "axum",
+ "base64 0.22.1",
  "colored",
  "deadpool-sqlite",
  "dotenvy",

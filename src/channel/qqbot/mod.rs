@@ -7,6 +7,7 @@
 //! - `api`: the REST endpoints this channel uses.
 //! - `gateway`: the WebSocket session and its reconnect loop.
 //! - `msgid`: the passive-reply window, per inbound message.
+//! - `media`: downloading inbound attachments (URL handles, CDN-checked).
 //! - `adapter` / `send` / `inbound` / `runtime`: the
 //!   channel ports.
 
@@ -14,6 +15,7 @@ pub mod adapter;
 pub mod api;
 pub mod gateway;
 pub mod inbound;
+pub mod media;
 pub mod msgid;
 pub mod runtime;
 pub mod send;

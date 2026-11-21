@@ -10,8 +10,8 @@ use serde_json::Value;
 use crate::channel::adapter::{AdapterError, ChannelAdapter, RawUpdate};
 use crate::channel::{Channel, DeliveryTarget};
 use crate::event::{
-    DedupKey, Delivery, Envelope, Event, EventOrigin, Mention, Part, PlatformEvent, PlatformKind,
-    Timestamp,
+    DedupKey, Delivery, Envelope, Event, EventOrigin, Media, MediaHandle, Mention, Part,
+    PlatformEvent, PlatformKind, Timestamp,
 };
 use crate::identity::member_ref;
 
@@ -115,10 +115,7 @@ impl QqbotAdapter {
                     mentions,
                     reply_markup: None,
                 },
-                parts: vec![Part::Text {
-                    text: content.to_string(),
-                    entities: Vec::new(),
-                }],
+                parts: text_and_attachments(content, data),
                 message_id: Some(message_id.to_string()),
                 thread: None,
                 dedup: Some(DedupKey {
@@ -128,6 +125,105 @@ impl QqbotAdapter {
                 raw: None,
             })),
         })
+    }
+}
+
+/// The message body as parts: the text (always present, possibly empty) then
+/// one part per attachment, in the order QQ listed them.
+fn text_and_attachments(content: &str, data: &Value) -> Vec<Part> {
+    let mut parts = vec![Part::Text {
+        text: content.to_string(),
+        entities: Vec::new(),
+    }];
+
+    let attachments = data
+        .get("attachments")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+
+    parts.extend(attachments.iter().filter_map(attachment_part));
+
+    parts
+}
+
+/// One inbound attachment. QQ describes media with a flat record: a
+/// `content_type`, a (sometimes protocol-relative) `url`, and, for voice, a
+/// transcoded wav plus the platform's own speech-to-text.
+fn attachment_part(item: &Value) -> Option<Part> {
+    let content_type = item
+        .get("content_type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    if is_voice(&content_type) {
+        // The wav URL is what a model can actually consume; the silk original
+        // is kept only when no wav was offered.
+        let (url, mime) = match attachment_url(item, "voice_wav_url") {
+            Some(wav) => (wav, Some("audio/wav".to_string())),
+            None => (attachment_url(item, "url")?, None),
+        };
+
+        return Some(Part::Voice {
+            media: attachment_media(url, mime),
+            duration_s: None,
+            caption: item
+                .get("asr_refer_text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string),
+        });
+    }
+
+    if content_type.starts_with("image/") {
+        return Some(Part::Photo {
+            media: attachment_media(attachment_url(item, "url")?, Some(content_type)),
+            caption: None,
+        });
+    }
+
+    Some(Part::Document {
+        media: attachment_media(
+            attachment_url(item, "url")?,
+            (!content_type.is_empty()).then_some(content_type),
+        ),
+        file_name: item
+            .get("filename")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string),
+        caption: None,
+    })
+}
+
+fn is_voice(content_type: &str) -> bool {
+    content_type == "voice"
+        || content_type.starts_with("audio/")
+        || content_type.contains("silk")
+        || content_type.contains("amr")
+}
+
+/// The download handle is the URL itself: QQ hands out short-lived CDN links
+/// rather than stable file ids, so there is nothing else to key on.
+fn attachment_media(url: String, mime: Option<String>) -> Media {
+    let handle = MediaHandle(url);
+
+    Media::new(handle.clone(), handle, mime)
+}
+
+/// QQ sends protocol-relative URLs ("//host/path") often enough that the
+/// scheme has to be filled in here rather than left to the fetcher.
+fn attachment_url(item: &Value, key: &str) -> Option<String> {
+    let raw = item.get(key).and_then(Value::as_str)?.trim();
+
+    if raw.is_empty() {
+        return None;
+    }
+
+    match raw.strip_prefix("//") {
+        Some(rest) => Some(format!("https://{rest}")),
+        None => Some(raw.to_string()),
     }
 }
 
@@ -296,5 +392,122 @@ mod tests {
         };
 
         assert!(platform.envelope.date.as_millis() >= soon);
+    }
+
+    fn handle(url: &str) -> MediaHandle {
+        MediaHandle(url.to_string())
+    }
+
+    #[test]
+    fn an_image_attachment_becomes_a_photo_part() {
+        let mut payload = direct_payload();
+        payload["content"] = json!("");
+        payload["attachments"] = json!([{
+            "content_type": "image/png",
+            "url": "//gchat.qpic.cn/x.png",
+            "filename": "x.png",
+        }]);
+
+        let events = adapter()
+            .normalize(&raw(C2C_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(platform.parts.len(), 2);
+        assert_eq!(
+            platform.parts[1],
+            Part::Photo {
+                media: Media::new(
+                    handle("https://gchat.qpic.cn/x.png"),
+                    handle("https://gchat.qpic.cn/x.png"),
+                    Some("image/png".to_string()),
+                ),
+                caption: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_voice_attachment_prefers_the_wav_and_keeps_the_asr_text() {
+        let mut payload = direct_payload();
+        payload["attachments"] = json!([{
+            "content_type": "voice",
+            "url": "https://multimedia.nt.qq.com.cn/a.silk",
+            "voice_wav_url": "//multimedia.nt.qq.com.cn/a.wav",
+            "asr_refer_text": "你好",
+        }]);
+
+        let events = adapter()
+            .normalize(&raw(C2C_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(
+            platform.parts[1],
+            Part::Voice {
+                media: Media::new(
+                    handle("https://multimedia.nt.qq.com.cn/a.wav"),
+                    handle("https://multimedia.nt.qq.com.cn/a.wav"),
+                    Some("audio/wav".to_string()),
+                ),
+                duration_s: None,
+                caption: Some("你好".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn an_unclassified_attachment_becomes_a_document() {
+        let mut payload = direct_payload();
+        payload["attachments"] = json!([{
+            "content_type": "application/pdf",
+            "url": "https://multimedia.nt.qq.com.cn/a.pdf",
+            "filename": "a.pdf",
+        }]);
+
+        let events = adapter()
+            .normalize(&raw(C2C_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(
+            platform.parts[1],
+            Part::Document {
+                media: Media::new(
+                    handle("https://multimedia.nt.qq.com.cn/a.pdf"),
+                    handle("https://multimedia.nt.qq.com.cn/a.pdf"),
+                    Some("application/pdf".to_string()),
+                ),
+                file_name: Some("a.pdf".to_string()),
+                caption: None,
+            }
+        );
+    }
+
+    #[test]
+    fn an_attachment_without_a_url_is_skipped() {
+        let mut payload = direct_payload();
+        payload["attachments"] = json!([{ "content_type": "image/png" }]);
+
+        let events = adapter()
+            .normalize(&raw(C2C_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(
+            platform.parts,
+            vec![Part::Text {
+                text: "hi".to_string(),
+                entities: vec![],
+            }]
+        );
     }
 }

@@ -8,10 +8,12 @@ use crate::channel::qqbot::adapter::QqbotAdapter;
 use crate::channel::qqbot::api::ApiClient;
 use crate::channel::qqbot::gateway::Gateway;
 use crate::channel::qqbot::inbound::QqbotDriver;
+use crate::channel::qqbot::media::QqbotMediaFetcher;
 use crate::channel::qqbot::msgid::MsgIdCache;
 use crate::channel::qqbot::send::QqbotSender;
 use crate::channel::registry::{ChannelRuntime, InboundDriver};
 use crate::channel::sender::ChannelSender;
+use crate::media::MediaFetcher;
 
 pub struct QqbotRuntime {
     api: Arc<ApiClient>,
@@ -19,6 +21,7 @@ pub struct QqbotRuntime {
     msgid: Arc<MsgIdCache>,
     account_id: String,
     max_attempts: u32,
+    markdown: bool,
 }
 
 impl QqbotRuntime {
@@ -27,6 +30,7 @@ impl QqbotRuntime {
         gateway: Arc<Gateway>,
         account_id: impl Into<String>,
         max_attempts: u32,
+        markdown: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             api,
@@ -34,6 +38,7 @@ impl QqbotRuntime {
             msgid: MsgIdCache::new(),
             account_id: account_id.into(),
             max_attempts,
+            markdown,
         })
     }
 
@@ -45,6 +50,7 @@ impl QqbotRuntime {
 impl ChannelRuntime for QqbotRuntime {
     fn capabilities(&self) -> ChannelCapabilities {
         ChannelCapabilities::new(StreamMode::Off, ReplyMode::MessageTool)
+            .with_markdown(self.markdown)
     }
 
     fn sender(&self, target: &DeliveryTarget) -> Option<Arc<dyn ChannelSender>> {
@@ -53,7 +59,12 @@ impl ChannelRuntime for QqbotRuntime {
             target.clone(),
             self.msgid.clone(),
             self.max_attempts,
+            self.markdown,
         )))
+    }
+
+    fn media_fetcher(&self) -> Option<Arc<dyn MediaFetcher>> {
+        Some(Arc::new(QqbotMediaFetcher::new()))
     }
 
     fn inbound(&self) -> Option<Arc<dyn InboundDriver>> {

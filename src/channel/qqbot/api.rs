@@ -5,6 +5,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use anyhow::anyhow;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -114,6 +116,31 @@ impl ApiClient {
         Ok(SentMessage::new(id))
     }
 
+    /// Upload bytes and return the `file_info` handle a media message carries.
+    /// One-shot only: the platform caps this at 20 MiB.
+    pub async fn upload_media(
+        &self,
+        target: &DeliveryTarget,
+        file_type: MediaFileType,
+        file_name: &str,
+        bytes: &[u8],
+    ) -> Result<String, ApiError> {
+        let path = match target.chat_type() {
+            ChannelChatType::Group => format!("/v2/groups/{}/files", target.target_id()),
+            ChannelChatType::Direct => format!("/v2/users/{}/files", target.target_id()),
+        };
+
+        let file_data = BASE64.encode(bytes);
+        let body = upload_body(file_type, &file_data, file_name);
+        let value = self.request(Method::POST, &path, Some(&body)).await?;
+
+        value
+            .get("file_info")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| ApiError::rejected(anyhow!("qq `{path}` has no `file_info`: {value}")))
+    }
+
     async fn request(
         &self,
         method: Method,
@@ -165,10 +192,82 @@ impl ApiClient {
     }
 }
 
+/// The upload classification QQ wants for a file: the `file_type` of the
+/// one-shot upload endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaFileType {
+    /// `1`: images.
+    Image,
+    /// `2`: videos.
+    Video,
+    /// `3`: voice; the platform only accepts silk here.
+    Voice,
+    /// `4`: everything else, including wav/mp3 audio.
+    File,
+}
+
+impl MediaFileType {
+    fn code(self) -> u8 {
+        match self {
+            Self::Image => 1,
+            Self::Video => 2,
+            Self::Voice => 3,
+            Self::File => 4,
+        }
+    }
+}
+
+/// The one-shot upload body. QQ wants `file_name` for plain files only.
+pub fn upload_body(file_type: MediaFileType, file_data: &str, file_name: &str) -> Value {
+    let mut body = json!({
+        "file_type": file_type.code(),
+        "file_data": file_data,
+        "srv_send_msg": false,
+    });
+
+    if file_type == MediaFileType::File {
+        body["file_name"] = json!(file_name);
+    }
+
+    body
+}
+
+/// A media message: `msg_type: 7` carries the uploaded `file_info`, and the
+/// caption becomes the message text.
+pub fn media_message_body(
+    file_info: &str,
+    caption: Option<&str>,
+    passive: Option<&PassiveReply>,
+) -> Value {
+    let mut body = json!({ "msg_type": 7, "media": { "file_info": file_info } });
+
+    if let Some(caption) = caption {
+        body["content"] = json!(caption);
+    }
+
+    if let Some(passive) = passive {
+        body["msg_id"] = json!(passive.msg_id);
+        body["msg_seq"] = json!(passive.msg_seq);
+    }
+
+    body
+}
+/// How one outgoing text message is encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageFormat {
+    /// `msg_type: 0` — plain text.
+    Text,
+    /// `msg_type: 2` — markdown. Only bots granted markdown may send it.
+    Markdown,
+}
+
 /// A text message body. With a `PassiveReply` it answers that inbound
 /// message inside the window; without one it is a standalone (active) message.
-pub fn message_body(content: &str, passive: Option<&PassiveReply>) -> Value {
-    let mut body = json!({ "content": content, "msg_type": 0 });
+pub fn message_body(content: &str, passive: Option<&PassiveReply>, format: MessageFormat) -> Value {
+    let mut body = match format {
+        MessageFormat::Text => json!({ "content": content, "msg_type": 0 }),
+        MessageFormat::Markdown => json!({ "markdown": { "content": content }, "msg_type": 2 }),
+    };
 
     if let Some(passive) = passive {
         body["msg_id"] = json!(passive.msg_id);
@@ -185,8 +284,16 @@ mod tests {
     #[test]
     fn a_plain_message_carries_no_passive_fields() {
         assert_eq!(
-            message_body("hi", None),
+            message_body("hi", None, MessageFormat::Text),
             json!({"content": "hi", "msg_type": 0})
+        );
+    }
+
+    #[test]
+    fn a_markdown_message_carries_markdown_instead_of_content() {
+        assert_eq!(
+            message_body("**hi**", None, MessageFormat::Markdown),
+            json!({"markdown": {"content": "**hi**"}, "msg_type": 2})
         );
     }
 
@@ -198,7 +305,7 @@ mod tests {
         };
 
         assert_eq!(
-            message_body("hi", Some(&passive)),
+            message_body("hi", Some(&passive), MessageFormat::Text),
             json!({"content": "hi", "msg_type": 0, "msg_id": "msg-1", "msg_seq": 7})
         );
     }
@@ -230,5 +337,48 @@ mod tests {
         let error = ApiError::status(StatusCode::BAD_REQUEST, "/gateway", &Value::Null);
 
         assert!(!error.retryable);
+    }
+
+    #[test]
+    fn an_image_upload_carries_no_file_name() {
+        assert_eq!(
+            upload_body(MediaFileType::Image, "aGk=", "x.png"),
+            json!({"file_type": 1, "file_data": "aGk=", "srv_send_msg": false})
+        );
+    }
+
+    #[test]
+    fn a_plain_file_upload_names_the_file() {
+        assert_eq!(
+            upload_body(MediaFileType::File, "aGk=", "a.pdf")["file_name"],
+            json!("a.pdf")
+        );
+    }
+
+    #[test]
+    fn a_media_message_carries_the_caption_and_the_reply_window() {
+        let passive = PassiveReply {
+            msg_id: "msg-1".to_string(),
+            msg_seq: 7,
+        };
+
+        assert_eq!(
+            media_message_body("info-1", Some("look"), Some(&passive)),
+            json!({
+                "msg_type": 7,
+                "media": {"file_info": "info-1"},
+                "content": "look",
+                "msg_id": "msg-1",
+                "msg_seq": 7,
+            })
+        );
+    }
+
+    #[test]
+    fn a_captionless_media_message_has_no_content() {
+        assert_eq!(
+            media_message_body("info-1", None, None),
+            json!({"msg_type": 7, "media": {"file_info": "info-1"}})
+        );
     }
 }

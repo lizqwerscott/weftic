@@ -14,6 +14,16 @@ impl SentMessage {
     }
 }
 
+/// One outbound file: the bytes, the name the platform shows, an optional
+/// mime (which is what picks the QQ upload class), and an optional caption
+/// that becomes the message text.
+pub struct OutboundFile<'a> {
+    pub bytes: &'a [u8],
+    pub file_name: &'a str,
+    pub mime: Option<&'a str>,
+    pub caption: Option<&'a str>,
+}
+
 pub trait ChannelSender: Send + Sync {
     fn send_message<'a>(
         &'a self,
@@ -25,6 +35,19 @@ pub trait ChannelSender: Send + Sync {
         message_id: &'a str,
         text: &'a str,
     ) -> BoxedSendFuture<'a, anyhow::Result<()>>;
+
+    /// Whether this channel can take `send_file`. The tool router only
+    /// advertises the tool when this is true.
+    fn supports_files(&self) -> bool {
+        false
+    }
+
+    fn send_file<'a>(
+        &'a self,
+        _file: OutboundFile<'a>,
+    ) -> BoxedSendFuture<'a, anyhow::Result<SentMessage>> {
+        Box::pin(async move { anyhow::bail!("this channel cannot send files") })
+    }
 }
 
 #[cfg(test)]
@@ -39,11 +62,24 @@ pub mod testing {
         pub text: String,
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct MockFile {
+        pub id: String,
+        pub file_name: String,
+        pub mime: Option<String>,
+        pub caption: Option<String>,
+        pub bytes: Vec<u8>,
+    }
+
     #[derive(Default)]
     pub struct MockChannelSender {
         sent: Mutex<Vec<MockMessage>>,
         edits: Mutex<Vec<(String, String)>>,
+        files: Mutex<Vec<MockFile>>,
         next_id: Mutex<u64>,
+        /// A sender that cannot take attachments, for testing the router's
+        /// per-channel advertisement.
+        text_only: bool,
     }
 
     impl MockChannelSender {
@@ -57,6 +93,18 @@ pub mod testing {
 
         pub fn edits(&self) -> Vec<(String, String)> {
             self.edits.lock().unwrap().clone()
+        }
+
+        pub fn files(&self) -> Vec<MockFile> {
+            self.files.lock().unwrap().clone()
+        }
+
+        /// A sender that refuses attachments.
+        pub fn text_only() -> Arc<Self> {
+            Arc::new(Self {
+                text_only: true,
+                ..Self::default()
+            })
         }
     }
 
@@ -88,6 +136,29 @@ pub mod testing {
                     .unwrap()
                     .push((message_id.to_owned(), text.to_owned()));
                 Ok(())
+            })
+        }
+
+        fn supports_files(&self) -> bool {
+            !self.text_only
+        }
+
+        fn send_file<'a>(
+            &'a self,
+            file: OutboundFile<'a>,
+        ) -> BoxedSendFuture<'a, anyhow::Result<SentMessage>> {
+            Box::pin(async move {
+                let mut next_id = self.next_id.lock().unwrap();
+                *next_id += 1;
+                let id = format!("msg_{next_id}");
+                self.files.lock().unwrap().push(MockFile {
+                    id: id.clone(),
+                    file_name: file.file_name.to_owned(),
+                    mime: file.mime.map(str::to_owned),
+                    caption: file.caption.map(str::to_owned),
+                    bytes: file.bytes.to_vec(),
+                });
+                Ok(SentMessage::new(id))
             })
         }
     }

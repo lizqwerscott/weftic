@@ -63,14 +63,16 @@ impl SystemPromptManager {
         Ok(Self { env, character })
     }
 
-    pub fn render(&self, name: &str, tools: &[String]) -> Result<String> {
+    pub fn render(&self, name: &str, tools: &[String], markdown: bool) -> Result<String> {
         let prompt_template = self.env.get_template(name)?;
 
         let tool_description = tools.join("\n\n");
 
-        let prompt = prompt_template.render(
-            context! {character_card => self.character, tool_description => tool_description},
-        )?;
+        let prompt = prompt_template.render(context! {
+            character_card => self.character,
+            tool_description => tool_description,
+            markdown => markdown,
+        })?;
 
         Ok(prompt)
     }
@@ -115,8 +117,8 @@ mod tests {
         )
         .unwrap();
 
-        let group = manager.render("telegram_group", &[]).unwrap();
-        let direct = manager.render("telegram_direct", &[]).unwrap();
+        let group = manager.render("telegram_group", &[], false).unwrap();
+        let direct = manager.render("telegram_direct", &[], false).unwrap();
 
         assert!(group.contains("群聊"), "{group}");
         assert!(direct.contains("私聊"), "{direct}");

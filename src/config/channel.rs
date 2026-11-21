@@ -19,6 +19,10 @@ pub struct ChannelConfig {
     pub app_id: Option<String>,
     #[serde(default)]
     pub app_secret: Option<String>,
+    /// Whether outgoing text is sent as markdown (§14.4). Off by default: the
+    /// platform only renders it for bots that were granted markdown.
+    #[serde(default)]
+    pub markdown: bool,
     #[serde(default = "default_max_send_attempts")]
     pub max_send_attempts: u32,
 }
