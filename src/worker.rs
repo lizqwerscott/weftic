@@ -149,7 +149,13 @@ impl WorkerManager {
         let id = format!("w{n}");
         let session_key = format!("agent:main:worker:{id}");
         let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
-        self.database
+        // Register the inbox before the row becomes visible: `deliver` looks the
+        // worker up in the database, and a row without an inbox would silently
+        // drop the event for that worker.
+        let (tx, rx) = mpsc::channel::<WorkerInput>(32);
+        self.inboxes.lock().unwrap().insert(id.clone(), tx);
+        if let Err(error) = self
+            .database
             .create_worker(&WorkerRecord {
                 finished_at: None,
                 id: id.clone(),
@@ -162,11 +168,15 @@ impl WorkerManager {
                 name: short_name(&name, &brief),
                 created_at: now.as_millis(),
             })
-            .await?;
-        self.database.subscribe(&thread, &id, "task").await?;
-
-        let (tx, rx) = mpsc::channel::<WorkerInput>(32);
-        self.inboxes.lock().unwrap().insert(id.clone(), tx);
+            .await
+        {
+            self.inboxes.lock().unwrap().remove(&id);
+            return Err(error);
+        }
+        if let Err(error) = self.database.subscribe(&thread, &id, "task").await {
+            self.inboxes.lock().unwrap().remove(&id);
+            return Err(error);
+        }
 
         let me = Arc::clone(self);
         let worker_id = id.clone();
