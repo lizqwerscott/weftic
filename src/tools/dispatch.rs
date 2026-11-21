@@ -70,11 +70,17 @@ impl Tool for DispatchTool {
                 bail!("dispatch needs a brief");
             }
             let thread = ThreadId::from(args.thread);
-            let id = self
+            let (id, reused) = self
                 .workers
-                .spawn_task(thread.clone(), args.brief, args.name)
+                .dispatch_task(thread.clone(), args.brief, args.name)
                 .await?;
-            Ok(format!("dispatched {id} for thread {thread}"))
+            if reused {
+                Ok(format!(
+                    "worker {id} is already handling this brief on thread {thread}; not spawning a duplicate"
+                ))
+            } else {
+                Ok(format!("dispatched {id} for thread {thread}"))
+            }
         })
     }
 }

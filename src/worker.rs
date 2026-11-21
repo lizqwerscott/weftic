@@ -89,6 +89,37 @@ impl WorkerManager {
             .map_err(|_| anyhow!("worker router is already attached"))
     }
 
+    /// Dispatch a task worker, reusing a live worker that already runs the
+    /// same brief on this thread. Returns `(id, reused)`.
+    pub async fn dispatch_task(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        brief: String,
+        name: String,
+    ) -> Result<(String, bool)> {
+        if let Some(id) = self.live_worker_for_brief(&thread, &brief).await? {
+            return Ok((id, true));
+        }
+        let id = self.spawn_task(thread, brief, name).await?;
+        Ok((id, false))
+    }
+
+    /// The live (`running` or `idle`) worker already handling this exact brief
+    /// on the thread, if any.
+    pub async fn live_worker_for_brief(
+        &self,
+        thread: &ThreadId,
+        brief: &str,
+    ) -> Result<Option<String>> {
+        let want = brief.trim();
+        for worker in self.database.live_workers_for(thread).await? {
+            if worker.brief.trim() == want {
+                return Ok(Some(worker.id));
+            }
+        }
+        Ok(None)
+    }
+
     pub async fn spawn_task(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -392,5 +423,52 @@ impl WorkerInput {
             Some(id) => format!("[thread event #{}] {}", id.0, self.text),
             None => self.text.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_second_dispatch_of_the_same_brief_reuses_the_live_worker() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let workers = WorkerManager::new(
+            database.clone(),
+            crate::workspace::temp_base("dedupe-workers"),
+            "worker_task".to_string(),
+            4,
+            Clock::utc(),
+            Duration::from_secs(5),
+        );
+        let thread = ThreadId::from("telegram:direct:default:1:dm");
+        database
+            .create_worker(&WorkerRecord {
+                id: "w1".to_string(),
+                kind: "task".to_string(),
+                thread_id: thread.to_string(),
+                session_key: "agent:main:worker:w1".to_string(),
+                role: "ops".to_string(),
+                status: "running".to_string(),
+                brief: "修复 CI".to_string(),
+                name: "修 CI".to_string(),
+                created_at: 0,
+                finished_at: None,
+            })
+            .await
+            .unwrap();
+
+        let live = workers
+            .live_worker_for_brief(&thread, " 修复 CI ")
+            .await
+            .unwrap();
+        assert_eq!(live.as_deref(), Some("w1"));
+
+        let (id, reused) = workers
+            .dispatch_task(thread, "修复 CI".to_string(), "修 CI".to_string())
+            .await
+            .unwrap();
+        assert!(reused);
+        assert_eq!(id, "w1");
     }
 }
