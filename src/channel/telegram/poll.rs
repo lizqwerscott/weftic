@@ -163,6 +163,9 @@ async fn deliver(manager: &SessionManager, event: Event, sink: &Arc<dyn OutputSi
         Ok(IngestOutcome::Ignored { .. }) => {
             debug!(target: "telegram", "update dropped by the access gate");
         }
+        Ok(IngestOutcome::Dispatched { .. }) => {
+            debug!(target: "telegram", "update queued for the router");
+        }
         Err(error) => error!(target: "telegram", "ingest failed: {error:#}"),
     }
 }

@@ -21,6 +21,10 @@ pub enum ToolGroup {
     Outbound,
     File,
     Exec,
+    /// Router-only orchestration: dispatch, route, recall.
+    Supervisor,
+    /// Worker-only reporting back to the router.
+    Report,
 }
 
 pub fn allowed_groups(mode: Mode, role: Role) -> Vec<ToolGroup> {

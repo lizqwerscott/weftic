@@ -3,6 +3,7 @@ pub mod files;
 pub mod glob;
 pub mod grep;
 pub mod message;
+pub mod outbound;
 
 use std::{collections::HashMap, fmt, pin::Pin, sync::Arc};
 
@@ -202,11 +203,16 @@ impl ToolRouter {
         Ok(self)
     }
 
+    /// The tools one session may see. `speaker` is the explicit \"may talk to
+    /// humans\" switch: a worker's view never gets `message`, no matter what
+    /// `reply` the channel advertises.
     pub fn for_session(
         &self,
         allowed: &[ToolGroup],
         reply: ReplyMode,
         sender: Option<Arc<dyn ChannelSender>>,
+        speaker: bool,
+        outbound: Option<Arc<dyn outbound::Outbound>>,
     ) -> ToolRouter {
         let mut view = ToolRouter::new();
 
@@ -216,11 +222,14 @@ impl ToolRouter {
             }
         }
 
-        if reply == ReplyMode::MessageTool
-            && allowed.contains(&ToolGroup::Outbound)
-            && let Some(sender) = sender
-        {
-            let _ = view.register(MessageTool::new(sender));
+        if speaker && allowed.contains(&ToolGroup::Outbound) {
+            if let Some(outbound) = outbound {
+                let _ = view.register(MessageTool::threaded(outbound));
+            } else if reply == ReplyMode::MessageTool
+                && let Some(sender) = sender
+            {
+                let _ = view.register(MessageTool::new(sender));
+            }
         }
 
         view
@@ -304,6 +313,8 @@ mod tests {
             &[ToolGroup::File, ToolGroup::Exec, ToolGroup::Outbound],
             ReplyMode::Automatic,
             None,
+            true,
+            None,
         );
 
         assert_eq!(
@@ -318,6 +329,8 @@ mod tests {
             &[ToolGroup::File, ToolGroup::Exec, ToolGroup::Outbound],
             ReplyMode::MessageTool,
             Some(MockChannelSender::new()),
+            true,
+            None,
         );
 
         assert_eq!(
@@ -332,14 +345,35 @@ mod tests {
             &[ToolGroup::Outbound],
             ReplyMode::MessageTool,
             Some(MockChannelSender::new()),
+            true,
+            None,
         );
 
         assert_eq!(view.names(), vec!["message"]);
     }
 
     #[test]
+    fn a_worker_never_gets_the_message_tool() {
+        let view = catalog().for_session(
+            &[ToolGroup::File, ToolGroup::Outbound],
+            ReplyMode::MessageTool,
+            Some(MockChannelSender::new()),
+            false,
+            None,
+        );
+
+        assert_eq!(view.names(), vec!["read", "write", "edit", "glob", "grep"]);
+    }
+
+    #[test]
     fn an_automatic_outbound_only_view_is_empty() {
-        let view = catalog().for_session(&[ToolGroup::Outbound], ReplyMode::Automatic, None);
+        let view = catalog().for_session(
+            &[ToolGroup::Outbound],
+            ReplyMode::Automatic,
+            None,
+            true,
+            None,
+        );
 
         assert!(view.names().is_empty());
     }

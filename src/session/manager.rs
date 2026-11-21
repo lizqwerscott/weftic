@@ -19,6 +19,7 @@ use crate::identity::ObservedIdentity;
 use crate::media::{self, ImageInliner, MEDIA_FETCH_TIMEOUT, MediaFetcher, MediaStore};
 use crate::output::OutputSink;
 use crate::projection::{self, InlineMedia, Projected, Roster};
+use crate::router::RouterHandle;
 use crate::session::Session;
 use crate::session::history::TurnStatus;
 use crate::session::resolver::SessionResolver;
@@ -42,6 +43,10 @@ pub enum IngestOutcome {
         event_id: EventId,
     },
     Duplicate {
+        event_id: EventId,
+    },
+    /// Handed to the router queue; the driver does not wait for a turn.
+    Dispatched {
         event_id: EventId,
     },
     /// Recorded (for audit/dedup) but the access gate refused to open a turn.
@@ -81,6 +86,8 @@ pub struct SessionManager {
     agent_id: String,
     /// The fixed zone every model-facing timestamp is rendered in (§11.2).
     clock: Clock,
+    /// When set, admitted events go to the router instead of a chat session.
+    router: Option<RouterHandle>,
 }
 
 impl SessionManager {
@@ -100,7 +107,14 @@ impl SessionManager {
             media,
             agent_id: agent_id.into(),
             clock,
+            router: None,
         }
+    }
+
+    /// Route every admitted event to the router instead of a per-chat session.
+    pub fn with_router(mut self, router: RouterHandle) -> Self {
+        self.router = Some(router);
+        self
     }
 
     /// Append an inbound event (deduping it), then route it to its session.
@@ -135,6 +149,12 @@ impl SessionManager {
                     .get_event(event_id)
                     .await?
                     .ok_or_else(|| anyhow!("event {event_id:?} vanished right after append"))?;
+
+                if let Some(router) = &self.router {
+                    router.submit(stored).await?;
+                    let _ = reply.send(Ok(()));
+                    return Ok(IngestOutcome::Dispatched { event_id });
+                }
 
                 let roster = self.roster_for(std::slice::from_ref(&stored)).await;
 
@@ -407,6 +427,7 @@ mod tests {
     use crate::agent_engine::AgentEngine;
     use crate::channel::registry::ChannelRegistry;
     use crate::channel::registry::testing::MockRuntime;
+    use crate::channel::sender::testing::MockChannelSender;
     use crate::channel::{Channel, DeliveryTarget};
     use crate::config::channel::ChannelTemplates;
     use crate::config::model_provider::testing::{ScriptedModel, text_events, tool_call_events};
@@ -931,5 +952,103 @@ mod tests {
             "{error}"
         );
         assert!(model.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn three_events_become_one_router_turn_and_one_message() {
+        let sender = MockChannelSender::new();
+        let sample = event("sample");
+        let thread = crate::thread::thread_of(&sample).unwrap();
+
+        let model = ScriptedModel::new(vec![
+            tool_call_events(
+                "call_1",
+                "message",
+                serde_json::json!({"action": "send", "text": "batch reply", "thread": thread.to_string()}),
+            ),
+            text_events("done"),
+        ]);
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let media = Arc::new(MediaStore::new(crate::workspace::temp_base("router-media")).unwrap());
+        let prompts = SystemPromptManager::new(
+            &SystemPromptConfig {
+                character_path: PathBuf::from("./characters/default.md"),
+            },
+            ["router".to_string()],
+        )
+        .unwrap();
+        let mut tool_router = ToolRouter::new();
+        tool_router.register_builtin_tools().unwrap();
+        let engine = Arc::new(AgentEngine::new(
+            model.clone(),
+            media.clone(),
+            tool_router,
+            prompts,
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Webui, MockRuntime::outbound(sender.clone()));
+        let registry = Arc::new(registry);
+        let mut templates = HashMap::new();
+        templates.insert(Channel::Webui, ChannelTemplates::uniform("telegram_direct"));
+        let resolver = SessionResolver::new(
+            crate::workspace::temp_base("router-session"),
+            templates,
+            registry.clone(),
+            Permissions::default(),
+            AccessPolicy::default(),
+        );
+        let config = crate::config::super_agent::SuperAgentConfig {
+            batch_window_ms: 50,
+            ..Default::default()
+        };
+        let manager = SessionManager::new(
+            engine.clone(),
+            resolver,
+            "main",
+            database.clone(),
+            media,
+            Clock::utc(),
+        )
+        .with_router(crate::router::spawn(
+            engine,
+            database,
+            registry,
+            &config,
+            crate::workspace::temp_base("router-workspace"),
+            Clock::utc(),
+        ));
+
+        for text in ["one", "two", "three"] {
+            let (reply, reply_rx) = oneshot::channel();
+            let outcome = manager
+                .ingest(
+                    event_to("webui", text),
+                    Arc::new(RecordingSink::default()),
+                    reply,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(outcome, IngestOutcome::Dispatched { .. }));
+            assert!(reply_rx.await.unwrap().is_ok());
+        }
+
+        for _ in 0..100 {
+            if !sender.sent().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let sent = sender.sent();
+        assert_eq!(sent.len(), 1, "one outbound message for the batch");
+        assert_eq!(sent[0].text, "batch reply");
+        assert_eq!(model.requests().len(), 2, "one turn: tool call + wrap-up");
+        let first = request_json(&model, 0);
+        for text in ["one", "two", "three"] {
+            assert!(first.contains(text), "batch missed {text}: {first}");
+        }
     }
 }

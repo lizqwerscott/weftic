@@ -15,6 +15,7 @@ use crate::config::{
     engine::EngineConfig,
     model_provider::{ModelRegister, load_model_config},
     storage::StorageConfig,
+    super_agent::SuperAgentConfig,
     system_prompt::SystemPromptConfig,
 };
 use crate::permissions::Permissions;
@@ -26,6 +27,7 @@ pub mod clock;
 pub mod engine;
 pub mod model_provider;
 pub mod storage;
+pub mod super_agent;
 pub mod system_prompt;
 pub mod workspace;
 
@@ -40,6 +42,7 @@ pub struct Config {
     pub access: AccessPolicy,
     pub workspace: WorkspaceConfig,
     pub clock: Clock,
+    pub super_agent: SuperAgentConfig,
 }
 
 impl Config {
@@ -72,6 +75,13 @@ impl Config {
             BudgetConfig::default()
         };
         budget.validate()?;
+
+        let super_agent = if app_config.contains("super_agent") {
+            app_config.extract_inner("super_agent")?
+        } else {
+            SuperAgentConfig::default()
+        };
+        super_agent.validate()?;
 
         let storage = if app_config.contains("storage") {
             app_config.extract_inner("storage")?
@@ -109,6 +119,7 @@ impl Config {
             access,
             workspace: app_config.extract_inner("workspace")?,
             clock,
+            super_agent,
         })
     }
 

@@ -8,10 +8,11 @@ use crate::channel::SessionKey;
 use crate::channel::capabilities::ChannelCapabilities;
 use crate::channel::sender::ChannelSender;
 use crate::event::Timestamp;
-use crate::permissions::{Mode, Role};
+use crate::permissions::{Mode, Role, ToolGroup};
 use crate::session::history::{SessionHistory, SessionTurn};
-use crate::session::spec::SessionSpec;
+pub use crate::session::spec::SessionSpec;
 use crate::session::window::turn_tokens as turn_token_count;
+use crate::tools::outbound::Outbound;
 use crate::workspace::Workspace;
 
 pub mod history;
@@ -43,6 +44,9 @@ pub struct Session {
     mode: Mode,
     role: Role,
     binding: ChannelBinding,
+    groups: Vec<ToolGroup>,
+    speaker: bool,
+    outbound: Option<Arc<dyn Outbound>>,
     turn_tokens: Mutex<Vec<usize>>,
     anchor: Mutex<Option<UsageAnchor>>,
     last_event_at: Mutex<Option<Timestamp>>,
@@ -64,6 +68,9 @@ impl Session {
             mode: spec.mode,
             role: spec.role,
             binding: spec.binding,
+            groups: spec.groups,
+            speaker: spec.speaker,
+            outbound: spec.outbound,
             turn_tokens: Mutex::new(turn_tokens),
             anchor: Mutex::default(),
             last_event_at: Mutex::default(),
@@ -143,5 +150,17 @@ impl Session {
 
     pub fn binding(&self) -> &ChannelBinding {
         &self.binding
+    }
+
+    pub fn groups(&self) -> &[ToolGroup] {
+        &self.groups
+    }
+
+    pub fn speaker(&self) -> bool {
+        self.speaker
+    }
+
+    pub fn outbound(&self) -> Option<Arc<dyn Outbound>> {
+        self.outbound.clone()
     }
 }

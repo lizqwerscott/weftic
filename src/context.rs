@@ -30,6 +30,13 @@ pub fn carrier(
     )];
     lines.push(format!("时间: {}", clock.now_line()));
 
+    if let Some(thread) = events
+        .iter()
+        .find_map(|stored| crate::thread::thread_of(&stored.event))
+    {
+        lines.push(format!("[thread] {}", escape_text(thread.as_str())));
+    }
+
     if platform.target.chat_type() == ChannelChatType::Direct {
         lines.push(format!("[peer] {}", peer_line(&platform.envelope, roster)));
     } else {

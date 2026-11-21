@@ -115,6 +115,9 @@ impl SessionResolver {
             mode,
             role,
             binding,
+            groups: crate::permissions::allowed_groups(mode, role),
+            speaker: true,
+            outbound: None,
         })
     }
 

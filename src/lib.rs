@@ -31,6 +31,7 @@ pub mod media;
 pub mod output;
 pub mod permissions;
 pub mod projection;
+pub mod router;
 pub mod session;
 pub mod system_prompt;
 pub mod thread;

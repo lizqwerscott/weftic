@@ -49,12 +49,15 @@ async fn main() -> Result<()> {
 
     let channel_templates = config.channel_templates()?;
 
-    let system_prompt_manager = SystemPromptManager::new(
-        &config.system_prompt,
-        channel_templates
-            .values()
-            .flat_map(|templates| templates.names().map(str::to_string)),
-    )?;
+    let mut template_names: Vec<String> = channel_templates
+        .values()
+        .flat_map(|templates| templates.names().map(str::to_string))
+        .collect();
+    if config.super_agent.enabled {
+        template_names.push(config.super_agent.template.clone());
+    }
+
+    let system_prompt_manager = SystemPromptManager::new(&config.system_prompt, template_names)?;
 
     let engine = Arc::new(AgentEngine::new(
         model,
@@ -85,14 +88,29 @@ async fn main() -> Result<()> {
         config.access.clone(),
     );
     let database = Arc::new(Database::new(config.storage.db_path()).await?);
-    let manager = Arc::new(SessionManager::new(
+    let router = config.super_agent.enabled.then(|| {
+        weftic::router::spawn(
+            engine.clone(),
+            database.clone(),
+            registry.clone(),
+            &config.super_agent,
+            config.workspace.base.clone(),
+            config.clock,
+        )
+    });
+
+    let mut manager = SessionManager::new(
         engine,
         resolver,
         "main",
         database.clone(),
         media,
         config.clock,
-    ));
+    );
+    if let Some(router) = router {
+        manager = manager.with_router(router);
+    }
+    let manager = Arc::new(manager);
 
     // Each channel's inbound loop gets its own task, so one slow channel can't
     // stall the others.

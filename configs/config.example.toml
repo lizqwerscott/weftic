@@ -51,3 +51,14 @@ dm_allow = ["telegram:123456"]
 
 [system_prompt]
 character_path = "./characters/default.md"
+
+[super_agent]
+# v4: one global router session that is the only voice. When disabled the
+# gateway routes each event to its own chat session, as before.
+enabled = false
+# Debounce window: how long to wait for more events before flushing a batch.
+batch_window_ms = 800
+# A larger burst is split into several turns.
+max_batch = 20
+# Prompt template under prompts/.
+template = "router"

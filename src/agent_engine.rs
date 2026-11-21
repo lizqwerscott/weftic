@@ -29,7 +29,6 @@ use genai::chat::{
 use tracing::{error, info, warn};
 
 use crate::channel::capabilities::ReplyMode;
-use crate::permissions::allowed_groups;
 use crate::tools::Tool;
 use crate::tools::ToolContext;
 use crate::tools::ToolRouter;
@@ -143,9 +142,11 @@ impl AgentEngine {
         now: Timestamp,
     ) -> Result<SessionTurn, TurnStartError> {
         let router = self.tool_router.for_session(
-            &allowed_groups(session.mode(), session.role()),
+            session.groups(),
             session.binding().capabilities.reply,
             session.binding().sender.clone(),
+            session.speaker(),
+            session.outbound(),
         );
 
         let system = self
