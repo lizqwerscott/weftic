@@ -4,6 +4,7 @@ pub mod files;
 pub mod glob;
 pub mod grep;
 pub mod handback;
+pub mod job;
 pub mod message;
 pub mod outbound;
 pub mod read;
@@ -21,10 +22,11 @@ use crate::channel::sender::ChannelSender;
 use crate::media::MediaStore;
 use crate::permissions::ToolGroup;
 use crate::tools::{
-    bash::{BashStopTool, BashTool},
+    bash::BashTool,
     files::{EditTool, ReadTool, WriteTool},
     glob::GlobTool,
     grep::GrepTool,
+    job::{JobKillTool, JobListTool, JobOutputTool},
     message::MessageTool,
 };
 use crate::workspace::Workspace;
@@ -206,7 +208,9 @@ impl ToolRouter {
         self.register(GlobTool)?;
         self.register(GrepTool)?;
         self.register(BashTool)?;
-        self.register(BashStopTool)?;
+        self.register(JobOutputTool)?;
+        self.register(JobListTool)?;
+        self.register(JobKillTool)?;
 
         Ok(())
     }
@@ -336,7 +340,17 @@ mod tests {
 
         assert_eq!(
             view.names(),
-            vec!["read", "write", "edit", "glob", "grep", "bash", "bash_stop"]
+            vec![
+                "read",
+                "write",
+                "edit",
+                "glob",
+                "grep",
+                "bash",
+                "job_output",
+                "job_list",
+                "job_kill"
+            ]
         );
     }
 
@@ -359,7 +373,9 @@ mod tests {
                 "glob",
                 "grep",
                 "bash",
-                "bash_stop",
+                "job_output",
+                "job_list",
+                "job_kill",
                 "message"
             ]
         );
