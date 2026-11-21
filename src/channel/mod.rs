@@ -12,6 +12,7 @@ const KEY_FIELD_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
 
 pub mod adapter;
 pub mod capabilities;
+pub mod qqbot;
 pub mod registry;
 pub mod sender;
 pub mod telegram;

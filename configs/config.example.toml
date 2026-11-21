@@ -11,6 +11,15 @@ template_direct = "telegram_direct"
 token = "<TELEGRAM_BOT_TOKEN>"
 max_send_attempts = 3
 
+# QQ 官方机器人(WebSocket 网关；app_id / app_secret 支持 <ENV_NAME> 占位符)
+[channels.qq]
+enabled = false
+template_group = "qq_group"
+template_direct = "qq_direct"
+app_id = "<QQBOT_APP_ID>"
+app_secret = "<QQBOT_APP_SECRET>"
+max_send_attempts = 3
+
 [engine]
 max_iterations = 100
 

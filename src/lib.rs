@@ -7,6 +7,12 @@ use crate::{
     access::AccessPolicy,
     channel::{
         Channel,
+        qqbot::{
+            api::ApiClient,
+            gateway::{DEFAULT_INTENTS, Gateway},
+            runtime::QqbotRuntime,
+            token::TokenManager,
+        },
         registry::ChannelRegistry,
         telegram::{
             client::{BotMe, TelegramClient},
@@ -80,6 +86,35 @@ pub async fn registry_channels(config: &Config) -> Result<Arc<ChannelRegistry>> 
             info!(target: "telegram", "channel registered (account `default`)");
         } else {
             warn!(target: "telegram", "channel enabled but no token configured; skipping");
+        }
+    }
+
+    if config.is_channel_enabled("qq") {
+        if let Some((app_id, app_secret)) = config.channel_credentials("qq")? {
+            let attempts = config
+                .channels
+                .get("qq")
+                .map(|channel| channel.max_send_attempts)
+                .unwrap_or(DEFAULT_MAX_SEND_ATTEMPTS);
+            let api = ApiClient::new(TokenManager::new(app_id, app_secret));
+
+            // One discovery call proves the credentials and the network path
+            // before the channel is registered.
+            api.gateway_url()
+                .await
+                .context("fetching the qq gateway url")?;
+
+            let gateway = Gateway::new(api.clone(), DEFAULT_INTENTS);
+            registry.register(
+                Channel::QQ,
+                QqbotRuntime::new(api, gateway, "default", attempts),
+            );
+            info!(target: "qq", "channel registered (account `default`)");
+        } else {
+            warn!(
+                target: "qq",
+                "channel enabled but app_id/app_secret are not configured; skipping"
+            );
         }
     }
 

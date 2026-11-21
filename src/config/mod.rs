@@ -189,6 +189,21 @@ impl Config {
             None => Ok(None),
         }
     }
+
+    /// An app-id/app-secret pair, for channels that authenticate as an app
+    /// rather than with a single bot token.
+    pub fn channel_credentials(&self, name: &str) -> Result<Option<(String, String)>> {
+        let Some(channel) = self.channels.get(name) else {
+            return Ok(None);
+        };
+
+        match (&channel.app_id, &channel.app_secret) {
+            (Some(app_id), Some(app_secret)) => {
+                Ok(Some((resolve_env(app_id)?, resolve_env(app_secret)?)))
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 pub(crate) fn resolve_env(value: &str) -> Result<String> {

@@ -14,6 +14,11 @@ pub struct ChannelConfig {
     pub template_direct: String,
     #[serde(default)]
     pub token: Option<String>,
+    /// QQ app credentials (§14.3: the official API identifies the bot by app).
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub app_secret: Option<String>,
     #[serde(default = "default_max_send_attempts")]
     pub max_send_attempts: u32,
 }
