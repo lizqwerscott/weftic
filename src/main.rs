@@ -55,6 +55,9 @@ async fn main() -> Result<()> {
     }
 
     let database = Arc::new(Database::new(config.storage.db_path()).await?);
+    if let Err(error) = weftic::jobs::global().attach((*database).clone()).await {
+        tracing::warn!(%error, "could not attach the job registry to the database");
+    }
     let webui = config.webui.enabled.then(|| {
         let db = database.clone();
         let webui_config = config.webui.clone();

@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::{broadcast, oneshot};
 
+use crate::database::{Database, jobs::JobRecord};
 use crate::spill::SpillStore;
 
 const RING_BYTES: usize = 256 * 1024;
@@ -215,6 +216,7 @@ pub struct JobRegistry {
     tx: broadcast::Sender<JobEvent>,
     seq: AtomicU64,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
+    db: Mutex<Option<Database>>,
 }
 
 impl Default for JobRegistry {
@@ -230,6 +232,7 @@ impl JobRegistry {
             tx,
             seq: AtomicU64::new(0),
             jobs: Mutex::new(HashMap::new()),
+            db: Mutex::new(None),
         }
     }
 
@@ -269,8 +272,20 @@ impl JobRegistry {
         let tx = self.tx.clone();
         let job_id = id.clone();
         let command = command.to_owned();
+        let db = self.db.lock().unwrap().clone();
+        if let Some(db) = db.clone() {
+            let (record_id, record_owner, label) = {
+                let view = job.snapshot();
+                (view.id, view.owner, view.label)
+            };
+            tokio::spawn(async move {
+                let _ = db
+                    .record_job_started(&record_id, &record_owner, &label, now_ms())
+                    .await;
+            });
+        }
         tokio::spawn(async move {
-            run_process(job.clone(), command, workdir, spill, kill_rx).await;
+            run_process(job.clone(), command, workdir, spill, kill_rx, db).await;
             let view = job.snapshot();
             if job.notice.swap(false, Ordering::SeqCst) {
                 let text = notice_text(&job);
@@ -288,6 +303,40 @@ impl JobRegistry {
         let job = self.jobs.lock().unwrap().get(id).cloned()?;
         let view = job.snapshot();
         (view.owner == owner).then_some(view)
+    }
+
+    pub async fn attach(&self, db: Database) -> Result<()> {
+        *self.db.lock().unwrap() = Some(db.clone());
+        let now = now_ms();
+        let _ = db.interrupt_running_jobs(now).await?;
+        let _ = db.prune_jobs(now.saturating_sub(JOB_RETENTION_MS)).await?;
+        Ok(())
+    }
+
+    pub async fn list_with_persisted(&self, owner: &str) -> Vec<JobView> {
+        let mut views = self.list(owner);
+        let Some(db) = self.db.lock().unwrap().clone() else {
+            return views;
+        };
+        let Ok(rows) = db.persisted_jobs(owner).await else {
+            return views;
+        };
+        for row in rows {
+            if !views.iter().any(|view| view.id == row.id) {
+                views.push(view_from_record(&row));
+            }
+        }
+        views.sort_by_key(|view| view.started_at);
+        views
+    }
+
+    pub async fn read_persisted(&self, id: &str, owner: &str) -> Option<(JobView, Vec<PathBuf>)> {
+        let db = self.db.lock().unwrap().clone()?;
+        let row = db.persisted_job(id, owner).await.ok()??;
+        let view = view_from_record(&row);
+        let spill = row.spill;
+        let _ = db.delete_job(id).await;
+        Some((view, spill))
     }
 
     pub fn list(&self, owner: &str) -> Vec<JobView> {
@@ -340,6 +389,12 @@ impl JobRegistry {
         let collected = view.status.settled() && next >= job.end_offset();
         if collected {
             self.jobs.lock().unwrap().remove(id);
+            if let Some(db) = self.db.lock().unwrap().clone() {
+                let id = id.to_owned();
+                tokio::spawn(async move {
+                    let _ = db.delete_job(&id).await;
+                });
+            }
         }
         Some((view, delta, lossy, collected, spilled))
     }
@@ -383,6 +438,7 @@ async fn run_process(
     workdir: PathBuf,
     spill: Option<SpillStore>,
     mut kill_rx: oneshot::Receiver<String>,
+    db: Option<Database>,
 ) {
     let mut cmd = Command::new("bash");
     cmd.arg("-c")
@@ -391,10 +447,16 @@ async fn run_process(
         .kill_on_drop(true)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.as_std_mut().process_group(0);
+    }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(error) => {
             job.set_status(Status::Failed, Some(format!("spawn failed: {error}")));
+            persist_settled(db, &job);
             return;
         }
     };
@@ -421,6 +483,10 @@ async fn run_process(
 
     let killed = tokio::select! {
         reason = &mut kill_rx => {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                unsafe { libc::kill(-(pid as i32), libc::SIGKILL); }
+            }
             let _ = child.kill().await;
             Some(reason.unwrap_or_else(|_| "killed".to_owned()))
         }
@@ -446,6 +512,45 @@ async fn run_process(
         ),
     }
     job.kill.lock().unwrap().take();
+    persist_settled(db, &job);
+}
+
+const JOB_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+fn view_from_record(row: &JobRecord) -> JobView {
+    let status = match row.status.as_str() {
+        "running" => Status::Running,
+        "stopping" => Status::Stopping,
+        "completed" => Status::Completed,
+        "killed" => Status::Killed,
+        _ => Status::Failed,
+    };
+    JobView {
+        id: row.id.clone(),
+        owner: row.owner.clone(),
+        label: row.label.clone(),
+        status,
+        detail: row.detail.clone(),
+        started_at: row.started_at,
+        finished_at: row.finished_at,
+    }
+}
+
+fn persist_settled(db: Option<Database>, job: &Arc<Job>) {
+    let Some(db) = db else { return };
+    let view = job.snapshot();
+    let spill: Vec<PathBuf> = job.spill.lock().unwrap().clone();
+    tokio::spawn(async move {
+        let _ = db
+            .record_job_settled(
+                &view.id,
+                view.status.as_str(),
+                view.detail.as_deref(),
+                view.finished_at.unwrap_or_else(now_ms),
+                &spill,
+            )
+            .await;
+    });
 }
 
 fn stream_file(
@@ -509,4 +614,122 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::time::Duration;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("weftic-jobs-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn settled(registry: &JobRegistry, id: &str) -> bool {
+        for _ in 0..200 {
+            if registry
+                .view(id, "s1")
+                .map(|view| view.status.settled())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_settled_job_survives_a_restart() {
+        let db = Database::in_memory().await.unwrap();
+        let registry = JobRegistry::new();
+        registry.attach(db.clone()).await.unwrap();
+        let dir = scratch("restart");
+        let id = registry
+            .start("echo persisted", dir.clone(), None, "s1".to_owned())
+            .unwrap();
+        assert!(settled(&registry, &id).await);
+
+        for _ in 0..200 {
+            if db
+                .persisted_job(&id, "s1")
+                .await
+                .unwrap()
+                .is_some_and(|row| row.status == "completed")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let restarted = JobRegistry::new();
+        restarted.attach(db.clone()).await.unwrap();
+        let views = restarted.list_with_persisted("s1").await;
+        assert!(
+            views
+                .iter()
+                .any(|view| view.id == id && view.status == Status::Completed),
+            "the settled job disappeared after the restart: {views:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn attach_marks_orphaned_jobs_as_interrupted() {
+        let db = Database::in_memory().await.unwrap();
+        db.record_job_started("job-9", "s1", "sleep 30", 1)
+            .await
+            .unwrap();
+        let registry = JobRegistry::new();
+        registry.attach(db.clone()).await.unwrap();
+
+        let rows = db.persisted_jobs("s1").await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, "failed");
+        assert_eq!(
+            rows[0].detail.as_deref(),
+            Some("interrupted by gateway restart")
+        );
+        let _ = db.delete_job("job-9").await;
+    }
+
+    #[tokio::test]
+    async fn kill_takes_the_whole_process_group() {
+        let dir = scratch("group");
+        let pid_file = dir.join("child.pid");
+        let registry = JobRegistry::new();
+        let command = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+        let id = registry
+            .start(&command, dir.clone(), None, "s1".to_owned())
+            .unwrap();
+
+        for _ in 0..200 {
+            if pid_file.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("the child wrote its pid")
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+
+        registry.stop(&id, "s1", "test").unwrap();
+        let mut gone = false;
+        for _ in 0..200 {
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(gone, "grandchild {pid} survived the group kill");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

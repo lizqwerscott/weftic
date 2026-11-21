@@ -8,6 +8,7 @@ use rusqlite::Connection;
 pub mod call_metrics;
 pub mod events;
 pub mod identities;
+pub mod jobs;
 pub mod threads;
 pub mod traces;
 pub mod transcript;
@@ -20,6 +21,7 @@ const PRAGMAS: &str = "
     PRAGMA foreign_keys = ON;
     ";
 
+#[derive(Clone)]
 pub struct Database {
     write_pool: Pool,
     read_pool: Pool,
@@ -74,6 +76,7 @@ impl Database {
         database.init_threads_schema().await?;
         database.init_workers_schema().await?;
         database.init_traces_schema().await?;
+        database.init_jobs_schema().await?;
 
         Ok(database)
     }

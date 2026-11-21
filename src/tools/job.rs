@@ -58,7 +58,29 @@ impl Tool for JobOutputTool {
                 .read(&args.job_id, owner, args.wait, budget)
                 .await
             else {
-                return Err(anyhow!("no {} for this session", args.job_id));
+                let Some((view, spill)) = jobs::global().read_persisted(&args.job_id, owner).await
+                else {
+                    return Err(anyhow!("no {} for this session", args.job_id));
+                };
+                let mut out = format!(
+                    "[job {} · {} · {}]
+(the gateway restarted; only the status and output files remain)",
+                    view.id,
+                    view.status.as_str(),
+                    view.detail.as_deref().unwrap_or("no detail")
+                );
+                if !spill.is_empty() {
+                    let paths: Vec<String> = spill
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect();
+                    out.push_str(&format!(
+                        "
+[full output: {}]",
+                        paths.join(", ")
+                    ));
+                }
+                return Ok(out);
             };
             let mut out = format!(
                 "[job {} · {} · {}]",
@@ -116,7 +138,9 @@ impl Tool for JobListTool {
         ctx: ToolContext,
     ) -> super::BoxedFuture<'a, anyhow::Result<String>> {
         Box::pin(async move {
-            let jobs = jobs::global().list(ctx.session_key.as_str());
+            let jobs = jobs::global()
+                .list_with_persisted(ctx.session_key.as_str())
+                .await;
             if jobs.is_empty() {
                 return Ok("(no jobs)".to_owned());
             }
