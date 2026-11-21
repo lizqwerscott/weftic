@@ -167,6 +167,12 @@ impl SessionManager {
                     let text = stored.event.plain_text();
                     if workers.deliver(&thread, text, event_id).await {
                         self.database.mark_event_route(event_id, "direct").await?;
+                        // The fast path skips the router's tool call, not its
+                        // view of the thread: keep a cheap observation so the
+                        // next batch knows what the user actually said.
+                        if let Some(router) = &self.router {
+                            router.observe(stored);
+                        }
                         let _ = reply.send(Ok(()));
                         return Ok(IngestOutcome::Dispatched { event_id });
                     }
@@ -1463,6 +1469,30 @@ mod tests {
         assert!(reported, "the worker never reported");
         let reports = database.reports_for_thread(&thread).await.unwrap();
         assert_eq!(reports[0].digest, "fixed");
+
+        // The fast path skipped the router's tool call, but not its view of the
+        // thread: the report batch must carry the direct message as context.
+        let mut observed_prompt = None;
+        for _ in 0..250 {
+            if let Some(last) = router_model.requests().last() {
+                let prompt = last
+                    .messages
+                    .iter()
+                    .map(|message| message.content.texts().join(""))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if prompt.contains("[observed · 未处理]") {
+                    observed_prompt = Some(prompt);
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let prompt = observed_prompt.expect("the report batch never carried the observation");
+        assert!(
+            prompt.contains("顺便看下别的"),
+            "the observed message is not in the router batch: {prompt}"
+        );
 
         let history = database
             .load_history(&SessionKey::from("agent:main:worker:w1"))

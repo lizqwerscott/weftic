@@ -6,7 +6,12 @@
 //! rather than one per message. Only the router holds the message tool; every
 //! outbound message goes through it.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Result, anyhow};
 use genai::chat::ChatMessage;
@@ -39,14 +44,32 @@ enum RouterInput {
     Report(WorkerReport),
 }
 
+/// How many observations the router may carry between turns. Older ones are
+/// dropped first; observations are context, not a durable log.
+const MAX_OBSERVED: usize = 60;
+
 /// The queue in front of the router task. Ingest only enqueues; it never waits
 /// for the model.
 #[derive(Clone)]
 pub struct RouterHandle {
     tx: mpsc::Sender<RouterInput>,
+    observed: Arc<Mutex<VecDeque<StoredEvent>>>,
 }
 
 impl RouterHandle {
+    /// Remember an event that went straight to a worker. The router does not
+    /// run for it, but its next batch shows it as context — the fast path
+    /// saves the tool call, not the observation (super-agent.md §3.2).
+    pub fn observe(&self, event: StoredEvent) {
+        let Ok(mut observed) = self.observed.lock() else {
+            return;
+        };
+        observed.push_back(event);
+        while observed.len() > MAX_OBSERVED {
+            observed.pop_front();
+        }
+    }
+
     pub async fn submit(&self, event: StoredEvent) -> Result<()> {
         self.tx
             .send(RouterInput::Event(event))
@@ -75,18 +98,29 @@ pub fn spawn(
     clock: Clock,
 ) -> RouterHandle {
     let (tx, rx) = mpsc::channel(256);
+    let observed = Arc::new(Mutex::new(VecDeque::new()));
     let window = Duration::from_millis(config.batch_window_ms);
     let max_batch = config.max_batch;
     let template = config.template.clone();
 
+    let task_observed = observed.clone();
     tokio::spawn(async move {
         run(
-            engine, database, registry, base, clock, template, window, max_batch, rx,
+            engine,
+            database,
+            registry,
+            base,
+            clock,
+            template,
+            window,
+            max_batch,
+            task_observed,
+            rx,
         )
         .await;
     });
 
-    RouterHandle { tx }
+    RouterHandle { tx, observed }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -99,6 +133,7 @@ async fn run(
     template: String,
     window: Duration,
     max_batch: usize,
+    observed: Arc<Mutex<VecDeque<StoredEvent>>>,
     mut rx: mpsc::Receiver<RouterInput>,
 ) {
     let key = SessionKey::from("agent:main:router");
@@ -155,12 +190,18 @@ async fn run(
             }
         }
 
+        let observed_events: Vec<StoredEvent> = observed
+            .lock()
+            .map(|mut queue| queue.drain(..).collect())
+            .unwrap_or_default();
+
         if let Err(error) = flush(
             &engine,
             &database,
             &clock,
             &mut session,
             events,
+            observed_events,
             reports,
             &sink,
         )
@@ -171,6 +212,38 @@ async fn run(
     }
 
     info!(target: "router", "router stopped");
+}
+
+/// The context block for events that went straight to a worker. The router
+/// did not act on them, but it must not be blind to them either.
+async fn observed_block(database: &Arc<Database>, observed: &[StoredEvent]) -> Option<String> {
+    if observed.is_empty() {
+        return None;
+    }
+    let refs = projection::sender_refs(observed);
+    let roster = match database.current_names(&refs).await {
+        Ok(names) => Roster::from_names(names),
+        Err(error) => {
+            warn!(target: "router", "resolving observed sender names failed: {error:#}");
+            Roster::default()
+        }
+    };
+
+    let mut lines = vec!["[observed · 未处理]".to_string()];
+    for stored in observed {
+        let EventOrigin::Platform(platform) = &stored.event.origin else {
+            continue;
+        };
+        let who = roster
+            .name(&platform.envelope.sender)
+            .unwrap_or_else(|| platform.envelope.sender.as_str());
+        let mut text = stored.event.plain_text().replace('\n', " ");
+        if text.chars().count() > 160 {
+            text = text.chars().take(160).collect::<String>() + "…";
+        }
+        lines.push(format!("- m{} {}: {}", stored.id.0, who, text));
+    }
+    (lines.len() > 1).then(|| lines.join("\n"))
 }
 
 fn report_block(reports: &[WorkerReport]) -> Option<String> {
@@ -198,18 +271,29 @@ async fn flush(
     clock: &Clock,
     session: &mut Session,
     events: Vec<StoredEvent>,
+    observed: Vec<StoredEvent>,
     reports: Vec<WorkerReport>,
     sink: &Arc<dyn OutputSink>,
 ) -> Result<()> {
+    // Observations never wake the router on their own; they only ride along
+    // with a batch that an event or a report already triggered.
     if events.is_empty() && reports.is_empty() {
         return Ok(());
     }
 
     let event_count = events.len();
     let report_count = reports.len();
-    let block = report_block(&reports);
+    let reports_block = report_block(&reports);
+    let observations = observed_block(database, &observed).await;
     let (message, carrier, source_event_id, now) = if events.is_empty() {
-        let text = block.unwrap_or_default();
+        let mut parts = Vec::new();
+        if let Some(observations) = &observations {
+            parts.push(observations.clone());
+        }
+        if let Some(reports) = &reports_block {
+            parts.push(reports.clone());
+        }
+        let text = parts.join("\n\n");
         let now = Timestamp::from_millis(clock.now().unix_timestamp() * 1000);
         (ChatMessage::user(text), None, None, now)
     } else {
@@ -241,14 +325,16 @@ async fn flush(
             })
             .unwrap_or_else(Timestamp::now);
 
-        let message = match block {
-            Some(block) => {
-                let text = format!("{}\n\n{block}", message.content.texts().join("\n"));
-                ChatMessage::user(text)
-            }
-            None => message,
-        };
-        (message, carrier, Some(source_event_id), now)
+        let mut text = message.content.texts().join("\n");
+        if let Some(observations) = &observations {
+            text.push_str("\n\n");
+            text.push_str(observations);
+        }
+        if let Some(reports) = &reports_block {
+            text.push_str("\n\n");
+            text.push_str(reports);
+        }
+        (ChatMessage::user(text), carrier, Some(source_event_id), now)
     };
 
     let turn = engine
