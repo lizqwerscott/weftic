@@ -329,7 +329,11 @@ async fn session_view(state: &AppState, key: &str) -> Result<Option<SessionView>
     } else if let Some(worker) = &worker {
         (
             worker.kind.clone(),
-            clip(&worker.brief, 60),
+            if worker.name.trim().is_empty() {
+                clip(&worker.brief, 60)
+            } else {
+                worker.name.clone()
+            },
             Some(worker.thread_id.clone()),
             worker.role.clone(),
             "ops".to_string(),

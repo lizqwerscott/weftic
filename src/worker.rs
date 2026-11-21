@@ -79,7 +79,12 @@ impl WorkerManager {
             .map_err(|_| anyhow!("worker router is already attached"))
     }
 
-    pub async fn spawn_task(self: &Arc<Self>, thread: ThreadId, brief: String) -> Result<String> {
+    pub async fn spawn_task(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        brief: String,
+        name: String,
+    ) -> Result<String> {
         if brief.trim().is_empty() {
             bail!("a task worker needs a brief");
         }
@@ -113,6 +118,7 @@ impl WorkerManager {
                 role: "ops".to_string(),
                 status: "running".to_string(),
                 brief: brief.clone(),
+                name: short_name(&name, &brief),
                 created_at: now.as_millis(),
             })
             .await?;
@@ -243,4 +249,10 @@ impl WorkerManager {
             warn!(target: "worker", "marking worker {id} {status} failed: {error:#}");
         }
     }
+}
+/// A worker's display name: the router's short label, or the head of the brief.
+fn short_name(name: &str, brief: &str) -> String {
+    let raw = if name.trim().is_empty() { brief } else { name };
+    let one = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    one.chars().take(40).collect()
 }

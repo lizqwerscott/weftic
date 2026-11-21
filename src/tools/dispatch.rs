@@ -27,6 +27,10 @@ pub struct DispatchArgs {
     pub thread: String,
     /// What the worker should do: one self-contained job.
     pub brief: String,
+    /// Short human label (5-10 characters) for session lists; falls back to
+    /// the head of the brief when missing.
+    #[serde(default)]
+    pub name: String,
 }
 
 impl Tool for DispatchTool {
@@ -52,7 +56,8 @@ impl Tool for DispatchTool {
             "type": "object",
             "properties": {
                 "thread": {"type": "string", "description": "thread id from runtime context"},
-                "brief": {"type": "string", "description": "one self-contained job, with acceptance criteria"}
+                "brief": {"type": "string", "description": "one self-contained job, with acceptance criteria"},
+                "name": {"type": "string", "description": "5-10 character label for the session list, e.g. 查 CCPE mod"}
             },
             "required": ["thread", "brief"],
             "additionalProperties": false
@@ -65,7 +70,10 @@ impl Tool for DispatchTool {
                 bail!("dispatch needs a brief");
             }
             let thread = ThreadId::from(args.thread);
-            let id = self.workers.spawn_task(thread.clone(), args.brief).await?;
+            let id = self
+                .workers
+                .spawn_task(thread.clone(), args.brief, args.name)
+                .await?;
             Ok(format!("dispatched {id} for thread {thread}"))
         })
     }

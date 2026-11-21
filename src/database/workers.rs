@@ -22,6 +22,8 @@ pub struct WorkerRecord {
     pub role: String,
     pub status: String,
     pub brief: String,
+    /// Short human label shown in session lists; falls back to the brief.
+    pub name: String,
     pub created_at: i64,
     pub finished_at: Option<i64>,
 }
@@ -88,6 +90,18 @@ impl Database {
             if finished.is_none() {
                 conn.execute_batch("ALTER TABLE worker_state ADD COLUMN finished_at INTEGER;")?;
             }
+            let named: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM pragma_table_info('worker_state') WHERE name = 'name'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if named.is_none() {
+                conn.execute_batch(
+                    "ALTER TABLE worker_state ADD COLUMN name TEXT NOT NULL DEFAULT '';",
+                )?;
+            }
             Ok(())
         })
         .await
@@ -98,8 +112,8 @@ impl Database {
         self.write(move |conn| {
             conn.execute(
                 "INSERT INTO worker_state
-                   (id, kind, thread_id, session_key, role, status, brief, created_at, finished_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                   (id, kind, thread_id, session_key, role, status, brief, name, created_at, finished_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     worker.id,
                     worker.kind,
@@ -108,6 +122,7 @@ impl Database {
                     worker.role,
                     worker.status,
                     worker.brief,
+                    worker.name,
                     worker.created_at,
                     worker.finished_at,
                 ],
@@ -138,7 +153,8 @@ impl Database {
         self.read(move |conn| {
             Ok(conn
                 .query_row(
-                    "SELECT id, kind, thread_id, session_key, role, status, brief, created_at, finished_at
+                    "SELECT id, kind, thread_id, session_key, role, status, brief, name,
+                            created_at, finished_at
                        FROM worker_state WHERE session_key = ?1",
                     params![key],
                     |row| {
@@ -150,8 +166,9 @@ impl Database {
                             role: row.get(4)?,
                             status: row.get(5)?,
                             brief: row.get(6)?,
-                            created_at: row.get(7)?,
-                            finished_at: row.get(8)?,
+                            name: row.get(7)?,
+                            created_at: row.get(8)?,
+                            finished_at: row.get(9)?,
                         })
                     },
                 )
@@ -288,7 +305,7 @@ impl Database {
             )?;
             let mut stmt = conn.prepare(
                 "SELECT w.id, w.kind, w.thread_id, w.session_key, w.role, w.status, w.brief,
-                        w.created_at, w.finished_at,
+                        w.name, w.created_at, w.finished_at,
                         (SELECT COUNT(*) FROM worker_reports r WHERE r.worker_id = w.id),
                         (SELECT COUNT(DISTINCT m.turn_idx) FROM messages m
                           WHERE m.session_key = w.session_key)
@@ -306,11 +323,12 @@ impl Database {
                         role: row.get(4)?,
                         status: row.get(5)?,
                         brief: row.get(6)?,
-                        created_at: row.get(7)?,
-                        finished_at: row.get(8)?,
+                        name: row.get(7)?,
+                        created_at: row.get(8)?,
+                        finished_at: row.get(9)?,
                     },
-                    reports_count: row.get::<_, i64>(9)? as usize,
-                    turns: row.get::<_, i64>(10)? as usize,
+                    reports_count: row.get::<_, i64>(10)? as usize,
+                    turns: row.get::<_, i64>(11)? as usize,
                 })
             })?;
             let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -404,6 +422,7 @@ mod tests {
             role: "ops".to_string(),
             status: "running".to_string(),
             brief: "fix CI".to_string(),
+            name: "fix CI".to_string(),
             created_at: 0,
             finished_at: None,
         }

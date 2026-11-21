@@ -228,6 +228,7 @@ mod tests {
             role: "ops".to_string(),
             status: "running".to_string(),
             brief: "定位登录 502".to_string(),
+            name: "定位 502".to_string(),
             created_at: Timestamp::now().as_millis(),
             finished_at: None,
         })
@@ -330,6 +331,7 @@ mod tests {
             .find(|session| session["kind"] == "task")
             .expect("worker session");
         assert_eq!(worker["key"], "agent:main:worker:w1");
+        assert_eq!(worker["label"], "定位 502");
         assert_eq!(worker["thread_id"], thread_id);
         assert_eq!(worker["status"], "idle");
         assert_eq!(worker["role"], "ops");

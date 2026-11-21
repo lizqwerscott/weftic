@@ -1096,7 +1096,7 @@ mod tests {
             tool_call_events(
                 "d1",
                 "dispatch",
-                serde_json::json!({"thread": thread.to_string(), "brief": "修复 CI"}),
+                serde_json::json!({"thread": thread.to_string(), "brief": "修复 CI", "name": "修 CI"}),
             ),
             text_events("已派单"),
             tool_call_events(
