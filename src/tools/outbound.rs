@@ -8,8 +8,9 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 
 use crate::channel::registry::ChannelRegistry;
-use crate::channel::sender::{OutboundFile, SentMessage};
+use crate::channel::sender::{OutboundFile, ReplyAnchor, SentMessage};
 use crate::database::Database;
+use crate::event::PlatformEvent;
 use crate::thread::ThreadId;
 use crate::tools::BoxedFuture;
 
@@ -18,7 +19,16 @@ pub trait Outbound: Send + Sync {
         &'a self,
         thread: &'a ThreadId,
         text: &'a str,
+        reply: Option<&'a ReplyAnchor>,
     ) -> BoxedFuture<'a, Result<SentMessage>>;
+
+    /// How the thread's channel addresses `event` in a quote, or `None` when
+    /// that channel cannot address it (no reply handle on the event).
+    fn reply_key<'a>(
+        &'a self,
+        thread: &'a ThreadId,
+        event: &'a PlatformEvent,
+    ) -> BoxedFuture<'a, Result<Option<String>>>;
 
     fn edit<'a>(
         &'a self,
@@ -73,10 +83,22 @@ impl Outbound for ChannelOutbound {
         &'a self,
         thread: &'a ThreadId,
         text: &'a str,
+        reply: Option<&'a ReplyAnchor>,
     ) -> BoxedFuture<'a, Result<SentMessage>> {
         Box::pin(async move {
             let sender = self.sender(thread).await?;
-            sender.send_message(text).await
+            sender.send_message(text, reply).await
+        })
+    }
+
+    fn reply_key<'a>(
+        &'a self,
+        thread: &'a ThreadId,
+        event: &'a PlatformEvent,
+    ) -> BoxedFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            let sender = self.sender(thread).await?;
+            Ok(sender.reply_key(event))
         })
     }
 

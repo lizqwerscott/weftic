@@ -392,8 +392,17 @@ mod tests {
             &'a self,
             _thread: &'a ThreadId,
             _text: &'a str,
+            _reply: Option<&'a crate::channel::sender::ReplyAnchor>,
         ) -> BoxedFuture<'a, Result<SentMessage>> {
             Box::pin(async move { Err(anyhow!("this mock sends files only")) })
+        }
+
+        fn reply_key<'a>(
+            &'a self,
+            _thread: &'a ThreadId,
+            _event: &'a crate::event::PlatformEvent,
+        ) -> BoxedFuture<'a, Result<Option<String>>> {
+            Box::pin(async move { Ok(None) })
         }
 
         fn edit<'a>(

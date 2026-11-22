@@ -708,7 +708,8 @@ async fn deliver_fallback(session: &Session, meta: &TurnMeta) {
         return;
     }
 
-    match sender.send_message(text).await {
+    // No anchor: the fallback does not know which event this turn answered.
+    match sender.send_message(text, None).await {
         Ok(sent) => info!(target: "outbound", "fallback delivered message {}", sent.id),
         Err(error) => error!(target: "outbound", "fallback delivery failed: {error:#}"),
     }

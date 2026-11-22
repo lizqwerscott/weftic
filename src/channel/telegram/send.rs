@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 
-use crate::channel::sender::{BoxedSendFuture, ChannelSender, SentMessage};
+use crate::channel::sender::{BoxedSendFuture, ChannelSender, ReplyAnchor, SentMessage};
 use crate::channel::telegram::client::{Envelope, TelegramClient};
 
 pub struct TelegramSender {
@@ -23,12 +23,13 @@ impl TelegramSender {
         }
     }
 
-    async fn send_once(&self, text: &str) -> Result<SentMessage, AttemptError> {
-        match self
-            .client
-            .post("sendRichMessage", &rich_body(&self.chat_id, text))
-            .await
-        {
+    async fn send_once(
+        &self,
+        text: &str,
+        reply: Option<&ReplyAnchor>,
+    ) -> Result<SentMessage, AttemptError> {
+        let rich = rich_body(&self.chat_id, text, reply).map_err(AttemptError::rejected)?;
+        match self.client.post("sendRichMessage", &rich).await {
             Ok(response) => match parse_sent(&response) {
                 Ok(sent) => {
                     tracing::info!(target: "telegram", "sent rich message {}", sent.id);
@@ -43,9 +44,14 @@ impl TelegramSender {
             }
         }
 
+        // The plain fallback drops the quoted fragment: a quote the platform
+        // rejected would otherwise fail the send twice.
+        let stripped = reply.map(ReplyAnchor::without_quote);
+        let plain =
+            plain_body(&self.chat_id, text, stripped.as_ref()).map_err(AttemptError::rejected)?;
         let response = self
             .client
-            .post("sendMessage", &plain_body(&self.chat_id, text))
+            .post("sendMessage", &plain)
             .await
             .map_err(AttemptError::transport)?;
         let sent = parse_sent(&response).map_err(AttemptError::rejected)?;
@@ -83,13 +89,17 @@ impl TelegramSender {
 }
 
 impl ChannelSender for TelegramSender {
-    fn send_message<'a>(&'a self, text: &'a str) -> BoxedSendFuture<'a, Result<SentMessage>> {
+    fn send_message<'a>(
+        &'a self,
+        text: &'a str,
+        reply: Option<&'a ReplyAnchor>,
+    ) -> BoxedSendFuture<'a, Result<SentMessage>> {
         Box::pin(async move {
             let mut attempt = 0;
 
             loop {
                 attempt += 1;
-                match self.send_once(text).await {
+                match self.send_once(text, reply).await {
                     Ok(sent) => return Ok(sent),
                     Err(error) => {
                         tracing::warn!(
@@ -163,12 +173,44 @@ impl std::fmt::Display for AttemptError {
     }
 }
 
-fn rich_body(chat_id: &str, text: &str) -> serde_json::Value {
-    serde_json::json!({ "chat_id": chat_id, "rich_message": { "markdown": text } })
+fn rich_body(chat_id: &str, text: &str, reply: Option<&ReplyAnchor>) -> Result<serde_json::Value> {
+    let mut body = serde_json::json!({ "chat_id": chat_id, "rich_message": { "markdown": text } });
+    attach_reply(&mut body, reply)?;
+
+    Ok(body)
 }
 
-fn plain_body(chat_id: &str, text: &str) -> serde_json::Value {
-    serde_json::json!({ "chat_id": chat_id, "text": text })
+fn plain_body(chat_id: &str, text: &str, reply: Option<&ReplyAnchor>) -> Result<serde_json::Value> {
+    let mut body = serde_json::json!({ "chat_id": chat_id, "text": text });
+    attach_reply(&mut body, reply)?;
+
+    Ok(body)
+}
+
+/// Both send shapes carry `reply_parameters`; a rich body that dropped it
+/// would lose the reply the plain fallback keeps.
+fn attach_reply(body: &mut serde_json::Value, reply: Option<&ReplyAnchor>) -> Result<()> {
+    let Some(reply) = reply else {
+        return Ok(());
+    };
+
+    let message_id: i64 = reply
+        .key
+        .parse()
+        .map_err(|_| anyhow!("telegram reply key `{}` is not a message id", reply.key))?;
+
+    let mut parameters = serde_json::json!({
+        "message_id": message_id,
+        "allow_sending_without_reply": true,
+    });
+
+    if let Some(quote) = &reply.quote {
+        parameters["quote"] = serde_json::Value::String(quote.clone());
+    }
+
+    body["reply_parameters"] = parameters;
+
+    Ok(())
 }
 
 fn rich_edit_body(chat_id: &str, message_id: &str, text: &str) -> serde_json::Value {
@@ -260,7 +302,7 @@ mod tests {
     #[test]
     fn rich_body_wraps_the_text_as_markdown() {
         assert_eq!(
-            rich_body("123", "**hi**"),
+            rich_body("123", "**hi**", None).unwrap(),
             serde_json::json!({"chat_id": "123", "rich_message": {"markdown": "**hi**"}})
         );
     }
@@ -268,8 +310,47 @@ mod tests {
     #[test]
     fn plain_body_sends_the_text_as_is() {
         assert_eq!(
-            plain_body("123", "**hi**"),
+            plain_body("123", "**hi**", None).unwrap(),
             serde_json::json!({"chat_id": "123", "text": "**hi**"})
+        );
+    }
+
+    #[test]
+    fn both_send_shapes_carry_the_reply_parameters() {
+        let anchor = ReplyAnchor::new("42").with_quote(Some("a fragment".to_string()));
+
+        for body in [
+            rich_body("123", "hi", Some(&anchor)).unwrap(),
+            plain_body("123", "hi", Some(&anchor)).unwrap(),
+        ] {
+            assert_eq!(
+                body["reply_parameters"],
+                serde_json::json!({
+                    "message_id": 42,
+                    "quote": "a fragment",
+                    "allow_sending_without_reply": true,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn an_anchor_without_a_quote_leaves_the_quote_out() {
+        let body = plain_body("123", "hi", Some(&ReplyAnchor::new("42"))).unwrap();
+
+        assert_eq!(
+            body["reply_parameters"],
+            serde_json::json!({"message_id": 42, "allow_sending_without_reply": true})
+        );
+    }
+
+    #[test]
+    fn a_non_numeric_reply_key_is_rejected_with_its_text() {
+        let error = plain_body("123", "hi", Some(&ReplyAnchor::new("REFIDX_1"))).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "telegram reply key `REFIDX_1` is not a message id"
         );
     }
 

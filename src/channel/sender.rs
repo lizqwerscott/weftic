@@ -4,7 +4,46 @@ use std::pin::Pin;
 
 use anyhow::Context;
 
+use crate::event::PlatformEvent;
+
 pub type BoxedSendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Where a send should attach: the platform's own handle for the message being
+/// answered, plus an optional exact fragment of it to quote.
+///
+/// The handle is whatever the channel uses to address a message — a Telegram
+/// message id, a QQ REFIDX — never the gateway's internal event id. The
+/// message tool resolves that translation through ChannelSender::reply_key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyAnchor {
+    pub key: String,
+    /// An exact substring of the answered message; channels that cannot quote a
+    /// fragment ignore it.
+    pub quote: Option<String>,
+}
+
+impl ReplyAnchor {
+    pub fn new(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            quote: None,
+        }
+    }
+
+    pub fn with_quote(mut self, quote: Option<String>) -> Self {
+        self.quote = quote;
+        self
+    }
+
+    /// The same anchor without its quoted fragment: the fallback when the
+    /// platform rejects the quote text but can still carry the reply.
+    pub fn without_quote(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            quote: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SentMessage {
@@ -92,10 +131,19 @@ impl<'a> OutboundFile<'a> {
 }
 
 pub trait ChannelSender: Send + Sync {
+    /// Send `text`, optionally as an answer to the message `reply` names.
     fn send_message<'a>(
         &'a self,
         text: &'a str,
+        reply: Option<&'a ReplyAnchor>,
     ) -> BoxedSendFuture<'a, anyhow::Result<SentMessage>>;
+
+    /// The platform handle this channel uses to answer `event`, when it has
+    /// one. Telegram replies by `message_id`; QQ answers by the gateway's
+    /// REFIDX handle and overrides this.
+    fn reply_key(&self, event: &PlatformEvent) -> Option<String> {
+        event.message_id.clone()
+    }
 
     fn edit_message<'a>(
         &'a self,
@@ -130,6 +178,9 @@ pub mod testing {
 
     use super::*;
 
+    /// The anchor one `send_message` carried, as the mock recorded it.
+    pub type RecordedReply = Option<(String, Option<String>)>;
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct MockMessage {
         pub id: String,
@@ -148,6 +199,9 @@ pub mod testing {
     #[derive(Default)]
     pub struct MockChannelSender {
         sent: Mutex<Vec<MockMessage>>,
+        /// One entry per `send_message`, aligned with `sent`: the anchor it
+        /// carried (key plus optional quote), if any.
+        replies: Mutex<Vec<RecordedReply>>,
         edits: Mutex<Vec<(String, String)>>,
         files: Mutex<Vec<MockFile>>,
         next_id: Mutex<u64>,
@@ -163,6 +217,11 @@ pub mod testing {
 
         pub fn sent(&self) -> Vec<MockMessage> {
             self.sent.lock().unwrap().clone()
+        }
+
+        /// The reply anchors carried by each send, in order.
+        pub fn replies(&self) -> Vec<Option<(String, Option<String>)>> {
+            self.replies.lock().unwrap().clone()
         }
 
         pub fn edits(&self) -> Vec<(String, String)> {
@@ -186,6 +245,7 @@ pub mod testing {
         fn send_message<'a>(
             &'a self,
             text: &'a str,
+            reply: Option<&'a ReplyAnchor>,
         ) -> BoxedSendFuture<'a, anyhow::Result<SentMessage>> {
             Box::pin(async move {
                 let mut next_id = self.next_id.lock().unwrap();
@@ -195,6 +255,10 @@ pub mod testing {
                     id: id.clone(),
                     text: text.to_owned(),
                 });
+                self.replies
+                    .lock()
+                    .unwrap()
+                    .push(reply.map(|anchor| (anchor.key.clone(), anchor.quote.clone())));
                 Ok(SentMessage::new(id))
             })
         }
@@ -247,8 +311,8 @@ mod tests {
     async fn send_records_the_text_and_returns_an_increasing_id() {
         let sender = MockChannelSender::new();
 
-        let first = sender.send_message("hello").await.unwrap();
-        let second = sender.send_message("again").await.unwrap();
+        let first = sender.send_message("hello", None).await.unwrap();
+        let second = sender.send_message("again", None).await.unwrap();
 
         assert_eq!(first.id, "msg_1");
         assert_eq!(second.id, "msg_2");
@@ -264,6 +328,78 @@ mod tests {
                     text: "again".to_string(),
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn send_records_the_reply_anchor_it_carried() {
+        let sender = MockChannelSender::new();
+
+        let anchor = ReplyAnchor::new("42").with_quote(Some("a fragment".to_string()));
+
+        sender.send_message("hi", Some(&anchor)).await.unwrap();
+        sender.send_message("plain", None).await.unwrap();
+
+        assert_eq!(
+            sender.replies(),
+            vec![
+                Some(("42".to_string(), Some("a fragment".to_string()))),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn dropping_the_quote_keeps_the_reply_key() {
+        let anchor = ReplyAnchor::new("42").with_quote(Some("fragment".to_string()));
+
+        assert_eq!(anchor.without_quote(), ReplyAnchor::new("42"));
+    }
+
+    #[test]
+    fn a_reply_key_defaults_to_the_platform_message_id() {
+        use crate::channel::{Channel, DeliveryTarget};
+        use crate::event::{
+            ActorRef, Envelope, Event, EventOrigin, Part, PlatformEvent, PlatformKind, Timestamp,
+        };
+
+        let event = Event {
+            delivery: crate::event::Delivery::Durable,
+            origin: EventOrigin::Platform(Box::new(PlatformEvent {
+                kind: PlatformKind::Message,
+                target: DeliveryTarget::direct(Channel::Telegram, "acc", "chat"),
+                envelope: Envelope {
+                    sender: ActorRef::new("u1"),
+                    sender_platform_id: "u1".to_string(),
+                    sender_name: None,
+                    bot: None,
+                    date: Timestamp::now(),
+                    edit_date: None,
+                    reply_to: None,
+                    external_reply: None,
+                    quote: None,
+                    forward: None,
+                    mentions: vec![],
+                    reply_markup: None,
+                },
+                parts: vec![Part::Text {
+                    text: "x".to_string(),
+                    entities: vec![],
+                }],
+                message_id: Some("777".to_string()),
+                thread: None,
+                dedup: None,
+                raw: None,
+            })),
+        };
+
+        let EventOrigin::Platform(platform) = &event.origin else {
+            unreachable!()
+        };
+
+        assert_eq!(
+            MockChannelSender::new().reply_key(platform),
+            Some("777".to_string())
         );
     }
 

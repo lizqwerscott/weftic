@@ -14,7 +14,7 @@ use crate::channel::qqbot::api::{
 };
 use crate::channel::qqbot::msgid::MsgIdCache;
 use crate::channel::sender::{
-    BoxedSendFuture, ChannelSender, FileSource, OutboundFile, SentMessage,
+    BoxedSendFuture, ChannelSender, FileSource, OutboundFile, ReplyAnchor, SentMessage,
 };
 
 /// QQ rejects longer content; anything longer is split into several messages.
@@ -85,7 +85,11 @@ pub fn file_type_for(mime: Option<&str>, file_name: &str) -> MediaFileType {
 }
 
 impl ChannelSender for QqbotSender {
-    fn send_message<'a>(&'a self, text: &'a str) -> BoxedSendFuture<'a, Result<SentMessage>> {
+    fn send_message<'a>(
+        &'a self,
+        text: &'a str,
+        reply: Option<&'a ReplyAnchor>,
+    ) -> BoxedSendFuture<'a, Result<SentMessage>> {
         Box::pin(async move {
             let chunks = split_text(text);
 
@@ -95,17 +99,27 @@ impl ChannelSender for QqbotSender {
 
             let mut last = None;
 
-            for chunk in chunks {
+            for (index, chunk) in chunks.into_iter().enumerate() {
                 // Take one passive slot per message: each chunk is a reply to
                 // the same inbound message, and QQ allows a handful of those.
                 let passive = self.msgid.take(&self.target).await;
-                let body = message_body(&chunk, passive.as_ref(), self.format);
+                // The quote belongs to the message as a whole, so only the
+                // first chunk carries it.
+                let anchor = if index == 0 { reply } else { None };
+                let body = message_body(&chunk, passive.as_ref(), self.format, anchor);
 
                 last = Some(self.post(body).await?);
             }
 
             last.ok_or_else(|| anyhow::anyhow!("refusing to send an empty qq message"))
         })
+    }
+
+    /// QQ answers by the gateway's REFIDX handle, not by the event id; the
+    /// adapter only surfaces that handle on inbound events, so a QQ event
+    /// carries no reply key yet.
+    fn reply_key(&self, _event: &crate::event::PlatformEvent) -> Option<String> {
+        None
     }
 
     fn edit_message<'a>(

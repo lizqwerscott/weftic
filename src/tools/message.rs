@@ -5,7 +5,8 @@ use genai::chat::ToolResponse;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::channel::sender::ChannelSender;
+use crate::channel::sender::{ChannelSender, ReplyAnchor};
+use crate::event::{EventId, EventOrigin};
 use crate::permissions::ToolGroup;
 use crate::thread::ThreadId;
 use crate::tools::outbound::Outbound;
@@ -20,6 +21,10 @@ pub struct MessageToolArgs {
     /// Required when the router is the sender: one router speaks to many
     /// threads. Platform sessions have a bound chat and may omit it.
     thread: Option<String>,
+    /// A gateway message id (`m42`), meaning "quote that message".
+    reply_to: Option<String>,
+    /// Exact text of the quoted message to show, when the channel can.
+    quote: Option<String>,
 }
 
 enum Target {
@@ -65,6 +70,67 @@ impl MessageTool {
             .map(str::to_string)
     }
 
+    /// Resolve `reply_to` (a projection id such as `m42`) into the handle
+    /// this channel needs to quote it.
+    ///
+    /// Only messages the gateway has stored can be quoted: the tool never
+    /// turns a bare platform id from the model into a quote anchor.
+    async fn reply_anchor(
+        &self,
+        ctx: &ToolContext,
+        reply_to: &str,
+        quote: Option<String>,
+        thread: Option<&ThreadId>,
+    ) -> Result<ReplyAnchor> {
+        let id = message_id_of(reply_to)?;
+        let db = ctx.db.as_ref().ok_or_else(|| {
+            anyhow!("cannot quote message `{reply_to}`: this session has no gateway database")
+        })?;
+
+        let stored = db.get_event(id).await?.ok_or_else(|| {
+            anyhow!("no message `{reply_to}`: only quote ids the runtime context showed you")
+        })?;
+
+        let EventOrigin::Platform(platform) = &stored.event.origin else {
+            return Err(anyhow!(
+                "message `{reply_to}` did not come from a channel, so there is nothing to quote"
+            ));
+        };
+
+        let key = match &self.target {
+            Target::Fixed(sender) => {
+                // A fixed sender only speaks to one chat, and platform ids
+                // are only meaningful inside the chat they came from.
+                if let Some(bound) = ctx.session_key.parse()
+                    && platform.target != bound
+                {
+                    return Err(anyhow!(
+                        "message `{reply_to}` belongs to another conversation, so it cannot be quoted here"
+                    ));
+                }
+
+                sender.reply_key(platform)
+            }
+            Target::Threaded(outbound) => {
+                let thread = thread.ok_or_else(|| {
+                    anyhow!("thread is required: the router must name the thread it sends to")
+                })?;
+
+                if db.event_thread(id).await?.as_deref() != Some(thread.as_str()) {
+                    return Err(anyhow!("message `{reply_to}` is not in thread `{thread}`"));
+                }
+
+                outbound.reply_key(thread, platform).await?
+            }
+        };
+
+        let key = key.ok_or_else(|| {
+            anyhow!("cannot quote message `{reply_to}`: this channel has no reply handle for it")
+        })?;
+
+        Ok(ReplyAnchor::new(key).with_quote(quote))
+    }
+
     fn thread_arg(&self, thread: Option<String>) -> Result<ThreadId> {
         match &self.target {
             Target::Fixed(_) => Ok(ThreadId::from(thread.unwrap_or_default())),
@@ -78,6 +144,14 @@ impl MessageTool {
     }
 }
 
+/// Parse a projection message id such as `m42` into the stored event id.
+fn message_id_of(text: &str) -> Result<EventId> {
+    text.strip_prefix('m')
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .map(EventId)
+        .ok_or_else(|| anyhow!("`{text}` is not a message id like `m42`"))
+}
+
 impl Tool for MessageTool {
     type Args = MessageToolArgs;
     const NAME: &'static str = "message";
@@ -86,10 +160,10 @@ impl Tool for MessageTool {
     fn description(&self) -> &str {
         match self.target {
             Target::Fixed(_) => {
-                "Send or edit a message in the current conversation. action=send posts text; action=edit replaces the text of the message_id returned by an earlier send. The destination is fixed to the conversation this turn came from; you cannot target another chat."
+                "Send or edit a message in the current conversation. action=send posts text; action=edit replaces the text of the message_id returned by an earlier send. Pass reply_to with a message id to quote that message. The destination is fixed to the conversation this turn came from; you cannot target another chat."
             }
             Target::Threaded(_) => {
-                "Send or edit a message in a thread. action=send posts text to the thread named by thread; action=edit replaces the text of message_id in that thread. Every send must name its thread: you are the only voice, and you serve many threads."
+                "Send or edit a message in a thread. action=send posts text to the thread named by thread; action=edit replaces the text of message_id in that thread. Pass reply_to with a message id to quote that message in the same thread. Every send must name its thread: you are the only voice, and you serve many threads."
             }
         }
     }
@@ -122,6 +196,14 @@ impl Tool for MessageTool {
               "type": "string",
               "description": "Id returned by an earlier send. Required for edit, ignored for send."
             },
+            "reply_to": {
+              "type": "string",
+              "description": "Quote the message with this gateway id (for example m42, from a block header). Only messages you were shown can be quoted."
+            },
+            "quote": {
+              "type": "string",
+              "description": "Exact text to show inside the quote block; requires reply_to. Channels without snippet support (QQ) quote the whole message instead."
+            },
             "thread": {
               "type": "string",
               "description": "Thread id from the runtime context (for example telegram:group:default:-100:topic%3A42). Required when sending as the router."
@@ -134,26 +216,48 @@ impl Tool for MessageTool {
     fn call<'a>(
         &'a self,
         args: Self::Args,
-        _ctx: ToolContext,
+        ctx: ToolContext,
     ) -> super::BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
-            let text = args.text.unwrap_or_default();
+            let text = args.text.clone().unwrap_or_default();
             if text.is_empty() {
                 return Err(anyhow!("text is empty"));
             }
 
             match args.action.as_str() {
                 "send" => {
+                    let thread = match &self.target {
+                        Target::Fixed(_) => None,
+                        Target::Threaded(_) => Some(self.thread_arg(args.thread.clone())?),
+                    };
+
+                    let reply = match args.reply_to.as_deref().filter(|id| !id.is_empty()) {
+                        Some(reply_to) => Some(
+                            self.reply_anchor(&ctx, reply_to, args.quote.clone(), thread.as_ref())
+                                .await?,
+                        ),
+                        None if args.quote.is_some() => {
+                            return Err(anyhow!(
+                                "quote requires reply_to: name the message it comes from"
+                            ));
+                        }
+                        None => None,
+                    };
+
                     let sent = match &self.target {
-                        Target::Fixed(sender) => sender.send_message(&text).await?,
+                        Target::Fixed(sender) => sender.send_message(&text, reply.as_ref()).await?,
                         Target::Threaded(outbound) => {
-                            let thread = self.thread_arg(args.thread)?;
-                            outbound.send(&thread, &text).await?
+                            let thread = thread.expect("a threaded send resolved its thread");
+                            outbound.send(&thread, &text, reply.as_ref()).await?
                         }
                     };
                     Ok(format!("{}{}", Self::SENT_PREFIX, sent.id))
                 }
                 "edit" => {
+                    if args.reply_to.is_some() || args.quote.is_some() {
+                        return Err(anyhow!("reply_to only applies to action `send`"));
+                    }
+
                     let message_id = args
                         .message_id
                         .filter(|id| !id.is_empty())
@@ -183,9 +287,12 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::channel::sender::testing::MockChannelSender;
+    use crate::channel::sender::testing::{MockChannelSender, RecordedReply};
     use crate::channel::sender::{OutboundFile, SentMessage};
-    use crate::tools::{BoxedFuture, ToolRouter};
+    use crate::channel::{Channel, DeliveryTarget, SessionKey};
+    use crate::database::Database;
+    use crate::event::{ActorRef, Delivery, Envelope, Event, Part, PlatformKind, Timestamp};
+    use crate::tools::{BoxedFuture, ToolContext, ToolRouter};
 
     fn router(sender: Arc<MockChannelSender>) -> ToolRouter {
         let mut router = ToolRouter::new();
@@ -193,10 +300,14 @@ mod tests {
         router
     }
 
-    async fn call(router: &ToolRouter, args: serde_json::Value) -> ToolResponse {
+    async fn call_with(
+        router: &ToolRouter,
+        ctx: &crate::tools::ToolContext,
+        args: serde_json::Value,
+    ) -> ToolResponse {
         router
             .dispatch(
-                &crate::tools::test_context(),
+                ctx,
                 &ToolCall {
                     call_id: "call_1".to_string(),
                     fn_name: MessageTool::NAME.to_string(),
@@ -207,6 +318,10 @@ mod tests {
             .await
     }
 
+    async fn call(router: &ToolRouter, args: serde_json::Value) -> ToolResponse {
+        call_with(router, &crate::tools::test_context(), args).await
+    }
+
     async fn dispatch(sender: &Arc<MockChannelSender>, args: serde_json::Value) -> ToolResponse {
         call(&router(sender.clone()), args).await
     }
@@ -214,6 +329,7 @@ mod tests {
     #[derive(Default)]
     struct MockOutbound {
         sent: Mutex<Vec<(String, String)>>,
+        sent_replies: Mutex<Vec<RecordedReply>>,
         edits: Mutex<Vec<(String, String, String)>>,
     }
 
@@ -228,14 +344,27 @@ mod tests {
             &'a self,
             thread: &'a ThreadId,
             text: &'a str,
+            reply: Option<&'a ReplyAnchor>,
         ) -> BoxedFuture<'a, Result<SentMessage>> {
             Box::pin(async move {
                 self.sent
                     .lock()
                     .unwrap()
                     .push((thread.to_string(), text.to_string()));
+                self.sent_replies
+                    .lock()
+                    .unwrap()
+                    .push(reply.map(|anchor| (anchor.key.clone(), anchor.quote.clone())));
                 Ok(SentMessage::new("out_1"))
             })
+        }
+
+        fn reply_key<'a>(
+            &'a self,
+            _thread: &'a ThreadId,
+            event: &'a crate::event::PlatformEvent,
+        ) -> BoxedFuture<'a, Result<Option<String>>> {
+            Box::pin(async move { Ok(event.message_id.clone()) })
         }
 
         fn edit<'a>(
@@ -401,5 +530,249 @@ mod tests {
             "{\"error\":\"execution failed: thread is required: the router must name the thread it sends to\",\"tool\":\"message\"}"
         );
         assert!(outbound.sent.lock().unwrap().is_empty());
+    }
+
+    fn telegram_event(chat: &str, message_id: Option<&str>) -> Event {
+        Event {
+            delivery: Delivery::Durable,
+            origin: EventOrigin::Platform(Box::new(crate::event::PlatformEvent {
+                kind: PlatformKind::Message,
+                target: DeliveryTarget::direct(Channel::Telegram, "default", chat),
+                envelope: Envelope {
+                    sender: ActorRef::new("u1"),
+                    sender_platform_id: "u1".to_string(),
+                    sender_name: None,
+                    bot: None,
+                    date: Timestamp::now(),
+                    edit_date: None,
+                    reply_to: None,
+                    external_reply: None,
+                    quote: None,
+                    forward: None,
+                    mentions: vec![],
+                    reply_markup: None,
+                },
+                parts: vec![Part::Text {
+                    text: "quoted text".to_string(),
+                    entities: vec![],
+                }],
+                message_id: message_id.map(str::to_string),
+                thread: None,
+                dedup: None,
+                raw: None,
+            })),
+        }
+    }
+
+    async fn stored(db: &Arc<Database>, event: &Event) -> EventId {
+        match db.append_event(event).await.unwrap() {
+            crate::database::events::AppendOutcome::Appended(id) => id,
+            other => panic!("expected a fresh event, got {other:?}"),
+        }
+    }
+
+    fn context_with_db(db: Arc<Database>, session_key: &str) -> ToolContext {
+        let mut ctx = crate::tools::test_context();
+        ctx.db = Some(db);
+        ctx.session_key = SessionKey::from(session_key);
+        ctx
+    }
+
+    #[tokio::test]
+    async fn send_quotes_the_message_named_by_reply_to() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let id = stored(&db, &telegram_event("chat-1", Some("777"))).await;
+        let sender = MockChannelSender::new();
+        let ctx = context_with_db(db, "agent:main:telegram:default:direct:chat-1");
+
+        let response = call_with(
+            &router(sender.clone()),
+            &ctx,
+            json!({
+                "action": "send",
+                "text": "ok",
+                "reply_to": format!("m{}", id.0),
+                "quote": "the first half",
+            }),
+        )
+        .await;
+
+        assert_eq!(response.content, "sent message msg_1");
+        assert_eq!(
+            sender.replies(),
+            vec![Some((
+                "777".to_string(),
+                Some("the first half".to_string())
+            ))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_a_quote_carries_no_snippet() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let id = stored(&db, &telegram_event("chat-1", Some("777"))).await;
+        let sender = MockChannelSender::new();
+        let ctx = context_with_db(db, "agent:main:telegram:default:direct:chat-1");
+
+        call_with(
+            &router(sender.clone()),
+            &ctx,
+            json!({"action": "send", "text": "ok", "reply_to": format!("m{}", id.0)}),
+        )
+        .await;
+
+        assert_eq!(sender.replies(), vec![Some(("777".to_string(), None))]);
+    }
+
+    #[tokio::test]
+    async fn a_quote_without_reply_to_is_rejected() {
+        let sender = MockChannelSender::new();
+
+        let response = dispatch(
+            &sender,
+            json!({"action": "send", "text": "x", "quote": "bit"}),
+        )
+        .await;
+
+        assert_eq!(
+            response.content,
+            "{\"error\":\"execution failed: quote requires reply_to: name the message it comes from\",\"tool\":\"message\"}"
+        );
+        assert!(sender.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unstored_reply_id_is_rejected() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let sender = MockChannelSender::new();
+        let ctx = context_with_db(db, "agent:main:telegram:default:direct:chat-1");
+
+        let response = call_with(
+            &router(sender.clone()),
+            &ctx,
+            json!({"action": "send", "text": "x", "reply_to": "m999"}),
+        )
+        .await;
+
+        assert_eq!(
+            response.content,
+            "{\"error\":\"execution failed: no message `m999`: only quote ids the runtime context showed you\",\"tool\":\"message\"}"
+        );
+        assert!(sender.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_malformed_reply_id_names_the_expected_shape() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let sender = MockChannelSender::new();
+        let ctx = context_with_db(db, "agent:main:telegram:default:direct:chat-1");
+
+        let response = call_with(
+            &router(sender.clone()),
+            &ctx,
+            json!({"action": "send", "text": "x", "reply_to": "abc"}),
+        )
+        .await;
+
+        assert_eq!(
+            response.content,
+            "{\"error\":\"execution failed: `abc` is not a message id like `m42`\",\"tool\":\"message\"}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_from_another_chat_cannot_be_quoted() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let id = stored(&db, &telegram_event("chat-2", Some("777"))).await;
+        let sender = MockChannelSender::new();
+        let ctx = context_with_db(db, "agent:main:telegram:default:direct:chat-1");
+
+        let response = call_with(
+            &router(sender.clone()),
+            &ctx,
+            json!({"action": "send", "text": "x", "reply_to": format!("m{}", id.0)}),
+        )
+        .await;
+
+        assert_eq!(
+            response.content,
+            format!(
+                "{{\"error\":\"execution failed: message `m{}` belongs to another conversation, so it cannot be quoted here\",\"tool\":\"message\"}}",
+                id.0
+            )
+        );
+        assert!(sender.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_message_without_a_reply_handle_cannot_be_quoted() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let id = stored(&db, &telegram_event("chat-1", None)).await;
+        let sender = MockChannelSender::new();
+        let ctx = context_with_db(db, "agent:main:telegram:default:direct:chat-1");
+
+        let response = call_with(
+            &router(sender.clone()),
+            &ctx,
+            json!({"action": "send", "text": "x", "reply_to": format!("m{}", id.0)}),
+        )
+        .await;
+
+        assert_eq!(
+            response.content,
+            format!(
+                "{{\"error\":\"execution failed: cannot quote message `m{}`: this channel has no reply handle for it\",\"tool\":\"message\"}}",
+                id.0
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_rejects_a_reply_anchor() {
+        let sender = MockChannelSender::new();
+
+        let response = dispatch(
+            &sender,
+            json!({"action": "edit", "message_id": "msg_9", "text": "x", "reply_to": "m1"}),
+        )
+        .await;
+
+        assert_eq!(
+            response.content,
+            "{\"error\":\"execution failed: reply_to only applies to action `send`\",\"tool\":\"message\"}"
+        );
+        assert!(sender.edits().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_router_quotes_inside_the_named_thread() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let event = telegram_event("chat-1", Some("777"));
+        let id = stored(&db, &event).await;
+        let thread = db.ensure_thread(&event).await.unwrap().unwrap();
+        let outbound = MockOutbound::new();
+        let mut router = ToolRouter::new();
+        router
+            .register(MessageTool::threaded(outbound.clone()))
+            .unwrap();
+        let ctx = context_with_db(db, "agent:main:webui:default:direct:router");
+
+        let response = call_with(
+            &router,
+            &ctx,
+            json!({
+                "action": "send",
+                "text": "x",
+                "thread": thread.as_str(),
+                "reply_to": format!("m{}", id.0),
+            }),
+        )
+        .await;
+
+        assert_eq!(response.content, "sent message out_1");
+        assert_eq!(
+            outbound.sent_replies.lock().unwrap().as_slice(),
+            &[Some(("777".to_string(), None))]
+        );
     }
 }

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::channel::qqbot::msgid::PassiveReply;
 use crate::channel::qqbot::token::TokenManager;
-use crate::channel::sender::SentMessage;
+use crate::channel::sender::{ReplyAnchor, SentMessage};
 use crate::channel::{ChannelChatType, DeliveryTarget};
 
 pub const API_BASE: &str = "https://api.sgroup.qq.com";
@@ -801,7 +801,13 @@ pub enum MessageFormat {
 
 /// A text message body. With a `PassiveReply` it answers that inbound
 /// message inside the window; without one it is a standalone (active) message.
-pub fn message_body(content: &str, passive: Option<&PassiveReply>, format: MessageFormat) -> Value {
+/// `reply` adds the visible quote block (independent of the passive slot).
+pub fn message_body(
+    content: &str,
+    passive: Option<&PassiveReply>,
+    format: MessageFormat,
+    reply: Option<&ReplyAnchor>,
+) -> Value {
     let mut body = match format {
         MessageFormat::Text => json!({ "content": content, "msg_type": 0 }),
         MessageFormat::Markdown => json!({ "markdown": { "content": content }, "msg_type": 2 }),
@@ -810,6 +816,10 @@ pub fn message_body(content: &str, passive: Option<&PassiveReply>, format: Messa
     if let Some(passive) = passive {
         body["msg_id"] = json!(passive.msg_id);
         body["msg_seq"] = json!(passive.msg_seq);
+    }
+
+    if let Some(reply) = reply {
+        body["message_reference"] = json!({ "message_id": reply.key });
     }
 
     body
@@ -1327,7 +1337,7 @@ mod tests {
     #[test]
     fn a_plain_message_carries_no_passive_fields() {
         assert_eq!(
-            message_body("hi", None, MessageFormat::Text),
+            message_body("hi", None, MessageFormat::Text, None),
             json!({"content": "hi", "msg_type": 0})
         );
     }
@@ -1335,7 +1345,7 @@ mod tests {
     #[test]
     fn a_markdown_message_carries_markdown_instead_of_content() {
         assert_eq!(
-            message_body("**hi**", None, MessageFormat::Markdown),
+            message_body("**hi**", None, MessageFormat::Markdown, None),
             json!({"markdown": {"content": "**hi**"}, "msg_type": 2})
         );
     }
@@ -1348,8 +1358,22 @@ mod tests {
         };
 
         assert_eq!(
-            message_body("hi", Some(&passive), MessageFormat::Text),
+            message_body("hi", Some(&passive), MessageFormat::Text, None),
             json!({"content": "hi", "msg_type": 0, "msg_id": "msg-1", "msg_seq": 7})
+        );
+    }
+
+    #[test]
+    fn a_quote_names_the_message_it_references() {
+        let anchor = ReplyAnchor::new("REFIDX_abc==").with_quote(Some("ignored".to_string()));
+
+        assert_eq!(
+            message_body("hi", None, MessageFormat::Text, Some(&anchor)),
+            json!({
+                "content": "hi",
+                "msg_type": 0,
+                "message_reference": {"message_id": "REFIDX_abc=="},
+            })
         );
     }
 
