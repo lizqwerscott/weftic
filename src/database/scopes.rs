@@ -40,6 +40,13 @@ pub struct ScopeChat {
     pub last_seen: i64,
 }
 
+/// What a merge re-labelled, so the caller can show it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Relabelled {
+    pub events: usize,
+    pub segments: usize,
+}
+
 /// How many alias hops a scope may take before the chain is treated as broken.
 const MAX_ALIAS_HOPS: i64 = 32;
 
@@ -178,10 +185,16 @@ impl Database {
         .await
     }
 
-    /// Merge one scope into another. Chats and events keep the names they were
-    /// recorded under; the alias is what makes every read converge, which is
-    /// why undo is nothing but deleting it.
-    pub async fn merge_scope(&self, from: &str, into: &str) -> Result<()> {
+    /// Merge one scope into another: the alias makes every later read converge,
+    /// and the rows already recorded under the old name are re-labelled in the
+    /// same transaction.
+    ///
+    /// `events.scope` is bookkeeping — the platform payload still holds the real
+    /// chat id — so moving it keeps the log auditable while letting a merged
+    /// scope behave like one audience. Segments and the fold cursor move too:
+    /// otherwise merging would hide the memory the merge was meant to join.
+    /// Undo only removes the alias; history stays where the merge put it.
+    pub async fn merge_scope(&self, from: &str, into: &str) -> Result<Relabelled> {
         let from = from.trim();
         let into = into.trim();
         if from.is_empty() || into.is_empty() {
@@ -195,7 +208,9 @@ impl Database {
         let at = now();
 
         self.write(move |conn| {
-            conn.execute(
+            let tx = conn.transaction()?;
+
+            tx.execute(
                 "INSERT INTO scope_aliases (old_scope, new_scope, created_at)
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(old_scope) DO UPDATE SET
@@ -204,12 +219,54 @@ impl Database {
                 params![from, into, at],
             )?;
 
-            Ok(())
+            // Re-label what the old name had already collected, in the same
+            // transaction: an alias that outlives its rows would leave a scope
+            // whose events and segments live under a name nothing reads.
+            let events = tx.execute(
+                "UPDATE events SET scope = ?1 WHERE scope = ?2",
+                params![into, from],
+            )?;
+            let segments = tx.execute(
+                "UPDATE memory_segments SET scope = ?1 WHERE scope = ?2",
+                params![into, from],
+            )?;
+
+            // Two cursors become one that covers both: the merged scope must not
+            // re-fold events either side had already folded.
+            let cursor = tx
+                .query_row(
+                    "SELECT last_event_id, last_distilled_at
+                       FROM memory_cursors WHERE scope = ?1",
+                    params![from],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?;
+            if let Some((last_event_id, last_distilled_at)) = cursor {
+                tx.execute(
+                    "INSERT INTO memory_cursors (scope, last_event_id, last_distilled_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(scope) DO UPDATE SET
+                         last_event_id = MAX(last_event_id, excluded.last_event_id),
+                         last_distilled_at =
+                             MAX(last_distilled_at, excluded.last_distilled_at)",
+                    params![into, last_event_id, last_distilled_at],
+                )?;
+                tx.execute("DELETE FROM memory_cursors WHERE scope = ?1", params![from])?;
+            }
+
+            tx.commit()?;
+            Ok(Relabelled { events, segments })
         })
         .await
     }
 
     /// Undo a merge; returns false when there was no alias to remove.
+    ///
+    /// This restores where *new* events go, not where old ones went: a merge
+    /// re-labelled rows without remembering their previous name, so the history
+    /// it joined stays joined. Splitting a scope back apart would need a
+    /// re-derive pass over the payload, which is not something undo should do
+    /// silently.
     pub async fn unmerge_scope(&self, from: &str) -> Result<bool> {
         let from = from.to_string();
 
@@ -464,6 +521,7 @@ mod tests {
     use super::*;
     use crate::channel::{Channel, DeliveryTarget};
     use crate::database::events::AppendOutcome;
+    use crate::database::memory::{NewSegment, STATUS_OK};
     use crate::event::{ActorRef, Event};
     use crate::thread::{ChatDescriptor, thread_of};
 
@@ -647,6 +705,78 @@ mod tests {
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].scope, "owner");
         assert_eq!(summaries[0].chats.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_merge_moves_the_events_the_old_scope_had_collected() {
+        let database = memory_database().await;
+        let event = Event::platform_text(
+            DeliveryTarget::direct(Channel::Telegram, "default", "42"),
+            ActorRef::new("member_a"),
+            "1".to_string(),
+            "hi",
+        );
+        let AppendOutcome::Appended(id) = database.append_event(&event).await.unwrap() else {
+            panic!("the event should be new");
+        };
+        database.set_event_scope(id, "dm:person_a").await.unwrap();
+
+        let relabelled = database.merge_scope("dm:person_a", "owner").await.unwrap();
+        assert_eq!(relabelled.events, 1);
+        assert_eq!(relabelled.segments, 0);
+
+        let moved = database.events_in_scope("owner", 1, 10, 10).await.unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].id, id);
+        assert!(
+            database
+                .events_in_scope("dm:person_a", 1, 10, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_merge_carries_the_segments_and_the_fold_cursor() {
+        let database = memory_database().await;
+        let event = Event::platform_text(
+            DeliveryTarget::direct(Channel::Telegram, "default", "42"),
+            ActorRef::new("member_a"),
+            "1".to_string(),
+            "hi",
+        );
+        let AppendOutcome::Appended(id) = database.append_event(&event).await.unwrap() else {
+            panic!("the event should be new");
+        };
+        database.set_event_scope(id, "dm:person_a").await.unwrap();
+        database
+            .record_segment(NewSegment {
+                scope: "dm:person_a",
+                event_lo: 1,
+                event_hi: 1,
+                digest: r#"{"summary":"部署窗口挪到周四"}"#,
+                model: "deepseek-flash",
+                prompt_ver: "seg-v1",
+                status: STATUS_OK,
+                search: "部署窗口挪到周四",
+            })
+            .await
+            .unwrap();
+
+        database.merge_scope("dm:person_a", "owner").await.unwrap();
+
+        let segments = database.recent_segments("owner", 5).await.unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].scope, "owner");
+
+        let hits = database.search_segments("owner", "部署", 5).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].event_lo, 1);
+
+        // The moved cursor still covers the window, so the merged scope does not
+        // fold the same events a second time.
+        assert_eq!(database.pending_scopes(1, i64::MAX).await.unwrap().len(), 0);
     }
 
     #[tokio::test]

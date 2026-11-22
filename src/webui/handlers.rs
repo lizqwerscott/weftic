@@ -312,13 +312,14 @@ pub struct MergeRequest {
     into: String,
 }
 
-/// Merge one scope into another. History keeps its old name; retrieval and new
-/// events fold through the alias, so nothing is rewritten.
+/// Merge one scope into another. The alias routes new events; the rows the old
+/// name had already collected are re-labelled in the same transaction, and the
+/// counts come back so the client can say what moved.
 pub async fn merge_scopes(
     State(state): State<AppState>,
     Json(body): Json<MergeRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    state
+    let moved = state
         .db
         .merge_scope(&body.from, &body.into)
         .await
@@ -327,6 +328,7 @@ pub async fn merge_scopes(
     Ok(Json(json!({
         "from": body.from.trim(),
         "into": body.into.trim(),
+        "moved": { "events": moved.events, "segments": moved.segments },
     })))
 }
 
