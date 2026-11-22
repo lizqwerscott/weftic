@@ -28,7 +28,7 @@ use crate::database::workers::WorkerRecord;
 use crate::event::{EventId, EventOrigin, PlatformEvent, Timestamp};
 use crate::output::{NullSink, OutputSink};
 use crate::permissions::{Mode, Role, ToolGroup};
-use crate::router::RouterHandle;
+use crate::router::{RouterHandle, RouterRegistry};
 use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::thread::ThreadId;
 use crate::workspace::WorkspacePolicy;
@@ -43,7 +43,7 @@ pub struct WorkerManager {
     clock: Clock,
     seq: AtomicU64,
     engine: std::sync::OnceLock<Arc<AgentEngine>>,
-    router: std::sync::OnceLock<RouterHandle>,
+    router: std::sync::OnceLock<Arc<RouterRegistry>>,
     /// Live worker inboxes: the fast path enqueues thread events here.
     inboxes: Mutex<HashMap<String, mpsc::Sender<WorkerInput>>>,
     /// How long a worker waits for a follow-up before it stops.
@@ -81,12 +81,58 @@ impl WorkerManager {
             .map_err(|_| anyhow!("worker engine is already attached"))
     }
 
-    /// Wire the router that reports wake up. Called once, after the router is
-    /// spawned.
-    pub fn attach_router(&self, router: RouterHandle) -> Result<()> {
+    /// Wire the routers that reports wake up. Called once, after the registry
+    /// is built; each report goes to the router of its own scope.
+    pub fn attach_router(&self, router: Arc<RouterRegistry>) -> Result<()> {
         self.router
             .set(router)
             .map_err(|_| anyhow!("worker router is already attached"))
+    }
+
+    /// The live name of a thread's scope: the chat's recorded scope with the
+    /// operator's merges folded in. A thread nobody observed yet falls back to
+    /// the owner scope, exactly like a runtime event does.
+    pub async fn scope_of(&self, thread: &ThreadId) -> Result<String> {
+        let chat = crate::thread::ChatId::from_thread(thread);
+        let Some(record) = self.database.chat_scope(chat.as_str()).await? else {
+            return Ok(crate::scope::OWNER_SCOPE.to_string());
+        };
+
+        self.database.resolve_scope(&record.scope).await
+    }
+
+    /// The router that owns a thread's scope. A report is always about one
+    /// thread, so it always wakes exactly one router.
+    async fn router_for(&self, thread: &ThreadId) -> Option<RouterHandle> {
+        let registry = self.router.get()?;
+        match self.scope_of(thread).await {
+            Ok(scope) => Some(registry.handle(&scope)),
+            Err(error) => {
+                warn!(target: "worker", "reading the scope of {thread} failed: {error:#}");
+                Some(registry.handle(crate::scope::OWNER_SCOPE))
+            }
+        }
+    }
+
+    /// Subscribe a worker to a thread. A worker may follow several threads, but
+    /// only ones inside its own scope: its history must never span two
+    /// audiences.
+    pub async fn subscribe(&self, worker_id: &str, thread: &ThreadId) -> Result<()> {
+        let worker = self
+            .database
+            .worker(worker_id)
+            .await?
+            .ok_or_else(|| anyhow!("worker {worker_id} does not exist"))?;
+        let home = ThreadId::from(worker.thread_id.clone());
+        let home_scope = self.scope_of(&home).await?;
+        let thread_scope = self.scope_of(thread).await?;
+        if home_scope != thread_scope {
+            bail!(
+                "worker {worker_id} cannot follow {thread}: that thread is in scope {thread_scope}, not {home_scope}"
+            );
+        }
+
+        self.database.subscribe(thread, worker_id, "task").await
     }
 
     /// Dispatch a task worker, reusing a live worker that already runs the
@@ -200,7 +246,7 @@ impl WorkerManager {
             self.inboxes.lock().unwrap().remove(&id);
             return Err(error);
         }
-        if let Err(error) = self.database.subscribe(&thread, &id, "task").await {
+        if let Err(error) = self.subscribe(&id, &thread).await {
             self.inboxes.lock().unwrap().remove(&id);
             return Err(error);
         }
@@ -275,10 +321,11 @@ impl WorkerManager {
             .database
             .append_worker_report(&worker.id, &thread, "handback", digest, &[], now)
             .await?;
-        if let Some(router) = self.router.get() {
+        if let Some(router) = self.router_for(&thread).await {
             router.submit_report(report).await?;
         }
-        self.database.unsubscribe(&thread, &worker.id).await?;
+        // A worker may follow several threads; hand back all of them.
+        self.database.unsubscribe_all(&worker.id).await?;
         self.finish(&worker.id, "handed_back").await;
         self.inboxes.lock().unwrap().remove(&worker.id);
         Ok(worker.id)
@@ -308,7 +355,7 @@ impl WorkerManager {
             .append_worker_report(&worker.id, &thread, intent, digest, refs, now)
             .await?;
 
-        match self.router.get() {
+        match self.router_for(&thread).await {
             Some(router) => router.submit_report(report).await?,
             None => warn!(target: "worker", "report persisted but no router is attached"),
         }
@@ -461,14 +508,11 @@ impl WorkerManager {
             }
         }
 
-        if status != "handed_back" {
-            self.finish(&id, status).await;
-        }
         // Flip the status before dropping the inbox: a delivery that races us
         // must see `done` and fall back to the router, not into a dead channel.
         self.finish(&id, status).await;
         self.inboxes.lock().unwrap().remove(&id);
-        if let Err(error) = self.database.unsubscribe(&thread, &id).await {
+        if let Err(error) = self.database.unsubscribe_all(&id).await {
             warn!(target: "worker", "unsubscribing worker {id} failed: {error:#}");
         }
     }
@@ -563,5 +607,54 @@ mod tests {
             .unwrap();
         assert!(reused);
         assert_eq!(id, "w1");
+    }
+
+    #[tokio::test]
+    async fn a_worker_cannot_follow_a_thread_of_another_scope() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let workers = WorkerManager::new(
+            database.clone(),
+            crate::workspace::temp_base("scope-workers"),
+            "worker_task".to_string(),
+            4,
+            Clock::utc(),
+            Duration::from_secs(5),
+        );
+        let home = ThreadId::from("telegram:group:default:-100:group");
+        let other = ThreadId::from("telegram:group:default:-200:group");
+        database
+            .record_chat_scope("telegram:group:default:-100", "chat:-100", "chat")
+            .await
+            .unwrap();
+        database
+            .record_chat_scope("telegram:group:default:-200", "chat:-200", "chat")
+            .await
+            .unwrap();
+        database
+            .create_worker(&WorkerRecord {
+                id: "w1".to_string(),
+                kind: "task".to_string(),
+                thread_id: home.to_string(),
+                session_key: "agent:main:worker:w1".to_string(),
+                role: "ops".to_string(),
+                status: "running".to_string(),
+                brief: "修复 CI".to_string(),
+                name: "修 CI".to_string(),
+                trigger_event_id: Some(7),
+                created_at: 0,
+                finished_at: None,
+            })
+            .await
+            .unwrap();
+
+        let error = workers.subscribe("w1", &other).await.unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "worker w1 cannot follow telegram:group:default:-200:group: that thread is in scope chat:-200, not chat:-100"
+        );
+
+        // Its own scope is fine, and subscribing twice is idempotent.
+        workers.subscribe("w1", &home).await.unwrap();
+        workers.subscribe("w1", &home).await.unwrap();
     }
 }

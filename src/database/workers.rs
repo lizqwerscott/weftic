@@ -12,6 +12,22 @@ use crate::database::Database;
 use crate::event::Timestamp;
 use crate::thread::ThreadId;
 
+fn worker_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkerRecord> {
+    Ok(WorkerRecord {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        thread_id: row.get(2)?,
+        session_key: row.get(3)?,
+        role: row.get(4)?,
+        status: row.get(5)?,
+        brief: row.get(6)?,
+        name: row.get(7)?,
+        created_at: row.get(8)?,
+        finished_at: row.get(9)?,
+        trigger_event_id: row.get(10)?,
+    })
+}
+
 /// One `worker_state` row.
 #[derive(Debug, Clone)]
 pub struct WorkerRecord {
@@ -365,21 +381,23 @@ impl Database {
                             created_at, finished_at, trigger_event_id
                        FROM worker_state WHERE session_key = ?1",
                     params![key],
-                    |row| {
-                        Ok(WorkerRecord {
-                            id: row.get(0)?,
-                            kind: row.get(1)?,
-                            thread_id: row.get(2)?,
-                            session_key: row.get(3)?,
-                            role: row.get(4)?,
-                            status: row.get(5)?,
-                            brief: row.get(6)?,
-                            name: row.get(7)?,
-                            created_at: row.get(8)?,
-                            finished_at: row.get(9)?,
-                            trigger_event_id: row.get(10)?,
-                        })
-                    },
+                    worker_row,
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    pub async fn worker(&self, id: &str) -> Result<Option<WorkerRecord>> {
+        let id = id.to_string();
+        self.read(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id, kind, thread_id, session_key, role, status, brief, name,
+                            created_at, finished_at, trigger_event_id
+                       FROM worker_state WHERE id = ?1",
+                    params![id],
+                    worker_row,
                 )
                 .optional()?)
         })
@@ -442,6 +460,20 @@ impl Database {
                 params![thread, subscriber, kind, created_at],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    /// Drop every subscription a subscriber holds. A worker that may follow
+    /// several threads must lose all of them when it stops; leaving one behind
+    /// feeds a finished worker forever.
+    pub async fn unsubscribe_all(&self, subscriber: &str) -> Result<usize> {
+        let subscriber = subscriber.to_string();
+        self.write(move |conn| {
+            Ok(conn.execute(
+                "DELETE FROM subscriptions WHERE subscriber_key = ?1",
+                params![subscriber],
+            )?)
         })
         .await
     }

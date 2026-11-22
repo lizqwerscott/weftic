@@ -27,9 +27,6 @@ use crate::{
     access::AccessStore, config::webui::WebuiConfig, database::Database, media::MediaStore,
 };
 
-/// The single router session key (see \`src/router.rs\`).
-pub const ROUTER_SESSION_KEY: &str = "agent:main:router";
-
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Database>,
@@ -106,6 +103,20 @@ pub fn router(
         .route("/api/chats", get(handlers::chats))
         .route("/api/chats/{id}", get(handlers::chat_detail))
         .route("/api/scopes", get(handlers::scopes))
+        .route("/api/scopes/union", post(handlers::set_union))
+        .route(
+            "/api/scopes/union/{chat_id}",
+            axum::routing::delete(handlers::clear_union),
+        )
+        .route("/api/scopes/merge", post(handlers::merge_scopes))
+        .route(
+            "/api/scopes/alias/{from}",
+            axum::routing::delete(handlers::unmerge_scopes),
+        )
+        .route(
+            "/api/scopes/audience/{scope}",
+            get(handlers::scope_audience),
+        )
         .route("/api/access", get(handlers::access))
         .route("/api/access/rules", post(handlers::add_access_rule))
         .route(
@@ -419,6 +430,95 @@ mod tests {
         assert_eq!(body["scopes"][0]["events"], 1);
         assert_eq!(body["scopes"][0]["chats"][0]["chat_type"], "group");
         assert_eq!(body["scopes"][0]["chats"][0]["title"], "-100");
+    }
+
+    #[tokio::test]
+    async fn the_scope_api_unions_merges_and_previews_the_audience() {
+        use crate::channel::{Channel, DeliveryTarget};
+        use crate::event::{ActorRef, Event};
+        use crate::thread::ChatDescriptor;
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        for (target, member) in [("-100", "member_a"), ("-200", "member_b")] {
+            let event = Event::platform_text(
+                DeliveryTarget::group(Channel::Telegram, "default", target),
+                ActorRef::new(member),
+                "1".to_string(),
+                "hi",
+            );
+            let chat = ChatDescriptor::from_event(&event).expect("chat");
+            db.observe_chat(&chat).await.expect("observe");
+            db.observe_membership(&chat.id, &ActorRef::new(member), Some("Alice"))
+                .await
+                .expect("membership");
+        }
+
+        let app = router(
+            db,
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        );
+
+        let response = post_json(
+            app.clone(),
+            "/api/scopes/union",
+            r#"{"chat_id":"telegram:group:default:-100","scope":"work"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = post_json(
+            app.clone(),
+            "/api/scopes/union",
+            r#"{"chat_id":"telegram:group:default:-200","scope":"  "}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = post_json(
+            app.clone(),
+            "/api/scopes/merge",
+            r#"{"from":"dm:alice","into":"work"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // The union shows up before the chat speaks again, and the merge shows
+        // up as an alias rather than as a rewritten row.
+        let (status, body) = get_json(app.clone(), "/api/scopes").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["scopes"][0]["scope"], "work");
+        assert_eq!(body["scopes"][0]["rule"], "union");
+        assert_eq!(
+            body["scopes"][0]["chats"][0]["id"],
+            "telegram:group:default:-100"
+        );
+        assert_eq!(body["aliases"][0]["from"], "dm:alice");
+        assert_eq!(body["aliases"][0]["into"], "work");
+
+        // The preview the operator sees before confirming a merge.
+        let (status, body) = get_json(app.clone(), "/api/scopes/audience/work").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["chats"][0]["id"], "telegram:group:default:-100");
+        assert_eq!(body["people"][0]["ref"], "member_a");
+        assert_eq!(body["people"][0]["alias"], "Alice");
+
+        let response = delete_json(app.clone(), "/api/scopes/alias/dm:alice").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = delete_json(app.clone(), "/api/scopes/alias/dm:alice").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let (_, body) = get_json(app.clone(), "/api/scopes").await;
+        assert_eq!(body["aliases"].as_array().expect("aliases").len(), 0);
+
+        let response = delete_json(
+            app.clone(),
+            "/api/scopes/union/telegram%3Agroup%3Adefault%3A-100",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response =
+            delete_json(app, "/api/scopes/union/telegram%3Agroup%3Adefault%3A-100").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

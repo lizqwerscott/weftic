@@ -1,4 +1,4 @@
-//! The router (v4): one global session that is the only voice.
+//! The router (v4): one session per scope, and the only voice on each.
 //!
 //! Inbound events are queued here instead of being turned into per-session
 //! turns. A debounce window (batch_window_ms) and a cap (max_batch) merge
@@ -98,29 +98,126 @@ impl RouterHandle {
     }
 }
 
-/// Spawn the router task. It owns one long-lived session; its transcript is
-/// keyed by a synthetic key so it never collides with a chat session.
-pub fn spawn(
-    engine: Arc<AgentEngine>,
-    database: Arc<Database>,
-    registry: Arc<ChannelRegistry>,
-    config: &SuperAgentConfig,
-    base: PathBuf,
-    clock: Clock,
-) -> RouterHandle {
-    spawn_with_reply_decision(engine, database, registry, config, base, clock, None)
+/// The transcript key of a scope's router. Scopes are namespaced under the same
+/// prefix so a router never collides with a chat session, and every scope gets
+/// its own history (docs/memory.md: the log is partitioned by audience).
+pub fn router_session_key(scope: &str) -> SessionKey {
+    SessionKey::from(format!("{ROUTER_KEY_PREFIX}:{scope}"))
 }
 
-/// Spawn the router with an optional reply-decision config. Self-evaluation
-/// runs only for judge-admitted batches, so the plain `spawn` leaves it off.
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_with_reply_decision(
+/// Every router session key starts here. The bare prefix is the key routers used
+/// before scopes existed, and old transcripts still carry it.
+pub const ROUTER_KEY_PREFIX: &str = "agent:main:router";
+
+/// Whether a session key belongs to a router, scoped or not.
+pub fn is_router_key(key: &str) -> bool {
+    match key.strip_prefix(ROUTER_KEY_PREFIX) {
+        Some(rest) => rest.is_empty() || rest.starts_with(':'),
+        None => false,
+    }
+}
+
+/// One router per scope, spawned the first time an event resolves to that
+/// scope. Scopes are partitions of the audience, so this map is the only
+/// long-lived registry of routers that exists.
+pub struct RouterRegistry {
+    engine: Arc<AgentEngine>,
+    database: Arc<Database>,
+    registry: Arc<ChannelRegistry>,
+    config: SuperAgentConfig,
+    base: PathBuf,
+    clock: Clock,
+    reply_decision: Option<ReplyDecisionConfig>,
+    routers: Mutex<HashMap<String, RouterHandle>>,
+}
+
+impl RouterRegistry {
+    /// Build the registry. Nothing is spawned until an event needs a scope, so
+    /// a gateway that only ever sees one chat pays for one router.
+    pub fn new(
+        engine: Arc<AgentEngine>,
+        database: Arc<Database>,
+        registry: Arc<ChannelRegistry>,
+        config: SuperAgentConfig,
+        base: PathBuf,
+        clock: Clock,
+        reply_decision: Option<ReplyDecisionConfig>,
+    ) -> Self {
+        Self {
+            engine,
+            database,
+            registry,
+            config,
+            base,
+            clock,
+            reply_decision,
+            routers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The router for `scope`, spawning it on first use. The lock is held only
+    /// for the map lookup / insert.
+    pub fn handle(&self, scope: &str) -> RouterHandle {
+        let mut routers = self.routers.lock().expect("router registry mutex poisoned");
+        if let Some(handle) = routers.get(scope) {
+            return handle.clone();
+        }
+
+        let handle = spawn(
+            self.engine.clone(),
+            self.database.clone(),
+            self.registry.clone(),
+            &self.config,
+            self.base.clone(),
+            self.clock,
+            scope.to_owned(),
+            self.reply_decision.clone(),
+        );
+        routers.insert(scope.to_owned(), handle.clone());
+        handle
+    }
+
+    /// The scopes that have a live router, for status views and tests.
+    pub fn scopes(&self) -> Vec<String> {
+        let routers = self.routers.lock().expect("router registry mutex poisoned");
+        let mut scopes: Vec<String> = routers.keys().cloned().collect();
+        scopes.sort();
+        scopes
+    }
+}
+
+/// A registry without the reply-decision config, for callers that do not run
+/// self-evaluation (tests, and a gateway with reply decision off).
+pub fn registry(
     engine: Arc<AgentEngine>,
     database: Arc<Database>,
     registry: Arc<ChannelRegistry>,
     config: &SuperAgentConfig,
     base: PathBuf,
     clock: Clock,
+) -> Arc<RouterRegistry> {
+    Arc::new(RouterRegistry::new(
+        engine,
+        database,
+        registry,
+        config.clone(),
+        base,
+        clock,
+        None,
+    ))
+}
+
+/// Spawn one scope's router task. It owns one long-lived session keyed by the
+/// scope, so two audiences never share a transcript.
+#[allow(clippy::too_many_arguments)]
+fn spawn(
+    engine: Arc<AgentEngine>,
+    database: Arc<Database>,
+    registry: Arc<ChannelRegistry>,
+    config: &SuperAgentConfig,
+    base: PathBuf,
+    clock: Clock,
+    scope: String,
     reply_decision: Option<ReplyDecisionConfig>,
 ) -> RouterHandle {
     let (tx, rx) = mpsc::channel(256);
@@ -140,6 +237,7 @@ pub fn spawn_with_reply_decision(
             template,
             window,
             max_batch,
+            scope,
             task_observed,
             rx,
             reply_decision,
@@ -160,11 +258,12 @@ async fn run(
     template: String,
     window: Duration,
     max_batch: usize,
+    scope: String,
     observed: Arc<Mutex<VecDeque<StoredEvent>>>,
     mut rx: mpsc::Receiver<RouterInput>,
     reply_decision: Option<ReplyDecisionConfig>,
 ) {
-    let key = SessionKey::from("agent:main:router");
+    let key = router_session_key(&scope);
     let history = match database.load_history(&key).await {
         Ok(history) => history,
         Err(error) => {
@@ -206,7 +305,10 @@ async fn run(
     };
 
     let sink: Arc<dyn OutputSink> = Arc::new(NullSink);
-    info!(target: "router", "router started (window {:?}, max batch {max_batch})", window);
+    info!(
+        target: "router",
+        "router for scope {scope} started (window {window:?}, max batch {max_batch})"
+    );
 
     while let Some(first) = rx.recv().await {
         let mut batch = vec![first];
@@ -256,7 +358,7 @@ async fn run(
         }
     }
 
-    info!(target: "router", "router stopped");
+    info!(target: "router", "router for scope {scope} stopped");
 }
 
 /// The context block for events that went straight to a worker. The router
@@ -572,5 +674,39 @@ fn self_evaluate(
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scope::OWNER_SCOPE;
+
+    #[test]
+    fn each_scope_gets_its_own_router_key() {
+        assert_eq!(
+            router_session_key(OWNER_SCOPE).as_str(),
+            "agent:main:router:owner"
+        );
+        assert_eq!(
+            router_session_key("dm:person_a").as_str(),
+            "agent:main:router:dm:person_a"
+        );
+        assert_ne!(
+            router_session_key("dm:person_a"),
+            router_session_key("dm:person_b")
+        );
+    }
+
+    #[test]
+    fn only_router_keys_look_like_routers() {
+        assert!(is_router_key("agent:main:router:owner"));
+        assert!(is_router_key(
+            "agent:main:router:chat:telegram:group:main:-100"
+        ));
+        assert!(is_router_key("agent:main:router"));
+        assert!(!is_router_key("agent:main:worker:w1"));
+        assert!(!is_router_key("agent:main:routerx"));
+        assert!(!is_router_key("agent:main:rout"));
     }
 }

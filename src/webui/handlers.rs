@@ -1,6 +1,6 @@
 //! HTTP handlers for the read-only webui API.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{
     Json,
@@ -20,7 +20,7 @@ use crate::{
 };
 
 use super::{
-    ApiError, AppState, ROUTER_SESSION_KEY,
+    ApiError, AppState,
     views::{
         SessionView, TurnView, UsageView, call_view, event_view, job_view, message_view,
         report_view, thread_view, tool_view, worker_view,
@@ -38,8 +38,12 @@ pub async fn overview(State(state): State<AppState>) -> Result<Json<Value>, ApiE
     let db = &state.db;
     let (threads, _) = db.list_threads(1).await.map_err(ApiError::internal)?;
     let mut keys = db.session_keys().await.map_err(ApiError::internal)?;
-    if !keys.iter().any(|key| key == ROUTER_SESSION_KEY) {
-        keys.push(ROUTER_SESSION_KEY.to_string());
+    if !keys.iter().any(|key| crate::router::is_router_key(key)) {
+        keys.push(
+            crate::router::router_session_key(crate::scope::OWNER_SCOPE)
+                .as_str()
+                .to_string(),
+        );
     }
     let statuses = db
         .worker_status_counts()
@@ -237,9 +241,14 @@ pub async fn scopes(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         .scope_summaries()
         .await
         .map_err(ApiError::internal)?;
+    let aliases = state.db.scope_aliases().await.map_err(ApiError::internal)?;
 
     Ok(Json(json!({
         "total": summaries.len(),
+        "aliases": aliases.iter().map(|(from, into)| json!({
+            "from": from,
+            "into": into,
+        })).collect::<Vec<_>>(),
         "scopes": summaries.iter().map(|entry| json!({
             "scope": entry.scope,
             "rule": entry.rule,
@@ -252,6 +261,131 @@ pub async fn scopes(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
                 "last_seen": super::views::iso(chat.last_seen),
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UnionRequest {
+    chat_id: String,
+    scope: String,
+}
+
+/// Put a chat into a named union. Takes effect on the chat's next event: the
+/// scope is materialised when an event arrives, not when the rule is written.
+pub async fn set_union(
+    State(state): State<AppState>,
+    Json(body): Json<UnionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .db
+        .set_union(&body.scope, &body.chat_id)
+        .await
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+
+    Ok(Json(json!({
+        "chat_id": body.chat_id,
+        "scope": body.scope.trim(),
+    })))
+}
+
+pub async fn clear_union(
+    State(state): State<AppState>,
+    Path(chat_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let removed = state
+        .db
+        .clear_union(&chat_id)
+        .await
+        .map_err(ApiError::internal)?;
+    if !removed {
+        return Err(ApiError::not_found(format!(
+            "chat {chat_id} is not in a union"
+        )));
+    }
+
+    Ok(Json(json!({ "chat_id": chat_id })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MergeRequest {
+    from: String,
+    into: String,
+}
+
+/// Merge one scope into another. History keeps its old name; retrieval and new
+/// events fold through the alias, so nothing is rewritten.
+pub async fn merge_scopes(
+    State(state): State<AppState>,
+    Json(body): Json<MergeRequest>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .db
+        .merge_scope(&body.from, &body.into)
+        .await
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+
+    Ok(Json(json!({
+        "from": body.from.trim(),
+        "into": body.into.trim(),
+    })))
+}
+
+pub async fn unmerge_scopes(
+    State(state): State<AppState>,
+    Path(from): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let removed = state
+        .db
+        .unmerge_scope(&from)
+        .await
+        .map_err(ApiError::internal)?;
+    if !removed {
+        return Err(ApiError::not_found(format!("scope {from} has no alias")));
+    }
+
+    Ok(Json(json!({ "from": from })))
+}
+
+/// Who can see a scope: its chats and everyone observed in them. This is the
+/// preview the operator sees before merging two audiences together.
+pub async fn scope_audience(
+    State(state): State<AppState>,
+    Path(scope): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let chats = state
+        .db
+        .chats_in_scope(&scope)
+        .await
+        .map_err(ApiError::internal)?;
+
+    let mut seen: BTreeMap<String, Value> = BTreeMap::new();
+    for chat in &chats {
+        let members = state
+            .db
+            .chat_members(&chat.chat_id)
+            .await
+            .map_err(ApiError::internal)?;
+        for member in members {
+            seen.entry(member.member_ref.clone()).or_insert_with(|| {
+                json!({
+                    "ref": member.member_ref,
+                    "alias": member.alias,
+                    "display_name": member.display_name,
+                    "messages": member.messages,
+                })
+            });
+        }
+    }
+
+    Ok(Json(json!({
+        "scope": scope,
+        "chats": chats.iter().map(|chat| json!({
+            "id": chat.chat_id,
+            "channel": chat.channel,
+            "chat_type": chat.chat_type,
+            "title": chat.title,
+        })).collect::<Vec<_>>(),
+        "people": seen.into_values().collect::<Vec<_>>(),
     })))
 }
 
@@ -533,8 +667,12 @@ pub async fn sessions(
 ) -> Result<Json<Value>, ApiError> {
     let limit = clamp_limit(params.limit);
     let mut keys = state.db.session_keys().await.map_err(ApiError::internal)?;
-    if !keys.iter().any(|key| key == ROUTER_SESSION_KEY) {
-        keys.push(ROUTER_SESSION_KEY.to_string());
+    if !keys.iter().any(|key| crate::router::is_router_key(key)) {
+        keys.push(
+            crate::router::router_session_key(crate::scope::OWNER_SCOPE)
+                .as_str()
+                .to_string(),
+        );
     }
 
     let mut views = Vec::new();
@@ -685,7 +823,7 @@ async fn session_view(state: &AppState, key: &str) -> Result<Option<SessionView>
         .worker_by_session(&session_key)
         .await
         .map_err(ApiError::internal)?;
-    let is_router = key == ROUTER_SESSION_KEY;
+    let is_router = crate::router::is_router_key(key);
     let stats = db
         .session_stats(&session_key)
         .await

@@ -178,22 +178,24 @@ async fn main() -> Result<()> {
         config.permissions.clone(),
         access,
     );
-    let router = config.super_agent.enabled.then(|| {
-        weftic::router::spawn_with_reply_decision(
+    // One router per scope, started on demand: an event for a scope nobody has
+    // written to yet is what creates that scope's router.
+    let routers = config.super_agent.enabled.then(|| {
+        Arc::new(weftic::router::RouterRegistry::new(
             engine.clone(),
             database.clone(),
             registry.clone(),
-            &config.super_agent,
+            config.super_agent.clone(),
             config.workspace.base.clone(),
             config.clock,
             config
                 .reply_decision
                 .enabled
                 .then(|| config.reply_decision.clone()),
-        )
+        ))
     });
-    if let (Some(workers), Some(router)) = (&workers, &router) {
-        workers.attach_router(router.clone())?;
+    if let (Some(workers), Some(routers)) = (&workers, &routers) {
+        workers.attach_router(routers.clone())?;
     }
 
     let mut manager = SessionManager::new(
@@ -205,8 +207,8 @@ async fn main() -> Result<()> {
         config.clock,
     );
     manager = manager.with_downloads(downloads.clone());
-    if let Some(router) = router {
-        manager = manager.with_router(router);
+    if let Some(routers) = routers {
+        manager = manager.with_router(routers);
     }
     if let Some(workers) = &workers {
         manager = manager.with_workers(workers.clone());

@@ -25,7 +25,7 @@ use crate::media::{self, ImageInliner, MediaFetcher, MediaStore};
 use crate::output::OutputSink;
 use crate::projection::{self, InlineMedia, Projected, Roster};
 use crate::reply_judge::{JudgeFailure, JudgeOutcome, JudgeRequest, ReplyJudge};
-use crate::router::RouterHandle;
+use crate::router::RouterRegistry;
 use crate::scope::ScopeChoice;
 use crate::session::Session;
 use crate::session::history::{SessionTurn, TurnStatus};
@@ -106,8 +106,9 @@ pub struct SessionManager {
     agent_id: String,
     /// The fixed zone every model-facing timestamp is rendered in (§11.2).
     clock: Clock,
-    /// When set, admitted events go to the router instead of a chat session.
-    router: Option<RouterHandle>,
+    /// When set, admitted events go to their scope's router instead of a chat
+    /// session.
+    router: Option<Arc<RouterRegistry>>,
     /// Live task workers; a subscribed thread's events bypass the router.
     workers: Option<Arc<crate::worker::WorkerManager>>,
     /// The inbound transfer queue behind the media ledger; without it the
@@ -155,8 +156,9 @@ impl SessionManager {
         }
     }
 
-    /// Route every admitted event to the router instead of a per-chat session.
-    pub fn with_router(mut self, router: RouterHandle) -> Self {
+    /// Route every admitted event to its scope's router instead of a per-chat
+    /// session.
+    pub fn with_router(mut self, router: Arc<RouterRegistry>) -> Self {
         self.router = Some(router);
         self
     }
@@ -250,7 +252,7 @@ impl SessionManager {
             AppendOutcome::Appended(event_id) => {
                 self.database.ensure_thread(&event).await?;
                 self.record_presence(&event).await;
-                self.record_scope(&event, event_id).await;
+                let scope = self.record_scope(&event, event_id).await;
 
                 if admission == Admission::Denied {
                     self.database.mark_event_route(event_id, "blocked").await?;
@@ -277,8 +279,8 @@ impl SessionManager {
                         // The fast path skips the router's tool call, not its
                         // view of the thread: keep a cheap observation so the
                         // next batch knows what the user actually said.
-                        if let Some(router) = &self.router {
-                            router.observe(stored);
+                        if let Some(routers) = &self.router {
+                            routers.handle(&scope).observe(stored);
                         }
                         let _ = reply.send(Ok(()));
                         return Ok(IngestOutcome::Dispatched { event_id });
@@ -291,7 +293,8 @@ impl SessionManager {
                     return Ok(IngestOutcome::Ignored { event_id });
                 }
 
-                if let Some(router) = &self.router {
+                if let Some(routers) = &self.router {
+                    let router = routers.handle(&scope);
                     let note = if admission == Admission::NeedsReview {
                         let thread = crate::thread::thread_of(&stored.event)
                             .ok_or_else(|| anyhow!("review event has no thread"))?;
@@ -607,7 +610,9 @@ impl SessionManager {
     /// Record the audience this event was seen by. The chat's scope is
     /// re-derived on every event, so a claim or a union takes effect from the
     /// next message on; the snapshot on the event itself never moves.
-    async fn record_scope(&self, event: &Event, event_id: EventId) {
+    /// Returns the scope the event now belongs to, aliases folded in: the
+    /// caller routes on it, and it is the snapshot the event keeps.
+    async fn record_scope(&self, event: &Event, event_id: EventId) -> String {
         let choice = match ChatDescriptor::from_event(event) {
             Some(chat) => {
                 let peer = ObservedIdentity::from_event(event).map(|observed| observed.reference);
@@ -628,16 +633,28 @@ impl SessionManager {
                     }
                     Err(error) => {
                         tracing::warn!(target: "scope", "deciding the chat scope failed: {error:#}");
-                        return;
+                        return crate::scope::OWNER_SCOPE.to_string();
                     }
                 }
             }
             None => ScopeChoice::owner(),
         };
 
-        if let Err(error) = self.database.set_event_scope(event_id, &choice.scope).await {
+        // A merge is an alias, not a rewrite: resolve it here so the router and
+        // the memory layer agree on the live name from the very first event.
+        let scope = match self.database.resolve_scope(&choice.scope).await {
+            Ok(scope) => scope,
+            Err(error) => {
+                tracing::warn!(target: "scope", "resolving the scope failed: {error:#}");
+                choice.scope.clone()
+            }
+        };
+
+        if let Err(error) = self.database.set_event_scope(event_id, &scope).await {
             tracing::warn!(target: "scope", "recording the event scope failed: {error:#}");
         }
+
+        scope
     }
 
     /// The roster for a batch: sender names plus what the person layer knows.
@@ -1674,7 +1691,7 @@ mod tests {
             media,
             Clock::utc(),
         )
-        .with_router(crate::router::spawn(
+        .with_router(crate::router::registry(
             engine,
             database.clone(),
             registry,
@@ -1835,7 +1852,7 @@ mod tests {
             batch_window_ms: 50,
             ..Default::default()
         };
-        let router = crate::router::spawn(
+        let router = crate::router::registry(
             router_engine.clone(),
             database.clone(),
             registry,
@@ -1999,7 +2016,7 @@ mod tests {
             batch_window_ms: 50,
             ..Default::default()
         };
-        let router = crate::router::spawn(
+        let router = crate::router::registry(
             router_engine.clone(),
             database.clone(),
             registry,
@@ -2243,7 +2260,7 @@ mod tests {
             batch_window_ms: 50,
             ..Default::default()
         };
-        let router = crate::router::spawn(
+        let router = crate::router::registry(
             router_engine.clone(),
             database.clone(),
             registry,
@@ -2424,7 +2441,7 @@ mod tests {
             batch_window_ms: 50,
             ..Default::default()
         };
-        let router = crate::router::spawn(
+        let router = crate::router::registry(
             router_engine.clone(),
             database.clone(),
             registry,
@@ -2547,6 +2564,104 @@ mod tests {
         assert!(seen, "w1 did not see the broadcast event");
     }
     #[tokio::test]
+    async fn two_chats_in_two_scopes_start_two_routers() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let media =
+            Arc::new(MediaStore::new(crate::workspace::temp_base("scope-router-media")).unwrap());
+        // No scripted reply is needed: the window never closes inside the test.
+        let model = ScriptedModel::new(Vec::new());
+        let system_prompt_manager = SystemPromptManager::new(
+            &SystemPromptConfig {
+                character_path: PathBuf::from("./characters/default.md"),
+            },
+            ["telegram_direct".to_string()],
+        )
+        .unwrap();
+        let mut tool_router = ToolRouter::new();
+        tool_router.register_builtin_tools().unwrap();
+        let engine = Arc::new(AgentEngine::new(
+            model,
+            media.clone(),
+            tool_router,
+            system_prompt_manager,
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+
+        let mut registry = ChannelRegistry::new();
+        registry.register(
+            Channel::Telegram,
+            MockRuntime::outbound(MockChannelSender::new()),
+        );
+        let registry = Arc::new(registry);
+        let mut templates = HashMap::new();
+        templates.insert(
+            Channel::Telegram,
+            ChannelTemplates::uniform("telegram_direct"),
+        );
+        let resolver = SessionResolver::new(
+            crate::workspace::temp_base("scope-router-session"),
+            templates,
+            registry.clone(),
+            Permissions::default(),
+            AccessPolicy {
+                dm_allow: vec!["telegram:1".to_string(), "telegram:2".to_string()],
+                groups: Vec::new(),
+            },
+        );
+        let super_agent = crate::config::super_agent::SuperAgentConfig {
+            batch_window_ms: 60_000,
+            ..Default::default()
+        };
+        let routers = crate::router::registry(
+            engine.clone(),
+            database.clone(),
+            registry,
+            &super_agent,
+            crate::workspace::temp_base("scope-router"),
+            Clock::utc(),
+        );
+        let manager = SessionManager::new(
+            engine,
+            resolver,
+            "main",
+            database.clone(),
+            media,
+            Clock::utc(),
+        )
+        .with_router(routers.clone());
+
+        for (target, member, id) in [("1", "member_a", "u1"), ("2", "member_b", "u2")] {
+            let event = Event::platform_text(
+                DeliveryTarget::direct(Channel::Telegram, "default", target),
+                ActorRef::new(member),
+                id.to_string(),
+                "hi",
+            );
+            let (reply, _) = enqueue(&manager, event).await;
+            reply.await.unwrap().unwrap();
+        }
+
+        let mut scopes = routers.scopes();
+        scopes.sort();
+        assert_eq!(
+            scopes,
+            vec![
+                "chat:telegram:direct:default:1".to_string(),
+                "chat:telegram:direct:default:2".to_string(),
+            ]
+        );
+        for scope in &scopes {
+            let key = crate::router::router_session_key(scope);
+            assert_eq!(
+                key.as_str(),
+                format!("agent:main:router:{scope}"),
+                "each scope owns its transcript"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_group_name_goes_through_the_judge_before_the_router() {
         let sender = MockChannelSender::new();
         let sample = Event::platform_text(
@@ -2619,7 +2734,7 @@ mod tests {
             media,
             Clock::utc(),
         )
-        .with_router(crate::router::spawn(
+        .with_router(crate::router::registry(
             engine,
             database,
             registry,
@@ -2768,7 +2883,7 @@ mod tests {
             media,
             Clock::utc(),
         )
-        .with_router(crate::router::spawn(
+        .with_router(crate::router::registry(
             engine,
             database.clone(),
             registry,
@@ -2883,7 +2998,7 @@ mod tests {
             Arc::new(MediaStore::new(crate::workspace::temp_base("heuristic-media-2")).unwrap()),
             Clock::utc(),
         )
-        .with_router(crate::router::spawn(
+        .with_router(crate::router::registry(
             engine,
             database.clone(),
             registry,

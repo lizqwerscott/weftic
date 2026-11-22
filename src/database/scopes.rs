@@ -1,6 +1,7 @@
 //! Where each chat lives: the materialised chat → scope mapping, the operator's
 //! explicit unions, and the scope snapshot every event carries.
 
+use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -39,11 +40,27 @@ pub struct ScopeChat {
     pub last_seen: i64,
 }
 
+/// How many alias hops a scope may take before the chain is treated as broken.
+const MAX_ALIAS_HOPS: i64 = 32;
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)
         .unwrap_or_default()
+}
+
+/// Follow an alias map to the live name. The map is flat enough that a plain
+/// loop beats another query per hop.
+fn fold_alias(aliases: &HashMap<String, String>, scope: &str) -> String {
+    let mut current = scope;
+    for _ in 0..MAX_ALIAS_HOPS {
+        match aliases.get(current) {
+            Some(next) => current = next,
+            None => break,
+        }
+    }
+    current.to_string()
 }
 
 impl Database {
@@ -62,7 +79,13 @@ impl Database {
                      chat_id TEXT NOT NULL,
                      PRIMARY KEY (scope, chat_id)
                  );
-                 CREATE UNIQUE INDEX IF NOT EXISTS scope_unions_chat ON scope_unions(chat_id);",
+                 CREATE UNIQUE INDEX IF NOT EXISTS scope_unions_chat ON scope_unions(chat_id);
+                 CREATE TABLE IF NOT EXISTS scope_aliases (
+                     old_scope  TEXT PRIMARY KEY,
+                     new_scope  TEXT NOT NULL,
+                     created_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS scope_aliases_new ON scope_aliases(new_scope);",
             )?;
 
             Ok(())
@@ -124,6 +147,86 @@ impl Database {
         self.read(|conn| {
             let mut statement =
                 conn.prepare("SELECT scope, chat_id FROM scope_unions ORDER BY scope, chat_id")?;
+            let rows = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// The live name of a scope: follow the operator's merges to the end.
+    pub async fn resolve_scope(&self, scope: &str) -> Result<String> {
+        let scope = scope.to_string();
+
+        self.read(move |conn| {
+            Ok(conn.query_row(
+                "WITH RECURSIVE chain(scope, depth) AS (
+                     SELECT ?1, 0
+                     UNION ALL
+                     SELECT a.new_scope, chain.depth + 1
+                       FROM scope_aliases a
+                       JOIN chain ON a.old_scope = chain.scope
+                      WHERE chain.depth < ?2
+                 )
+                 SELECT scope FROM chain ORDER BY depth DESC LIMIT 1",
+                params![scope, MAX_ALIAS_HOPS],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
+    /// Merge one scope into another. Chats and events keep the names they were
+    /// recorded under; the alias is what makes every read converge, which is
+    /// why undo is nothing but deleting it.
+    pub async fn merge_scope(&self, from: &str, into: &str) -> Result<()> {
+        let from = from.trim();
+        let into = into.trim();
+        if from.is_empty() || into.is_empty() {
+            anyhow::bail!("a scope needs a name");
+        }
+        let from = self.resolve_scope(from).await?;
+        let into = self.resolve_scope(into).await?;
+        if from == into {
+            anyhow::bail!("`{from}` already resolves to `{into}`");
+        }
+        let at = now();
+
+        self.write(move |conn| {
+            conn.execute(
+                "INSERT INTO scope_aliases (old_scope, new_scope, created_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(old_scope) DO UPDATE SET
+                     new_scope = excluded.new_scope,
+                     created_at = excluded.created_at",
+                params![from, into, at],
+            )?;
+
+            Ok(())
+        })
+        .await
+    }
+
+    /// Undo a merge; returns false when there was no alias to remove.
+    pub async fn unmerge_scope(&self, from: &str) -> Result<bool> {
+        let from = from.to_string();
+
+        self.write(move |conn| {
+            Ok(conn.execute(
+                "DELETE FROM scope_aliases WHERE old_scope = ?1",
+                params![from],
+            )? > 0)
+        })
+        .await
+    }
+
+    /// Every merge as (old scope, new scope), for the scope view.
+    pub async fn scope_aliases(&self) -> Result<Vec<(String, String)>> {
+        self.read(|conn| {
+            let mut statement =
+                conn.prepare("SELECT old_scope, new_scope FROM scope_aliases ORDER BY old_scope")?;
             let rows = statement
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -218,10 +321,34 @@ impl Database {
         .await
     }
 
-    /// Every scope with its chats and event count, newest activity first.
+    /// Every scope with its chats and event count, keyed by the live name:
+    /// a merged scope shows up as its target, not as a section of its own.
     pub async fn scope_summaries(&self) -> Result<Vec<ScopeSummary>> {
         self.read(|conn| {
-            let mut scopes: Vec<ScopeSummary> = Vec::new();
+            let aliases = {
+                let mut statement =
+                    conn.prepare("SELECT old_scope, new_scope FROM scope_aliases")?;
+                let rows = statement.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                rows.collect::<rusqlite::Result<HashMap<String, String>>>()?
+            };
+
+            // A union the operator just wrote must show up before the chat's
+            // next event materialises it, so unions win over the stored row.
+            let mut unions: HashMap<String, String> = HashMap::new();
+            {
+                let mut statement = conn.prepare("SELECT chat_id, scope FROM scope_unions")?;
+                let rows = statement.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (chat_id, scope) = row?;
+                    unions.insert(chat_id, fold_alias(&aliases, &scope));
+                }
+            }
+
+            let mut scopes: BTreeMap<String, ScopeSummary> = BTreeMap::new();
             let mut statement = conn.prepare(
                 "SELECT s.scope, s.rule, s.chat_id, c.channel, c.chat_type,
                         COALESCE(c.title, c.platform_id), COALESCE(c.last_seen, 0)
@@ -243,17 +370,59 @@ impl Database {
                 ))
             })?;
             for row in rows {
-                let (scope, rule, chat) = row?;
-                match scopes.last_mut() {
-                    Some(last) if last.scope == scope => {
-                        last.chats.push(chat);
-                    }
-                    _ => scopes.push(ScopeSummary {
+                let (stored, rule, chat) = row?;
+                let scope = match unions.get(&chat.chat_id) {
+                    Some(union) => union.clone(),
+                    None => fold_alias(&aliases, &stored),
+                };
+                scopes
+                    .entry(scope.clone())
+                    .or_insert_with(|| ScopeSummary {
                         scope,
                         rule,
-                        chats: vec![chat],
+                        chats: Vec::new(),
                         events: 0,
-                    }),
+                    })
+                    .chats
+                    .push(chat);
+            }
+
+            // A chat may be in a union before it ever spoke; still list it.
+            let mut pending = conn.prepare(
+                "SELECT u.scope, c.id, c.channel, c.chat_type,
+                        COALESCE(c.title, c.platform_id), COALESCE(c.last_seen, 0)
+                   FROM scope_unions u
+                   JOIN chats c ON c.id = u.chat_id
+                  ORDER BY u.scope, c.id",
+            )?;
+            let pending = pending
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        ScopeChat {
+                            chat_id: row.get(1)?,
+                            channel: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                            chat_type: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                            title: row.get(4)?,
+                            last_seen: row.get(5)?,
+                        },
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (stored, chat) in pending {
+                let scope = fold_alias(&aliases, &stored);
+                let summary = scopes.entry(scope.clone()).or_insert_with(|| ScopeSummary {
+                    scope,
+                    rule: crate::scope::ScopeRule::Union.as_str().to_string(),
+                    chats: Vec::new(),
+                    events: 0,
+                });
+                if !summary
+                    .chats
+                    .iter()
+                    .any(|known| known.chat_id == chat.chat_id)
+                {
+                    summary.chats.push(chat);
                 }
             }
 
@@ -265,15 +434,28 @@ impl Database {
                     Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            for (scope, count) in counted {
-                if let Some(summary) = scopes.iter_mut().find(|entry| entry.scope == scope) {
-                    summary.events = count;
+            for (stored, count) in counted {
+                let scope = fold_alias(&aliases, &stored);
+                if let Some(summary) = scopes.get_mut(&scope) {
+                    summary.events += count;
                 }
             }
 
-            Ok(scopes)
+            Ok(scopes.into_values().collect())
         })
         .await
+    }
+
+    /// The chats that live in a scope, aliases already folded in. Feeds the
+    /// audience preview the webui shows before a merge is confirmed.
+    pub async fn chats_in_scope(&self, scope: &str) -> Result<Vec<ScopeChat>> {
+        let summaries = self.scope_summaries().await?;
+
+        Ok(summaries
+            .into_iter()
+            .find(|entry| entry.scope == scope)
+            .map(|entry| entry.chats)
+            .unwrap_or_default())
     }
 }
 
@@ -441,6 +623,87 @@ mod tests {
             .unwrap();
         assert_eq!(rows[0].scope.as_deref(), Some("work"));
         assert!(thread_of(&event).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_merge_folds_the_old_scope_into_its_target() {
+        let database = memory_database().await;
+        database
+            .record_chat_scope("chat:1", "dm:person_a", "person")
+            .await
+            .unwrap();
+        database
+            .record_chat_scope("chat:2", "owner", "owner")
+            .await
+            .unwrap();
+
+        database.merge_scope("dm:person_a", "owner").await.unwrap();
+
+        assert_eq!(
+            database.resolve_scope("dm:person_a").await.unwrap(),
+            "owner"
+        );
+        let summaries = database.scope_summaries().await.unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].scope, "owner");
+        assert_eq!(summaries[0].chats.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn undoing_a_merge_brings_the_scope_back() {
+        let database = memory_database().await;
+        database
+            .record_chat_scope("chat:1", "dm:person_a", "person")
+            .await
+            .unwrap();
+        database.merge_scope("dm:person_a", "owner").await.unwrap();
+
+        assert!(database.unmerge_scope("dm:person_a").await.unwrap());
+        assert!(!database.unmerge_scope("dm:person_a").await.unwrap());
+
+        assert_eq!(
+            database.resolve_scope("dm:person_a").await.unwrap(),
+            "dm:person_a"
+        );
+        assert_eq!(
+            database.scope_summaries().await.unwrap()[0].scope,
+            "dm:person_a"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scope_cannot_merge_into_itself() {
+        let database = memory_database().await;
+
+        let error = database.merge_scope("owner", "owner").await.unwrap_err();
+        assert_eq!(error.to_string(), "`owner` already resolves to `owner`");
+
+        database.merge_scope("owner", "dm:person_a").await.unwrap();
+        let error = database
+            .merge_scope("owner", "dm:person_a")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "`dm:person_a` already resolves to `dm:person_a`"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_alias_chain_resolves_to_its_end() {
+        let database = memory_database().await;
+        database.merge_scope("chat:1", "chat:2").await.unwrap();
+        database.merge_scope("chat:2", "chat:3").await.unwrap();
+
+        assert_eq!(database.resolve_scope("chat:1").await.unwrap(), "chat:3");
+        assert_eq!(database.resolve_scope("chat:3").await.unwrap(), "chat:3");
+        assert_eq!(
+            database.scope_aliases().await.unwrap(),
+            vec![
+                ("chat:1".to_string(), "chat:2".to_string()),
+                ("chat:2".to_string(), "chat:3".to_string())
+            ]
+        );
     }
 
     #[tokio::test]
