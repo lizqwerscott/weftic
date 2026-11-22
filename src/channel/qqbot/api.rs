@@ -203,7 +203,9 @@ impl ApiClient {
         let value = self.request(Method::POST, &path, Some(body)).await?;
         let id = value.get("id").and_then(Value::as_str).unwrap_or_default();
 
-        Ok(SentMessage::new(id))
+        // `ref_idx` is the handle a later `message_reference` quotes; without
+        // it a reply to this message can only be shown as an empty reference.
+        Ok(SentMessage::new(id).with_ref_key(parse_ref_idx(&value)))
     }
 
     /// Upload bytes and return the `file_info` handle a media message carries.
@@ -790,6 +792,15 @@ pub fn media_message_body(
 
     body
 }
+/// The send response's `ext_info.ref_idx`: the handle a later
+/// `message_reference` quotes this message by, when the platform returned it.
+fn parse_ref_idx(value: &Value) -> Option<String> {
+    value
+        .pointer("/ext_info/ref_idx")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 /// How one outgoing text message is encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageFormat {
@@ -1361,6 +1372,15 @@ mod tests {
             message_body("hi", Some(&passive), MessageFormat::Text, None),
             json!({"content": "hi", "msg_type": 0, "msg_id": "msg-1", "msg_seq": 7})
         );
+    }
+
+    #[test]
+    fn the_send_response_handle_is_read_from_ext_info() {
+        assert_eq!(
+            parse_ref_idx(&json!({"id": "m1", "ext_info": {"ref_idx": "REFIDX_1=="}})),
+            Some("REFIDX_1==".to_string())
+        );
+        assert_eq!(parse_ref_idx(&json!({"id": "m1"})), None);
     }
 
     #[test]

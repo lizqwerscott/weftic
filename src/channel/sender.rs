@@ -48,11 +48,23 @@ impl ReplyAnchor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SentMessage {
     pub id: String,
+    /// The handle a later message would quote this one by, when the platform
+    /// returns it on send (QQ's `ext_info.ref_idx`).
+    pub ref_key: Option<String>,
 }
 
 impl SentMessage {
     pub fn new(id: impl Into<String>) -> Self {
-        Self { id: id.into() }
+        Self {
+            id: id.into(),
+            ref_key: None,
+        }
+    }
+
+    /// Attach the platform handle a quote would use.
+    pub fn with_ref_key(mut self, ref_key: Option<String>) -> Self {
+        self.ref_key = ref_key;
+        self
     }
 }
 
@@ -208,6 +220,9 @@ pub mod testing {
         /// A sender that cannot take attachments, for testing the router's
         /// per-channel advertisement.
         text_only: bool,
+        /// The handle the mock reports for a message it accepted, standing in
+        /// for a platform that returns one on send (QQ's `ref_idx`).
+        ref_key: Mutex<Option<String>>,
     }
 
     impl MockChannelSender {
@@ -241,6 +256,13 @@ pub mod testing {
         }
     }
 
+    impl MockChannelSender {
+        /// Make every send report this quote handle.
+        pub fn report_ref_key(&self, ref_key: Option<String>) {
+            *self.ref_key.lock().unwrap() = ref_key;
+        }
+    }
+
     impl ChannelSender for MockChannelSender {
         fn send_message<'a>(
             &'a self,
@@ -259,7 +281,8 @@ pub mod testing {
                     .lock()
                     .unwrap()
                     .push(reply.map(|anchor| (anchor.key.clone(), anchor.quote.clone())));
-                Ok(SentMessage::new(id))
+                let ref_key = self.ref_key.lock().unwrap().clone();
+                Ok(SentMessage::new(id).with_ref_key(ref_key))
             })
         }
 

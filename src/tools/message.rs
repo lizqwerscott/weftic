@@ -5,7 +5,7 @@ use genai::chat::ToolResponse;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::channel::sender::{ChannelSender, ReplyAnchor};
+use crate::channel::sender::{ChannelSender, ReplyAnchor, SentMessage};
 use crate::event::{EventId, EventOrigin};
 use crate::permissions::ToolGroup;
 use crate::thread::ThreadId;
@@ -131,6 +131,43 @@ impl MessageTool {
         Ok(ReplyAnchor::new(key).with_quote(quote))
     }
 
+    /// Record the handle the platform gave a message this tool just sent, so
+    /// a later quote of it still has its text.
+    async fn remember_sent(
+        &self,
+        ctx: &ToolContext,
+        thread: Option<&ThreadId>,
+        text: &str,
+        sent: &SentMessage,
+    ) {
+        let (Some(db), Some(ref_key)) = (ctx.db.as_ref(), sent.ref_key.as_deref()) else {
+            return;
+        };
+
+        let target = match (&self.target, thread) {
+            (Target::Fixed(_), _) => ctx.session_key.parse(),
+            (Target::Threaded(_), Some(thread)) => match db.thread_target(thread).await {
+                Ok(target) => target,
+                Err(error) => {
+                    tracing::warn!(target: "quotes", "reading the thread target failed: {error:#}");
+                    None
+                }
+            },
+            (Target::Threaded(_), None) => None,
+        };
+
+        let Some(target) = target else {
+            return;
+        };
+
+        if let Err(error) = db.record_sent_quote(&target, ref_key, text).await {
+            tracing::warn!(
+                target: "quotes",
+                "recording a sent message's quote handle failed: {error:#}"
+            );
+        }
+    }
+
     fn thread_arg(&self, thread: Option<String>) -> Result<ThreadId> {
         match &self.target {
             Target::Fixed(_) => Ok(ThreadId::from(thread.unwrap_or_default())),
@@ -247,10 +284,19 @@ impl Tool for MessageTool {
                     let sent = match &self.target {
                         Target::Fixed(sender) => sender.send_message(&text, reply.as_ref()).await?,
                         Target::Threaded(outbound) => {
-                            let thread = thread.expect("a threaded send resolved its thread");
-                            outbound.send(&thread, &text, reply.as_ref()).await?
+                            let thread = thread
+                                .as_ref()
+                                .expect("a threaded send resolved its thread");
+                            outbound.send(thread, &text, reply.as_ref()).await?
                         }
                     };
+                    // QQ returns a handle for the message it just accepted;
+                    // remember it so a reply to this message still resolves
+                    // to its text.
+                    if sent.ref_key.is_some() {
+                        self.remember_sent(&ctx, thread.as_ref(), &text, &sent)
+                            .await;
+                    }
                     Ok(format!("{}{}", Self::SENT_PREFIX, sent.id))
                 }
                 "edit" => {
@@ -744,6 +790,48 @@ mod tests {
             "{\"error\":\"execution failed: reply_to only applies to action `send`\",\"tool\":\"message\"}"
         );
         assert!(sender.edits().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_sent_message_records_the_handle_the_platform_returned() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let sender = MockChannelSender::new();
+        sender.report_ref_key(Some("REFIDX_sent==".to_string()));
+        let ctx = context_with_db(db.clone(), "agent:main:qq:default:direct:chat-1");
+
+        let response = call_with(
+            &router(sender.clone()),
+            &ctx,
+            json!({"action": "send", "text": "你好"}),
+        )
+        .await;
+
+        assert_eq!(response.content, "sent message msg_1");
+        let target = DeliveryTarget::direct(Channel::QQ, "default", "chat-1");
+        let quote = db
+            .quote_at(&target, "REFIDX_sent==")
+            .await
+            .unwrap()
+            .expect("a recorded send");
+        assert_eq!(quote.text, "你好");
+        assert_eq!(quote.event_id, None);
+    }
+
+    #[tokio::test]
+    async fn a_send_without_a_handle_records_nothing() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let sender = MockChannelSender::new();
+        let ctx = context_with_db(db.clone(), "agent:main:qq:default:direct:chat-1");
+
+        call_with(
+            &router(sender.clone()),
+            &ctx,
+            json!({"action": "send", "text": "你好"}),
+        )
+        .await;
+
+        let target = DeliveryTarget::direct(Channel::QQ, "default", "chat-1");
+        assert!(db.quote_at(&target, "msg_1").await.unwrap().is_none());
     }
 
     #[tokio::test]
