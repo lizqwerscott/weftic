@@ -139,6 +139,11 @@ impl AgentEngine {
         self.model.vision()
     }
 
+    /// The resolved chat model; the soft-trigger judge borrows the same client.
+    pub fn model(&self) -> Arc<dyn ChatModel> {
+        self.model.clone()
+    }
+
     pub fn init(&self) -> anyhow::Result<()> {
         info!("registered tools: {:?}", self.tool_router.names());
         Ok(())

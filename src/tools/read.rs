@@ -284,6 +284,19 @@ impl Tool for ReadThreadTool {
             };
             out.push_str(&format!("trigger_ids: {trigger_ids}\n"));
 
+            match self.database.watch(thread.as_str()).await? {
+                Some(watch) => {
+                    let remaining = (watch.expires_at - crate::event::Timestamp::now().as_millis())
+                        .max(0)
+                        / 60_000;
+                    out.push_str(&format!(
+                        "watch: {} (expires in {remaining} min)\n",
+                        watch.note
+                    ));
+                }
+                None => out.push_str("watch: none\n"),
+            }
+
             let mut worker_ids: Vec<String> = Vec::new();
             for worker in &workers {
                 worker_ids.push(format!("{} ({})", worker.id, worker.status));

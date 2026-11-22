@@ -1,24 +1,28 @@
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tracing::warn;
 
-use crate::access::Admission;
+use crate::access::{Admission, SoftTrigger};
 use crate::agent_engine::AgentEngine;
 use crate::channel::SessionKey;
 use crate::clock::Clock;
+use crate::config::reply_decision::ReplyDecisionConfig;
 use crate::context;
 use crate::database::Database;
-use crate::database::events::{AppendOutcome, StoredEvent};
+use crate::database::events::{AppendOutcome, EventQuery, StoredEvent};
+use crate::database::watches::ThreadWatch;
 use crate::event::{Event, EventId, EventOrigin, Timestamp};
 use crate::identity::ObservedIdentity;
 use crate::media::{self, ImageInliner, MEDIA_FETCH_TIMEOUT, MediaFetcher, MediaStore};
 use crate::output::OutputSink;
 use crate::projection::{self, InlineMedia, Projected, Roster};
+use crate::reply_judge::{JudgeRequest, ReplyJudge, Verdict};
 use crate::router::RouterHandle;
 use crate::session::Session;
 use crate::session::history::TurnStatus;
@@ -90,6 +94,17 @@ pub struct SessionManager {
     router: Option<RouterHandle>,
     /// Live task workers; a subscribed thread's events bypass the router.
     workers: Option<Arc<crate::worker::WorkerManager>>,
+    /// Soft reply decision; `None` keeps the hard-trigger-only gate.
+    reply_decision: Option<ReplyDecisionConfig>,
+    judge: Option<ReplyJudge>,
+    review_state: Arc<Mutex<ReviewState>>,
+}
+
+/// Per-thread cooldown and the global judge-call budget.
+#[derive(Default)]
+struct ReviewState {
+    last_by_thread: HashMap<String, Instant>,
+    calls: VecDeque<Instant>,
 }
 
 impl SessionManager {
@@ -111,6 +126,9 @@ impl SessionManager {
             clock,
             router: None,
             workers: None,
+            reply_decision: None,
+            judge: None,
+            review_state: Arc::new(Mutex::new(ReviewState::default())),
         }
     }
 
@@ -127,6 +145,13 @@ impl SessionManager {
         self
     }
 
+    /// Enable the soft reply decision (names + watch -> judge).
+    pub fn with_reply_decision(mut self, config: ReplyDecisionConfig) -> Self {
+        self.judge = Some(ReplyJudge::new(self.engine.model(), config.clone()));
+        self.reply_decision = Some(config);
+        self
+    }
+
     /// Append an inbound event (deduping it), then route it to its session.
     pub async fn ingest(
         &self,
@@ -139,9 +164,30 @@ impl SessionManager {
         media::tag_event(&mut event);
 
         let key = session_key_for(&event, &self.agent_id)?;
+        // A watch is a soft trigger, so it has to be read before the gate.
+        let watch = match crate::thread::thread_of(&event) {
+            Some(thread) if self.reply_decision.as_ref().is_some_and(|c| c.enabled) => {
+                match self.database.watch(thread.as_str()).await {
+                    Ok(watch) => watch,
+                    Err(error) => {
+                        warn!(target: "reply", "reading the thread watch failed: {error:#}");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         // The gate runs before any turn is created; a denied event is still
         // recorded below (audit + dedup), it just never reaches a session.
-        let admission = self.resolver.admit(&event);
+        let soft = self
+            .reply_decision
+            .as_ref()
+            .filter(|config| config.enabled)
+            .map(|config| SoftTrigger {
+                names: &config.names,
+                watch: watch.is_some(),
+            });
+        let admission = self.resolver.admit_with(&event, soft);
 
         match self.database.append_event(&event).await? {
             AppendOutcome::Duplicate(event_id) => Ok(IngestOutcome::Duplicate { event_id }),
@@ -178,8 +224,44 @@ impl SessionManager {
                     }
                 }
 
+                if admission == Admission::NeedsReview && self.router.is_none() {
+                    self.database.mark_event_route(event_id, "blocked").await?;
+                    tracing::info!(target: "reply", "review without a router; dropped");
+                    return Ok(IngestOutcome::Ignored { event_id });
+                }
+
                 if let Some(router) = &self.router {
-                    router.submit(stored).await?;
+                    let note = if admission == Admission::NeedsReview {
+                        let thread = crate::thread::thread_of(&stored.event)
+                            .ok_or_else(|| anyhow!("review event has no thread"))?;
+                        if !self.judge_allowed(thread.as_str()) {
+                            self.database.mark_event_route(event_id, "blocked").await?;
+                            tracing::info!(target: "reply", "judge budget/cooldown skipped `{thread}`");
+                            return Ok(IngestOutcome::Ignored { event_id });
+                        }
+                        match self
+                            .run_judge(&stored, thread.as_str(), watch.as_ref())
+                            .await
+                        {
+                            Some(verdict) if verdict.notify => {
+                                let cause = if watch.is_some() { "watch" } else { "name" };
+                                tracing::info!(target: "reply", "judge admitted `{thread}` ({cause}): {}", verdict.reason);
+                                Some(format!("{cause}: {}", verdict.reason))
+                            }
+                            Some(verdict) => {
+                                tracing::info!(target: "reply", "judge declined `{thread}`: {}", verdict.reason);
+                                self.database.mark_event_route(event_id, "blocked").await?;
+                                return Ok(IngestOutcome::Ignored { event_id });
+                            }
+                            None => {
+                                self.database.mark_event_route(event_id, "blocked").await?;
+                                return Ok(IngestOutcome::Ignored { event_id });
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    router.submit_with_note(stored, note).await?;
                     self.database.mark_event_route(event_id, "router").await?;
                     let _ = reply.send(Ok(()));
                     return Ok(IngestOutcome::Dispatched { event_id });
@@ -202,6 +284,80 @@ impl SessionManager {
                 Ok(IngestOutcome::Turn { event_id })
             }
         }
+    }
+
+    /// Whether this thread may spend a judge call now: per-thread cooldown,
+    /// plus the global ten-minute budget.
+    fn judge_allowed(&self, thread: &str) -> bool {
+        let Some(config) = &self.reply_decision else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut state = self
+            .review_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .calls
+            .retain(|call| now.duration_since(*call) < Duration::from_secs(600));
+        if state.calls.len() >= config.max_judge_per_10min {
+            return false;
+        }
+        if let Some(last) = state.last_by_thread.get(thread)
+            && now.duration_since(*last) < Duration::from_secs(config.cooldown_secs)
+        {
+            return false;
+        }
+        state.calls.push_back(now);
+        state.last_by_thread.insert(thread.to_owned(), now);
+        true
+    }
+
+    /// Ask the judge about one message, with the recent thread as context.
+    /// Any failure degrades to "do not wake the router".
+    async fn run_judge(
+        &self,
+        stored: &StoredEvent,
+        thread: &str,
+        watch: Option<&ThreadWatch>,
+    ) -> Option<Verdict> {
+        let judge = self.judge.as_ref()?;
+        let config = self.reply_decision.as_ref()?;
+        let (_, mut recent) = self
+            .database
+            .list_events(EventQuery {
+                thread: Some(thread.to_owned()),
+                limit: config.context_messages + 1,
+                ..Default::default()
+            })
+            .await
+            .ok()?;
+        recent.retain(|event| event.id != stored.id);
+        recent.truncate(config.context_messages);
+        recent.reverse();
+
+        let EventOrigin::Platform(platform) = &stored.event.origin else {
+            return None;
+        };
+        let text = stored.event.plain_text();
+        if text.trim().is_empty() {
+            return None;
+        }
+        let sender = platform
+            .envelope
+            .sender_name
+            .as_deref()
+            .unwrap_or(&platform.envelope.sender_platform_id);
+        judge
+            .judge(&JudgeRequest {
+                id: stored.id,
+                thread,
+                text: &text,
+                sender,
+                recent: &recent,
+                watch,
+            })
+            .await
     }
 
     /// Best-effort: record the sender's current name. The event itself is the
@@ -464,7 +620,7 @@ mod tests {
     use genai::chat::{StopReason, Usage};
 
     use super::*;
-    use crate::access::AccessPolicy;
+    use crate::access::{AccessPolicy, GroupAccess};
     use crate::agent_engine::AgentEngine;
     use crate::channel::registry::ChannelRegistry;
     use crate::channel::registry::testing::MockRuntime;
@@ -472,6 +628,7 @@ mod tests {
     use crate::channel::{Channel, DeliveryTarget};
     use crate::config::channel::ChannelTemplates;
     use crate::config::model_provider::testing::{ScriptedModel, text_events, tool_call_events};
+    use crate::config::reply_decision::ReplyDecisionConfig;
     use crate::config::system_prompt::SystemPromptConfig;
     use crate::database::events::EventQuery;
     use crate::event::{ActorRef, DedupKey, Media, MediaHandle, Part};
@@ -1935,5 +2092,135 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(seen, "w1 did not see the broadcast event");
+    }
+    #[tokio::test]
+    async fn a_group_name_goes_through_the_judge_before_the_router() {
+        let sender = MockChannelSender::new();
+        let sample = Event::platform_text(
+            DeliveryTarget::group(Channel::Telegram, "default", "-100"),
+            ActorRef::new("member_x"),
+            "1".to_string(),
+            "铃喵 在吗",
+        );
+        let thread = crate::thread::thread_of(&sample).unwrap();
+
+        let model = ScriptedModel::new(vec![
+            text_events("{\"notify\": true, \"reason\": \"asked the bot\", \"confidence\": 0.9}"),
+            tool_call_events(
+                "m1",
+                "message",
+                serde_json::json!({"action": "send", "text": "在的", "thread": thread.to_string()}),
+            ),
+            text_events("done"),
+        ]);
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let media = Arc::new(MediaStore::new(crate::workspace::temp_base("judge-media")).unwrap());
+        let prompts = SystemPromptManager::new(
+            &SystemPromptConfig {
+                character_path: PathBuf::from("./characters/default.md"),
+            },
+            ["router".to_string()],
+        )
+        .unwrap();
+        let mut tool_router = ToolRouter::new();
+        tool_router.register_builtin_tools().unwrap();
+        let engine = Arc::new(AgentEngine::new(
+            model.clone(),
+            media.clone(),
+            tool_router,
+            prompts,
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Telegram, MockRuntime::outbound(sender.clone()));
+        let registry = Arc::new(registry);
+        let mut templates = HashMap::new();
+        templates.insert(
+            Channel::Telegram,
+            ChannelTemplates::uniform("telegram_direct"),
+        );
+        let resolver = SessionResolver::new(
+            crate::workspace::temp_base("judge-session"),
+            templates,
+            registry.clone(),
+            Permissions::default(),
+            AccessPolicy {
+                dm_allow: Vec::new(),
+                groups: vec![GroupAccess {
+                    id: "telegram:-100".to_string(),
+                    deny: Vec::new(),
+                }],
+            },
+        );
+        let config = crate::config::super_agent::SuperAgentConfig {
+            batch_window_ms: 50,
+            ..Default::default()
+        };
+        let manager = SessionManager::new(
+            engine.clone(),
+            resolver,
+            "main",
+            database.clone(),
+            media,
+            Clock::utc(),
+        )
+        .with_router(crate::router::spawn(
+            engine,
+            database,
+            registry,
+            &config,
+            crate::workspace::temp_base("judge-router"),
+            Clock::utc(),
+        ))
+        .with_reply_decision(ReplyDecisionConfig {
+            enabled: true,
+            names: vec!["铃喵".to_string()],
+            ..Default::default()
+        });
+
+        let (reply, reply_rx) = oneshot::channel();
+        let outcome = manager
+            .ingest(sample, Arc::new(RecordingSink::default()), reply)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, IngestOutcome::Dispatched { .. }));
+        assert!(reply_rx.await.unwrap().is_ok());
+
+        for _ in 0..100 {
+            if !sender.sent().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let sent = sender.sent();
+        assert_eq!(
+            sent.len(),
+            1,
+            "the judge-approved message reached the router"
+        );
+        assert_eq!(sent[0].text, "在的");
+
+        assert_eq!(model.requests().len(), 3, "judge, message tool, wrap-up");
+        let judge = request_json(&model, 0);
+        assert!(
+            judge.contains("铃喵 在吗"),
+            "judge missed the text: {judge}"
+        );
+        assert!(
+            judge.contains("[watch]"),
+            "judge missed the watch slot: {judge}"
+        );
+        let router = request_json(&model, 1);
+        assert!(
+            router.contains("[reply decision]"),
+            "router did not see the judge note: {router}"
+        );
+        assert!(
+            router.contains("name: asked the bot"),
+            "router did not see the reason: {router}"
+        );
     }
 }

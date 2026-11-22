@@ -10,6 +10,7 @@ pub mod outbound;
 pub mod read;
 pub mod report;
 pub mod send_file;
+pub mod watch;
 
 use std::{collections::HashMap, fmt, pin::Pin, sync::Arc};
 

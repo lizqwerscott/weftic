@@ -18,6 +18,7 @@ use weftic::tools::dispatch::DispatchTool;
 use weftic::tools::handback::HandbackTool;
 use weftic::tools::read::{ReadThreadTool, ReadTriggerTool, ReadWorkerTool};
 use weftic::tools::report::ReportTool;
+use weftic::tools::watch::WatchTool;
 use weftic::worker::WorkerManager;
 
 /// Log to stderr, defaulting to `info`; override with `RUST_LOG`.
@@ -89,6 +90,12 @@ async fn main() -> Result<()> {
         tool_router.register(ReadTriggerTool::new(database.clone()))?;
         tool_router.register(ReadThreadTool::new(database.clone()))?;
         tool_router.register(ReadWorkerTool::new(database.clone()))?;
+    }
+    if config.reply_decision.enabled {
+        tool_router.register(WatchTool::new(
+            database.clone(),
+            config.reply_decision.clone(),
+        ))?;
     }
 
     let channel_templates = config.channel_templates()?;
@@ -174,6 +181,9 @@ async fn main() -> Result<()> {
     }
     if let Some(workers) = &workers {
         manager = manager.with_workers(workers.clone());
+    }
+    if config.reply_decision.enabled {
+        manager = manager.with_reply_decision(config.reply_decision.clone());
     }
     let manager = Arc::new(manager);
 

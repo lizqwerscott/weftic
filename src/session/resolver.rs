@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::access::{AccessPolicy, Admission};
+use crate::access::{AccessPolicy, Admission, SoftTrigger};
 use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode};
 use crate::channel::registry::ChannelRegistry;
 use crate::channel::{Channel, ChannelChatType, DeliveryTarget, SessionKey};
@@ -63,6 +63,11 @@ impl SessionResolver {
     /// Runs before a session is created (`SessionManager::ingest`).
     pub fn admit(&self, event: &Event) -> Admission {
         self.access.decide(event)
+    }
+
+    /// Admission with the optional soft-trigger layer (names/watch).
+    pub fn admit_with(&self, event: &Event, soft: Option<SoftTrigger<'_>>) -> Admission {
+        self.access.decide_with(event, soft)
     }
 
     /// The media downloader for `channel`, if the channel has one.

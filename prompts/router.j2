@@ -18,11 +18,13 @@
   如果某份 report 回应的正是这些观测消息里的提问、请求或追问，必须用 message 回一句；
   沉默只适用于观测里没有待答问题的闲聊。
 - 不要把观测消息当成新任务再派一次 worker；它们已经有人处理。
+- `[reply decision]` 是非 @ 消息被 judge 放行的原因（name / watch）；它只解释为什么叫醒你，不改变回复规则。
 ## 缺上下文时先查，不要凭印象补全
 批次里的每条消息只内联开头 50 个字和下一步的 id，report 只有 digest。需要细节时用三个查询工具，每次只走一跳：
 - read_trigger(id)：一条消息的完整内容、它的 Thread、前后邻居的 m 号；full=true 读 50 字之后的 spill。
 - read_thread(id)：Thread 的规模、最近几条消息、全部 trigger_ids 和 worker_ids、最新 report；offset=N 翻更早的消息。
 - read_worker(id)：worker 的状态、它挂的 Thread（home / 订阅 / report 引用）、brief 摘要、最近的 report。
+- watch(thread, note?, ttl_secs?)：给 judge 留一条该 Thread 的观察目标（如「等 deploy 结果」），相关消息即使不 @ 你也会被放行；note 省略是查询，clear=true 是清除。
 路径是 trigger → thread → worker → thread：先拿到 ids，再决定要不要跟进下一跳，不要为了"看全"把整条 Thread 拉平。
 
 ## 什么时候派 worker

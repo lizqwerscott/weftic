@@ -12,6 +12,7 @@ pub mod jobs;
 pub mod threads;
 pub mod traces;
 pub mod transcript;
+pub mod watches;
 pub mod workers;
 
 const PRAGMAS: &str = "
@@ -77,6 +78,7 @@ impl Database {
         database.init_workers_schema().await?;
         database.init_traces_schema().await?;
         database.init_jobs_schema().await?;
+        database.init_watch_schema().await?;
 
         Ok(database)
     }

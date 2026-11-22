@@ -33,10 +33,27 @@ pub struct GroupAccess {
 pub enum Admission {
     Granted,
     Denied,
+    /// A group message that names the bot (or matches a router watch) without
+    /// a hard trigger; the judge decides whether the router should see it.
+    NeedsReview,
+}
+
+/// The soft-trigger inputs: configured bot names and whether the thread has an
+/// active watch. The hard triggers are checked first and never need this.
+#[derive(Debug, Clone, Copy)]
+pub struct SoftTrigger<'a> {
+    pub names: &'a [String],
+    pub watch: bool,
 }
 
 impl AccessPolicy {
     pub fn decide(&self, event: &Event) -> Admission {
+        self.decide_with(event, None)
+    }
+
+    /// Admission with the optional soft-trigger layer. `soft = None` is the
+    /// plain hard-trigger policy (what tests and disabled configs see).
+    pub fn decide_with(&self, event: &Event, soft: Option<SoftTrigger<'_>>) -> Admission {
         let EventOrigin::Platform(platform) = &event.origin else {
             // Runtime events are produced internally, not by an external principal.
             return Admission::Granted;
@@ -50,7 +67,7 @@ impl AccessPolicy {
             _ => match target.chat_type() {
                 ChannelChatType::Direct => self.decide_direct(target),
                 ChannelChatType::Group => {
-                    self.decide_group(target, &platform.envelope, &platform.parts)
+                    self.decide_group(target, &platform.envelope, &platform.parts, soft)
                 }
             },
         }
@@ -73,6 +90,7 @@ impl AccessPolicy {
         target: &DeliveryTarget,
         envelope: &Envelope,
         parts: &[Part],
+        soft: Option<SoftTrigger<'_>>,
     ) -> Admission {
         let Some(group) = self
             .groups
@@ -88,7 +106,25 @@ impl AccessPolicy {
         }
 
         if triggers(envelope, parts) {
-            Admission::Granted
+            return Admission::Granted;
+        }
+
+        let Some(soft) = soft else {
+            return Admission::Denied;
+        };
+        if soft.watch {
+            return Admission::NeedsReview;
+        }
+        let Some(text) = text_of(parts) else {
+            return Admission::Denied;
+        };
+        let lower = text.to_lowercase();
+        if soft
+            .names
+            .iter()
+            .any(|name| !name.is_empty() && lower.contains(&name.to_lowercase()))
+        {
+            Admission::NeedsReview
         } else {
             Admission::Denied
         }
@@ -258,6 +294,76 @@ mod tests {
         let event = platform_event(group("-100"), "/status");
 
         assert_eq!(policy.decide(&event), Admission::Granted);
+    }
+
+    #[test]
+    fn a_name_in_a_listed_group_needs_review() {
+        let policy = policy(&[], &[("telegram:-100", &[])]);
+        let event = platform_event(group("-100"), "铃喵 今天上线吗");
+        let names = vec!["铃喵".to_string()];
+
+        assert_eq!(
+            policy.decide_with(
+                &event,
+                Some(SoftTrigger {
+                    names: &names,
+                    watch: false
+                })
+            ),
+            Admission::NeedsReview
+        );
+    }
+
+    #[test]
+    fn a_watch_in_a_listed_group_needs_review() {
+        let policy = policy(&[], &[("telegram:-100", &[])]);
+        let event = platform_event(group("-100"), "deploy is green");
+        let names = Vec::new();
+
+        assert_eq!(
+            policy.decide_with(
+                &event,
+                Some(SoftTrigger {
+                    names: &names,
+                    watch: true
+                })
+            ),
+            Admission::NeedsReview
+        );
+    }
+
+    #[test]
+    fn a_hard_trigger_beats_the_soft_layer() {
+        let policy = policy(&[], &[("telegram:-100", &[])]);
+        let mut event = platform_event(group("-100"), "@weftic_bot hi");
+        envelope_mut(&mut event).mentions.push(Mention {
+            actor: Some(ActorRef::new("member_bot")),
+            platform_id: Some("424242".to_string()),
+            username: Some("weftic_bot".to_string()),
+            name: "weftic_bot".to_string(),
+            is_bot: true,
+            is_self: true,
+        });
+        let names = vec!["铃喵".to_string()];
+
+        assert_eq!(
+            policy.decide_with(
+                &event,
+                Some(SoftTrigger {
+                    names: &names,
+                    watch: false
+                })
+            ),
+            Admission::Granted
+        );
+    }
+
+    #[test]
+    fn without_the_soft_layer_a_name_is_denied() {
+        let policy = policy(&[], &[("telegram:-100", &[])]);
+        let event = platform_event(group("-100"), "铃喵 今天上线吗");
+
+        assert_eq!(policy.decide(&event), Admission::Denied);
     }
 
     #[test]

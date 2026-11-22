@@ -76,6 +76,25 @@ max_batch = 20
 # Prompt template under prompts/.
 template = "router"
 
+[reply_decision]
+# Soft trigger for groups: a message that names the bot (or matches a router
+# watch) goes through a cheap judge before it may wake the router. Hard
+# triggers (@bot, reply to bot, /command) always pass and never call the judge.
+enabled = false
+# Case-insensitive bot names; a message containing one is reviewed.
+names = ["铃喵"]
+# Recent thread messages handed to the judge, and its hard deadline.
+context_messages = 8
+timeout_ms = 4000
+# At most one judge call per thread per cooldown, and a global 10-minute cap.
+cooldown_secs = 30
+max_judge_per_10min = 20
+# Verdicts below this confidence are treated as "do not reply".
+min_confidence = 0.5
+# Default watch lifetime and the longest note the router may store.
+watch_ttl_secs = 7200
+watch_note_max_chars = 200
+
 [webui]
 # Read-only HTTP API for the webui (events, threads, sessions, trajectories,
 # workers). Off by default; when on, `token` is mandatory (literal secret or

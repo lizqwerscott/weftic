@@ -40,7 +40,9 @@ use crate::workspace::WorkspacePolicy;
 
 /// What the router is woken for: a platform event, or a worker report.
 enum RouterInput {
-    Event(StoredEvent),
+    /// The event, plus an optional note from the reply-decision judge so the
+    /// router sees why an un-mentioned message woke it.
+    Event(StoredEvent, Option<String>),
     Report(WorkerReport),
 }
 
@@ -71,8 +73,13 @@ impl RouterHandle {
     }
 
     pub async fn submit(&self, event: StoredEvent) -> Result<()> {
+        self.submit_with_note(event, None).await
+    }
+
+    /// Queue an event the soft-trigger judge admitted, with its reason.
+    pub async fn submit_with_note(&self, event: StoredEvent, note: Option<String>) -> Result<()> {
         self.tx
-            .send(RouterInput::Event(event))
+            .send(RouterInput::Event(event, note))
             .await
             .map_err(|_| anyhow!("the router task has stopped"))
     }
@@ -183,9 +190,15 @@ async fn run(
 
         let mut events = Vec::new();
         let mut reports = Vec::new();
+        let mut notes = Vec::new();
         for input in batch {
             match input {
-                RouterInput::Event(event) => events.push(event),
+                RouterInput::Event(event, note) => {
+                    if let Some(note) = note {
+                        notes.push((event.id, note));
+                    }
+                    events.push(event);
+                }
                 RouterInput::Report(report) => reports.push(report),
             }
         }
@@ -201,6 +214,7 @@ async fn run(
             &clock,
             &mut session,
             events,
+            notes,
             observed_events,
             reports,
             &sink,
@@ -271,6 +285,7 @@ async fn flush(
     clock: &Clock,
     session: &mut Session,
     events: Vec<StoredEvent>,
+    notes: Vec<(EventId, String)>,
     observed: Vec<StoredEvent>,
     reports: Vec<WorkerReport>,
     sink: &Arc<dyn OutputSink>,
@@ -356,6 +371,12 @@ async fn flush(
             .unwrap_or_else(Timestamp::now);
 
         let mut text = message.content.texts().join("\n");
+        if !notes.is_empty() {
+            text.push_str("\n\n[reply decision]");
+            for (id, note) in &notes {
+                text.push_str(&format!("\n- m{}: {note}", id.0));
+            }
+        }
         if let Some(observations) = &observations {
             text.push_str("\n\n");
             text.push_str(observations);
