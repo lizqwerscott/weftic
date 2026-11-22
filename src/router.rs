@@ -396,6 +396,51 @@ async fn folded_memory(
     }
 }
 
+/// What is known about the people speaking in this batch. Profiles are global,
+/// so this never depends on the scope — only on who is talking. Best effort:
+/// a profile failure must never cost a turn.
+async fn people_block(
+    database: &Arc<Database>,
+    events: &[StoredEvent],
+    roster: &Roster,
+    memory: &MemoryConfig,
+) -> Option<String> {
+    if memory.carry_facts == 0 || memory.carry_people == 0 {
+        return None;
+    }
+
+    // Newest speaker first: a batch is oldest-first, and the people who just
+    // talked are the ones a profile is about.
+    let mut refs: Vec<String> = Vec::new();
+    for actor in projection::sender_refs(events).into_iter().rev() {
+        let reference = actor.as_str().to_string();
+        if !refs.contains(&reference) {
+            refs.push(reference);
+        }
+        if refs.len() >= memory.carry_people {
+            break;
+        }
+    }
+    if refs.is_empty() {
+        return None;
+    }
+
+    let rows = match database.person_facts(&refs, memory.carry_facts).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            warn!(target: "router", "loading the profiles of a batch failed: {error:#}");
+            return None;
+        }
+    };
+
+    let names: std::collections::HashMap<String, String> = roster
+        .entries()
+        .map(|(actor, name)| (actor.as_str().to_string(), name.to_string()))
+        .collect();
+
+    crate::memory::people_block(&rows, &names)
+}
+
 /// The context block for events that went straight to a worker. The router
 /// did not act on them, but it must not be blind to them either.
 async fn observed_block(database: &Arc<Database>, observed: &[StoredEvent]) -> Option<String> {
@@ -534,12 +579,14 @@ async fn flush(
         // Folded memory rides in the carrier, never in the stable prefix: it
         // changes whenever a segment closes, and only the tail may carry that.
         let folded = folded_memory(database, &session.scope(), memory).await;
+        let people = people_block(database, &events, &roster, memory).await;
         let carrier = context::carrier_with_memory(
             &events,
             &roster,
             session.turn_count(),
             clock,
             folded.as_deref(),
+            people.as_deref(),
         );
         let now = events
             .iter()

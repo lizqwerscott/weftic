@@ -52,6 +52,18 @@ pub struct NewSegment<'a> {
     pub status: &'a str,
 }
 
+/// One stable fact about one person. Facts are keyed by the platform ref they
+/// were seen under, so claiming two refs into one person merges their facts
+/// without touching a row here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonFactRecord {
+    pub actor_ref: String,
+    pub fact: String,
+    /// The segment the fact was last confirmed in.
+    pub segment_id: i64,
+    pub updated_at: i64,
+}
+
 /// A scope with undistilled events, as the service sees it on one tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingScope {
@@ -83,7 +95,18 @@ impl Database {
                      scope             TEXT PRIMARY KEY,
                      last_event_id     INTEGER NOT NULL,
                      last_distilled_at INTEGER NOT NULL
-                 );",
+                 );
+                 CREATE TABLE IF NOT EXISTS person_facts (
+                     actor_ref  TEXT NOT NULL,
+                     fact_key   TEXT NOT NULL,
+                     fact       TEXT NOT NULL,
+                     segment_id INTEGER NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     PRIMARY KEY (actor_ref, fact_key)
+                 );
+                 CREATE INDEX IF NOT EXISTS person_facts_recent
+                     ON person_facts(actor_ref, updated_at DESC);",
             )?;
 
             Ok(())
@@ -269,6 +292,118 @@ impl Database {
         .await
     }
 
+    /// Folds a segment's people into the global fact table. Facts dedupe on a
+    /// normalised key, so repeating one only refreshes it; `created_at` keeps
+    /// the first sighting, `updated_at` the latest.
+    pub async fn record_person_facts(
+        &self,
+        segment_id: i64,
+        facts: &[(String, String)],
+    ) -> Result<usize> {
+        let rows: Vec<(String, String, String)> = facts
+            .iter()
+            .filter_map(|(actor, fact)| {
+                let actor = actor.trim();
+                let fact = fact.trim();
+                let key = fact_key(fact);
+                if actor.is_empty() || key.is_empty() {
+                    return None;
+                }
+                Some((actor.to_owned(), key, fact.to_owned()))
+            })
+            .collect();
+        if rows.is_empty() {
+            return Ok(0);
+        }
+
+        let now = Timestamp::now().as_millis();
+        self.write(move |conn| {
+            let tx = conn.transaction()?;
+            for (actor, key, fact) in &rows {
+                tx.execute(
+                    "INSERT INTO person_facts
+                         (actor_ref, fact_key, fact, segment_id, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+                     ON CONFLICT(actor_ref, fact_key) DO UPDATE SET
+                         fact = excluded.fact,
+                         segment_id = excluded.segment_id,
+                         updated_at = excluded.updated_at",
+                    params![actor, key, fact, segment_id, now],
+                )?;
+            }
+            tx.commit()?;
+            Ok(rows.len())
+        })
+        .await
+    }
+
+    /// The newest facts of each of `refs`, at most `limit` per person.
+    pub async fn person_facts(
+        &self,
+        refs: &[String],
+        limit: usize,
+    ) -> Result<Vec<PersonFactRecord>> {
+        if refs.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let refs = refs.to_vec();
+        let limit = limit as i64;
+        self.read(move |conn| {
+            let placeholders = (1..=refs.len())
+                .map(|index| format!("?{index}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT actor_ref, fact, segment_id, updated_at FROM (
+                     SELECT actor_ref, fact, segment_id, updated_at,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY actor_ref
+                                ORDER BY updated_at DESC, rowid DESC
+                            ) AS rank
+                       FROM person_facts
+                      WHERE actor_ref IN ({placeholders})
+                 )
+                 WHERE rank <= ?{}
+                 ORDER BY actor_ref, rank",
+                refs.len() + 1
+            );
+            let mut statement = conn.prepare(&sql)?;
+            let mut binds: Vec<&dyn rusqlite::ToSql> = refs
+                .iter()
+                .map(|value| value as &dyn rusqlite::ToSql)
+                .collect();
+            binds.push(&limit);
+            let rows = statement.query_map(binds.as_slice(), person_fact_row)?;
+
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// Every known fact of one person, newest first.
+    pub async fn person_facts_of(
+        &self,
+        actor_ref: &str,
+        limit: usize,
+    ) -> Result<Vec<PersonFactRecord>> {
+        let actor_ref = actor_ref.to_owned();
+        let limit = limit as i64;
+        self.read(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT actor_ref, fact, segment_id, updated_at
+                   FROM person_facts
+                  WHERE actor_ref = ?1
+                  ORDER BY updated_at DESC, rowid DESC
+                  LIMIT ?2",
+            )?;
+            let rows = statement.query_map(params![actor_ref, limit], person_fact_row)?;
+
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
     /// The newest successful segments of a scope, oldest first so a carrier
     /// reads like a timeline.
     pub async fn recent_segments(&self, scope: &str, limit: usize) -> Result<Vec<Segment>> {
@@ -334,6 +469,25 @@ impl Database {
         })
         .await
     }
+}
+
+fn person_fact_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersonFactRecord> {
+    Ok(PersonFactRecord {
+        actor_ref: row.get(0)?,
+        fact: row.get(1)?,
+        segment_id: row.get(2)?,
+        updated_at: row.get(3)?,
+    })
+}
+
+/// Normalises a fact so the same statement seen twice lands on one row:
+/// lowercase, whitespace collapsed, trailing punctuation dropped.
+fn fact_key(fact: &str) -> String {
+    let lowered = fact.trim().to_lowercase();
+    let collapsed = lowered.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_end_matches(['.', '!', '?', '。', '！', '？', '，', ',']);
+
+    trimmed.chars().take(120).collect()
 }
 
 fn segment_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Segment> {
@@ -490,6 +644,66 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn repeating_a_fact_refreshes_it_instead_of_stacking() {
+        let database = database().await;
+        let facts = vec![("member_a".to_string(), "担心周五上线".to_string())];
+        assert_eq!(database.record_person_facts(3, &facts).await.unwrap(), 1);
+
+        let again = vec![("member_a".to_string(), "担心周五上线。".to_string())];
+        assert_eq!(database.record_person_facts(4, &again).await.unwrap(), 1);
+
+        let rows = database
+            .person_facts(&["member_a".to_string()], 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].fact, "担心周五上线。");
+        assert_eq!(rows[0].segment_id, 4, "the latest sighting wins");
+    }
+
+    #[tokio::test]
+    async fn facts_are_capped_per_person_and_kept_apart() {
+        let database = database().await;
+        for (index, fact) in ["prefers nights", "ships on fridays", "writes rust"]
+            .iter()
+            .enumerate()
+        {
+            database
+                .record_person_facts(
+                    index as i64 + 1,
+                    &[("member_a".to_string(), fact.to_string())],
+                )
+                .await
+                .unwrap();
+        }
+        database
+            .record_person_facts(
+                9,
+                &[("member_b".to_string(), "owns the deploy".to_string())],
+            )
+            .await
+            .unwrap();
+
+        let rows = database
+            .person_facts(&["member_a".to_string(), "member_b".to_string()], 2)
+            .await
+            .unwrap();
+        let of_a: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.actor_ref == "member_a")
+            .map(|row| row.fact.as_str())
+            .collect();
+        assert_eq!(of_a.len(), 2, "{rows:?}");
+        assert!(of_a.contains(&"writes rust"));
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.actor_ref == "member_b")
+                .count(),
+            1
         );
     }
 }

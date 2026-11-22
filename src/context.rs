@@ -18,18 +18,19 @@ pub fn carrier(
     turn_index: usize,
     clock: &Clock,
 ) -> Option<ChatMessage> {
-    carrier_with_memory(events, roster, turn_index, clock, None)
+    carrier_with_memory(events, roster, turn_index, clock, None, None)
 }
 
-/// The same carrier with the scope's folded memory appended. Segments ride in
-/// the carrier rather than the stable prefix: they change every time one
-/// closes, and only the tail may carry that.
+/// The same carrier with the scope's folded memory and the speakers' profiles
+/// appended. Both ride in the carrier rather than the stable prefix: they change
+/// without the prompt changing, and only the tail may carry that.
 pub fn carrier_with_memory(
     events: &[StoredEvent],
     roster: &Roster,
     turn_index: usize,
     clock: &Clock,
     memory: Option<&str>,
+    people: Option<&str>,
 ) -> Option<ChatMessage> {
     let platform = events
         .iter()
@@ -72,6 +73,12 @@ pub fn carrier_with_memory(
         && !memory.is_empty()
     {
         lines.push(memory.to_string());
+    }
+
+    if let Some(people) = people
+        && !people.is_empty()
+    {
+        lines.push(people.to_string());
     }
 
     lines.push("</runtime-context>".to_string());
@@ -361,6 +368,7 @@ mod tests {
                 0,
                 &Clock::utc(),
                 Some("[memory] - s3 e1201–e1240: 部署定了"),
+                None,
             )
             .unwrap(),
         );
@@ -400,9 +408,37 @@ mod tests {
             0,
             &Clock::utc(),
             Some(""),
+            Some(""),
         )
         .unwrap();
 
         assert_eq!(content(&plain), content(&with_empty));
+    }
+
+    #[test]
+    fn a_people_block_rides_after_the_memory_block() {
+        let event = with_bot(text_event(
+            DeliveryTarget::direct(Channel::Telegram, "default", "1"),
+            "hi",
+        ));
+
+        let text = content(
+            &carrier_with_memory(
+                &[stored(1, event)],
+                &roster(&[("member_a", "Ali")]),
+                0,
+                &Clock::utc(),
+                Some("[memory] - s3 e1–e2: 部署定了"),
+                Some("[people] - Ali (member_a)\n  · 担心周五上线"),
+            )
+            .unwrap(),
+        );
+
+        assert!(
+            text.ends_with(
+                "[memory] - s3 e1–e2: 部署定了\n[people] - Ali (member_a)\n  · 担心周五上线\n</runtime-context>"
+            ),
+            "{text}"
+        );
     }
 }

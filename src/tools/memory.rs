@@ -24,6 +24,8 @@ const LIST_SEGMENTS: usize = 10;
 const PREVIEW_CHARS: usize = 200;
 /// The largest page a range request may ask for.
 const RANGE_EVENTS: usize = 40;
+/// How many stable facts one person listing shows.
+const PERSON_FACTS: usize = 20;
 
 pub struct MemoryRecallTool {
     database: Arc<Database>,
@@ -49,6 +51,9 @@ pub struct MemoryRecallArgs {
     /// Page size; capped at RANGE_EVENTS.
     #[serde(default)]
     pub limit: Option<usize>,
+    /// A person's ref (member_xxx): what is known about them.
+    #[serde(default)]
+    pub person: Option<String>,
 }
 
 impl Tool for MemoryRecallTool {
@@ -57,11 +62,11 @@ impl Tool for MemoryRecallTool {
     const GROUP: ToolGroup = ToolGroup::Supervisor;
 
     fn description(&self) -> &str {
-        "Read folded memory for this scope: list segments, open one by handle, or page the original messages of an event range."
+        "Read folded memory for this scope: list segments, open one by handle, page the original messages of an event range, or list what is known about one person."
     }
 
     fn system_description(&self) -> &str {
-        "memory_recall answers what the [memory] block in runtime context only summarises. With no arguments it lists the newest segments of this scope as s<id> with the event range each covers. With a segment it prints that segment's digest (summary, decisions, open loops, people, cues) and the messages behind it, so you can quote what was said instead of guessing. With from_event and to_event it pages messages by id. Only this scope is visible; a segment of another chat is refused."
+        "memory_recall answers what the [memory] block in runtime context only summarises. With no arguments it lists the newest segments of this scope as s<id> with the event range each covers. With a segment it prints that segment's digest (summary, decisions, open loops, people, cues) and the messages behind it, so you can quote what was said instead of guessing. With from_event and to_event it pages messages by id. With person it lists the stable facts recorded about that person across every chat they were seen in — profiles are per person, not per scope. Segments and messages are scope-bound: a segment of another chat is refused."
     }
 
     fn parameters(&self) -> Value {
@@ -71,7 +76,8 @@ impl Tool for MemoryRecallTool {
                 "segment": {"type": "string", "description": "segment handle from the [memory] block, e.g. s3"},
                 "from_event": {"type": "integer", "minimum": 1, "description": "first event id of a range"},
                 "to_event": {"type": "integer", "minimum": 1, "description": "last event id of a range"},
-                "limit": {"type": "integer", "minimum": 1, "description": "how many messages to show"}
+                "limit": {"type": "integer", "minimum": 1, "description": "how many messages to show"},
+                "person": {"type": "string", "description": "a person ref from the roster, e.g. member_a1b2: their stable facts"}
             },
             "additionalProperties": false
         })
@@ -81,6 +87,10 @@ impl Tool for MemoryRecallTool {
         Box::pin(async move {
             let scope = ctx.scope.clone();
             let limit = args.limit.unwrap_or(RANGE_EVENTS).clamp(1, RANGE_EVENTS);
+
+            if let Some(person) = &args.person {
+                return self.open_person(person).await;
+            }
 
             if let Some(handle) = &args.segment {
                 return self.open_segment(&scope, handle, limit).await;
@@ -127,6 +137,20 @@ impl Tool for MemoryRecallTool {
 }
 
 impl MemoryRecallTool {
+    async fn open_person(&self, person: &str) -> Result<String> {
+        let facts = self.database.person_facts_of(person, PERSON_FACTS).await?;
+        if facts.is_empty() {
+            return Ok(format!("[person {person}] no stable facts recorded yet"));
+        }
+
+        let mut out = format!("[person {person}] {} fact(s)\n", facts.len());
+        for fact in &facts {
+            out.push_str(&format!("- {} (s{})\n", fact.fact, fact.segment_id));
+        }
+
+        Ok(out)
+    }
+
     async fn open_segment(&self, scope: &str, handle: &str, limit: usize) -> Result<String> {
         let id = segment_id(handle)?;
         let segment = self
@@ -287,6 +311,7 @@ mod tests {
             from_event: from,
             to_event: to,
             limit: None,
+            person: None,
         }
     }
 
@@ -351,6 +376,52 @@ mod tests {
             format!("{error:#}"),
             "segment s1 belongs to scope chat:-200, not chat:-100"
         );
+    }
+
+    #[tokio::test]
+    async fn a_person_lists_their_facts_wherever_they_were_learned() {
+        let database = database().await;
+        database
+            .record_person_facts(3, &[("member_a".to_string(), "担心周五上线".to_string())])
+            .await
+            .unwrap();
+        database
+            .record_person_facts(7, &[("member_b".to_string(), "writes rust".to_string())])
+            .await
+            .unwrap();
+
+        let args = MemoryRecallArgs {
+            segment: None,
+            from_event: None,
+            to_event: None,
+            limit: None,
+            person: Some("member_a".to_string()),
+        };
+        let text = MemoryRecallTool::new(database)
+            .call(args, context("chat:-100"))
+            .await
+            .unwrap();
+
+        assert_eq!(text, "[person member_a] 1 fact(s)\n- 担心周五上线 (s3)\n");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_person_has_no_facts() {
+        let database = database().await;
+        let args = MemoryRecallArgs {
+            segment: None,
+            from_event: None,
+            to_event: None,
+            limit: None,
+            person: Some("member_nobody".to_string()),
+        };
+
+        let text = MemoryRecallTool::new(database)
+            .call(args, context("chat:-100"))
+            .await
+            .unwrap();
+
+        assert_eq!(text, "[person member_nobody] no stable facts recorded yet");
     }
 
     #[tokio::test]

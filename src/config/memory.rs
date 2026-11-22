@@ -30,6 +30,14 @@ pub struct MemoryConfig {
     /// How many recent segments the router carrier carries.
     #[serde(default = "default_carry_segments")]
     pub carry_segments: usize,
+    /// How many people the carrier shows a profile for. Zero disables the
+    /// `[people]` block.
+    #[serde(default = "default_carry_people")]
+    pub carry_people: usize,
+    /// How many stable facts the carrier shows per person. Zero disables the
+    /// `[people]` block.
+    #[serde(default = "default_carry_facts")]
+    pub carry_facts: usize,
     /// Deadline for one distill call (milliseconds).
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
@@ -62,6 +70,14 @@ fn default_carry_segments() -> usize {
     2
 }
 
+fn default_carry_people() -> usize {
+    4
+}
+
+fn default_carry_facts() -> usize {
+    6
+}
+
 fn default_timeout_ms() -> u64 {
     60_000
 }
@@ -80,6 +96,8 @@ impl Default for MemoryConfig {
             max_events: default_max_events(),
             max_chars: default_max_chars(),
             carry_segments: default_carry_segments(),
+            carry_people: default_carry_people(),
+            carry_facts: default_carry_facts(),
             timeout_ms: default_timeout_ms(),
             retry_secs: default_retry_secs(),
         }

@@ -4,6 +4,7 @@
 //! window with the chat model. It never blocks a turn and never edits the log:
 //! a failed window stays pending and is retried after a short backoff.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use crate::config::memory::MemoryConfig;
 use crate::config::model_provider::ChatModel;
 use crate::database::Database;
 use crate::database::events::StoredEvent;
-use crate::database::memory::{NewSegment, STATUS_FAILED, STATUS_OK, Segment};
+use crate::database::memory::{NewSegment, PersonFactRecord, STATUS_FAILED, STATUS_OK, Segment};
 use crate::event::Timestamp;
 use crate::projection::escape_text;
 
@@ -30,6 +31,8 @@ pub const PROMPT_VER: &str = "seg-v1";
 const PREVIEW_CHARS: usize = 400;
 /// How much of a summary the carrier shows.
 const SUMMARY_CHARS: usize = 600;
+/// How much of one fact the carrier shows.
+const FACT_CHARS: usize = 120;
 
 const SYSTEM_PROMPT: &str = "你是记忆整理器。输入是一段聊天记录（群聊或私聊），可能附带上一段的摘要。\n把这段记录压成可长期保存的记忆：只写记录里支持的事实，不推测、不评价、不补全。\n只输出一个 JSON 对象，不要代码块、不要任何额外文字。字段：\n{\n  \"summary\": \"不超过 200 字，第三人称，保留决策、结论、进行中的事\",\n  \"decisions\": [\"拍板的事，每条一句\"],\n  \"open_loops\": [\"未完成、待办、悬而未决\"],\n  \"people\": [{\"actor\": \"消息里出现的 id 或名字\", \"fact\": \"这个人的稳定事实：偏好、身份、关系\"}],\n  \"cues\": [\"以后检索这段记忆会用到的关键词：人名、项目、别名\"]\n}\n没有内容就给空数组，summary 不能为空。中文输出。";
 
@@ -100,6 +103,35 @@ pub fn carry_block(segments: &[Segment]) -> Option<String> {
         for open in digest.open_loops.iter().take(3) {
             lines.push(format!("  open: {}", escape_text(&clip(open, 160))));
         }
+    }
+
+    Some(lines.join("\n"))
+}
+
+/// The carrier block for what is known about the people in this batch. Facts are
+/// global (one person, one profile), so the block never varies by scope — only
+/// by who happens to be speaking.
+pub fn people_block(rows: &[PersonFactRecord], names: &HashMap<String, String>) -> Option<String> {
+    if rows.is_empty() {
+        return None;
+    }
+
+    let mut lines = vec!["[people] 这些人的稳定事实来自更早的对话，不是本轮内容".to_string()];
+    let mut current: Option<&str> = None;
+    for row in rows {
+        let name = names
+            .get(&row.actor_ref)
+            .map(String::as_str)
+            .unwrap_or(row.actor_ref.as_str());
+        if current != Some(row.actor_ref.as_str()) {
+            current = Some(row.actor_ref.as_str());
+            lines.push(format!(
+                "- {} ({})",
+                escape_text(name),
+                escape_text(&row.actor_ref)
+            ));
+        }
+        lines.push(format!("  · {}", escape_text(&clip(&row.fact, FACT_CHARS))));
     }
 
     Some(lines.join("\n"))
@@ -212,6 +244,20 @@ impl MemoryService {
                         status: STATUS_OK,
                     })
                     .await?;
+                let facts: Vec<(String, String)> = digest
+                    .people
+                    .iter()
+                    .filter(|person| {
+                        !person.actor.trim().is_empty() && !person.fact.trim().is_empty()
+                    })
+                    .map(|person| (person.actor.clone(), person.fact.clone()))
+                    .collect();
+                if let Err(error) = self.database.record_person_facts(id, &facts).await {
+                    // The segment is already written; a profile is a bonus, so
+                    // losing one must not fail the window.
+                    warn!(target: "memory", "recording the people of s{id} failed: {error:#}");
+                }
+
                 info!(
                     target: "memory",
                     "closed {scope} e{}–e{} as s{id}",
@@ -473,6 +519,15 @@ mod tests {
                 .is_empty()
         );
 
+        // The people a segment mentions become global facts, keyed by ref.
+        let facts = database
+            .person_facts(&["member_a".to_string()], 10)
+            .await
+            .unwrap();
+        assert_eq!(facts.len(), 1, "{facts:?}");
+        assert_eq!(facts[0].fact, "担心周五上线");
+        assert_eq!(facts[0].segment_id, stored.id);
+
         let requests = model.requests();
         let prompt = requests[0].messages[1].content.texts().join("");
         assert!(prompt.contains("[scope] chat:-100"), "{prompt}");
@@ -571,6 +626,48 @@ mod tests {
         .join("\n");
 
         assert_eq!(block, expected);
+    }
+
+    #[test]
+    fn the_people_block_names_each_person_and_their_facts() {
+        let rows = vec![
+            PersonFactRecord {
+                actor_ref: "member_a".to_string(),
+                fact: "担心周五上线".to_string(),
+                segment_id: 3,
+                updated_at: 1,
+            },
+            PersonFactRecord {
+                actor_ref: "member_a".to_string(),
+                fact: "喜欢夜间部署".to_string(),
+                segment_id: 4,
+                updated_at: 2,
+            },
+            PersonFactRecord {
+                actor_ref: "member_b".to_string(),
+                fact: "owns the deploy".to_string(),
+                segment_id: 4,
+                updated_at: 2,
+            },
+        ];
+        let names = HashMap::from([
+            ("member_a".to_string(), "Ali".to_string()),
+            ("member_b".to_string(), "Bo".to_string()),
+        ]);
+
+        let block = people_block(&rows, &names).expect("two people are known");
+
+        assert_eq!(
+            block,
+            "[people] 这些人的稳定事实来自更早的对话，不是本轮内容\n\
+             - Ali (member_a)\n  · 担心周五上线\n  · 喜欢夜间部署\n\
+             - Bo (member_b)\n  · owns the deploy"
+        );
+    }
+
+    #[test]
+    fn no_known_facts_make_no_block() {
+        assert!(people_block(&[], &HashMap::new()).is_none());
     }
 
     #[test]

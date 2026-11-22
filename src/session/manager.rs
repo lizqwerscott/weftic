@@ -2755,6 +2755,14 @@ mod tests {
             })
             .await
             .unwrap();
+        // A profile written by an earlier close; the router must carry it.
+        database
+            .record_person_facts(
+                id.0 as i64,
+                &[("member_a".to_string(), "担心周五上线".to_string())],
+            )
+            .await
+            .unwrap();
 
         let event = Event::platform_text(
             DeliveryTarget::direct(Channel::Telegram, "default", "1"),
@@ -2778,6 +2786,8 @@ mod tests {
         assert!(request.contains("[memory]"), "{request}");
         assert!(request.contains("部署窗口定了"), "{request}");
         assert!(request.contains("open: 回滚脚本待写"), "{request}");
+        assert!(request.contains("[people]"), "{request}");
+        assert!(request.contains("担心周五上线"), "{request}");
     }
 
     #[tokio::test]

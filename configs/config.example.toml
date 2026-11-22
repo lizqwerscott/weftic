@@ -94,6 +94,11 @@ max_events = 200
 max_chars = 24000
 # Segments shown in the carrier (newest last); 0 hides the [memory] block.
 carry_segments = 2
+# Stable facts about the people speaking, carried per person. The [people]
+# block is per person, not per scope: a fact learned in one chat follows the
+# person into the others. 0 disables the block.
+carry_people = 4
+carry_facts = 6
 timeout_ms = 60000
 # A failed distill is retried after this long, so a broken model cannot spin.
 retry_secs = 300
