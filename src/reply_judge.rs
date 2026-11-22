@@ -305,6 +305,7 @@ mod tests {
             ),
             thread_id: Some("telegram:group:default:-100:group".to_string()),
             route: "router".to_string(),
+            scope: Some("chat:telegram:group:default:-100".to_string()),
         }];
         let prompt = judge.prompt(&JudgeRequest {
             id: EventId(42),

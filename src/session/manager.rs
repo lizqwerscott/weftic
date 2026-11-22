@@ -26,6 +26,7 @@ use crate::output::OutputSink;
 use crate::projection::{self, InlineMedia, Projected, Roster};
 use crate::reply_judge::{JudgeFailure, JudgeOutcome, JudgeRequest, ReplyJudge};
 use crate::router::RouterHandle;
+use crate::scope::ScopeChoice;
 use crate::session::Session;
 use crate::session::history::{SessionTurn, TurnStatus};
 use crate::session::resolver::SessionResolver;
@@ -249,6 +250,7 @@ impl SessionManager {
             AppendOutcome::Appended(event_id) => {
                 self.database.ensure_thread(&event).await?;
                 self.record_presence(&event).await;
+                self.record_scope(&event, event_id).await;
 
                 if admission == Admission::Denied {
                     self.database.mark_event_route(event_id, "blocked").await?;
@@ -599,6 +601,42 @@ impl SessionManager {
             .await
         {
             tracing::warn!(target: "chats", "recording the membership failed: {error:#}");
+        }
+    }
+
+    /// Record the audience this event was seen by. The chat's scope is
+    /// re-derived on every event, so a claim or a union takes effect from the
+    /// next message on; the snapshot on the event itself never moves.
+    async fn record_scope(&self, event: &Event, event_id: EventId) {
+        let choice = match ChatDescriptor::from_event(event) {
+            Some(chat) => {
+                let peer = ObservedIdentity::from_event(event).map(|observed| observed.reference);
+                match self.database.decide_scope(&chat, peer.as_ref()).await {
+                    Ok(choice) => {
+                        if let Err(error) = self
+                            .database
+                            .record_chat_scope(
+                                chat.id.as_str(),
+                                &choice.scope,
+                                choice.rule.as_str(),
+                            )
+                            .await
+                        {
+                            tracing::warn!(target: "scope", "recording the chat scope failed: {error:#}");
+                        }
+                        choice
+                    }
+                    Err(error) => {
+                        tracing::warn!(target: "scope", "deciding the chat scope failed: {error:#}");
+                        return;
+                    }
+                }
+            }
+            None => ScopeChoice::owner(),
+        };
+
+        if let Err(error) = self.database.set_event_scope(event_id, &choice.scope).await {
+            tracing::warn!(target: "scope", "recording the event scope failed: {error:#}");
         }
     }
 
@@ -1409,6 +1447,34 @@ mod tests {
         assert!(second_request.contains("USER_ONE"), "{second_request}");
         assert!(second_request.contains("REPLY_ONE"), "{second_request}");
         assert!(second_request.contains("USER_TWO"), "{second_request}");
+    }
+
+    #[tokio::test]
+    async fn ingest_records_the_scope_the_event_was_seen_by() {
+        let model = ScriptedModel::text_reply("ok");
+        let manager = session_manager(model).await;
+        let chat = ChatDescriptor::from_event(&event("hello")).unwrap();
+
+        let (reply, _sink) = enqueue(&manager, event("hello")).await;
+        assert!(reply.await.unwrap().is_ok());
+
+        let (_, rows) = manager
+            .database
+            .list_events(EventQuery {
+                limit: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows[0].scope, Some(format!("chat:{}", chat.id.as_str())));
+
+        let recorded = manager
+            .database
+            .chat_scope(chat.id.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recorded.rule, "chat");
     }
 
     #[tokio::test]

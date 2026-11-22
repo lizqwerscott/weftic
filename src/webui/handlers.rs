@@ -231,6 +231,30 @@ fn chat_json(row: &crate::database::chats::ChatRow) -> Value {
     })
 }
 
+pub async fn scopes(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let summaries = state
+        .db
+        .scope_summaries()
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "total": summaries.len(),
+        "scopes": summaries.iter().map(|entry| json!({
+            "scope": entry.scope,
+            "rule": entry.rule,
+            "events": entry.events,
+            "chats": entry.chats.iter().map(|chat| json!({
+                "id": chat.chat_id,
+                "channel": chat.channel,
+                "chat_type": chat.chat_type,
+                "title": chat.title,
+                "last_seen": super::views::iso(chat.last_seen),
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AccessRuleRequest {
     kind: String,

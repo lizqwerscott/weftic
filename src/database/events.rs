@@ -9,7 +9,7 @@ use crate::database::Database;
 use crate::event::{DedupKey, Event, EventId, EventOrigin};
 use crate::thread::thread_of;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredEvent {
@@ -24,6 +24,8 @@ pub struct EventRecord {
     pub event: Event,
     pub thread_id: Option<String>,
     pub route: String,
+    /// The scope the event was ingested under; `None` for events predating it.
+    pub scope: Option<String>,
 }
 
 /// Filters for the webui event list. `None` means "any".
@@ -90,9 +92,22 @@ impl Database {
                      ALTER TABLE events ADD COLUMN channel TEXT;",
                 )?;
             }
+            // v3 databases predate scopes: the snapshot of which audience the
+            // event was seen by, so a later merge never rewrites history.
+            let scoped: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM pragma_table_info('events') WHERE name = 'scope'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if scoped.is_none() {
+                conn.execute_batch("ALTER TABLE events ADD COLUMN scope TEXT;")?;
+            }
             conn.execute_batch(
                 "CREATE INDEX IF NOT EXISTS events_thread ON events(thread_id, id);
-                 CREATE INDEX IF NOT EXISTS events_route ON events(route, id);",
+                 CREATE INDEX IF NOT EXISTS events_route ON events(route, id);
+                 CREATE INDEX IF NOT EXISTS events_scope ON events(scope, id);",
             )?;
 
             let existing: Option<String> = conn
@@ -295,7 +310,7 @@ impl Database {
             )?;
 
             let mut stmt = conn.prepare(
-                "SELECT id, data, thread_id, route FROM events
+                "SELECT id, data, thread_id, route, scope FROM events
                   WHERE (?1 IS NULL OR route = ?1)
                     AND (?2 IS NULL OR thread_id = ?2)
                     AND (?3 IS NULL OR channel = ?3)
@@ -309,13 +324,14 @@ impl Database {
                         row.get::<_, String>(1)?,
                         row.get::<_, Option<String>>(2)?,
                         row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 },
             )?;
 
             let mut events = Vec::new();
             for row in rows {
-                let (id, data, thread_id, route) = row?;
+                let (id, data, thread_id, route, scope) = row?;
                 let event = serde_json::from_str(&data)
                     .with_context(|| format!("deserializing stored event {id}"))?;
                 events.push(EventRecord {
@@ -323,6 +339,7 @@ impl Database {
                     event,
                     thread_id,
                     route,
+                    scope,
                 });
             }
             Ok((total as usize, events))

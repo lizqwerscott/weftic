@@ -15,6 +15,7 @@ pub mod jobs;
 pub mod media;
 pub mod persons;
 pub mod replies;
+pub mod scopes;
 pub mod threads;
 pub mod traces;
 pub mod transcript;
@@ -81,6 +82,7 @@ impl Database {
         database.init_chat_schema().await?;
         database.init_person_schema().await?;
         database.init_access_schema().await?;
+        database.init_scope_schema().await?;
         database.init_transcript_schema().await?;
         database.init_call_metrics_schema().await?;
         database.init_threads_schema().await?;

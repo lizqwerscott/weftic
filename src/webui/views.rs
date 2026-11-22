@@ -46,6 +46,8 @@ pub struct EventView {
     pub received_at: String,
     pub route: String,
     pub thread_anchor: Option<String>,
+    /// The audience the event was ingested under; `None` before scopes existed.
+    pub scope: Option<String>,
 }
 
 pub fn event_view(record: &EventRecord) -> EventView {
@@ -70,6 +72,7 @@ pub fn event_view(record: &EventRecord) -> EventView {
             received_at: iso(platform.envelope.date.as_millis()),
             route,
             thread_anchor: anchor,
+            scope: record.scope.clone(),
         },
         EventOrigin::Runtime(runtime) => EventView {
             id: record.id.0,
@@ -86,6 +89,7 @@ pub fn event_view(record: &EventRecord) -> EventView {
             received_at: String::new(),
             route,
             thread_anchor: anchor,
+            scope: record.scope.clone(),
         },
     }
 }

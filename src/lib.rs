@@ -41,6 +41,7 @@ pub mod projection;
 pub mod reply_eval;
 pub mod reply_judge;
 pub mod router;
+pub mod scope;
 pub mod session;
 pub mod spill;
 pub mod system_prompt;

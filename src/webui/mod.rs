@@ -105,6 +105,7 @@ pub fn router(
         .route("/api/reply-evaluations", get(handlers::reply_evaluations))
         .route("/api/chats", get(handlers::chats))
         .route("/api/chats/{id}", get(handlers::chat_detail))
+        .route("/api/scopes", get(handlers::scopes))
         .route("/api/access", get(handlers::access))
         .route("/api/access/rules", post(handlers::add_access_rule))
         .route(
@@ -377,6 +378,47 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_scopes_api_lists_chats_under_their_scope() {
+        use crate::channel::{Channel, DeliveryTarget};
+        use crate::database::events::AppendOutcome;
+        use crate::event::{ActorRef, Event};
+        use crate::thread::ChatDescriptor;
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let event = Event::platform_text(
+            DeliveryTarget::group(Channel::Telegram, "default", "-100"),
+            ActorRef::new("member_a"),
+            "1".to_string(),
+            "hi",
+        );
+        let chat = ChatDescriptor::from_event(&event).expect("chat");
+        db.observe_chat(&chat).await.expect("observe");
+        db.record_chat_scope(chat.id.as_str(), "work", "union")
+            .await
+            .expect("record scope");
+        let AppendOutcome::Appended(id) = db.append_event(&event).await.expect("append") else {
+            panic!("the event should be new");
+        };
+        db.set_event_scope(id, "work").await.expect("event scope");
+
+        let app = router(
+            db,
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        );
+        let (status, body) = get_json(app, "/api/scopes").await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["scopes"][0]["scope"], "work");
+        assert_eq!(body["scopes"][0]["rule"], "union");
+        assert_eq!(body["scopes"][0]["events"], 1);
+        assert_eq!(body["scopes"][0]["chats"][0]["chat_type"], "group");
+        assert_eq!(body["scopes"][0]["chats"][0]["title"], "-100");
     }
 
     #[tokio::test]
