@@ -121,7 +121,7 @@ impl QqbotAdapter {
                 envelope: Envelope {
                     sender,
                     sender_platform_id: sender_platform_id.to_string(),
-                    sender_name: None,
+                    sender_name: author_name(data),
                     bot: None,
                     date: timestamp(data),
                     edit_date: None,
@@ -293,6 +293,20 @@ fn attachment_url(item: &Value, key: &str) -> Option<String> {
 }
 
 /// Read a dotted path out of the dispatch body as a string.
+/// The sender's display name. QQ carries two: `username` (account level,
+/// what the platform shows everywhere) and `member_nickname` (what the group
+/// shows, absent in direct messages). Prefer the group nickname, since that is
+/// what the other members see in that conversation.
+fn author_name(data: &Value) -> Option<String> {
+    let author = data.get("author")?;
+    ["member_nickname", "nickname", "username"]
+        .iter()
+        .find_map(|key| author.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
 fn field<'a>(data: &'a Value, path: &str) -> Result<&'a str, AdapterError> {
     data.pointer(&format!("/{}", path.replace('.', "/")))
         .and_then(Value::as_str)
@@ -346,6 +360,48 @@ mod tests {
         })
     }
 
+    #[test]
+    fn a_group_message_carries_the_group_nickname_of_the_sender() {
+        let mut payload = group_payload();
+        payload["author"] =
+            json!({"member_openid": "member-1", "member_nickname": "小明", "username": "ming"});
+
+        let events = adapter()
+            .normalize(&raw(GROUP_AT_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(platform.envelope.sender_name.as_deref(), Some("小明"));
+    }
+
+    #[test]
+    fn a_direct_message_falls_back_to_the_account_name() {
+        let mut payload = direct_payload();
+        payload["author"] = json!({"user_openid": "user-1", "username": "阿伟"});
+
+        let events = adapter()
+            .normalize(&raw(C2C_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(platform.envelope.sender_name.as_deref(), Some("阿伟"));
+    }
+
+    #[test]
+    fn a_sender_without_a_name_stays_unnamed() {
+        let events = adapter()
+            .normalize(&raw(C2C_MESSAGE_CREATE, direct_payload()))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(platform.envelope.sender_name, None);
+    }
     #[test]
     fn a_c2c_message_becomes_a_direct_event() {
         let events = adapter()
