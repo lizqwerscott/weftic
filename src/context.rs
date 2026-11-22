@@ -18,6 +18,19 @@ pub fn carrier(
     turn_index: usize,
     clock: &Clock,
 ) -> Option<ChatMessage> {
+    carrier_with_memory(events, roster, turn_index, clock, None)
+}
+
+/// The same carrier with the scope's folded memory appended. Segments ride in
+/// the carrier rather than the stable prefix: they change every time one
+/// closes, and only the tail may carry that.
+pub fn carrier_with_memory(
+    events: &[StoredEvent],
+    roster: &Roster,
+    turn_index: usize,
+    clock: &Clock,
+    memory: Option<&str>,
+) -> Option<ChatMessage> {
     let platform = events
         .iter()
         .find_map(|stored| match &stored.event.origin {
@@ -53,6 +66,12 @@ pub fn carrier(
 
     if let Some(bot) = &platform.envelope.bot {
         lines.push(format!("[you] {}", bot_line(bot)));
+    }
+
+    if let Some(memory) = memory
+        && !memory.is_empty()
+    {
+        lines.push(memory.to_string());
     }
 
     lines.push("</runtime-context>".to_string());
@@ -326,5 +345,64 @@ mod tests {
     #[test]
     fn a_batch_without_a_platform_event_has_no_carrier() {
         assert!(carrier(&[], &Roster::default(), 0, &Clock::utc()).is_none());
+    }
+
+    #[test]
+    fn a_memory_block_rides_between_the_bot_line_and_the_close() {
+        let event = with_bot(text_event(
+            DeliveryTarget::direct(Channel::Telegram, "default", "1"),
+            "hi",
+        ));
+
+        let text = content(
+            &carrier_with_memory(
+                &[stored(1, event)],
+                &roster(&[("member_a", "Ali")]),
+                0,
+                &Clock::utc(),
+                Some("[memory] - s3 e1201–e1240: 部署定了"),
+            )
+            .unwrap(),
+        );
+
+        assert!(
+            text.ends_with(
+                "[you] member_bot: weftic_bot\n[memory] - s3 e1201–e1240: 部署定了\n</runtime-context>"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_empty_memory_block_is_the_plain_carrier() {
+        let plain = carrier(
+            &[stored(
+                1,
+                with_bot(text_event(
+                    DeliveryTarget::direct(Channel::Telegram, "default", "1"),
+                    "hi",
+                )),
+            )],
+            &roster(&[("member_a", "Ali")]),
+            0,
+            &Clock::utc(),
+        )
+        .unwrap();
+        let with_empty = carrier_with_memory(
+            &[stored(
+                1,
+                with_bot(text_event(
+                    DeliveryTarget::direct(Channel::Telegram, "default", "1"),
+                    "hi",
+                )),
+            )],
+            &roster(&[("member_a", "Ali")]),
+            0,
+            &Clock::utc(),
+            Some(""),
+        )
+        .unwrap();
+
+        assert_eq!(content(&plain), content(&with_empty));
     }
 }

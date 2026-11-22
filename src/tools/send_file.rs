@@ -257,6 +257,7 @@ mod tests {
             db: None,
             attachments: Arc::new(std::sync::Mutex::new(Vec::new())),
             vision: true,
+            scope: crate::scope::OWNER_SCOPE.to_string(),
         };
 
         (ctx, root)

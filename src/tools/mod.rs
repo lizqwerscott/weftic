@@ -6,6 +6,7 @@ pub mod grep;
 pub mod handback;
 pub mod job;
 pub mod media;
+pub mod memory;
 pub mod message;
 pub mod outbound;
 pub mod read;
@@ -98,6 +99,10 @@ pub struct ToolContext {
     /// Whether the model running this turn accepts image input; `read_media`
     /// refuses instead of sending bytes the provider would reject.
     pub vision: bool,
+    /// The memory scope the session belongs to. Tools that read folded memory
+    /// answer only for this scope; a router passes its own, a worker the scope
+    /// of the thread it was dispatched for.
+    pub scope: String,
 }
 
 impl ToolContext {
@@ -169,6 +174,7 @@ pub(crate) fn test_context() -> ToolContext {
         db: None,
         attachments: Arc::new(std::sync::Mutex::new(Vec::new())),
         vision: true,
+        scope: crate::scope::OWNER_SCOPE.to_string(),
     }
 }
 

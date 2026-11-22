@@ -51,6 +51,7 @@ pub struct Session {
     turn_tokens: Mutex<Vec<usize>>,
     anchor: Mutex<Option<UsageAnchor>>,
     last_event_at: Mutex<Option<Timestamp>>,
+    scope: Mutex<String>,
 }
 
 impl Session {
@@ -75,6 +76,7 @@ impl Session {
             turn_tokens: Mutex::new(turn_tokens),
             anchor: Mutex::default(),
             last_event_at: Mutex::default(),
+            scope: Mutex::new(crate::scope::OWNER_SCOPE.to_string()),
         })
     }
 
@@ -112,6 +114,20 @@ impl Session {
             .lock()
             .expect("session turn-token mutex poisoned")
             .clone()
+    }
+
+    /// Which memory scope this session belongs to. Worker sessions never
+    /// change it (they are not tied to a chat); a router is told its scope
+    /// when it starts.
+    pub fn scope(&self) -> String {
+        self.scope
+            .lock()
+            .expect("session scope mutex poisoned")
+            .clone()
+    }
+
+    pub fn set_scope(&self, scope: &str) {
+        *self.scope.lock().expect("session scope mutex poisoned") = scope.to_string();
     }
 
     pub fn anchor(&self) -> Option<UsageAnchor> {

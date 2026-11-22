@@ -10,6 +10,7 @@ use weftic::agent_engine::AgentEngine;
 use weftic::config::{Config, model_provider::ChatModel};
 use weftic::database::Database;
 use weftic::media::{MEDIA_TTL, MediaStore};
+use weftic::memory::MemoryService;
 use weftic::registry_channels;
 use weftic::session::manager::SessionManager;
 use weftic::session::resolver::SessionResolver;
@@ -17,6 +18,7 @@ use weftic::system_prompt::SystemPromptManager;
 use weftic::tools::ToolRouter;
 use weftic::tools::dispatch::DispatchTool;
 use weftic::tools::handback::HandbackTool;
+use weftic::tools::memory::MemoryRecallTool;
 use weftic::tools::read::{ReadThreadTool, ReadTriggerTool, ReadWorkerTool};
 use weftic::tools::report::ReportTool;
 use weftic::tools::watch::WatchTool;
@@ -113,6 +115,7 @@ async fn main() -> Result<()> {
         tool_router.register(ReadTriggerTool::new(database.clone()))?;
         tool_router.register(ReadThreadTool::new(database.clone()))?;
         tool_router.register(ReadWorkerTool::new(database.clone()))?;
+        tool_router.register(MemoryRecallTool::new(database.clone()))?;
     }
     if config.reply_decision.enabled {
         tool_router.register(WatchTool::new(
@@ -149,6 +152,18 @@ async fn main() -> Result<()> {
     engine.init()?;
     if let Some(workers) = &workers {
         workers.attach_engine(engine.clone())?;
+    }
+
+    // One background service closes every scope's pending window into a
+    // segment. It is best effort by design: a failing distill only logs, and
+    // the window stays pending for the next tick.
+    if config.memory.enabled {
+        let service = MemoryService::new(database.clone(), engine.model(), config.memory.clone());
+        tokio::spawn(service.run());
+        info!(
+            "memory: closing segments every {}s (after {} events or {}s idle)",
+            config.memory.tick_secs, config.memory.segment_events, config.memory.idle_secs
+        );
     }
 
     info!("model-facing timestamps use {}", config.clock.label());
@@ -188,10 +203,13 @@ async fn main() -> Result<()> {
             config.super_agent.clone(),
             config.workspace.base.clone(),
             config.clock,
-            config
-                .reply_decision
-                .enabled
-                .then(|| config.reply_decision.clone()),
+            weftic::router::RouterOptions {
+                reply_decision: config
+                    .reply_decision
+                    .enabled
+                    .then(|| config.reply_decision.clone()),
+                memory: config.memory.clone(),
+            },
         ))
     });
     if let (Some(workers), Some(routers)) = (&workers, &routers) {

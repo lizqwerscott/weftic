@@ -13,6 +13,7 @@ pub mod events;
 pub mod identities;
 pub mod jobs;
 pub mod media;
+pub mod memory;
 pub mod persons;
 pub mod replies;
 pub mod scopes;
@@ -83,6 +84,7 @@ impl Database {
         database.init_person_schema().await?;
         database.init_access_schema().await?;
         database.init_scope_schema().await?;
+        database.init_memory_schema().await?;
         database.init_transcript_schema().await?;
         database.init_call_metrics_schema().await?;
         database.init_threads_schema().await?;

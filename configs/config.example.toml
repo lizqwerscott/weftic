@@ -76,6 +76,28 @@ max_batch = 20
 # Prompt template under prompts/.
 template = "router"
 
+[memory]
+# Folded memory: a quiet or busy scope closes a window of its event log into a
+# segment (summary + decisions + open loops + people + cues), frozen with the
+# model and prompt version that produced it. Segments ride in the runtime
+# context; memory_recall opens one back into the messages it covers.
+# Off means no segments are written and the carrier stays as it was.
+enabled = false
+# Events per segment, and the count that makes a scope due besides idleness.
+segment_events = 40
+# A scope with no new event for this long is due (0 closes on the count only).
+idle_secs = 86400
+# How often the service looks for due scopes.
+tick_secs = 60
+# One window reads at most this many events / characters.
+max_events = 200
+max_chars = 24000
+# Segments shown in the carrier (newest last); 0 hides the [memory] block.
+carry_segments = 2
+timeout_ms = 60000
+# A failed distill is retried after this long, so a broken model cannot spin.
+retry_secs = 300
+
 [reply_decision]
 # Soft trigger for groups: a message that names the bot (or matches a router
 # watch) goes through a cheap judge before it may wake the router. Hard

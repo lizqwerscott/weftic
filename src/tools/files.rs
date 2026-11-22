@@ -496,6 +496,7 @@ mod tests {
             db: base.db,
             attachments: base.attachments,
             vision: base.vision,
+            scope: base.scope,
         };
 
         (

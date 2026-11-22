@@ -35,6 +35,7 @@ pub mod identity;
 pub mod inbound;
 pub mod jobs;
 pub mod media;
+pub mod memory;
 pub mod output;
 pub mod permissions;
 pub mod projection;

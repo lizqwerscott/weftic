@@ -259,6 +259,7 @@ impl AgentEngine {
             session_key: session.key().clone(),
             attachments: Arc::new(std::sync::Mutex::new(Vec::new())),
             vision: self.vision(),
+            scope: session.scope(),
         };
 
         let mut state = TurnState {

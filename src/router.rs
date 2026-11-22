@@ -24,6 +24,7 @@ use crate::channel::SessionKey;
 use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode};
 use crate::channel::registry::ChannelRegistry;
 use crate::clock::Clock;
+use crate::config::memory::MemoryConfig;
 use crate::config::reply_decision::ReplyDecisionConfig;
 use crate::config::super_agent::SuperAgentConfig;
 use crate::context;
@@ -127,8 +128,17 @@ pub struct RouterRegistry {
     config: SuperAgentConfig,
     base: PathBuf,
     clock: Clock,
-    reply_decision: Option<ReplyDecisionConfig>,
+    options: RouterOptions,
     routers: Mutex<HashMap<String, RouterHandle>>,
+}
+
+/// The knobs a router needs beside its channel-facing config. Bundled because
+/// they travel together through the registry, the spawn call and the run loop.
+#[derive(Debug, Clone, Default)]
+pub struct RouterOptions {
+    /// Self-evaluation of replies; `None` when the feature is off.
+    pub reply_decision: Option<ReplyDecisionConfig>,
+    pub memory: MemoryConfig,
 }
 
 impl RouterRegistry {
@@ -141,7 +151,7 @@ impl RouterRegistry {
         config: SuperAgentConfig,
         base: PathBuf,
         clock: Clock,
-        reply_decision: Option<ReplyDecisionConfig>,
+        options: RouterOptions,
     ) -> Self {
         Self {
             engine,
@@ -150,7 +160,7 @@ impl RouterRegistry {
             config,
             base,
             clock,
-            reply_decision,
+            options,
             routers: Mutex::new(HashMap::new()),
         }
     }
@@ -171,7 +181,7 @@ impl RouterRegistry {
             self.base.clone(),
             self.clock,
             scope.to_owned(),
-            self.reply_decision.clone(),
+            self.options.clone(),
         );
         routers.insert(scope.to_owned(), handle.clone());
         handle
@@ -203,7 +213,7 @@ pub fn registry(
         config.clone(),
         base,
         clock,
-        None,
+        RouterOptions::default(),
     ))
 }
 
@@ -218,7 +228,7 @@ fn spawn(
     base: PathBuf,
     clock: Clock,
     scope: String,
-    reply_decision: Option<ReplyDecisionConfig>,
+    options: RouterOptions,
 ) -> RouterHandle {
     let (tx, rx) = mpsc::channel(256);
     let observed = Arc::new(Mutex::new(VecDeque::new()));
@@ -240,7 +250,7 @@ fn spawn(
             scope,
             task_observed,
             rx,
-            reply_decision,
+            options,
         )
         .await;
     });
@@ -261,7 +271,7 @@ async fn run(
     scope: String,
     observed: Arc<Mutex<VecDeque<StoredEvent>>>,
     mut rx: mpsc::Receiver<RouterInput>,
-    reply_decision: Option<ReplyDecisionConfig>,
+    options: RouterOptions,
 ) {
     let key = router_session_key(&scope);
     let history = match database.load_history(&key).await {
@@ -303,6 +313,10 @@ async fn run(
             return;
         }
     };
+
+    // The session knows its scope, so every tool it calls (memory_recall) and
+    // every carrier it builds answers for this audience only.
+    session.set_scope(&scope);
 
     let sink: Arc<dyn OutputSink> = Arc::new(NullSink);
     info!(
@@ -350,7 +364,8 @@ async fn run(
             observed_events,
             reports,
             &sink,
-            reply_decision.as_ref(),
+            options.reply_decision.as_ref(),
+            &options.memory,
         )
         .await
         {
@@ -359,6 +374,26 @@ async fn run(
     }
 
     info!(target: "router", "router for scope {scope} stopped");
+}
+
+/// The newest segments of one scope, rendered for the carrier. Best effort:
+/// a memory failure must never cost a turn.
+async fn folded_memory(
+    database: &Arc<Database>,
+    scope: &str,
+    memory: &MemoryConfig,
+) -> Option<String> {
+    if memory.carry_segments == 0 {
+        return None;
+    }
+
+    match database.recent_segments(scope, memory.carry_segments).await {
+        Ok(segments) => crate::memory::carry_block(&segments),
+        Err(error) => {
+            warn!(target: "router", "loading folded memory for {scope} failed: {error:#}");
+            None
+        }
+    }
 }
 
 /// The context block for events that went straight to a worker. The router
@@ -423,6 +458,7 @@ async fn flush(
     reports: Vec<WorkerReport>,
     sink: &Arc<dyn OutputSink>,
     reply_decision: Option<&ReplyDecisionConfig>,
+    memory: &MemoryConfig,
 ) -> Result<()> {
     // Observations never wake the router on their own; they only ride along
     // with a batch that an event or a report already triggered.
@@ -495,7 +531,16 @@ async fn flush(
             return Ok(());
         };
 
-        let carrier = context::carrier(&events, &roster, session.turn_count(), clock);
+        // Folded memory rides in the carrier, never in the stable prefix: it
+        // changes whenever a segment closes, and only the tail may carry that.
+        let folded = folded_memory(database, &session.scope(), memory).await;
+        let carrier = context::carrier_with_memory(
+            &events,
+            &roster,
+            session.turn_count(),
+            clock,
+            folded.as_deref(),
+        );
         let now = events
             .iter()
             .find_map(|stored| match &stored.event.origin {

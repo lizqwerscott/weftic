@@ -2662,6 +2662,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_router_carrier_carries_the_folded_memory_of_its_scope() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let media =
+            Arc::new(MediaStore::new(crate::workspace::temp_base("memory-router-media")).unwrap());
+        let model = ScriptedModel::new(vec![text_events("在的")]);
+        // The router renders its own template, so both have to exist.
+        let system_prompt_manager = SystemPromptManager::new(
+            &SystemPromptConfig {
+                character_path: PathBuf::from("./characters/default.md"),
+            },
+            ["telegram_direct".to_string(), "router".to_string()],
+        )
+        .unwrap();
+        let mut tool_router = ToolRouter::new();
+        tool_router.register_builtin_tools().unwrap();
+        let engine = Arc::new(AgentEngine::new(
+            model.clone(),
+            media.clone(),
+            tool_router,
+            system_prompt_manager,
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+
+        let mut registry = ChannelRegistry::new();
+        registry.register(
+            Channel::Telegram,
+            MockRuntime::outbound(MockChannelSender::new()),
+        );
+        let registry = Arc::new(registry);
+        let mut templates = HashMap::new();
+        templates.insert(
+            Channel::Telegram,
+            ChannelTemplates::uniform("telegram_direct"),
+        );
+        let resolver = SessionResolver::new(
+            crate::workspace::temp_base("memory-router-session"),
+            templates,
+            registry.clone(),
+            Permissions::default(),
+            AccessPolicy {
+                dm_allow: vec!["telegram:1".to_string()],
+                groups: Vec::new(),
+            },
+        );
+        let super_agent = crate::config::super_agent::SuperAgentConfig {
+            batch_window_ms: 100,
+            ..Default::default()
+        };
+        let routers = crate::router::registry(
+            engine.clone(),
+            database.clone(),
+            registry,
+            &super_agent,
+            crate::workspace::temp_base("memory-router"),
+            Clock::utc(),
+        );
+        let manager = SessionManager::new(
+            engine,
+            resolver,
+            "main",
+            database.clone(),
+            media,
+            Clock::utc(),
+        )
+        .with_router(routers);
+        let scope = "chat:telegram:direct:default:1";
+
+        // An older conversation, already folded into a segment.
+        let older = Event::platform_text(
+            DeliveryTarget::direct(Channel::Telegram, "default", "1"),
+            ActorRef::new("member_a"),
+            "older".to_string(),
+            "周五上线定了吗",
+        );
+        let crate::database::events::AppendOutcome::Appended(id) =
+            database.append_event(&older).await.unwrap()
+        else {
+            panic!("the fixture event should be new")
+        };
+        database.set_event_scope(id, scope).await.unwrap();
+        database
+            .record_segment(crate::database::memory::NewSegment {
+                scope,
+                event_lo: id.0 as i64,
+                event_hi: id.0 as i64,
+                digest: r#"{"summary":"部署窗口定了","open_loops":["回滚脚本待写"]}"#,
+                model: "scripted",
+                prompt_ver: crate::memory::PROMPT_VER,
+                status: crate::database::memory::STATUS_OK,
+            })
+            .await
+            .unwrap();
+
+        let event = Event::platform_text(
+            DeliveryTarget::direct(Channel::Telegram, "default", "1"),
+            ActorRef::new("member_a"),
+            "fresh".to_string(),
+            "那就周五吧",
+        );
+        let (reply, _sink) = enqueue(&manager, event).await;
+        reply.await.unwrap().unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while model.requests().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the router never flushed its batch"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let request = request_json(&model, 0);
+        assert!(request.contains("[memory]"), "{request}");
+        assert!(request.contains("部署窗口定了"), "{request}");
+        assert!(request.contains("open: 回滚脚本待写"), "{request}");
+    }
+
+    #[tokio::test]
     async fn a_group_name_goes_through_the_judge_before_the_router() {
         let sender = MockChannelSender::new();
         let sample = Event::platform_text(

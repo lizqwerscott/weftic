@@ -13,6 +13,7 @@ use crate::config::{
     channel::{ChannelConfig, ChannelTemplates},
     clock::ClockConfig,
     engine::EngineConfig,
+    memory::MemoryConfig,
     model_provider::{ModelRegister, load_model_config},
     reply_decision::ReplyDecisionConfig,
     spill::SpillConfig,
@@ -29,6 +30,7 @@ pub mod budget;
 pub mod channel;
 pub mod clock;
 pub mod engine;
+pub mod memory;
 pub mod model_provider;
 pub mod reply_decision;
 pub mod spill;
@@ -53,6 +55,7 @@ pub struct Config {
     pub clock: Clock,
     pub super_agent: SuperAgentConfig,
     pub reply_decision: ReplyDecisionConfig,
+    pub memory: MemoryConfig,
     pub worker: WorkerConfig,
     pub webui: WebuiConfig,
 }
@@ -106,6 +109,13 @@ impl Config {
                 "reply_decision.enabled requires super_agent.enabled (the judge wakes the router)"
             ));
         }
+
+        let memory = if app_config.contains("memory") {
+            app_config.extract_inner("memory")?
+        } else {
+            MemoryConfig::default()
+        };
+        memory.validate()?;
 
         let worker = if app_config.contains("worker") {
             app_config.extract_inner("worker")?
@@ -171,6 +181,7 @@ impl Config {
             clock,
             super_agent,
             reply_decision,
+            memory,
             worker,
             webui,
         })
