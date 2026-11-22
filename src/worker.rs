@@ -50,6 +50,17 @@ pub struct WorkerManager {
     idle_timeout: Duration,
 }
 
+/// What a worker's session may do. A worker is the session that actually does
+/// the looking-up, so it gets the web tools; the router keeps the decision and
+/// never sees them.
+pub(crate) const WORKER_TOOL_GROUPS: &[ToolGroup] = &[
+    ToolGroup::File,
+    ToolGroup::Exec,
+    ToolGroup::Report,
+    ToolGroup::Media,
+    ToolGroup::Web,
+];
+
 impl WorkerManager {
     pub fn new(
         database: Arc<Database>,
@@ -394,12 +405,7 @@ impl WorkerManager {
                 capabilities: ChannelCapabilities::new(StreamMode::Off, ReplyMode::Automatic),
                 sender: None,
             },
-            groups: vec![
-                ToolGroup::File,
-                ToolGroup::Exec,
-                ToolGroup::Report,
-                ToolGroup::Media,
-            ],
+            groups: WORKER_TOOL_GROUPS.to_vec(),
             speaker: false,
             outbound: None,
         };
@@ -569,6 +575,29 @@ impl WorkerInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worker_sees_the_web_tools_but_not_the_router_ones() {
+        use crate::channel::capabilities::ReplyMode;
+        use crate::config::web::WebConfig;
+        use crate::tools::ToolRouter;
+        use crate::tools::web::{WebClient, WebFetchTool, WebSearchTool};
+
+        let mut catalog = ToolRouter::new();
+        catalog.register_builtin_tools().unwrap();
+        let web = Arc::new(WebClient::new(&WebConfig::default()).unwrap());
+        catalog.register(WebSearchTool::new(web.clone())).unwrap();
+        catalog.register(WebFetchTool::new(web)).unwrap();
+
+        let view = catalog.for_session(WORKER_TOOL_GROUPS, ReplyMode::Automatic, None, false, None);
+        let names = view.names();
+
+        assert!(names.contains(&"web_search"), "worker tools: {names:?}");
+        assert!(names.contains(&"web_fetch"), "worker tools: {names:?}");
+        assert!(names.contains(&"bash"), "worker tools: {names:?}");
+        assert!(!names.contains(&"dispatch"), "worker tools: {names:?}");
+        assert!(!names.contains(&"message"), "worker tools: {names:?}");
+    }
 
     #[tokio::test]
     async fn a_second_dispatch_of_the_same_trigger_reuses_the_live_worker() {
