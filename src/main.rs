@@ -126,7 +126,9 @@ async fn main() -> Result<()> {
     }
     if config.web.enabled {
         let web = Arc::new(WebClient::new(&config.web)?);
-        tool_router.register(WebSearchTool::new(web.clone()))?;
+        if config.web.search {
+            tool_router.register(WebSearchTool::new(web.clone()))?;
+        }
         if config.web.fetch {
             tool_router.register(WebFetchTool::new(web))?;
         }

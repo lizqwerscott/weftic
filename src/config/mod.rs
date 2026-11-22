@@ -133,7 +133,15 @@ impl Config {
             WebConfig::default()
         };
         if web.enabled {
-            web.api_key = resolve_env(&web.api_key)?;
+            // Only the providers that will actually be called need their key.
+            if web.uses("tavily") {
+                web.tavily.api_key = resolve_env(&web.tavily.api_key)
+                    .map_err(|error| error.context("[web.tavily].api_key"))?;
+            }
+            if web.uses("deepseek") {
+                web.deepseek.api_key = resolve_env(&web.deepseek.api_key)
+                    .map_err(|error| error.context("[web.deepseek].api_key"))?;
+            }
         }
         web.validate()?;
 
