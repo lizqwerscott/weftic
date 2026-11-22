@@ -67,13 +67,21 @@ impl fmt::Display for ApiError {
 pub struct ApiClient {
     http: reqwest::Client,
     token: Arc<TokenManager>,
+    base: String,
 }
 
 impl ApiClient {
     pub fn new(token: Arc<TokenManager>) -> Arc<Self> {
+        Self::with_base(token, None)
+    }
+
+    /// `base` overrides the production OpenAPI host; the sandbox uses a
+    /// different host, and events only flow through the host they belong to.
+    pub fn with_base(token: Arc<TokenManager>, base: Option<String>) -> Arc<Self> {
         Arc::new(Self {
             http: reqwest::Client::new(),
             token,
+            base: base.unwrap_or_else(|| API_BASE.to_owned()),
         })
     }
 
@@ -155,7 +163,7 @@ impl ApiClient {
 
         let mut request = self
             .http
-            .request(method, format!("{API_BASE}{path}"))
+            .request(method, format!("{}{path}", self.base))
             .header("Authorization", format!("QQBot {token}"));
 
         if let Some(body) = body {

@@ -19,6 +19,10 @@ pub struct ChannelConfig {
     pub app_id: Option<String>,
     #[serde(default)]
     pub app_secret: Option<String>,
+    /// Override the QQ OpenAPI base (e.g. `https://sandbox.api.sgroup.qq.com`
+    /// for a bot that is still in the sandbox). Defaults to production.
+    #[serde(default)]
+    pub api_base: Option<String>,
     /// Whether outgoing text is sent as markdown (§14.4). Off by default: the
     /// platform only renders it for bots that were granted markdown.
     #[serde(default)]

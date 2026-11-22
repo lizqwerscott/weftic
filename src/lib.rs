@@ -91,12 +91,18 @@ pub async fn registry_channels(config: &Config) -> Result<Arc<ChannelRegistry>> 
 
     if config.is_channel_enabled("qq") {
         if let Some((app_id, app_secret)) = config.channel_credentials("qq")? {
-            let (attempts, markdown) = config
+            let (attempts, markdown, api_base) = config
                 .channels
                 .get("qq")
-                .map(|channel| (channel.max_send_attempts, channel.markdown))
-                .unwrap_or((DEFAULT_MAX_SEND_ATTEMPTS, false));
-            let api = ApiClient::new(TokenManager::new(app_id, app_secret));
+                .map(|channel| {
+                    (
+                        channel.max_send_attempts,
+                        channel.markdown,
+                        channel.api_base.clone(),
+                    )
+                })
+                .unwrap_or((DEFAULT_MAX_SEND_ATTEMPTS, false, None));
+            let api = ApiClient::with_base(TokenManager::new(app_id, app_secret), api_base);
 
             // One discovery call proves the credentials and the network path
             // before the channel is registered.

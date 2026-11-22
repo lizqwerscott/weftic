@@ -18,6 +18,8 @@ template_group = "qq_group"
 template_direct = "qq_direct"
 app_id = "<QQBOT_APP_ID>"
 app_secret = "<QQBOT_APP_SECRET>"
+# 沙箱测试群走沙箱 API；正式发布后删掉此行(默认生产)。
+# api_base = "https://sandbox.api.sgroup.qq.com"
 # 出站按 markdown 发送(msg_type 2)。需要平台给该 bot 开了 markdown 渲染，否则发送会失败。
 markdown = false
 max_send_attempts = 3

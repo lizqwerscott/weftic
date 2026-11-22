@@ -277,6 +277,7 @@ impl Gateway {
                                 }
                                 "" => {}
                                 _ => {
+                                    debug!(target: "qq", "dispatch `{name}`");
                                     if dispatches.send(payload).await.is_err() {
                                         return Closed::ended(Outcome::Retry, ready);
                                     }
