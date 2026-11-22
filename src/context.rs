@@ -7,7 +7,7 @@ use crate::channel::ChannelChatType;
 use crate::clock::Clock;
 use crate::database::events::StoredEvent;
 use crate::event::{BotRef, Envelope, EventOrigin};
-use crate::projection::{Roster, escape_text};
+use crate::projection::{PersonTag, Roster, escape_text};
 
 /// Build the hidden `runtime-context` carrier: the current time, the roster,
 /// and — in a direct chat — the peer's identity (the DM block header is slimmed,
@@ -43,9 +43,10 @@ pub fn carrier(
         lines.push("[members]".to_string());
         for (actor, name) in roster.entries() {
             lines.push(format!(
-                "{}: {}",
+                "{}: {}{}",
                 escape_text(actor.as_str()),
-                escape_text(name)
+                escape_text(name),
+                person_note(roster.tag(actor), name),
             ));
         }
     }
@@ -67,11 +68,36 @@ fn peer_line(envelope: &Envelope, roster: &Roster) -> String {
 
     match name {
         Some(name) => format!(
-            "{}: {}",
+            "{}: {}{}",
             escape_text(envelope.sender.as_str()),
-            escape_text(&name)
+            escape_text(&name),
+            person_note(roster.tag(&envelope.sender), &name),
         ),
         None => escape_text(envelope.sender.as_str()),
+    }
+}
+
+/// What the person layer adds to a name: whether this is the owner, and the
+/// name the owner gave them when it differs from what the platform shows.
+fn person_note(tag: Option<&PersonTag>, observed: &str) -> String {
+    let Some(tag) = tag else {
+        return String::new();
+    };
+
+    let mut notes = Vec::new();
+    if tag.is_owner {
+        notes.push("owner".to_string());
+    }
+    if let Some(name) = &tag.name
+        && name != observed
+    {
+        notes.push(format!("name: {}", escape_text(name)));
+    }
+
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", notes.join(", "))
     }
 }
 
@@ -202,6 +228,77 @@ mod tests {
 
         assert_eq!(text.matches("</runtime-context>").count(), 1, "{text}");
         assert!(text.contains("&lt;/runtime-context&gt;&lt;x&gt;"), "{text}");
+    }
+
+    fn tagged(roster: Roster, reference: &str, tag: PersonTag) -> Roster {
+        roster.with_people(HashMap::from([(ActorRef::new(reference), tag)]))
+    }
+
+    #[test]
+    fn a_direct_carrier_marks_the_owner_and_the_name_they_were_given() {
+        let event = with_bot(text_event(
+            DeliveryTarget::direct(Channel::Telegram, "default", "1"),
+            "hi",
+        ));
+        let roster = tagged(
+            roster(&[("member_a", "alice_tg")]),
+            "member_a",
+            PersonTag {
+                name: Some("Alice".to_string()),
+                is_owner: true,
+            },
+        );
+
+        let text = content(&carrier(&[stored(1, event)], &roster, 0, &Clock::utc()).unwrap());
+
+        assert!(
+            text.contains("\n[peer] member_a: alice_tg [owner, name: Alice]\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_group_carrier_marks_the_owner_in_the_member_list() {
+        let event = with_bot(text_event(
+            DeliveryTarget::group(Channel::Telegram, "default", "-100"),
+            "hi",
+        ));
+        let roster = tagged(
+            roster(&[("member_a", "Ali")]),
+            "member_a",
+            PersonTag {
+                name: Some("Ali".to_string()),
+                is_owner: true,
+            },
+        );
+
+        let text = content(&carrier(&[stored(1, event)], &roster, 0, &Clock::utc()).unwrap());
+
+        assert!(
+            text.contains("[members]\nmember_a: Ali [owner]\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_known_name_that_matches_the_platform_name_adds_no_note() {
+        let event = with_bot(text_event(
+            DeliveryTarget::direct(Channel::Telegram, "default", "1"),
+            "hi",
+        ));
+        let roster = tagged(
+            roster(&[("member_a", "Ali")]),
+            "member_a",
+            PersonTag {
+                name: Some("Ali".to_string()),
+                is_owner: false,
+            },
+        );
+
+        let text = content(&carrier(&[stored(1, event)], &roster, 0, &Clock::utc()).unwrap());
+
+        assert!(text.contains("\n[peer] member_a: Ali\n"), "{text}");
+        assert!(!text.contains("[owner"), "{text}");
     }
 
     #[test]

@@ -266,10 +266,10 @@ async fn observed_block(database: &Arc<Database>, observed: &[StoredEvent]) -> O
         return None;
     }
     let refs = projection::sender_refs(observed);
-    let roster = match database.current_names(&refs).await {
-        Ok(names) => Roster::from_names(names),
+    let roster = match database.roster_for(&refs).await {
+        Ok(roster) => roster,
         Err(error) => {
-            warn!(target: "router", "resolving observed sender names failed: {error:#}");
+            warn!(target: "router", "resolving the observed roster failed: {error:#}");
             Roster::default()
         }
     };
@@ -345,10 +345,10 @@ async fn flush(
         (ChatMessage::user(text), None, None, now)
     } else {
         let refs = projection::sender_refs(&events);
-        let roster = match database.current_names(&refs).await {
-            Ok(names) => Roster::from_names(names),
+        let roster = match database.roster_for(&refs).await {
+            Ok(roster) => roster,
             Err(error) => {
-                warn!(target: "router", "resolving sender names failed: {error:#}");
+                warn!(target: "router", "resolving the roster failed: {error:#}");
                 Roster::default()
             }
         };

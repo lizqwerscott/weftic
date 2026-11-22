@@ -602,15 +602,15 @@ impl SessionManager {
         }
     }
 
-    /// The current sender names for a batch, as the projection's roster. A
-    /// failed lookup degrades to no names rather than dropping the turn.
+    /// The roster for a batch: sender names plus what the person layer knows.
+    /// A failed lookup degrades to no names rather than dropping the turn.
     async fn roster_for(&self, events: &[StoredEvent]) -> Roster {
         let refs = projection::sender_refs(events);
 
-        match self.database.current_names(&refs).await {
-            Ok(names) => Roster::from_names(names),
+        match self.database.roster_for(&refs).await {
+            Ok(roster) => roster,
             Err(error) => {
-                tracing::warn!(target: "identity", "resolving sender names failed: {error:#}");
+                tracing::warn!(target: "identity", "resolving the roster failed: {error:#}");
                 Roster::default()
             }
         }

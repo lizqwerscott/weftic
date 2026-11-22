@@ -23,20 +23,46 @@ pub const INLINE_CHARS: usize = 50;
 
 /// The current display name per sender ref, resolved before projecting.
 #[derive(Debug, Default, Clone)]
-pub struct Roster(HashMap<ActorRef, String>);
+pub struct Roster {
+    names: HashMap<ActorRef, String>,
+    people: HashMap<ActorRef, PersonTag>,
+}
+
+/// What the person layer knows about a ref, for the runtime-context roster.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PersonTag {
+    /// The person's chosen display name, when it differs from the observed one.
+    pub name: Option<String>,
+    pub is_owner: bool,
+}
 
 impl Roster {
     pub fn from_names(names: HashMap<ActorRef, String>) -> Self {
-        Self(names)
+        Self {
+            names,
+            people: HashMap::new(),
+        }
+    }
+
+    /// Attach the person layer's interpretation (owner, chosen name).
+    pub fn with_people(mut self, people: HashMap<ActorRef, PersonTag>) -> Self {
+        self.people = people;
+        self
     }
 
     pub(crate) fn name(&self, reference: &ActorRef) -> Option<&str> {
-        self.0.get(reference).map(String::as_str)
+        self.names.get(reference).map(String::as_str)
+    }
+
+    pub(crate) fn tag(&self, reference: &ActorRef) -> Option<&PersonTag> {
+        self.people.get(reference)
     }
 
     /// Every `ref → current name` pair, for the runtime-context roster.
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&ActorRef, &str)> {
-        self.0.iter().map(|(actor, name)| (actor, name.as_str()))
+        self.names
+            .iter()
+            .map(|(actor, name)| (actor, name.as_str()))
     }
 }
 

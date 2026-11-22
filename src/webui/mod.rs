@@ -18,7 +18,7 @@ use axum::{
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{any, get},
+    routing::{any, get, post},
 };
 use serde_json::json;
 use tower_http::services::ServeDir;
@@ -94,6 +94,14 @@ pub fn router(db: Arc<Database>, media: Arc<MediaStore>, token: impl Into<String
         .route("/api/reply-evaluations", get(handlers::reply_evaluations))
         .route("/api/chats", get(handlers::chats))
         .route("/api/chats/{id}", get(handlers::chat_detail))
+        .route("/api/persons", get(handlers::persons))
+        .route("/api/persons/claim", post(handlers::claim_person))
+        .route("/api/persons/unlink", post(handlers::unlink_person))
+        .route("/api/persons/{id}", get(handlers::person_detail))
+        .route(
+            "/api/identities/unclaimed",
+            get(handlers::unclaimed_identities),
+        )
         .route("/api/threads", get(handlers::threads))
         .route("/api/threads/{id}", get(handlers::thread_detail))
         .route("/api/sessions", get(handlers::sessions))
@@ -228,6 +236,101 @@ mod tests {
             .await
             .expect("body");
         serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    async fn post_json(app: Router, uri: &str, body: &'static str) -> axum::response::Response {
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::AUTHORIZATION, "Bearer secret-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn get_json(app: Router, uri: &str) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        (status, body_json(response).await)
+    }
+
+    #[tokio::test]
+    async fn the_persons_api_claims_lists_and_unlinks_refs() {
+        use crate::{channel::Channel, event::ActorRef, identity::ObservedIdentity};
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        db.observe_identity(&ObservedIdentity {
+            reference: ActorRef::new("member_a"),
+            channel: Channel::Telegram,
+            account_id: "default".to_string(),
+            platform_id: "1".to_string(),
+            name: Some("alice_tg".to_string()),
+            chat_scope: None,
+        })
+        .await
+        .expect("observe");
+        let app = router(db, media_store(), "secret-token");
+
+        let response = post_json(
+            app.clone(),
+            "/api/persons/claim",
+            r#"{"refs":["member_a","member_b"],"display_name":"Alice","is_owner":true}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let id = body["person"]["id"]
+            .as_str()
+            .expect("person id")
+            .to_string();
+        assert_eq!(body["person"]["display_name"], "Alice");
+        assert_eq!(body["person"]["is_owner"], true);
+        assert_eq!(body["person"]["refs"].as_array().expect("refs").len(), 2);
+
+        let (status, listed) = get_json(app.clone(), "/api/persons").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed["total"], 1);
+
+        let (status, detail) = get_json(app.clone(), &format!("/api/persons/{id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["person"]["refs"].as_array().expect("refs").len(), 2);
+
+        let (status, unclaimed) = get_json(app.clone(), "/api/identities/unclaimed").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(unclaimed["total"], 0);
+
+        let response = post_json(app.clone(), "/api/persons/unlink", r#"{"ref":"member_b"}"#).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (_, detail) = get_json(app.clone(), &format!("/api/persons/{id}")).await;
+        assert_eq!(detail["person"]["refs"].as_array().expect("refs").len(), 1);
+
+        let response = post_json(
+            app.clone(),
+            "/api/persons/unlink",
+            r#"{"ref":"member_zzz"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = body_json(response).await;
+        assert_eq!(body["message"], "ref member_zzz is not linked to a person");
+
+        let response = post_json(app.clone(), "/api/persons/claim", r#"{"refs":[]}"#).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        assert_eq!(body["message"], "a claim needs at least one ref");
     }
 
     #[tokio::test]

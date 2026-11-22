@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 
 use crate::{
     channel::SessionKey,
-    database::{Database, call_metrics::CallMetricRow, events::EventQuery},
+    database::{Database, call_metrics::CallMetricRow, events::EventQuery, persons::PersonRow},
+    event::ActorRef,
     session::history::TurnStatus,
 };
 
@@ -224,6 +225,136 @@ fn chat_json(row: &crate::database::chats::ChatRow) -> Value {
         "members": row.members,
         "first_seen": super::views::iso(row.first_seen),
         "last_seen": super::views::iso(row.last_seen),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ClaimRequest {
+    refs: Vec<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    is_owner: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UnlinkRequest {
+    #[serde(rename = "ref")]
+    reference: String,
+}
+
+pub async fn persons(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let rows = state.db.list_persons().await.map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "total": rows.len(),
+        "persons": rows.iter().map(person_json).collect::<Vec<_>>(),
+    })))
+}
+
+pub async fn person_detail(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let db = &state.db;
+    let Some(person) = db.person(&id).await.map_err(ApiError::internal)? else {
+        return Err(ApiError::not_found(format!("person {id} not found")));
+    };
+    let refs = db.person_refs(&id).await.map_err(ApiError::internal)?;
+    let chats = db.person_chats(&id).await.map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "person": person_json(&PersonRow { person, refs }),
+        "chats": chats.iter().map(|chat| json!({
+            "chat_id": chat.chat_id,
+            "channel": chat.channel,
+            "chat_type": chat.chat_type,
+            "platform_id": chat.platform_id,
+            "alias": chat.alias,
+            "last_seen": super::views::iso(chat.last_seen),
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+pub async fn claim_person(
+    State(state): State<AppState>,
+    Json(body): Json<ClaimRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if body.refs.is_empty() {
+        return Err(ApiError::bad_request("a claim needs at least one ref"));
+    }
+
+    let refs: Vec<ActorRef> = body
+        .refs
+        .iter()
+        .map(|reference| ActorRef::new(reference.clone()))
+        .collect();
+    let id = state
+        .db
+        .claim(&refs, body.display_name, body.is_owner)
+        .await
+        .map_err(ApiError::internal)?;
+    let person = state
+        .db
+        .person(&id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found(format!("person {id} not found")))?;
+
+    Ok(Json(json!({
+        "person": person_json(&PersonRow { person, refs: body.refs }),
+    })))
+}
+
+pub async fn unlink_person(
+    State(state): State<AppState>,
+    Json(body): Json<UnlinkRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let removed = state
+        .db
+        .unclaim(&ActorRef::new(body.reference.clone()))
+        .await
+        .map_err(ApiError::internal)?;
+    if !removed {
+        return Err(ApiError::not_found(format!(
+            "ref {} is not linked to a person",
+            body.reference
+        )));
+    }
+
+    Ok(Json(json!({ "removed": true, "ref": body.reference })))
+}
+
+pub async fn unclaimed_identities(
+    State(state): State<AppState>,
+    Query(params): Query<PageParams>,
+) -> Result<Json<Value>, ApiError> {
+    let rows = state
+        .db
+        .unclaimed_refs(clamp_limit(params.limit))
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "total": rows.len(),
+        "identities": rows.iter().map(|row| json!({
+            "ref": row.reference,
+            "name": row.name,
+            "chats": row.chats,
+            "last_seen": super::views::iso(row.last_seen),
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+fn person_json(row: &PersonRow) -> Value {
+    json!({
+        "id": row.person.id,
+        "display_name": row.person.display_name,
+        "is_owner": row.person.is_owner,
+        "is_bot": row.person.is_bot,
+        "refs": row.refs,
+        "created_at": super::views::iso(row.person.created_at),
+        "updated_at": super::views::iso(row.person.updated_at),
     })
 }
 
