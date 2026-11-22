@@ -70,6 +70,8 @@ impl Event {
                     reply_markup: None,
                 },
                 message_id: None,
+                platform_ref: None,
+                quote_ref: None,
                 thread: None,
                 parts: vec![Part::Text {
                     text: text.into(),
@@ -97,6 +99,14 @@ pub struct PlatformEvent {
     /// This message's own platform id — distinct from the dedup `update_id`.
     #[serde(default)]
     pub message_id: Option<String>,
+    /// The handle a platform quotes this message by when `message_id` is not
+    /// it: QQ uses `msg_idx` (`REFIDX_*`). Absent where `message_id` serves.
+    #[serde(default)]
+    pub platform_ref: Option<String>,
+    /// The handle of the message this one quotes, when the platform named it
+    /// without inlining its content (QQ `ref_msg_idx`).
+    #[serde(default)]
+    pub quote_ref: Option<String>,
     /// The platform's own thread hints (forum topic, reply parent); absent on
     /// events that predate threading.
     #[serde(default)]
@@ -198,6 +208,14 @@ pub struct ReplyRef {
     pub sender_name: String,
     pub sender_platform_id: String,
     pub snippet: Option<String>,
+}
+
+impl ReplyRef {
+    /// Whether the platform left the quoted author out. QQ inlines the
+    /// content of a quoted message but never says who wrote it.
+    pub fn is_anonymous(&self) -> bool {
+        self.sender.as_str().is_empty()
+    }
 }
 
 impl Envelope {
@@ -415,6 +433,8 @@ mod tests {
                     entities: vec![],
                 }],
                 message_id: None,
+                platform_ref: None,
+                quote_ref: None,
                 thread: None,
                 dedup: None,
                 raw: None,

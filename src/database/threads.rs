@@ -220,6 +220,8 @@ mod tests {
                     reply_markup: None,
                 },
                 message_id: Some("30".to_string()),
+                platform_ref: None,
+                quote_ref: None,
                 thread: Some(ThreadHint {
                     topic: Some(topic.to_string()),
                     reply_root: None,

@@ -557,6 +557,8 @@ mod tests {
                     entities: vec![],
                 }],
                 message_id: message_id.map(str::to_string),
+                platform_ref: None,
+                quote_ref: None,
                 thread: None,
                 dedup: None,
                 raw: None,

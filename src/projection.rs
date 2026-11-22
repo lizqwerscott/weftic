@@ -454,9 +454,15 @@ fn reply_line(envelope: &Envelope) -> Option<String> {
             .map(|quote| quote.text.as_str())
             .or(reply.snippet.as_deref());
 
-        return Some(match snippet {
-            Some(text) => format!("↩ {}: {}", reply.sender.as_str(), escape_text(text)),
-            None => format!("↩ {}: （内容不可得）", reply.sender.as_str()),
+        // A platform may inline what is quoted without naming who wrote it
+        // (QQ does); the line then carries the content alone.
+        let anonymous = reply.is_anonymous();
+
+        return Some(match (snippet, anonymous) {
+            (Some(text), false) => format!("↩ {}: {}", reply.sender.as_str(), escape_text(text)),
+            (Some(text), true) => format!("↩ {}", escape_text(text)),
+            (None, false) => format!("↩ {}: （内容不可得）", reply.sender.as_str()),
+            (None, true) => "↩ （内容不可得）".to_string(),
         });
     }
 
@@ -792,6 +798,25 @@ mod tests {
         assert_eq!(
             content(&projected),
             "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\n↩ member_b: （内容不可得）\nanswering"
+        );
+    }
+
+    #[test]
+    fn an_anonymous_reply_carries_only_what_was_quoted() {
+        let mut event = text_event("answering", 0);
+        envelope_mut(&mut event).reply_to = Some(ReplyRef {
+            message_id: "REFIDX_1==".to_string(),
+            sender: ActorRef::new(String::new()),
+            sender_name: String::new(),
+            sender_platform_id: String::new(),
+            snippet: Some("question".to_string()),
+        });
+
+        let projected = project(&[stored(1, event)], &Roster::default(), &Clock::utc());
+
+        assert_eq!(
+            content(&projected),
+            "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\n↩ question\nanswering"
         );
     }
 

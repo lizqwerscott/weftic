@@ -227,6 +227,8 @@ mod tests {
                     reply_markup: None,
                 },
                 message_id: Some(message_id.to_string()),
+                platform_ref: None,
+                quote_ref: None,
                 parts: vec![Part::Text {
                     text: "hi".to_string(),
                     entities: vec![],

@@ -120,6 +120,8 @@ impl TelegramAdapter {
                 target: target_for(account, message),
                 envelope,
                 message_id: Some(message.message_id.to_string()),
+                platform_ref: None,
+                quote_ref: None,
                 thread,
                 parts,
                 dedup: Some(DedupKey {
@@ -650,6 +652,8 @@ mod tests {
                 },
                 parts,
                 message_id: Some(message_id.to_string()),
+                platform_ref: None,
+                quote_ref: None,
                 thread: None,
                 dedup: Some(DedupKey {
                     platform: Channel::Telegram,

@@ -387,6 +387,8 @@ mod tests {
                     entities: vec![],
                 }],
                 message_id: Some("777".to_string()),
+                platform_ref: None,
+                quote_ref: None,
                 thread: None,
                 dedup: None,
                 raw: None,

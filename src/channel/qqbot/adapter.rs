@@ -12,8 +12,8 @@ use serde_json::Value;
 use crate::channel::adapter::{AdapterError, ChannelAdapter, RawUpdate};
 use crate::channel::{Channel, DeliveryTarget};
 use crate::event::{
-    DedupKey, Delivery, Envelope, Event, EventOrigin, Media, MediaHandle, Mention, Part,
-    PlatformEvent, PlatformKind, Timestamp,
+    ActorRef, DedupKey, Delivery, Envelope, Event, EventOrigin, Media, MediaHandle, Mention, Part,
+    PlatformEvent, PlatformKind, ReplyRef, Timestamp,
 };
 use crate::identity::member_ref;
 
@@ -22,6 +22,14 @@ const GROUP_AT_MESSAGE_CREATE: &str = "GROUP_AT_MESSAGE_CREATE";
 /// The full-mode group dispatch: sent for every group message once the bot has
 /// "receive all messages" enabled. The bot mention is carried in `mentions`.
 const GROUP_MESSAGE_CREATE: &str = "GROUP_MESSAGE_CREATE";
+
+/// A message dispatch that quotes another one; QQ inlines the quoted message
+/// under `msg_elements` only for this type.
+const QUOTE_MESSAGE_TYPE: u64 = 103;
+
+/// How much of the quoted message the projection keeps, matching the
+/// Telegram adapter's cap.
+const QUOTE_SNIPPET_MAX_CHARS: usize = 200;
 
 pub struct QqbotAdapter {
     account_id: String,
@@ -112,6 +120,11 @@ impl QqbotAdapter {
     ) -> Result<Event, AdapterError> {
         let message_id = field(data, "id")?;
         let sender = member_ref(Channel::QQ, &self.account_id, sender_platform_id);
+        // Both quote handles live in `message_scene.ext`; `message_id` (the
+        // `ROBOT1.0_*` id) only feeds passive replies, never a reference.
+        let platform_ref = scene_value(data, "msg_idx").map(str::to_string);
+        let quote_ref = scene_value(data, "ref_msg_idx").map(str::to_string);
+        let reply_to = quoted_message(data, quote_ref.as_deref());
 
         Ok(Event {
             delivery: Delivery::Durable,
@@ -125,7 +138,7 @@ impl QqbotAdapter {
                     bot: None,
                     date: timestamp(data),
                     edit_date: None,
-                    reply_to: None,
+                    reply_to,
                     external_reply: None,
                     quote: None,
                     forward: None,
@@ -134,6 +147,8 @@ impl QqbotAdapter {
                 },
                 parts: text_and_attachments(content, data),
                 message_id: Some(message_id.to_string()),
+                platform_ref,
+                quote_ref,
                 thread: None,
                 dedup: Some(DedupKey {
                     platform: Channel::QQ,
@@ -142,6 +157,98 @@ impl QqbotAdapter {
                 raw: None,
             })),
         })
+    }
+}
+
+/// One `key=value` entry of `message_scene.ext`, which is where QQ puts the
+/// two handles a quote needs: `msg_idx` for this message, `ref_msg_idx` for
+/// the one it answers.
+fn scene_value<'a>(data: &'a Value, key: &str) -> Option<&'a str> {
+    data.get("message_scene")?
+        .get("ext")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .find_map(|entry| {
+            let (name, value) = entry.split_once('=')?;
+            (name == key).then_some(value)
+        })
+}
+
+/// The message this one quotes, when QQ inlined it. QQ carries the quoted
+/// content but never its author, so the reply is anonymous until the
+/// reference index fills the author in.
+fn quoted_message(data: &Value, quote_ref: Option<&str>) -> Option<ReplyRef> {
+    Some(ReplyRef {
+        message_id: quote_ref.unwrap_or_default().to_string(),
+        sender: ActorRef::new(String::new()),
+        sender_name: String::new(),
+        sender_platform_id: String::new(),
+        snippet: Some(quoted_snippet(data, quote_ref)?),
+    })
+}
+
+/// A text quote arrives as `message_type = 103` with the quoted message under
+/// `msg_elements`; every other type only names it (`ref_msg_idx`).
+fn quoted_snippet(data: &Value, quote_ref: Option<&str>) -> Option<String> {
+    if data.get("message_type").and_then(Value::as_u64) != Some(QUOTE_MESSAGE_TYPE) {
+        return None;
+    }
+
+    let elements = data.get("msg_elements").and_then(Value::as_array)?;
+    let element = elements
+        .iter()
+        .find(|element| {
+            quote_ref.is_some_and(|wanted| {
+                element.get("msg_idx").and_then(Value::as_str) == Some(wanted)
+            })
+        })
+        .or_else(|| elements.first())?;
+
+    let content = element
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if !content.is_empty() {
+        return Some(truncate_chars(content, QUOTE_SNIPPET_MAX_CHARS));
+    }
+
+    attachment_placeholder(element)
+}
+
+/// A quoted image or file has no text, so the projection gets a marker instead
+/// of an empty snippet.
+fn attachment_placeholder(element: &Value) -> Option<String> {
+    element
+        .get("attachments")?
+        .as_array()?
+        .iter()
+        .find_map(|item| {
+            let content_type = item
+                .get("content_type")
+                .and_then(Value::as_str)?
+                .to_ascii_lowercase();
+            Some(
+                if is_voice(&content_type) {
+                    "[voice]"
+                } else if content_type.starts_with("image/") {
+                    "[image]"
+                } else {
+                    "[file]"
+                }
+                .to_string(),
+            )
+        })
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }
 
@@ -458,6 +565,126 @@ mod tests {
         );
         assert_eq!(platform.envelope.mentions.len(), 1);
         assert!(platform.envelope.mentions[0].is_self);
+    }
+
+    fn quote_payload() -> Value {
+        let mut payload = direct_payload();
+        payload["message_scene"] = json!({
+            "source": "chat",
+            "ext": [
+                "msg_idx=REFIDX_self==",
+                "ref_msg_idx=REFIDX_quoted==",
+                "auth_token=x"
+            ]
+        });
+        payload
+    }
+
+    fn quoted(platform: &PlatformEvent) -> &ReplyRef {
+        platform
+            .envelope
+            .reply_to
+            .as_ref()
+            .expect("an inlined quote")
+    }
+
+    #[test]
+    fn a_quote_dispatch_inlines_the_quoted_message() {
+        let mut payload = quote_payload();
+        payload["message_type"] = json!(103);
+        payload["msg_elements"] = json!([
+            {"msg_idx": "REFIDX_other==", "message_type": 0, "content": "别的"},
+            {"msg_idx": "REFIDX_quoted==", "message_type": 0, "content": "原始内容"}
+        ]);
+
+        let events = adapter()
+            .normalize(&raw(C2C_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(platform.platform_ref.as_deref(), Some("REFIDX_self=="));
+        assert_eq!(platform.quote_ref.as_deref(), Some("REFIDX_quoted=="));
+
+        let reply = quoted(platform);
+        assert_eq!(reply.message_id, "REFIDX_quoted==");
+        assert_eq!(reply.snippet.as_deref(), Some("原始内容"));
+        assert!(reply.is_anonymous());
+    }
+
+    #[test]
+    fn a_reference_without_content_keeps_only_the_handle() {
+        let events = adapter()
+            .normalize(&raw(C2C_MESSAGE_CREATE, quote_payload()))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(platform.platform_ref.as_deref(), Some("REFIDX_self=="));
+        assert_eq!(platform.quote_ref.as_deref(), Some("REFIDX_quoted=="));
+        assert!(platform.envelope.reply_to.is_none());
+    }
+
+    #[test]
+    fn a_quoted_image_becomes_a_placeholder() {
+        let mut payload = quote_payload();
+        payload["message_type"] = json!(103);
+        payload["msg_elements"] = json!([{
+            "msg_idx": "REFIDX_quoted==",
+            "message_type": 103,
+            "content": "",
+            "attachments": [
+                {"content_type": "image/png", "url": "https://example.test/a.png"}
+            ]
+        }]);
+
+        let events = adapter()
+            .normalize(&raw(C2C_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(quoted(platform).snippet.as_deref(), Some("[image]"));
+    }
+
+    #[test]
+    fn a_quote_snippet_is_bounded_by_character_count() {
+        let mut payload = quote_payload();
+        payload["message_type"] = json!(103);
+        payload["msg_elements"] = json!([{
+            "msg_idx": "REFIDX_quoted==",
+            "message_type": 0,
+            "content": "a".repeat(QUOTE_SNIPPET_MAX_CHARS + 5)
+        }]);
+
+        let events = adapter()
+            .normalize(&raw(C2C_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(
+            quoted(platform).snippet.as_deref(),
+            Some(format!("{}…", "a".repeat(QUOTE_SNIPPET_MAX_CHARS)).as_str())
+        );
+    }
+
+    #[test]
+    fn a_message_without_a_scene_carries_no_quote_handles() {
+        let events = adapter()
+            .normalize(&raw(C2C_MESSAGE_CREATE, direct_payload()))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert!(platform.platform_ref.is_none());
+        assert!(platform.quote_ref.is_none());
+        assert!(platform.envelope.reply_to.is_none());
     }
 
     fn full_group_payload(content: &str) -> Value {

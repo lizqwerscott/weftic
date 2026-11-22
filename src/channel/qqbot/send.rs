@@ -118,8 +118,9 @@ impl ChannelSender for QqbotSender {
     /// QQ answers by the gateway's REFIDX handle, not by the event id; the
     /// adapter only surfaces that handle on inbound events, so a QQ event
     /// carries no reply key yet.
-    fn reply_key(&self, _event: &crate::event::PlatformEvent) -> Option<String> {
-        None
+    fn reply_key(&self, event: &crate::event::PlatformEvent) -> Option<String> {
+        // QQ quotes by `REFIDX_*` (the scene's `msg_idx`), not by the event id.
+        event.platform_ref.clone()
     }
 
     fn edit_message<'a>(
@@ -314,5 +315,44 @@ mod tests {
         let text = "a".repeat(MAX_MESSAGE_CHARS * 2 + 1);
 
         assert_eq!(split_text(&text).concat(), text);
+    }
+
+    #[test]
+    fn the_sender_quotes_by_the_scene_reference() {
+        use crate::channel::adapter::{ChannelAdapter, RawUpdate};
+
+        let sender = QqbotSender::new(
+            ApiClient::new(TokenManager::new("app", "secret")),
+            DeliveryTarget::group(Channel::QQ, "default", "G1"),
+            MsgIdCache::new(),
+            3,
+            false,
+        );
+        let update = RawUpdate::new(
+            Channel::QQ,
+            serde_json::json!({
+                "op": 0,
+                "t": "C2C_MESSAGE_CREATE",
+                "d": {
+                    "id": "msg-1",
+                    "content": "hi",
+                    "timestamp": "2026-01-02T03:04:05Z",
+                    "author": {"user_openid": "user-1"},
+                    "message_scene": {"source": "chat", "ext": ["msg_idx=REFIDX_self=="]},
+                }
+            }),
+        );
+        let event = crate::channel::qqbot::adapter::QqbotAdapter::new("default")
+            .normalize(&update)
+            .unwrap()
+            .remove(0);
+        let crate::event::EventOrigin::Platform(platform) = &event.origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(
+            sender.reply_key(platform),
+            Some("REFIDX_self==".to_string())
+        );
     }
 }
