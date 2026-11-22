@@ -86,8 +86,12 @@ names = ["铃喵"]
 # Recent thread messages handed to the judge, and its hard deadline.
 context_messages = 8
 timeout_ms = 4000
-# At most one judge call per thread per cooldown, and a global 10-minute cap.
+# After the judge says "no" on a thread, wait this long before asking again.
+# A "yes" does not cool the thread down; the global cap below still applies.
 cooldown_secs = 30
+# After the router answered on a thread, messages without the bot name stay
+# reviewable for this long (0 disables the follow-up path).
+followup_secs = 120
 max_judge_per_10min = 20
 # Verdicts below this confidence are treated as "do not reply".
 min_confidence = 0.5

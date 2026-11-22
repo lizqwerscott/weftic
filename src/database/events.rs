@@ -214,6 +214,23 @@ impl Database {
         .await
     }
 
+    /// The millisecond timestamp of the newest event on `thread` that was
+    /// routed to the router. Used to keep an un-addressed follow-up in the
+    /// conversation window instead of dropping it at the gate.
+    pub async fn last_router_event_at(&self, thread: &str) -> Result<Option<i64>> {
+        let thread = thread.to_owned();
+        self.read(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT created_at FROM events
+                 WHERE thread_id = ?1 AND route = 'router'
+                 ORDER BY id DESC LIMIT 1",
+            )?;
+            let mut rows = statement.query(params![thread])?;
+            Ok(rows.next()?.map(|row| row.get::<_, i64>(0)).transpose()?)
+        })
+        .await
+    }
+
     /// A filtered page of events, newest first, plus the total match count.
     /// The messages immediately before and after `id` on the same thread.
     /// Chain-of-recall gives the model these neighbour ids for free so it can
@@ -372,4 +389,43 @@ fn now_millis() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::channel::{Channel, DeliveryTarget};
+    use crate::event::ActorRef;
+
+    #[tokio::test]
+    async fn last_router_event_at_only_counts_routed_events() {
+        let database = Database::in_memory().await.unwrap();
+        let event = Event::platform_text(
+            DeliveryTarget::group(Channel::Telegram, "default", "-100"),
+            ActorRef::new("member"),
+            "1".to_string(),
+            "hi",
+        );
+        let thread = thread_of(&event).unwrap();
+
+        let AppendOutcome::Appended(id) = database.append_event(&event).await.unwrap() else {
+            panic!("the event should be new");
+        };
+        assert_eq!(
+            database
+                .last_router_event_at(thread.as_str())
+                .await
+                .unwrap(),
+            None
+        );
+
+        database.mark_event_route(id, "router").await.unwrap();
+        assert!(
+            database
+                .last_router_event_at(thread.as_str())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
 }

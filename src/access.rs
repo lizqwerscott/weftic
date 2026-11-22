@@ -44,6 +44,9 @@ pub enum Admission {
 pub struct SoftTrigger<'a> {
     pub names: &'a [String],
     pub watch: bool,
+    /// The thread saw a router turn recently, so an un-addressed message may be
+    /// a follow-up to that conversation.
+    pub followup: bool,
 }
 
 impl AccessPolicy {
@@ -112,7 +115,7 @@ impl AccessPolicy {
         let Some(soft) = soft else {
             return Admission::Denied;
         };
-        if soft.watch {
+        if soft.watch || soft.followup {
             return Admission::NeedsReview;
         }
         let Some(text) = text_of(parts) else {
@@ -307,7 +310,8 @@ mod tests {
                 &event,
                 Some(SoftTrigger {
                     names: &names,
-                    watch: false
+                    watch: false,
+                    followup: false
                 })
             ),
             Admission::NeedsReview
@@ -325,7 +329,8 @@ mod tests {
                 &event,
                 Some(SoftTrigger {
                     names: &names,
-                    watch: true
+                    watch: true,
+                    followup: false
                 })
             ),
             Admission::NeedsReview
@@ -351,11 +356,32 @@ mod tests {
                 &event,
                 Some(SoftTrigger {
                     names: &names,
-                    watch: false
+                    watch: false,
+                    followup: false
                 })
             ),
             Admission::Granted
         );
+    }
+
+    #[test]
+    fn a_followup_after_a_router_turn_needs_review() {
+        let policy = policy(&[], &[("telegram:-100", &[])]);
+        let event = platform_event(group("-100"), "你现在在干什么");
+        let names = Vec::new();
+
+        assert_eq!(
+            policy.decide_with(
+                &event,
+                Some(SoftTrigger {
+                    names: &names,
+                    watch: false,
+                    followup: true
+                })
+            ),
+            Admission::NeedsReview
+        );
+        assert_eq!(policy.decide(&event), Admission::Denied);
     }
 
     #[test]

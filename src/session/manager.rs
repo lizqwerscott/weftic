@@ -103,7 +103,8 @@ pub struct SessionManager {
 /// Per-thread cooldown and the global judge-call budget.
 #[derive(Default)]
 struct ReviewState {
-    last_by_thread: HashMap<String, Instant>,
+    /// A thread that produced a "no" waits before spending another call.
+    last_decline_by_thread: HashMap<String, Instant>,
     calls: VecDeque<Instant>,
 }
 
@@ -164,18 +165,36 @@ impl SessionManager {
         media::tag_event(&mut event);
 
         let key = session_key_for(&event, &self.agent_id)?;
-        // A watch is a soft trigger, so it has to be read before the gate.
-        let watch = match crate::thread::thread_of(&event) {
-            Some(thread) if self.reply_decision.as_ref().is_some_and(|c| c.enabled) => {
-                match self.database.watch(thread.as_str()).await {
-                    Ok(watch) => watch,
+        // Soft triggers must be read before the gate.
+        let review = self.reply_decision.as_ref().filter(|config| config.enabled);
+        let thread = crate::thread::thread_of(&event);
+        let watch = match thread.as_ref() {
+            Some(thread) if review.is_some() => match self.database.watch(thread.as_str()).await {
+                Ok(watch) => watch,
+                Err(error) => {
+                    warn!(target: "reply", "reading the thread watch failed: {error:#}");
+                    None
+                }
+            },
+            _ => None,
+        };
+        // After the router spoke on a thread, keep the next few un-addressed
+        // messages reviewable instead of dropping them at the gate.
+        let followup = match (thread.as_ref(), review) {
+            (Some(thread), Some(config)) if config.followup_secs > 0 => {
+                match self.database.last_router_event_at(thread.as_str()).await {
+                    Ok(Some(at)) => {
+                        let now = crate::event::Timestamp::now().as_millis();
+                        now.saturating_sub(at) <= (config.followup_secs as i64) * 1_000
+                    }
+                    Ok(None) => false,
                     Err(error) => {
-                        warn!(target: "reply", "reading the thread watch failed: {error:#}");
-                        None
+                        warn!(target: "reply", "reading the last router event failed: {error:#}");
+                        false
                     }
                 }
             }
-            _ => None,
+            _ => false,
         };
         // The gate runs before any turn is created; a denied event is still
         // recorded below (audit + dedup), it just never reaches a session.
@@ -186,6 +205,7 @@ impl SessionManager {
             .map(|config| SoftTrigger {
                 names: &config.names,
                 watch: watch.is_some(),
+                followup,
             });
         let admission = self.resolver.admit_with(&event, soft);
 
@@ -244,12 +264,25 @@ impl SessionManager {
                             .await
                         {
                             Some(verdict) if verdict.notify => {
-                                let cause = if watch.is_some() { "watch" } else { "name" };
+                                let named = self.reply_decision.as_ref().is_some_and(|config| {
+                                    let text = stored.event.plain_text().to_lowercase();
+                                    config.names.iter().any(|name| {
+                                        !name.is_empty() && text.contains(&name.to_lowercase())
+                                    })
+                                });
+                                let cause = if watch.is_some() {
+                                    "watch"
+                                } else if named {
+                                    "name"
+                                } else {
+                                    "followup"
+                                };
                                 tracing::info!(target: "reply", "judge admitted `{thread}` ({cause}): {}", verdict.reason);
                                 Some(format!("{cause}: {}", verdict.reason))
                             }
                             Some(verdict) => {
                                 tracing::info!(target: "reply", "judge declined `{thread}`: {}", verdict.reason);
+                                self.record_decline(thread.as_str());
                                 self.database.mark_event_route(event_id, "blocked").await?;
                                 return Ok(IngestOutcome::Ignored { event_id });
                             }
@@ -303,14 +336,24 @@ impl SessionManager {
         if state.calls.len() >= config.max_judge_per_10min {
             return false;
         }
-        if let Some(last) = state.last_by_thread.get(thread)
+        if let Some(last) = state.last_decline_by_thread.get(thread)
             && now.duration_since(*last) < Duration::from_secs(config.cooldown_secs)
         {
             return false;
         }
         state.calls.push_back(now);
-        state.last_by_thread.insert(thread.to_owned(), now);
         true
+    }
+
+    /// Remember a "no" so the same thread does not re-ask immediately.
+    fn record_decline(&self, thread: &str) {
+        let mut state = self
+            .review_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .last_decline_by_thread
+            .insert(thread.to_owned(), Instant::now());
     }
 
     /// Ask the judge about one message, with the recent thread as context.
@@ -2221,6 +2264,135 @@ mod tests {
         assert!(
             router.contains("name: asked the bot"),
             "router did not see the reason: {router}"
+        );
+    }
+    #[tokio::test]
+    async fn a_followup_after_the_router_spoke_is_reviewed() {
+        let sender = MockChannelSender::new();
+        let target = DeliveryTarget::group(Channel::Telegram, "default", "-100");
+        let first = Event::platform_text(
+            target.clone(),
+            ActorRef::new("member_x"),
+            "1".to_string(),
+            "铃喵 在吗",
+        );
+        let thread = crate::thread::thread_of(&first).unwrap();
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let crate::database::events::AppendOutcome::Appended(first_id) =
+            database.append_event(&first).await.unwrap()
+        else {
+            panic!("the first event should be new");
+        };
+        database.mark_event_route(first_id, "router").await.unwrap();
+
+        let model = ScriptedModel::new(vec![
+            text_events(r#"{"notify":true,"reason":"continuing the thread","confidence":0.9}"#),
+            tool_call_events(
+                "m1",
+                "message",
+                serde_json::json!({"action": "send", "text": "在的", "thread": thread.to_string()}),
+            ),
+            text_events("done"),
+        ]);
+        let media =
+            Arc::new(MediaStore::new(crate::workspace::temp_base("followup-media")).unwrap());
+        let prompts = SystemPromptManager::new(
+            &SystemPromptConfig {
+                character_path: PathBuf::from("./characters/default.md"),
+            },
+            ["router".to_string()],
+        )
+        .unwrap();
+        let mut tool_router = ToolRouter::new();
+        tool_router.register_builtin_tools().unwrap();
+        let engine = Arc::new(AgentEngine::new(
+            model.clone(),
+            media.clone(),
+            tool_router,
+            prompts,
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Telegram, MockRuntime::outbound(sender.clone()));
+        let registry = Arc::new(registry);
+        let mut templates = HashMap::new();
+        templates.insert(
+            Channel::Telegram,
+            ChannelTemplates::uniform("telegram_direct"),
+        );
+        let resolver = SessionResolver::new(
+            crate::workspace::temp_base("followup-session"),
+            templates,
+            registry.clone(),
+            Permissions::default(),
+            AccessPolicy {
+                dm_allow: Vec::new(),
+                groups: vec![GroupAccess {
+                    id: "telegram:-100".to_string(),
+                    deny: Vec::new(),
+                }],
+            },
+        );
+        let super_agent = crate::config::super_agent::SuperAgentConfig {
+            batch_window_ms: 50,
+            ..Default::default()
+        };
+        let manager = SessionManager::new(
+            engine.clone(),
+            resolver,
+            "main",
+            database.clone(),
+            media,
+            Clock::utc(),
+        )
+        .with_router(crate::router::spawn(
+            engine,
+            database.clone(),
+            registry,
+            &super_agent,
+            crate::workspace::temp_base("followup-router"),
+            Clock::utc(),
+        ))
+        .with_reply_decision(crate::config::reply_decision::ReplyDecisionConfig {
+            enabled: true,
+            names: vec!["铃喵".to_string()],
+            followup_secs: 120,
+            ..Default::default()
+        });
+
+        let event = Event::platform_text(
+            target,
+            ActorRef::new("member_x"),
+            "2".to_string(),
+            "你现在在干什么",
+        );
+        let (reply, reply_rx) = oneshot::channel();
+        let outcome = manager
+            .ingest(event, Arc::new(RecordingSink::default()), reply)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, IngestOutcome::Dispatched { .. }));
+        assert!(reply_rx.await.unwrap().is_ok());
+
+        for _ in 0..100 {
+            if !sender.sent().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(sender.sent()[0].text, "在的");
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), 3, "judge + message tool + wrap-up");
+        let judge = request_json(&model, 0);
+        assert!(judge.contains("你现在在干什么"), "{judge}");
+        let router = request_json(&model, 1);
+        assert!(router.contains("[reply decision]"), "{router}");
+        assert!(
+            router.contains("followup: continuing the thread"),
+            "{router}"
         );
     }
 }

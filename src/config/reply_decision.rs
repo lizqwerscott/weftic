@@ -1,5 +1,6 @@
-//! Soft reply decision: when a group message names the bot (or matches a
-//! router-set watch), a cheap judge decides whether the router should see it.
+//! Soft reply decision: when a group message names the bot, matches a
+//! router-set watch, or lands shortly after a router turn on the same thread,
+//! a cheap judge decides whether the router should see it.
 //!
 //! The hard triggers (`@bot`, reply to the bot, `/command`) never reach this
 //! layer — they are admitted by [`crate::access::AccessPolicy`] directly.
@@ -25,6 +26,10 @@ fn default_max_judge_per_10min() -> usize {
 
 fn default_min_confidence() -> f64 {
     0.5
+}
+
+fn default_followup_secs() -> u64 {
+    120
 }
 
 fn default_watch_ttl_secs() -> i64 {
@@ -58,6 +63,10 @@ pub struct ReplyDecisionConfig {
     /// Verdicts below this confidence are treated as "no".
     #[serde(default = "default_min_confidence")]
     pub min_confidence: f64,
+    /// A message without the name/watch is still reviewed when this thread saw
+    /// a router turn within this window (0 disables the follow-up path).
+    #[serde(default = "default_followup_secs")]
+    pub followup_secs: u64,
     /// Default lifetime for a router `watch`.
     #[serde(default = "default_watch_ttl_secs")]
     pub watch_ttl_secs: i64,
@@ -76,6 +85,7 @@ impl Default for ReplyDecisionConfig {
             cooldown_secs: default_cooldown_secs(),
             max_judge_per_10min: default_max_judge_per_10min(),
             min_confidence: default_min_confidence(),
+            followup_secs: default_followup_secs(),
             watch_ttl_secs: default_watch_ttl_secs(),
             watch_note_max_chars: default_watch_note_max_chars(),
         }
@@ -97,6 +107,12 @@ impl ReplyDecisionConfig {
             bail!(
                 "reply_decision.timeout_ms must be between 500 and 30000, got {}",
                 self.timeout_ms
+            );
+        }
+        if self.followup_secs > 3_600 {
+            bail!(
+                "reply_decision.followup_secs must be between 0 and 3600, got {}",
+                self.followup_secs
             );
         }
         if !(60..=86_400).contains(&self.watch_ttl_secs) {
