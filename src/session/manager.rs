@@ -2752,6 +2752,7 @@ mod tests {
                 model: "scripted",
                 prompt_ver: crate::memory::PROMPT_VER,
                 status: crate::database::memory::STATUS_OK,
+                search: "部署窗口 回滚脚本",
             })
             .await
             .unwrap();

@@ -26,6 +26,8 @@ const PREVIEW_CHARS: usize = 200;
 const RANGE_EVENTS: usize = 40;
 /// How many stable facts one person listing shows.
 const PERSON_FACTS: usize = 20;
+/// How many segments one word search shows.
+const SEARCH_HITS: usize = 5;
 
 pub struct MemoryRecallTool {
     database: Arc<Database>,
@@ -54,6 +56,9 @@ pub struct MemoryRecallArgs {
     /// A person's ref (member_xxx): what is known about them.
     #[serde(default)]
     pub person: Option<String>,
+    /// Words to look for across the folded segments of this scope.
+    #[serde(default)]
+    pub query: Option<String>,
 }
 
 impl Tool for MemoryRecallTool {
@@ -62,11 +67,11 @@ impl Tool for MemoryRecallTool {
     const GROUP: ToolGroup = ToolGroup::Supervisor;
 
     fn description(&self) -> &str {
-        "Read folded memory for this scope: list segments, open one by handle, page the original messages of an event range, or list what is known about one person."
+        "Read folded memory for this scope: search it by word, list segments, open one by handle, page the original messages of an event range, or list what is known about one person."
     }
 
     fn system_description(&self) -> &str {
-        "memory_recall answers what the [memory] block in runtime context only summarises. With no arguments it lists the newest segments of this scope as s<id> with the event range each covers. With a segment it prints that segment's digest (summary, decisions, open loops, people, cues) and the messages behind it, so you can quote what was said instead of guessing. With from_event and to_event it pages messages by id. With person it lists the stable facts recorded about that person across every chat they were seen in — profiles are per person, not per scope. Segments and messages are scope-bound: a segment of another chat is refused."
+        "memory_recall answers what the [memory] block in runtime context only summarises. With query it searches the folded segments of this scope by word: every word must appear in a segment's summary, decisions, open loops, cues or people; Chinese words match as character sequences and English words match by prefix. It returns the best few segments as s<id> with a score, so open one to read what was said. With no arguments it lists the newest segments of this scope as s<id> with the event range each covers. With a segment it prints that segment's digest (summary, decisions, open loops, people, cues) and the messages behind it, so you can quote what was said instead of guessing. With from_event and to_event it pages messages by id. With person it lists the stable facts recorded about that person across every chat they were seen in — profiles are per person, not per scope. Segments and messages are scope-bound: a segment of another chat is refused."
     }
 
     fn parameters(&self) -> Value {
@@ -77,7 +82,8 @@ impl Tool for MemoryRecallTool {
                 "from_event": {"type": "integer", "minimum": 1, "description": "first event id of a range"},
                 "to_event": {"type": "integer", "minimum": 1, "description": "last event id of a range"},
                 "limit": {"type": "integer", "minimum": 1, "description": "how many messages to show"},
-                "person": {"type": "string", "description": "a person ref from the roster, e.g. member_a1b2: their stable facts"}
+                "person": {"type": "string", "description": "a person ref from the roster, e.g. member_a1b2: their stable facts"},
+                "query": {"type": "string", "description": "words to search the folded memory of this scope for, e.g. 部署 窗口"}
             },
             "additionalProperties": false
         })
@@ -87,6 +93,10 @@ impl Tool for MemoryRecallTool {
         Box::pin(async move {
             let scope = ctx.scope.clone();
             let limit = args.limit.unwrap_or(RANGE_EVENTS).clamp(1, RANGE_EVENTS);
+
+            if let Some(query) = &args.query {
+                return self.search(&scope, query, limit).await;
+            }
 
             if let Some(person) = &args.person {
                 return self.open_person(person).await;
@@ -137,6 +147,34 @@ impl Tool for MemoryRecallTool {
 }
 
 impl MemoryRecallTool {
+    async fn search(&self, scope: &str, query: &str, limit: usize) -> Result<String> {
+        let limit = limit.clamp(1, SEARCH_HITS);
+        let hits = self.database.search_segments(scope, query, limit).await?;
+        if hits.is_empty() {
+            return Ok(format!(
+                "[scope {scope}] no folded segment mentions {query:?}; messages that were never folded are readable with read_thread"
+            ));
+        }
+
+        let mut out = format!(
+            "[scope {scope}] {} segment(s) mentioning {query:?}\n",
+            hits.len()
+        );
+        for segment in &hits {
+            let digest = digest_of(segment);
+            out.push_str(&format!(
+                "- {} e{}–e{}: {}\n",
+                segment.handle(),
+                segment.event_lo,
+                segment.event_hi,
+                preview(&digest.summary)
+            ));
+        }
+        out.push_str("open one with memory_recall(segment=s3)\n");
+
+        Ok(out)
+    }
+
     async fn open_person(&self, person: &str) -> Result<String> {
         let facts = self.database.person_facts_of(person, PERSON_FACTS).await?;
         if facts.is_empty() {
@@ -294,6 +332,7 @@ mod tests {
                 model: "scripted",
                 prompt_ver: "seg-v1",
                 status: STATUS_OK,
+                search: "部署窗口 周五 上线 回滚脚本 member_a 担心周五",
             })
             .await
             .expect("record segment")
@@ -312,6 +351,7 @@ mod tests {
             to_event: to,
             limit: None,
             person: None,
+            query: None,
         }
     }
 
@@ -396,6 +436,7 @@ mod tests {
             to_event: None,
             limit: None,
             person: Some("member_a".to_string()),
+            query: None,
         };
         let text = MemoryRecallTool::new(database)
             .call(args, context("chat:-100"))
@@ -414,6 +455,7 @@ mod tests {
             to_event: None,
             limit: None,
             person: Some("member_nobody".to_string()),
+            query: None,
         };
 
         let text = MemoryRecallTool::new(database)
@@ -455,5 +497,44 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(format!("{handle:#}"), "sX is not a segment handle like s3");
+    }
+
+    #[tokio::test]
+    async fn a_word_search_names_the_segments_that_mention_it() {
+        let database = database().await;
+        segment(&database, "chat:-100").await;
+        let tool = MemoryRecallTool::new(database);
+
+        let found = tool
+            .call(
+                MemoryRecallArgs {
+                    query: Some("部署".to_string()),
+                    ..args(None, None, None)
+                },
+                context("chat:-100"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            found,
+            "[scope chat:-100] 1 segment(s) mentioning \"部署\"\n\
+             - s1 e1–e2: 部署窗口定了\n\
+             open one with memory_recall(segment=s3)\n"
+        );
+
+        let missing = tool
+            .call(
+                MemoryRecallArgs {
+                    query: Some("预算".to_string()),
+                    ..args(None, None, None)
+                },
+                context("chat:-100"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            missing,
+            "[scope chat:-100] no folded segment mentions \"预算\"; messages that were never folded are readable with read_thread"
+        );
     }
 }

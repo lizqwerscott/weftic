@@ -83,6 +83,22 @@ pub fn digest_of(segment: &Segment) -> Digest {
     serde_json::from_str(&segment.digest).unwrap_or_default()
 }
 
+/// Everything a word search should be able to find in one segment: the summary,
+/// the decisions and open loops that must survive the fold, the cues written for
+/// exactly this purpose, and the people it mentions.
+pub fn search_text(digest: &Digest) -> String {
+    let mut parts = vec![digest.summary.clone()];
+    parts.extend(digest.decisions.iter().cloned());
+    parts.extend(digest.open_loops.iter().cloned());
+    parts.extend(digest.cues.iter().cloned());
+    for person in &digest.people {
+        parts.push(person.actor.clone());
+        parts.push(person.fact.clone());
+    }
+
+    parts.join(" ")
+}
+
 /// The carrier block for the newest segments, or `None` when there are none.
 pub fn carry_block(segments: &[Segment]) -> Option<String> {
     if segments.is_empty() {
@@ -169,6 +185,13 @@ impl MemoryService {
     /// Ticks forever, closing whatever is due. The first tick runs at once, so
     /// a restart folds the window that was interrupted.
     pub async fn run(self: Arc<Self>) {
+        // Segments folded before the index existed are still worth finding.
+        match self.backfill_index().await {
+            Ok(0) => {}
+            Ok(indexed) => info!(target: "memory", "indexed {indexed} older segment(s)"),
+            Err(error) => warn!(target: "memory", "indexing older segments failed: {error:#}"),
+        }
+
         let mut ticker = tokio::time::interval(Duration::from_secs(self.config.tick_secs));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -178,6 +201,34 @@ impl MemoryService {
                 Ok(0) => {}
                 Ok(closed) => info!(target: "memory", "closed {closed} segment(s) this tick"),
                 Err(error) => warn!(target: "memory", "memory tick failed: {error:#}"),
+            }
+        }
+    }
+
+    /// Indexes successful segments that were folded before the search table
+    /// learned about them. A segment that cannot be parsed still gets indexed on
+    /// its raw text, so the backlog always drains.
+    pub async fn backfill_index(&self) -> Result<usize> {
+        let mut indexed = 0;
+        loop {
+            let missing = self.database.unindexed_segments(64).await?;
+            if missing.is_empty() {
+                return Ok(indexed);
+            }
+            let mut batch = 0;
+            for (id, digest) in &missing {
+                let text = match parse_digest(digest) {
+                    Some(parsed) => search_text(&parsed),
+                    None => digest.clone(),
+                };
+                if self.database.index_segment(*id, &text).await? {
+                    indexed += 1;
+                    batch += 1;
+                }
+            }
+            // A row whose text holds no tokens would stay "missing" forever.
+            if batch == 0 {
+                return Ok(indexed);
             }
         }
     }
@@ -242,6 +293,7 @@ impl MemoryService {
                         model: &self.model_id,
                         prompt_ver: PROMPT_VER,
                         status: STATUS_OK,
+                        search: &search_text(&digest),
                     })
                     .await?;
                 let facts: Vec<(String, String)> = digest
@@ -279,6 +331,7 @@ impl MemoryService {
                         model: &self.model_id,
                         prompt_ver: PROMPT_VER,
                         status: STATUS_FAILED,
+                        search: "",
                     })
                     .await?;
                 Err(error)
@@ -682,5 +735,61 @@ mod tests {
 
         assert!(!block.contains("</runtime-context>"), "{block}");
         assert!(block.contains("&lt;/runtime-context&gt;"), "{block}");
+    }
+
+    #[tokio::test]
+    async fn a_closed_window_is_findable_by_word() {
+        let database = database().await;
+        for text in ["one", "two"] {
+            scoped_event(&database, "chat:-100", text).await;
+        }
+        let model: Arc<dyn ChatModel> = ScriptedModel::text_reply(DIGEST);
+        let service = MemoryService::new(database.clone(), model, config());
+
+        assert!(service.close_scope("chat:-100").await.unwrap());
+
+        let hits = database
+            .search_segments("chat:-100", "部署", 5)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(
+            database
+                .search_segments("chat:-100", "预算", 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_segment_without_an_index_is_backfilled_once() {
+        let database = database().await;
+        database
+            .record_segment(NewSegment {
+                scope: "chat:-100",
+                event_lo: 1,
+                event_hi: 1,
+                digest: DIGEST,
+                model: "scripted",
+                prompt_ver: PROMPT_VER,
+                status: STATUS_OK,
+                search: "",
+            })
+            .await
+            .unwrap();
+        let model: Arc<dyn ChatModel> = ScriptedModel::text_reply(DIGEST);
+        let service = MemoryService::new(database.clone(), model, config());
+
+        assert_eq!(service.backfill_index().await.unwrap(), 1);
+        assert_eq!(
+            database
+                .search_segments("chat:-100", "部署", 5)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(service.backfill_index().await.unwrap(), 0);
     }
 }

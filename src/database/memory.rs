@@ -50,6 +50,9 @@ pub struct NewSegment<'a> {
     pub model: &'a str,
     pub prompt_ver: &'a str,
     pub status: &'a str,
+    /// What a word search should match: the digest flattened to plain text.
+    /// Only a successful segment is indexed.
+    pub search: &'a str,
 }
 
 /// One stable fact about one person. Facts are keyed by the platform ref they
@@ -106,7 +109,9 @@ impl Database {
                      PRIMARY KEY (actor_ref, fact_key)
                  );
                  CREATE INDEX IF NOT EXISTS person_facts_recent
-                     ON person_facts(actor_ref, updated_at DESC);",
+                     ON person_facts(actor_ref, updated_at DESC);
+                 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts
+                     USING fts5(body, tokenize = 'unicode61');",
             )?;
 
             Ok(())
@@ -248,8 +253,10 @@ impl Database {
             model,
             prompt_ver,
             status,
+            search,
         } = segment;
         let scope = scope.to_owned();
+        let search = spaced(search);
         let digest = digest.to_owned();
         let model = model.to_owned();
         let prompt_ver = prompt_ver.to_owned();
@@ -274,6 +281,15 @@ impl Database {
                 ],
             )?;
             let id = tx.last_insert_rowid();
+
+            // The index is written with the segment, so a crash cannot leave a
+            // folded segment that no search can find.
+            if status == STATUS_OK && !search.is_empty() {
+                tx.execute(
+                    "INSERT INTO memory_fts (rowid, body) VALUES (?1, ?2)",
+                    params![id, search],
+                )?;
+            }
 
             if status == STATUS_OK {
                 tx.execute(
@@ -469,6 +485,137 @@ impl Database {
         })
         .await
     }
+
+    /// Segments of one scope whose indexed text matches every word of `query`,
+    /// best first. Words are matched after `spaced` split, so a two-character
+    /// Chinese word matches as a phrase and an English word matches its prefix.
+    pub async fn search_segments(
+        &self,
+        scope: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Segment>> {
+        let Some(match_query) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        let scope = scope.to_owned();
+        let limit = limit as i64;
+        self.read(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT s.id, s.scope, s.event_lo, s.event_hi, s.digest, s.model, s.prompt_ver,
+                        s.status, s.created_at
+                   FROM memory_fts
+                   JOIN memory_segments s ON s.id = memory_fts.rowid
+                  WHERE memory_fts MATCH ?1 AND s.scope = ?2 AND s.status = 'ok'
+                  ORDER BY bm25(memory_fts) LIMIT ?3",
+            )?;
+            let rows = statement.query_map(params![match_query, scope, limit], segment_row)?;
+
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// Successful segments that predate the index, so a search added later can
+    /// still cover the history it was never shown.
+    pub async fn unindexed_segments(&self, limit: usize) -> Result<Vec<(i64, String)>> {
+        let limit = limit as i64;
+        self.read(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT s.id, s.digest
+                   FROM memory_segments s
+                   LEFT JOIN memory_fts ON memory_fts.rowid = s.id
+                  WHERE s.status = 'ok' AND memory_fts.rowid IS NULL
+                  ORDER BY s.id LIMIT ?1",
+            )?;
+            let rows = statement.query_map(params![limit], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// Adds or replaces one segment's search text. `false` means the text held
+    /// no tokens, so there was nothing to index.
+    pub async fn index_segment(&self, id: i64, search: &str) -> Result<bool> {
+        let body = spaced(search);
+        if body.is_empty() {
+            return Ok(false);
+        }
+
+        self.write(move |conn| {
+            conn.execute("DELETE FROM memory_fts WHERE rowid = ?1", params![id])?;
+            conn.execute(
+                "INSERT INTO memory_fts (rowid, body) VALUES (?1, ?2)",
+                params![id, body],
+            )?;
+
+            Ok(true)
+        })
+        .await
+    }
+}
+
+/// Splits CJK text into single-character tokens with spaces around them, so
+/// FTS5's unicode61 tokenizer can match a two-character Chinese word as a
+/// phrase. Everything else is kept as words and lowercased.
+pub fn spaced(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut pending_space = true;
+    for ch in text.chars() {
+        if is_cjk(ch) {
+            if !pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            out.push(ch);
+            out.push(' ');
+            pending_space = true;
+        } else if ch.is_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            pending_space = false;
+        } else if !pending_space {
+            out.push(' ');
+            pending_space = true;
+        }
+    }
+
+    out.trim_end().to_string()
+}
+
+/// Turns a user query into an FTS5 expression: every word must appear, CJK
+/// words match as character phrases, and a plain ASCII word matches by prefix
+/// so "deploy" still finds "deployment".
+pub fn fts_query(raw: &str) -> Option<String> {
+    let mut terms = Vec::new();
+    for word in raw.split(|ch: char| !ch.is_alphanumeric() && !is_cjk(ch) && ch != '_') {
+        let tokens = spaced(word);
+        if tokens.is_empty() {
+            continue;
+        }
+        let ascii = word
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+        if ascii && word.chars().count() >= 3 {
+            terms.push(format!("\"{tokens}\"*"));
+        } else {
+            terms.push(format!("\"{tokens}\""));
+        }
+    }
+    if terms.is_empty() {
+        return None;
+    }
+
+    Some(terms.join(" AND "))
+}
+
+/// The scripts that need per-character tokens: Han, kana and Hangul.
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
+    )
 }
 
 fn person_fact_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersonFactRecord> {
@@ -575,6 +722,7 @@ mod tests {
                 model: "scripted",
                 prompt_ver: "seg-v1",
                 status: STATUS_OK,
+                search: "部署窗口",
             })
             .await
             .unwrap();
@@ -609,6 +757,7 @@ mod tests {
                 model: "scripted",
                 prompt_ver: "seg-v1",
                 status: STATUS_FAILED,
+                search: "",
             })
             .await
             .unwrap();
@@ -621,6 +770,7 @@ mod tests {
                 model: "scripted",
                 prompt_ver: "seg-v1",
                 status: STATUS_FAILED,
+                search: "",
             })
             .await
             .unwrap();
@@ -703,6 +853,117 @@ mod tests {
             rows.iter()
                 .filter(|row| row.actor_ref == "member_b")
                 .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn cjk_text_becomes_single_character_tokens() {
+        assert_eq!(spaced("部署窗口 deploy!"), "部 署 窗 口 deploy");
+        assert_eq!(spaced("  hello   world  "), "hello world");
+        assert_eq!(spaced("，。"), "");
+    }
+
+    #[test]
+    fn a_query_needs_every_word_and_prefixes_plain_words() {
+        assert_eq!(fts_query("部署 窗口").unwrap(), "\"部 署\" AND \"窗 口\"");
+        assert_eq!(fts_query("deploy").unwrap(), "\"deploy\"*");
+        assert_eq!(fts_query("a b").unwrap(), "\"a\" AND \"b\"");
+        assert_eq!(fts_query("   "), None);
+    }
+
+    async fn record(database: &Database, scope: &str, summary: &str, search: &str) -> i64 {
+        let digest = format!("{{\"summary\":\"{summary}\"}}");
+        database
+            .record_segment(NewSegment {
+                scope,
+                event_lo: 1,
+                event_hi: 1,
+                digest: &digest,
+                model: "scripted",
+                prompt_ver: "seg-v1",
+                status: STATUS_OK,
+                search,
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_word_search_stays_inside_its_scope() {
+        let database = database().await;
+        let mine = record(&database, "chat:-100", "部署窗口定了", "部署窗口定了 上线").await;
+        let theirs = record(&database, "chat:-200", "部署窗口改期", "部署窗口改期").await;
+
+        let hits = database
+            .search_segments("chat:-100", "窗口", 5)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].id, mine);
+
+        let other = database
+            .search_segments("chat:-200", "窗口", 5)
+            .await
+            .unwrap();
+        assert_eq!(other.len(), 1, "{other:?}");
+        assert_eq!(other[0].id, theirs);
+
+        assert!(
+            database
+                .search_segments("chat:-100", "预算", 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_segment_is_never_searchable() {
+        let database = database().await;
+        database
+            .record_segment(NewSegment {
+                scope: "chat:-100",
+                event_lo: 1,
+                event_hi: 1,
+                digest: "{\"summary\":\"部署窗口\"}",
+                model: "scripted",
+                prompt_ver: "seg-v1",
+                status: STATUS_FAILED,
+                search: "部署窗口",
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            database
+                .search_segments("chat:-100", "部署", 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_segment_written_before_the_index_is_still_found() {
+        let database = database().await;
+        let id = record(&database, "chat:-100", "部署窗口定了", "").await;
+        assert!(
+            database
+                .search_segments("chat:-100", "部署", 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        assert!(database.index_segment(id, "部署窗口定了").await.unwrap());
+        assert!(!database.index_segment(id, "").await.unwrap());
+        assert_eq!(
+            database
+                .search_segments("chat:-100", "部署", 5)
+                .await
+                .unwrap()
+                .len(),
             1
         );
     }
