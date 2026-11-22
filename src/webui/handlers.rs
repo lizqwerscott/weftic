@@ -581,9 +581,21 @@ pub async fn claim_person(
         .await
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::not_found(format!("person {id} not found")))?;
+    // A claim changes who the peer of their private chats is, so those chats
+    // have to move to their new scope now rather than at their next message.
+    let merged = state
+        .db
+        .resync_chats_of(&refs)
+        .await
+        .map_err(ApiError::internal)?;
 
     Ok(Json(json!({
         "person": person_json(&PersonRow { person, refs: body.refs }),
+        "merged": {
+            "chats": merged.chats,
+            "events": merged.events,
+            "segments": merged.segments,
+        },
     })))
 }
 
@@ -602,8 +614,24 @@ pub async fn unlink_person(
             body.reference
         )));
     }
+    // Undo the routing half of the claim: the chat derives to its own scope
+    // again, so new events stop sharing. The rows a merge already re-labelled
+    // stay where they are (same rule as removing a scope alias).
+    let merged = state
+        .db
+        .resync_chats_of(&[ActorRef::new(body.reference.clone())])
+        .await
+        .map_err(ApiError::internal)?;
 
-    Ok(Json(json!({ "removed": true, "ref": body.reference })))
+    Ok(Json(json!({
+        "removed": true,
+        "ref": body.reference,
+        "split": {
+            "chats": merged.chats,
+            "events": merged.events,
+            "segments": merged.segments,
+        },
+    })))
 }
 
 pub async fn unclaimed_identities(

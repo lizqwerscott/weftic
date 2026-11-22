@@ -369,6 +369,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claiming_a_person_moves_their_private_chat_at_once() {
+        use crate::{channel::Channel, database::events::AppendOutcome};
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let event = crate::event::Event::platform_text(
+            crate::channel::DeliveryTarget::direct(Channel::Telegram, "default", "42"),
+            crate::event::ActorRef::new("member_a"),
+            "1".to_string(),
+            "hi",
+        );
+        let chat = crate::thread::ChatDescriptor::from_event(&event).expect("chat");
+        let own = chat.id.as_str().to_string();
+        db.observe_chat(&chat).await.expect("chat ledger");
+        db.observe_membership(&chat.id, &crate::event::ActorRef::new("member_a"), None)
+            .await
+            .expect("membership");
+        let AppendOutcome::Appended(id) = db.append_event(&event).await.expect("append") else {
+            panic!("the event should be new");
+        };
+        db.set_event_scope(id, &format!("chat:{own}"))
+            .await
+            .expect("scope snapshot");
+        db.record_chat_scope(&own, &format!("chat:{own}"), "chat")
+            .await
+            .expect("chat scope");
+
+        let app = router(
+            db,
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        );
+        let response = post_json(
+            app.clone(),
+            "/api/persons/claim",
+            r#"{"refs":["member_a"],"display_name":"Ali"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["merged"]["chats"], 1);
+        assert_eq!(body["merged"]["events"], 1);
+
+        let id = body["person"]["id"].as_str().expect("person id");
+        let (status, scopes) = get_json(app.clone(), "/api/scopes").await;
+        assert_eq!(status, StatusCode::OK);
+        let scope = scopes["scopes"][0]["scope"].as_str().expect("scope");
+        assert_eq!(scope, format!("dm:{id}"));
+        assert_eq!(scopes["scopes"][0]["events"], 1);
+    }
+    #[tokio::test]
     async fn the_persons_api_claims_lists_and_unlinks_refs() {
         use crate::{channel::Channel, event::ActorRef, identity::ObservedIdentity};
 

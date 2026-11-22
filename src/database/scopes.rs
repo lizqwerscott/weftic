@@ -5,12 +5,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, params, params_from_iter};
 
+use crate::channel::{Channel, ChannelChatType};
 use crate::database::Database;
 use crate::event::{ActorRef, EventId};
-use crate::scope::{ScopeChoice, derive_scope};
-use crate::thread::ChatDescriptor;
+use crate::scope::{ScopeChoice, ScopeRule, derive_scope};
+use crate::thread::{ChatDescriptor, ChatId};
 
 /// One chat and the scope it currently resolves to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +46,52 @@ pub struct ScopeChat {
 pub struct Relabelled {
     pub events: usize,
     pub segments: usize,
+}
+
+/// What re-deriving the scope of a person's private chats moved.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MergedChats {
+    pub chats: usize,
+    pub events: usize,
+    pub segments: usize,
+}
+
+/// Move the rows recorded under `from` onto `into`: the events it collected,
+/// the segments folded from them, and the fold cursor, so the merged scope
+/// neither loses memory nor re-folds what was already folded.
+fn relabel(tx: &rusqlite::Transaction<'_>, from: &str, into: &str) -> Result<Relabelled> {
+    let events = tx.execute(
+        "UPDATE events SET scope = ?1 WHERE scope = ?2",
+        params![into, from],
+    )?;
+    let segments = tx.execute(
+        "UPDATE memory_segments SET scope = ?1 WHERE scope = ?2",
+        params![into, from],
+    )?;
+
+    // Two cursors become one that covers both: the merged scope must not re-fold
+    // events either side had already folded.
+    let cursor = tx
+        .query_row(
+            "SELECT last_event_id, last_distilled_at
+               FROM memory_cursors WHERE scope = ?1",
+            params![from],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    if let Some((last_event_id, last_distilled_at)) = cursor {
+        tx.execute(
+            "INSERT INTO memory_cursors (scope, last_event_id, last_distilled_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(scope) DO UPDATE SET
+                 last_event_id = MAX(last_event_id, excluded.last_event_id),
+                 last_distilled_at = MAX(last_distilled_at, excluded.last_distilled_at)",
+            params![into, last_event_id, last_distilled_at],
+        )?;
+        tx.execute("DELETE FROM memory_cursors WHERE scope = ?1", params![from])?;
+    }
+
+    Ok(Relabelled { events, segments })
 }
 
 /// How many alias hops a scope may take before the chain is treated as broken.
@@ -222,40 +269,131 @@ impl Database {
             // Re-label what the old name had already collected, in the same
             // transaction: an alias that outlives its rows would leave a scope
             // whose events and segments live under a name nothing reads.
-            let events = tx.execute(
-                "UPDATE events SET scope = ?1 WHERE scope = ?2",
-                params![into, from],
-            )?;
-            let segments = tx.execute(
-                "UPDATE memory_segments SET scope = ?1 WHERE scope = ?2",
-                params![into, from],
-            )?;
-
-            // Two cursors become one that covers both: the merged scope must not
-            // re-fold events either side had already folded.
-            let cursor = tx
-                .query_row(
-                    "SELECT last_event_id, last_distilled_at
-                       FROM memory_cursors WHERE scope = ?1",
-                    params![from],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-                )
-                .optional()?;
-            if let Some((last_event_id, last_distilled_at)) = cursor {
-                tx.execute(
-                    "INSERT INTO memory_cursors (scope, last_event_id, last_distilled_at)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT(scope) DO UPDATE SET
-                         last_event_id = MAX(last_event_id, excluded.last_event_id),
-                         last_distilled_at =
-                             MAX(last_distilled_at, excluded.last_distilled_at)",
-                    params![into, last_event_id, last_distilled_at],
-                )?;
-                tx.execute("DELETE FROM memory_cursors WHERE scope = ?1", params![from])?;
-            }
+            let moved = relabel(&tx, &from, &into)?;
 
             tx.commit()?;
-            Ok(Relabelled { events, segments })
+            Ok(moved)
+        })
+        .await
+    }
+
+    /// Move what a scope name had already collected onto another name, without
+    /// writing an alias. Used when the *reason* a chat's scope changes is not an
+    /// operator merge but the person layer (a claim or an unlink): deriving the
+    /// scope again already names the new scope, so only the rows have to follow.
+    pub async fn relabel_scope(&self, from: &str, into: &str) -> Result<Relabelled> {
+        let from = self.resolve_scope(from).await?;
+        let into = self.resolve_scope(into).await?;
+        if from == into {
+            return Ok(Relabelled::default());
+        }
+
+        self.write(move |conn| {
+            let tx = conn.transaction()?;
+            let moved = relabel(&tx, &from, &into)?;
+            tx.commit()?;
+            Ok(moved)
+        })
+        .await
+    }
+
+    /// Re-derive the scope of every direct chat one of `refs` takes part in and
+    /// move what those chats had collected to the scope they now derive to.
+    ///
+    /// A claim changes who the peer *is*, so the scope of their private chats
+    /// changes with it; without this pass the merge would only happen the next
+    /// time each chat received a message, which looks like the claim did
+    /// nothing.
+    pub async fn resync_chats_of(&self, refs: &[ActorRef]) -> Result<MergedChats> {
+        let mut merged = MergedChats::default();
+        if refs.is_empty() {
+            return Ok(merged);
+        }
+
+        let names: Vec<String> = refs
+            .iter()
+            .map(|reference| reference.as_str().to_string())
+            .collect();
+
+        for (chat, reference) in self.direct_chats_of(&names).await? {
+            let peer = ActorRef::new(reference);
+            let choice = self.decide_scope(&chat, Some(&peer)).await?;
+            let current = self.chat_scope(chat.id.as_str()).await?;
+
+            // Only ever move rows *into* a shared scope. Going the other way
+            // (an unlink falling back to the chat itself) cannot be done by
+            // re-labelling: the shared scope now holds rows from both chats,
+            // and moving all of them to one chat would hand that chat the
+            // other's history. So an unlink changes routing only, like undo of
+            // an explicit merge.
+            let into_a_shared_scope = !matches!(choice.rule, ScopeRule::Chat);
+            if let Some(current) = current
+                && into_a_shared_scope
+                && self.resolve_scope(&current.scope).await? != choice.scope
+            {
+                let moved = self.relabel_scope(&current.scope, &choice.scope).await?;
+                merged.chats += 1;
+                merged.events += moved.events;
+                merged.segments += moved.segments;
+            }
+
+            self.record_chat_scope(chat.id.as_str(), &choice.scope, choice.rule.as_str())
+                .await?;
+        }
+
+        Ok(merged)
+    }
+
+    /// The direct chats `names` appear in, each paired with the ref that put it
+    /// there (the peer of the private conversation).
+    async fn direct_chats_of(&self, names: &[String]) -> Result<Vec<(ChatDescriptor, String)>> {
+        let names = names.to_vec();
+
+        self.read(move |conn| {
+            let placeholders = vec!["?"; names.len()].join(", ");
+            let sql = format!(
+                "SELECT DISTINCT c.id, c.channel, c.chat_type, c.account_id, c.platform_id,
+                        m.member_ref
+                   FROM memberships m
+                   JOIN chats c ON c.id = m.chat_id
+                  WHERE m.member_ref IN ({placeholders}) AND c.chat_type = 'direct'
+                  ORDER BY c.id, m.member_ref"
+            );
+
+            let mut statement = conn.prepare(&sql)?;
+            let rows = statement.query_map(params_from_iter(names.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?;
+
+            let mut chats = Vec::new();
+            for row in rows {
+                let (id, channel, chat_type, account_id, platform_id, reference) = row?;
+                let (Some(channel), Some(chat_type)) =
+                    (Channel::parse(&channel), ChannelChatType::parse(&chat_type))
+                else {
+                    continue;
+                };
+
+                chats.push((
+                    ChatDescriptor {
+                        id: ChatId::from(id),
+                        channel,
+                        chat_type,
+                        account_id,
+                        platform_id,
+                    },
+                    reference,
+                ));
+            }
+
+            Ok(chats)
         })
         .await
     }
@@ -707,6 +845,127 @@ mod tests {
         assert_eq!(summaries[0].chats.len(), 2);
     }
 
+    #[tokio::test]
+    async fn a_claim_moves_the_private_chats_to_the_person_scope() {
+        let database = memory_database().await;
+        let event = Event::platform_text(
+            DeliveryTarget::direct(Channel::Telegram, "default", "42"),
+            ActorRef::new("member_a"),
+            "1".to_string(),
+            "hi",
+        );
+        let chat = ChatDescriptor::from_event(&event).expect("a platform event names its chat");
+        let own = chat.id.as_str().to_string();
+        let before = format!("chat:{own}");
+        database.observe_chat(&chat).await.unwrap();
+        database
+            .observe_membership(&chat.id, &ActorRef::new("member_a"), Some("Ali"))
+            .await
+            .unwrap();
+        let AppendOutcome::Appended(id) = database.append_event(&event).await.unwrap() else {
+            panic!("the event should be new");
+        };
+        database.set_event_scope(id, &before).await.unwrap();
+        database
+            .record_chat_scope(&own, &before, "chat")
+            .await
+            .unwrap();
+
+        let person = database
+            .claim(&[ActorRef::new("member_a")], Some("Ali".to_string()), false)
+            .await
+            .unwrap();
+        let merged = database
+            .resync_chats_of(&[ActorRef::new("member_a")])
+            .await
+            .unwrap();
+
+        let person_scope = format!("dm:{person}");
+        assert_eq!(
+            merged,
+            MergedChats {
+                chats: 1,
+                events: 1,
+                segments: 0
+            }
+        );
+        assert_eq!(
+            database.chat_scope(&own).await.unwrap().unwrap().scope,
+            person_scope
+        );
+        assert_eq!(
+            database
+                .events_in_scope(&person_scope, 1, 10, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            database
+                .events_in_scope(&before, 1, 10, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Undoing the claim restores where new events go; the rows the claim
+        // re-labelled stay where it put them, exactly like a removed alias.
+        database.unclaim(&ActorRef::new("member_a")).await.unwrap();
+        let split = database
+            .resync_chats_of(&[ActorRef::new("member_a")])
+            .await
+            .unwrap();
+        assert_eq!(split.chats, 0);
+        assert_eq!(
+            database.chat_scope(&own).await.unwrap().unwrap().scope,
+            before
+        );
+        assert_eq!(
+            database
+                .events_in_scope(&person_scope, 1, 10, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn claiming_the_owner_puts_their_private_chat_in_the_owner_scope() {
+        let database = memory_database().await;
+        let event = Event::platform_text(
+            DeliveryTarget::direct(Channel::Telegram, "default", "42"),
+            ActorRef::new("member_owner"),
+            "1".to_string(),
+            "hi",
+        );
+        let chat = ChatDescriptor::from_event(&event).expect("a platform event names its chat");
+        let own = chat.id.as_str().to_string();
+        database.observe_chat(&chat).await.unwrap();
+        database
+            .observe_membership(&chat.id, &ActorRef::new("member_owner"), None)
+            .await
+            .unwrap();
+        database
+            .record_chat_scope(&own, &own, "chat")
+            .await
+            .unwrap();
+
+        database
+            .claim(&[ActorRef::new("member_owner")], None, true)
+            .await
+            .unwrap();
+        database
+            .resync_chats_of(&[ActorRef::new("member_owner")])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            database.chat_scope(&own).await.unwrap().unwrap().scope,
+            crate::scope::OWNER_SCOPE
+        );
+    }
     #[tokio::test]
     async fn a_merge_moves_the_events_the_old_scope_had_collected() {
         let database = memory_database().await;
