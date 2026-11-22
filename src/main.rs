@@ -68,6 +68,11 @@ async fn main() -> Result<()> {
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "could not reconcile the media ledger with the store"),
     }
+    match database.interrupt_orphaned_workers().await {
+        Ok(0) => {}
+        Ok(count) => info!("closed {count} worker(s) left running by the previous process"),
+        Err(error) => tracing::warn!(%error, "could not reconcile orphaned workers"),
+    }
     if let Err(error) = weftic::jobs::global().attach((*database).clone()).await {
         tracing::warn!(%error, "could not attach the job registry to the database");
     }

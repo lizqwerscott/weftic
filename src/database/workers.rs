@@ -309,6 +309,21 @@ impl Database {
         .await
     }
 
+    /// Close the workers a previous process left live. Their inboxes died with
+    /// that process, so leaving a row `running` would let a later dispatch
+    /// "reuse" a worker that can never answer.
+    pub async fn interrupt_orphaned_workers(&self) -> Result<usize> {
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "UPDATE worker_state SET status = 'done', finished_at = ?1
+                  WHERE status IN ('running', 'idle')",
+                params![Timestamp::now().as_millis()],
+            )?;
+            Ok(changed)
+        })
+        .await
+    }
+
     pub async fn worker_by_id(&self, id: &str) -> Result<Option<WorkerRecord>> {
         let id = id.to_string();
         self.read(move |conn| {
@@ -705,6 +720,34 @@ mod tests {
             created_at: 0,
             finished_at: None,
         }
+    }
+
+    #[tokio::test]
+    async fn workers_left_live_by_a_dead_process_are_closed_on_startup() {
+        let db = db().await;
+        db.create_worker(&worker("w1", "agent:main:worker:w1"))
+            .await
+            .unwrap();
+        db.create_worker(&worker("w2", "agent:main:worker:w2"))
+            .await
+            .unwrap();
+        db.set_worker_status("w2", "idle").await.unwrap();
+        db.create_worker(&worker("w3", "agent:main:worker:w3"))
+            .await
+            .unwrap();
+        db.finish_worker("w3", "done").await.unwrap();
+        let finished = db.worker("w3").await.unwrap().unwrap().finished_at;
+
+        assert_eq!(db.interrupt_orphaned_workers().await.unwrap(), 2);
+        for id in ["w1", "w2"] {
+            let worker = db.worker(id).await.unwrap().unwrap();
+            assert_eq!(worker.status, "done");
+            assert!(worker.finished_at.is_some());
+        }
+        let untouched = db.worker("w3").await.unwrap().unwrap();
+        assert_eq!(untouched.status, "done");
+        assert_eq!(untouched.finished_at, finished);
+        assert_eq!(db.interrupt_orphaned_workers().await.unwrap(), 0);
     }
 
     #[tokio::test]
