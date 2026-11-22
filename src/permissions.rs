@@ -27,6 +27,8 @@ pub enum ToolGroup {
     Report,
     /// Attachment bytes on demand: `read_media` hands an image to the model.
     Media,
+    /// The model's web tools: `web_search` and `web_fetch`.
+    Web,
 }
 
 pub fn allowed_groups(mode: Mode, role: Role) -> Vec<ToolGroup> {
@@ -39,6 +41,7 @@ pub fn allowed_groups(mode: Mode, role: Role) -> Vec<ToolGroup> {
                 ToolGroup::File,
                 ToolGroup::Exec,
                 ToolGroup::Media,
+                ToolGroup::Web,
             ],
         },
     }
@@ -92,6 +95,7 @@ mod tests {
                 ToolGroup::File,
                 ToolGroup::Exec,
                 ToolGroup::Media,
+                ToolGroup::Web,
             ]
         );
     }

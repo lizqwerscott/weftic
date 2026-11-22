@@ -14,6 +14,7 @@ pub mod read_media;
 pub mod report;
 pub mod send_file;
 pub mod watch;
+pub mod web;
 
 use std::{collections::HashMap, fmt, pin::Pin, sync::Arc};
 

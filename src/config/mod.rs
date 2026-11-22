@@ -20,6 +20,7 @@ use crate::config::{
     storage::StorageConfig,
     super_agent::SuperAgentConfig,
     system_prompt::SystemPromptConfig,
+    web::WebConfig,
     webui::WebuiConfig,
     worker::WorkerConfig,
 };
@@ -37,6 +38,7 @@ pub mod spill;
 pub mod storage;
 pub mod super_agent;
 pub mod system_prompt;
+pub mod web;
 pub mod webui;
 pub mod worker;
 pub mod workspace;
@@ -57,6 +59,7 @@ pub struct Config {
     pub reply_decision: ReplyDecisionConfig,
     pub memory: MemoryConfig,
     pub worker: WorkerConfig,
+    pub web: WebConfig,
     pub webui: WebuiConfig,
 }
 
@@ -124,6 +127,16 @@ impl Config {
         };
         worker.validate()?;
 
+        let mut web = if app_config.contains("web") {
+            app_config.extract_inner("web")?
+        } else {
+            WebConfig::default()
+        };
+        if web.enabled {
+            web.api_key = resolve_env(&web.api_key)?;
+        }
+        web.validate()?;
+
         let mut webui = if app_config.contains("webui") {
             app_config.extract_inner("webui")?
         } else {
@@ -183,6 +196,7 @@ impl Config {
             reply_decision,
             memory,
             worker,
+            web,
             webui,
         })
     }

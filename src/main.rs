@@ -22,6 +22,7 @@ use weftic::tools::memory::MemoryRecallTool;
 use weftic::tools::read::{ReadThreadTool, ReadTriggerTool, ReadWorkerTool};
 use weftic::tools::report::ReportTool;
 use weftic::tools::watch::WatchTool;
+use weftic::tools::web::{WebClient, WebFetchTool, WebSearchTool};
 use weftic::worker::WorkerManager;
 
 /// Log to stderr, defaulting to `info`; override with `RUST_LOG`.
@@ -122,6 +123,13 @@ async fn main() -> Result<()> {
             database.clone(),
             config.reply_decision.clone(),
         ))?;
+    }
+    if config.web.enabled {
+        let web = Arc::new(WebClient::new(&config.web)?);
+        tool_router.register(WebSearchTool::new(web.clone()))?;
+        if config.web.fetch {
+            tool_router.register(WebFetchTool::new(web))?;
+        }
     }
 
     let channel_templates = config.channel_templates()?;

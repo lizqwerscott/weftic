@@ -148,6 +148,26 @@ bind = "127.0.0.1:8788"
 # The SPA itself is public; every /api call still needs the token.
 # assets = "../weftic-webui/dist"
 
+[web]
+# The model's web tools: `web_search` and `web_fetch`. Both run on a side
+# channel — one extra DeepSeek request per tool call — so the main turn's tool
+# list is untouched. Search runs on DeepSeek's servers and is billed as tokens
+# only; fetch is billed per request. Off means neither tool exists.
+enabled = false
+# The model that runs the searches (a deepseek model), its endpoint, and the key
+# (a literal secret or <ENV_NAME>).
+# model = "deepseek-flash"
+# base_url = "https://api.deepseek.com"
+# api_key = "<DEEPSEEK_API_KEY>"
+# Deadline for one search or fetch, in seconds.
+# timeout_secs = 120
+# How many sources ride in one web_search result (1-20).
+# max_sources = 8
+# Register web_fetch too; false leaves only web_search.
+# fetch = true
+# Inline cap for one fetched page, in characters; the rest spills to disk.
+# max_chars = 20000
+
 [spill]
 # Long tool output is written under <workspace>/.weftic/spill and the model is
 # shown the tail plus the file's absolute path; it reads the rest with read/grep.
