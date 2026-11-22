@@ -182,6 +182,39 @@ impl Database {
         .await
     }
 
+    /// Every worker that ever worked a thread, oldest first. The thread view
+    /// lists all of them, not only the live ones, so a finished worker is still
+    /// one hop away.
+    pub async fn workers_for_thread(&self, thread: &ThreadId) -> Result<Vec<WorkerRecord>> {
+        let thread_id = thread.as_str().to_owned();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, kind, thread_id, session_key, role, status, brief, name,
+                        created_at, finished_at, trigger_event_id
+                   FROM worker_state
+                  WHERE thread_id = ?1
+                  ORDER BY created_at, id",
+            )?;
+            let rows = stmt.query_map(params![thread_id], |row| {
+                Ok(WorkerRecord {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    thread_id: row.get(2)?,
+                    session_key: row.get(3)?,
+                    role: row.get(4)?,
+                    status: row.get(5)?,
+                    brief: row.get(6)?,
+                    name: row.get(7)?,
+                    created_at: row.get(8)?,
+                    finished_at: row.get(9)?,
+                    trigger_event_id: row.get(10)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
     /// The live worker started for this trigger message, if any.
     pub async fn live_worker_for_trigger(
         &self,
@@ -440,6 +473,24 @@ impl Database {
         .await
     }
 
+    /// Every thread a subscriber is attached to, oldest first. A worker can
+    /// follow several threads (§3.2), so this is the worker's full fan-out —
+    /// the `thread_id` column only names the thread it was dispatched for.
+    pub async fn threads_for_subscriber(&self, subscriber: &str) -> Result<Vec<(String, String)>> {
+        let subscriber = subscriber.to_owned();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT thread_id, kind FROM subscriptions WHERE subscriber_key = ?1
+                  ORDER BY created_at, thread_id",
+            )?;
+            let rows = stmt.query_map(params![subscriber], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
     /// Every report recorded for a thread, oldest first.
     pub async fn reports_for_thread(&self, thread: &ThreadId) -> Result<Vec<WorkerReport>> {
         let thread = thread.as_str().to_owned();
@@ -667,6 +718,10 @@ mod tests {
             .unwrap();
         db.subscribe(&thread(), "w1", "task").await.unwrap();
         assert_eq!(db.subscribers(&thread()).await.unwrap(), vec!["w1"]);
+        assert_eq!(
+            db.threads_for_subscriber("w1").await.unwrap(),
+            vec![(thread().as_str().to_owned(), "task".to_owned())]
+        );
 
         let report = db
             .append_worker_report(

@@ -30,7 +30,7 @@ use crate::database::Database;
 use crate::database::events::StoredEvent;
 use crate::database::traces::RouterBatchRow;
 use crate::database::workers::WorkerReport;
-use crate::event::{EventOrigin, Timestamp};
+use crate::event::{EventId, EventOrigin, Timestamp};
 use crate::output::{NullSink, OutputSink};
 use crate::permissions::{Mode, Role, ToolGroup};
 use crate::projection::{self, Projected, Roster};
@@ -306,10 +306,40 @@ async fn flush(
             }
         };
 
+        // The batch inlines only the head of each message; the id in that
+        // head is the next hop. Resolve the worker handling each trigger now
+        // so the header can carry it, exactly like read_trigger does.
+        let mut workers: std::collections::HashMap<EventId, String> =
+            std::collections::HashMap::new();
+        let mut threads: Vec<crate::thread::ThreadId> = Vec::new();
+        for stored in &events {
+            if let Some(thread) = crate::thread::thread_of(&stored.event)
+                && !threads.contains(&thread)
+            {
+                threads.push(thread);
+            }
+        }
+        for thread in &threads {
+            match database.live_workers_for(thread).await {
+                Ok(live) => {
+                    for worker in live {
+                        if let Some(trigger) = worker.trigger_event_id {
+                            workers
+                                .entry(EventId(trigger as u64))
+                                .or_insert_with(|| worker.id.clone());
+                        }
+                    }
+                }
+                Err(error) => {
+                    warn!(target: "router", "resolving live workers on {thread} failed: {error:#}");
+                }
+            }
+        }
+
         let Projected {
             message,
             source_event_id,
-        } = projection::project_with(&events, &roster, None, clock);
+        } = projection::project_bounded(&events, &roster, None, &workers, clock);
 
         let Some(source_event_id) = source_event_id else {
             debug!(target: "router", "batch had nothing model-facing; dropped");

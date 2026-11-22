@@ -33,6 +33,8 @@ pub struct EventQuery {
     pub thread: Option<String>,
     pub channel: Option<String>,
     pub limit: usize,
+    /// Skip the newest `offset` matches; pages older history.
+    pub offset: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,6 +265,7 @@ impl Database {
             thread,
             channel,
             limit,
+            offset,
         } = query;
         self.read(move |conn| {
             let total: i64 = conn.query_row(
@@ -279,16 +282,19 @@ impl Database {
                   WHERE (?1 IS NULL OR route = ?1)
                     AND (?2 IS NULL OR thread_id = ?2)
                     AND (?3 IS NULL OR channel = ?3)
-                  ORDER BY id DESC LIMIT ?4",
+                  ORDER BY id DESC LIMIT ?4 OFFSET ?5",
             )?;
-            let rows = stmt.query_map(params![route, thread, channel, limit as i64], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?;
+            let rows = stmt.query_map(
+                params![route, thread, channel, limit as i64, offset as i64],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )?;
 
             let mut events = Vec::new();
             for row in rows {
@@ -303,6 +309,21 @@ impl Database {
                 });
             }
             Ok((total as usize, events))
+        })
+        .await
+    }
+
+    /// Every event id on a thread, newest first. The chain-of-recall thread
+    /// view uses these for `trigger_ids`; `list_events` only returns a page.
+    pub async fn event_ids_for_thread(&self, thread: &str, limit: usize) -> Result<Vec<EventId>> {
+        let thread = thread.to_owned();
+        self.read(move |conn| {
+            let mut stmt = conn
+                .prepare("SELECT id FROM events WHERE thread_id = ?1 ORDER BY id DESC LIMIT ?2")?;
+            let rows = stmt.query_map(params![thread, limit as i64], |row| row.get::<_, i64>(0))?;
+            Ok(rows
+                .map(|row| row.map(|id| EventId(id as u64)))
+                .collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await
     }

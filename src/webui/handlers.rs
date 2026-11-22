@@ -104,6 +104,7 @@ pub async fn events(
             thread: params.thread_id,
             channel: params.channel,
             limit: clamp_limit(params.limit),
+            offset: 0,
         })
         .await
         .map_err(ApiError::internal)?;
@@ -149,6 +150,7 @@ pub async fn thread_detail(
             thread: Some(id.clone()),
             channel: None,
             limit: MAX_LIMIT,
+            offset: 0,
         })
         .await
         .map_err(ApiError::internal)?;

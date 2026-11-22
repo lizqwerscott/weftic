@@ -16,6 +16,11 @@ use crate::event::{
 /// Same-sender plain-text messages this close merge into one block.
 const MERGE_WINDOW_MS: i64 = 15_000;
 
+/// How much of each message a router batch inlines. The rest is spilled behind
+/// the `read_trigger(m{id}, full=true)` pointer (§3.3 Inline & Spill); chat
+/// sessions project the full text and never use this.
+pub const INLINE_CHARS: usize = 50;
+
 /// The current display name per sender ref, resolved before projecting.
 #[derive(Debug, Default, Clone)]
 pub struct Roster(HashMap<ActorRef, String>);
@@ -78,6 +83,44 @@ pub fn project_with(
     inline: Option<&dyn InlineMedia>,
     clock: &Clock,
 ) -> Projected {
+    project_inner(events, roster, inline, None, clock)
+}
+
+/// The router's bounded projection: each message keeps its first
+/// [`INLINE_CHARS`] characters, its thread id and the worker that picked it up;
+/// the rest is spilled. Every block stands alone (no merging) so a preview never
+/// hides the id or the thread of the message folded into it.
+pub fn project_bounded(
+    events: &[StoredEvent],
+    roster: &Roster,
+    inline: Option<&dyn InlineMedia>,
+    workers: &HashMap<EventId, String>,
+    clock: &Clock,
+) -> Projected {
+    project_inner(
+        events,
+        roster,
+        inline,
+        Some(InlineBounds {
+            chars: INLINE_CHARS,
+            workers,
+        }),
+        clock,
+    )
+}
+
+struct InlineBounds<'a> {
+    chars: usize,
+    workers: &'a HashMap<EventId, String>,
+}
+
+fn project_inner(
+    events: &[StoredEvent],
+    roster: &Roster,
+    inline: Option<&dyn InlineMedia>,
+    bounds: Option<InlineBounds<'_>>,
+    clock: &Clock,
+) -> Projected {
     // A direct chat's sender is constant, so its block header is slimmed and the
     // peer identity rides in the runtime-context carrier instead (§11.2).
     let direct = events
@@ -92,7 +135,7 @@ pub fn project_with(
             continue;
         };
 
-        let current = block(stored, platform, roster, direct);
+        let current = block(stored, platform, roster, direct, bounds.as_ref());
 
         if let Some(last) = blocks.last_mut()
             && last.can_merge(&current)
@@ -110,6 +153,28 @@ pub fn project_with(
         message: ChatMessage::user(render_parts(&blocks, inline, clock)),
         source_event_id,
     }
+}
+
+/// Flatten a body line and keep only its head, with the spill pointer that lets
+/// the router read the rest (`read_trigger(full=true)`). No bounds = chat
+/// sessions, where the text stays exactly as sent.
+fn inline_text(text: String, spill: Option<(usize, EventId)>) -> String {
+    let Some((limit, id)) = spill else {
+        return text;
+    };
+
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let total = flat.chars().count();
+    if total <= limit {
+        return flat;
+    }
+
+    let head: String = flat.chars().take(limit).collect();
+    format!(
+        "{head}… [{} more chars; read_trigger(m{}, full=true)]",
+        total - limit,
+        id.0
+    )
 }
 
 /// The platform event behind `stored`, if it is a content message.
@@ -150,6 +215,10 @@ struct Block {
     body: Vec<BodyLine>,
     /// Only plain text with no reply may merge with neighbours.
     mergeable: bool,
+    /// Bounded router batches name the thread and the worker that took the
+    /// trigger, so the next hop is one id away.
+    thread: Option<String>,
+    worker: Option<String>,
 }
 
 impl Block {
@@ -174,9 +243,16 @@ impl Block {
     }
 }
 
-fn block(stored: &StoredEvent, platform: &PlatformEvent, roster: &Roster, direct: bool) -> Block {
+fn block(
+    stored: &StoredEvent,
+    platform: &PlatformEvent,
+    roster: &Roster,
+    direct: bool,
+    bounds: Option<&InlineBounds<'_>>,
+) -> Block {
     let envelope = &platform.envelope;
-    let (body, has_media) = body_lines(&platform.parts);
+    let spill = bounds.map(|bounds| (bounds.chars, stored.id));
+    let (body, has_media) = body_lines(&platform.parts, spill);
     let reply = reply_line(envelope);
     let millis = envelope.date.as_millis();
 
@@ -191,9 +267,15 @@ fn block(stored: &StoredEvent, platform: &PlatformEvent, roster: &Roster, direct
         direct,
         millis,
         last_millis: millis,
-        mergeable: reply.is_none() && !has_media,
+        mergeable: bounds.is_none() && reply.is_none() && !has_media,
         reply,
         body,
+        thread: bounds
+            .and_then(|_| crate::thread::thread_of(&stored.event))
+            .map(|thread| thread.as_str().to_owned()),
+        worker: bounds
+            .and_then(|bounds| bounds.workers.get(&stored.id))
+            .cloned(),
     }
 }
 
@@ -204,13 +286,15 @@ fn is_self(envelope: &Envelope) -> bool {
         .is_some_and(|bot| bot.platform_id == envelope.sender_platform_id)
 }
 
-fn body_lines(parts: &[Part]) -> (Vec<BodyLine>, bool) {
+fn body_lines(parts: &[Part], spill: Option<(usize, EventId)>) -> (Vec<BodyLine>, bool) {
     let mut lines = Vec::new();
     let mut has_media = false;
 
     for part in parts {
         match part {
-            Part::Text { text, .. } => lines.push(BodyLine::Text(escape_text(text))),
+            Part::Text { text, .. } => {
+                lines.push(BodyLine::Text(inline_text(escape_text(text), spill)));
+            }
             Part::Photo { media, caption } => {
                 has_media = true;
                 let fallback = media_line(media, "photo", None, "photo");
@@ -219,7 +303,7 @@ fn body_lines(parts: &[Part]) -> (Vec<BodyLine>, bool) {
                     kind: "photo",
                     fallback,
                 });
-                push_caption(&mut lines, caption);
+                push_caption(&mut lines, caption, spill);
             }
             Part::Voice {
                 media,
@@ -238,7 +322,7 @@ fn body_lines(parts: &[Part]) -> (Vec<BodyLine>, bool) {
                     kind: "voice",
                     fallback,
                 });
-                push_caption(&mut lines, caption);
+                push_caption(&mut lines, caption, spill);
             }
             Part::Document {
                 media,
@@ -256,7 +340,7 @@ fn body_lines(parts: &[Part]) -> (Vec<BodyLine>, bool) {
                     kind: "document",
                     fallback,
                 });
-                push_caption(&mut lines, caption);
+                push_caption(&mut lines, caption, spill);
             }
             Part::Sticker { media } => {
                 has_media = true;
@@ -273,9 +357,13 @@ fn body_lines(parts: &[Part]) -> (Vec<BodyLine>, bool) {
     (lines, has_media)
 }
 
-fn push_caption(lines: &mut Vec<BodyLine>, caption: &Option<String>) {
+fn push_caption(
+    lines: &mut Vec<BodyLine>,
+    caption: &Option<String>,
+    spill: Option<(usize, EventId)>,
+) {
     if let Some(caption) = caption {
-        lines.push(BodyLine::Text(escape_text(caption)));
+        lines.push(BodyLine::Text(inline_text(escape_text(caption), spill)));
     }
 }
 
@@ -389,6 +477,14 @@ fn flush_text(parts: &mut Vec<ContentPart>, text: &mut String) {
 
 fn header(block: &Block, clock: &Clock) -> String {
     let mut attributes = vec![format!("id=\"m{}\"", block.event_id.0)];
+
+    if let Some(thread) = &block.thread {
+        attributes.push(format!("thread=\"{}\"", escape_attr(thread)));
+    }
+
+    if let Some(worker) = &block.worker {
+        attributes.push(format!("worker=\"{}\"", escape_attr(worker)));
+    }
 
     if !block.direct {
         attributes.push(format!("from=\"{}\"", escape_attr(block.from.as_str())));
@@ -845,6 +941,35 @@ mod tests {
             "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\nlook\n[media: media://inbound/x.jpg (image/jpeg) photo]"
         );
         assert!(!projected.message.content.contains_binary());
+    }
+
+    #[test]
+    fn a_bounded_batch_inlines_the_head_and_carries_the_next_hop() {
+        let events = vec![
+            stored(1, text_event("short", 0)),
+            stored(
+                2,
+                text_event(
+                    "a long message that keeps going well past the fifty character inline budget",
+                    1_000,
+                ),
+            ),
+        ];
+        let mut workers = HashMap::new();
+        workers.insert(EventId(2), "w1".to_string());
+
+        let projected = project_bounded(&events, &Roster::default(), None, &workers, &Clock::utc());
+        let text = content(&projected);
+
+        assert_eq!(text.matches("<msg ").count(), 2);
+        assert!(text.contains(
+            "<msg id=\"m1\" thread=\"telegram:group:default:-100:group\" from=\"member_a\""
+        ));
+        assert!(text.contains("worker=\"w1\""));
+        assert!(text.contains("\nshort"));
+        assert!(text.contains("… ["));
+        assert!(text.contains("read_trigger(m2, full=true)"));
+        assert!(!text.contains("[00:00:01]"), "{text}");
     }
 
     #[test]

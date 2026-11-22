@@ -1073,7 +1073,8 @@ mod tests {
             Clock::utc(),
         ));
 
-        for text in ["one", "two", "three"] {
+        let long = format!("HEAD{}ZZTAILZZ", "x".repeat(120));
+        for text in ["one", "two", long.as_str()] {
             let (reply, reply_rx) = oneshot::channel();
             let outcome = manager
                 .ingest(
@@ -1108,9 +1109,22 @@ mod tests {
         assert_eq!(sent[0].text, "batch reply");
         assert_eq!(model.requests().len(), 2, "one turn: tool call + wrap-up");
         let first = request_json(&model, 0);
-        for text in ["one", "two", "three"] {
+        for text in ["one", "two"] {
             assert!(first.contains(text), "batch missed {text}: {first}");
         }
+        assert!(first.contains("HEAD"), "batch lost the head: {first}");
+        assert!(
+            first.contains("read_trigger(m3, full=true)"),
+            "the batch did not carry the spill pointer: {first}"
+        );
+        assert!(
+            !first.contains("ZZTAILZZ"),
+            "the batch inlined the whole message instead of spilling it: {first}"
+        );
+        assert!(
+            first.contains("thread=\\\"webui:direct"),
+            "the batch did not carry the thread id: {first}"
+        );
     }
 
     #[tokio::test]
@@ -1441,6 +1455,7 @@ mod tests {
                 thread: Some(thread.as_str().to_string()),
                 channel: None,
                 limit: 10,
+                offset: 0,
             })
             .await
             .unwrap();
@@ -1687,6 +1702,7 @@ mod tests {
                 thread: Some(thread.as_str().to_string()),
                 channel: None,
                 limit: 10,
+                offset: 0,
             })
             .await
             .unwrap();
@@ -1895,6 +1911,7 @@ mod tests {
                 thread: Some(thread.as_str().to_string()),
                 channel: None,
                 limit: 10,
+                offset: 0,
             })
             .await
             .unwrap();
