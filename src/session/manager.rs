@@ -1861,7 +1861,10 @@ mod tests {
         let mut tools = ToolRouter::new();
         tools.register_builtin_tools().unwrap();
         tools
-            .register(crate::tools::dispatch::DispatchTool::new(workers.clone()))
+            .register(crate::tools::dispatch::DispatchTool::new(
+                workers.clone(),
+                false,
+            ))
             .unwrap();
         tools
             .register(crate::tools::report::ReportTool::new(workers.clone()))
@@ -2017,7 +2020,10 @@ mod tests {
         let mut tools = ToolRouter::new();
         tools.register_builtin_tools().unwrap();
         tools
-            .register(crate::tools::dispatch::DispatchTool::new(workers.clone()))
+            .register(crate::tools::dispatch::DispatchTool::new(
+                workers.clone(),
+                false,
+            ))
             .unwrap();
         tools
             .register(crate::tools::report::ReportTool::new(workers.clone()))
@@ -2270,7 +2276,10 @@ mod tests {
         let mut tools = ToolRouter::new();
         tools.register_builtin_tools().unwrap();
         tools
-            .register(crate::tools::dispatch::DispatchTool::new(workers.clone()))
+            .register(crate::tools::dispatch::DispatchTool::new(
+                workers.clone(),
+                false,
+            ))
             .unwrap();
         tools
             .register(crate::tools::report::ReportTool::new(workers.clone()))
@@ -2451,7 +2460,10 @@ mod tests {
         let mut tools = ToolRouter::new();
         tools.register_builtin_tools().unwrap();
         tools
-            .register(crate::tools::dispatch::DispatchTool::new(workers.clone()))
+            .register(crate::tools::dispatch::DispatchTool::new(
+                workers.clone(),
+                false,
+            ))
             .unwrap();
         tools
             .register(crate::tools::report::ReportTool::new(workers.clone()))

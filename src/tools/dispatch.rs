@@ -14,11 +14,24 @@ use crate::worker::WorkerManager;
 
 pub struct DispatchTool {
     workers: Arc<WorkerManager>,
+    /// Whether this deployment gave workers the web tools. The description says
+    /// what a worker can actually do, so the router does not hand it work it
+    /// cannot finish (or answer a question itself that a worker should).
+    web: bool,
 }
 
+const DESCRIPTION: &str = "Start a task worker for one message. The worker reads that message \
+     itself and runs in an isolated workspace with file/exec tools; it reports back and can never \
+     message the thread itself.";
+
+const DESCRIPTION_WITH_WEB: &str = "Start a task worker for one message. The worker reads that \
+     message itself and runs in an isolated workspace with file, exec, media and web tools \
+     (web_search searches, web_fetch reads one URL); it reports back and can never message the \
+     thread itself.";
+
 impl DispatchTool {
-    pub fn new(workers: Arc<WorkerManager>) -> Self {
-        Self { workers }
+    pub fn new(workers: Arc<WorkerManager>, web: bool) -> Self {
+        Self { workers, web }
     }
 }
 
@@ -54,9 +67,11 @@ impl Tool for DispatchTool {
     const GROUP: ToolGroup = ToolGroup::Supervisor;
 
     fn description(&self) -> &str {
-        "Start a task worker for one message. The worker reads that message \
-         itself and runs in an isolated workspace with file/exec tools; it \
-         reports back and can never message the thread itself."
+        if self.web {
+            DESCRIPTION_WITH_WEB
+        } else {
+            DESCRIPTION
+        }
     }
 
     fn system_description(&self) -> &str {
@@ -64,8 +79,11 @@ impl Tool for DispatchTool {
          trigger id of the message that asked for the work (m108), and \
          optionally a note of at most 30 characters of routing context. The \
          worker receives the original message, not a rewritten brief; do not \
-         restate it. Its report comes back to you later; you decide whether \
-         and how to tell the human."
+         restate it. A worker can read files, run commands, handle attachments \
+         and, when the gateway enables them, search the web and fetch pages — \
+         so \"go find out what the web says about X\" is dispatchable work, not \
+         something to answer from memory. Its report comes back to you later; \
+         you decide whether and how to tell the human."
     }
 
     fn parameters(&self) -> Value {
@@ -111,6 +129,13 @@ impl Tool for DispatchTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_web_variant_tells_the_router_what_a_worker_can_do() {
+        assert!(DESCRIPTION_WITH_WEB.contains("web_search"));
+        assert!(DESCRIPTION_WITH_WEB.contains("web_fetch"));
+        assert!(!DESCRIPTION.contains("web_search"));
+    }
 
     #[test]
     fn parses_batch_message_ids() {

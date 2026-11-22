@@ -113,7 +113,7 @@ async fn main() -> Result<()> {
     let mut tool_router = ToolRouter::new();
     tool_router.register_builtin_tools()?;
     if let Some(workers) = &workers {
-        tool_router.register(DispatchTool::new(workers.clone()))?;
+        tool_router.register(DispatchTool::new(workers.clone(), config.web.enabled))?;
         tool_router.register(ReportTool::new(workers.clone()))?;
         tool_router.register(HandbackTool::new(workers.clone()))?;
     }

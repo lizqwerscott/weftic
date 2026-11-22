@@ -24,3 +24,8 @@
 - 构建、下载、全量测试这类跑得久的命令，用 `bash` 的 `background: true`：本轮马上结束，跑完后你会收到一条通知（状态 + 尾巴），用 `job_output` 增量读。
 - 前台 `bash` 在命令**连续 `idle_ms`（默认 10 秒）没有新输出**时就会把 job 转后台并返回；`timeout_ms` 只是总上限（默认 120 秒）。转后台不等于失败，用 `job_output` 读后续输出。期间这个 Thread 的新消息你收不到。
 - 还在跑的后台任务用 `job_kill` 取消；`job_list` 看本 session 的全部 job。报告里注明是取消而不是失败。
+
+{% if tool_description %}
+## 工具说明
+{{ tool_description }}
+{% endif %}
