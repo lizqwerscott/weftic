@@ -196,6 +196,12 @@ impl SessionManager {
         // Give every media part its stable `media://` handle before storing it;
         // the bytes are downloaded later, in the session task.
         media::tag_event(&mut event);
+        // A platform may name the message being quoted without inlining it
+        // (QQ images and older messages); the ledger fills the gap before
+        // anything reads the event.
+        if let Err(error) = self.database.resolve_quote(&mut event).await {
+            warn!(target: "quotes", "resolving a quoted message failed: {error:#}");
+        }
 
         let key = session_key_for(&event, &self.agent_id)?;
         // Soft triggers must be read before the gate.
@@ -251,6 +257,9 @@ impl SessionManager {
             AppendOutcome::Duplicate(event_id) => Ok(IngestOutcome::Duplicate { event_id }),
             AppendOutcome::Appended(event_id) => {
                 self.database.ensure_thread(&event).await?;
+                if let Err(error) = self.database.record_quote(event_id, &event).await {
+                    warn!(target: "quotes", "recording a quote handle failed: {error:#}");
+                }
                 self.record_presence(&event).await;
                 let scope = self.record_scope(&event, event_id).await;
 
@@ -1518,6 +1527,49 @@ mod tests {
             names,
             HashMap::from([(ActorRef::new(LOCAL_SENDER), "Local User".to_string())])
         );
+    }
+
+    #[tokio::test]
+    async fn ingest_records_a_quote_handle_and_resolves_a_later_quote() {
+        let model = ScriptedModel::new(vec![text_events("ok"), text_events("ok")]);
+        let manager = session_manager(model).await;
+
+        let mut quoted = event("原文");
+        let EventOrigin::Platform(platform) = &mut quoted.origin else {
+            panic!("helper must build a platform event");
+        };
+        platform.platform_ref = Some("REFIDX_quoted==".to_string());
+        let (reply, _sink) = enqueue(&manager, quoted).await;
+        let outcome = reply.await.unwrap();
+        assert!(outcome.is_ok(), "turn failed: {outcome:?}");
+
+        let mut answering = event("回答");
+        let EventOrigin::Platform(platform) = &mut answering.origin else {
+            panic!("helper must build a platform event");
+        };
+        platform.quote_ref = Some("REFIDX_quoted==".to_string());
+        let (reply, _sink) = enqueue(&manager, answering).await;
+        let outcome = reply.await.unwrap();
+        assert!(outcome.is_ok(), "turn failed: {outcome:?}");
+
+        let (_, rows) = manager
+            .database
+            .list_events(EventQuery {
+                limit: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let EventOrigin::Platform(platform) = &rows[0].event.origin else {
+            panic!("expected a platform event");
+        };
+        let reply = platform
+            .envelope
+            .reply_to
+            .as_ref()
+            .expect("a resolved reply");
+        assert_eq!(reply.snippet.as_deref(), Some("原文"));
+        assert_eq!(reply.sender, ActorRef::new(LOCAL_SENDER));
     }
 
     #[tokio::test]

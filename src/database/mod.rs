@@ -16,6 +16,7 @@ pub mod ledger;
 pub mod media;
 pub mod memory;
 pub mod persons;
+pub mod quotes;
 pub mod replies;
 pub mod scopes;
 pub mod threads;
@@ -96,6 +97,7 @@ impl Database {
         database.init_watch_schema().await?;
         database.init_reply_decision_schema().await?;
         database.init_reply_eval_schema().await?;
+        database.init_quote_schema().await?;
 
         Ok(database)
     }
