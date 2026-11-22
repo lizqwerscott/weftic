@@ -18,6 +18,13 @@ characters/*
 # Agent local state (Command Code)
 /.commandcode/
 
+# Scratch space for agent runs (screenshots, preview servers, build copies)
+/.agent-tmp/
+/tmp-*/
+
+# Local deploy helpers (not tracked; see the repo README for the flow)
+/scripts/
+
 # Local runtime data (event store)
 /data/
 
