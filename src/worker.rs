@@ -190,6 +190,17 @@ impl WorkerManager {
         Ok((id, false))
     }
 
+    /// The next free worker id. The counter is per process while the rows are
+    /// persisted, so a restart seeds it from the database first: a fresh pool
+    /// over a database that already holds `w1` hands out `w2`, not a second
+    /// `w1` that would fail the unique `session_key`.
+    async fn next_worker_id(&self) -> Result<String> {
+        let floor = self.database.worker_seq_floor().await?;
+        self.seq.fetch_max(floor, Ordering::Relaxed);
+        let n = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(format!("w{n}"))
+    }
+
     pub async fn spawn_task(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -217,8 +228,7 @@ impl WorkerManager {
             .cloned()
             .ok_or_else(|| anyhow!("worker engine is not attached"))?;
 
-        let n = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let id = format!("w{n}");
+        let id = self.next_worker_id().await?;
         let session_key = format!("agent:main:worker:{id}");
         let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
         // Register the inbox before the row becomes visible: `deliver` looks the
@@ -607,6 +617,42 @@ mod tests {
             .unwrap();
         assert!(reused);
         assert_eq!(id, "w1");
+    }
+
+    #[tokio::test]
+    async fn a_restarted_pool_allocates_above_the_persisted_worker_ids() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let thread = ThreadId::from("telegram:direct:default:1:dm");
+        for id in ["w1", "w2"] {
+            database
+                .create_worker(&WorkerRecord {
+                    finished_at: None,
+                    id: id.to_string(),
+                    kind: "task".to_string(),
+                    thread_id: thread.to_string(),
+                    session_key: format!("agent:main:worker:{id}"),
+                    role: "ops".to_string(),
+                    status: "done".to_string(),
+                    brief: "修复 CI".to_string(),
+                    name: "修 CI".to_string(),
+                    trigger_event_id: Some(7),
+                    created_at: 0,
+                })
+                .await
+                .unwrap();
+        }
+
+        // A restart forgets the in-memory counter but keeps the rows.
+        let workers = WorkerManager::new(
+            database.clone(),
+            crate::workspace::temp_base("restart-workers"),
+            "worker_task".to_string(),
+            4,
+            Clock::utc(),
+            Duration::from_secs(5),
+        );
+        assert_eq!(workers.next_worker_id().await.unwrap(), "w3");
+        assert_eq!(workers.next_worker_id().await.unwrap(), "w4");
     }
 
     #[tokio::test]

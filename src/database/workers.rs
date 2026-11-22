@@ -388,6 +388,24 @@ impl Database {
         .await
     }
 
+    /// The highest worker number ever recorded (`w7` → 7), zero when no worker
+    /// exists. The spawn counter lives in memory, so a restart has to seed from
+    /// here or it would hand out a persisted id again and hit the unique
+    /// `session_key`.
+    pub async fn worker_seq_floor(&self) -> Result<u64> {
+        self.read(|conn| {
+            let floor: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(CAST(SUBSTR(id, 2) AS INTEGER)), 0)
+                   FROM worker_state
+                  WHERE id GLOB 'w[0-9]*'",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(u64::try_from(floor).unwrap_or(0))
+        })
+        .await
+    }
+
     pub async fn worker(&self, id: &str) -> Result<Option<WorkerRecord>> {
         let id = id.to_string();
         self.read(move |conn| {
@@ -687,6 +705,19 @@ mod tests {
             created_at: 0,
             finished_at: None,
         }
+    }
+
+    #[tokio::test]
+    async fn the_worker_seq_floor_tracks_the_highest_recorded_id() {
+        let db = db().await;
+        assert_eq!(db.worker_seq_floor().await.unwrap(), 0);
+        db.create_worker(&worker("w1", "agent:main:worker:w1"))
+            .await
+            .unwrap();
+        db.create_worker(&worker("w9", "agent:main:worker:w9"))
+            .await
+            .unwrap();
+        assert_eq!(db.worker_seq_floor().await.unwrap(), 9);
     }
 
     #[tokio::test]
