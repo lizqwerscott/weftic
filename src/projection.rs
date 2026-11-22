@@ -154,6 +154,22 @@ fn project_inner(
         .find_map(content_platform)
         .is_some_and(|platform| platform.target.chat_type() == ChannelChatType::Direct);
 
+    // A quote can only name a block the model is looking at, so resolve
+    // reply handles inside this batch: platform id and quote handle both.
+    let mut quoted_events: HashMap<(String, String), EventId> = HashMap::new();
+    for stored in events {
+        let Some(platform) = content_platform(stored) else {
+            continue;
+        };
+        let chat = chat_key(&platform.target);
+        for handle in [&platform.message_id, &platform.platform_ref]
+            .into_iter()
+            .flatten()
+        {
+            quoted_events.insert((chat.clone(), handle.clone()), stored.id);
+        }
+    }
+
     let mut blocks: Vec<Block> = Vec::new();
 
     for stored in events {
@@ -161,7 +177,14 @@ fn project_inner(
             continue;
         };
 
-        let current = block(stored, platform, roster, direct, bounds.as_ref());
+        let current = block(
+            stored,
+            platform,
+            roster,
+            direct,
+            bounds.as_ref(),
+            &quoted_events,
+        );
 
         if let Some(last) = blocks.last_mut()
             && last.can_merge(&current)
@@ -203,6 +226,18 @@ fn inline_text(text: String, spill: Option<(usize, EventId)>) -> String {
     )
 }
 
+/// The chat a message handle is only meaningful inside: platform ids collide
+/// across chats, so a quote resolves per chat.
+fn chat_key(target: &crate::channel::DeliveryTarget) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        target.channel(),
+        target.account_id(),
+        target.chat_type(),
+        target.target_id()
+    )
+}
+
 /// The platform event behind `stored`, if it is a content message.
 fn content_platform(stored: &StoredEvent) -> Option<&PlatformEvent> {
     let EventOrigin::Platform(platform) = &stored.event.origin else {
@@ -237,6 +272,9 @@ struct Block {
     millis: i64,
     /// The latest message folded into this block, for the merge window.
     last_millis: i64,
+    /// The block this message quotes, when that message is in the same batch:
+    /// its id is a handle the model can pass back as `reply_to`.
+    quoted: Option<EventId>,
     reply: Option<String>,
     body: Vec<BodyLine>,
     /// Only plain text with no reply may merge with neighbours.
@@ -275,6 +313,7 @@ fn block(
     roster: &Roster,
     direct: bool,
     bounds: Option<&InlineBounds<'_>>,
+    quoted_events: &HashMap<(String, String), EventId>,
 ) -> Block {
     let envelope = &platform.envelope;
     let spill = bounds.map(|bounds| (bounds.chars, stored.id));
@@ -294,6 +333,11 @@ fn block(
         millis,
         last_millis: millis,
         mergeable: bounds.is_none() && reply.is_none() && !has_media,
+        quoted: envelope.reply_to.as_ref().and_then(|reply| {
+            quoted_events
+                .get(&(chat_key(&platform.target), reply.message_id.clone()))
+                .copied()
+        }),
         reply,
         body,
         thread: bounds
@@ -546,6 +590,10 @@ fn flush_text(parts: &mut Vec<ContentPart>, text: &mut String) {
 fn header(block: &Block, clock: &Clock) -> String {
     let mut attributes = vec![format!("id=\"m{}\"", block.event_id.0)];
 
+    if let Some(quoted) = block.quoted {
+        attributes.push(format!("q=\"m{}\"", quoted.0));
+    }
+
     if let Some(thread) = &block.thread {
         attributes.push(format!("thread=\"{}\"", escape_attr(thread)));
     }
@@ -752,6 +800,55 @@ mod tests {
         });
 
         let projected = project(&[stored(1, event)], &Roster::default(), &Clock::utc());
+
+        assert_eq!(
+            content(&projected),
+            "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\n↩ member_b: question\nanswering"
+        );
+    }
+
+    #[test]
+    fn a_quote_names_the_block_it_answers() {
+        let mut quoted = text_event("question", 0);
+        let EventOrigin::Platform(platform) = &mut quoted.origin else {
+            panic!("helper must build a platform event");
+        };
+        platform.message_id = Some("7".to_string());
+
+        let mut answering = text_event("answering", 1_000);
+        envelope_mut(&mut answering).reply_to = Some(ReplyRef {
+            message_id: "7".to_string(),
+            sender: ActorRef::new("member_b"),
+            sender_name: "Bo".to_string(),
+            sender_platform_id: "2".to_string(),
+            snippet: Some("question".to_string()),
+        });
+
+        let projected = project(
+            &[stored(1, quoted), stored(2, answering)],
+            &Roster::default(),
+            &Clock::utc(),
+        );
+
+        assert_eq!(
+            content(&projected),
+            "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\nquestion\n\
+             <msg id=\"m2\" q=\"m1\" from=\"member_a\" t=\"00:00:01\" self=\"false\">\n↩ member_b: question\nanswering"
+        );
+    }
+
+    #[test]
+    fn a_quote_of_a_message_outside_the_batch_carries_no_handle() {
+        let mut answering = text_event("answering", 0);
+        envelope_mut(&mut answering).reply_to = Some(ReplyRef {
+            message_id: "7".to_string(),
+            sender: ActorRef::new("member_b"),
+            sender_name: "Bo".to_string(),
+            sender_platform_id: "2".to_string(),
+            snippet: Some("question".to_string()),
+        });
+
+        let projected = project(&[stored(1, answering)], &Roster::default(), &Clock::utc());
 
         assert_eq!(
             content(&projected),
