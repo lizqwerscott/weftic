@@ -44,19 +44,43 @@ impl TelegramSender {
             }
         }
 
-        // The plain fallback drops the quoted fragment: a quote the platform
-        // rejected would otherwise fail the send twice.
-        let stripped = reply.map(ReplyAnchor::without_quote);
-        let plain =
-            plain_body(&self.chat_id, text, stripped.as_ref()).map_err(AttemptError::rejected)?;
-        let response = self
-            .client
-            .post("sendMessage", &plain)
-            .await
-            .map_err(AttemptError::transport)?;
-        let sent = parse_sent(&response).map_err(AttemptError::rejected)?;
+        // The plain fallback keeps the quote: `sendMessage` documents
+        // `reply_parameters`, so a rich endpoint that rejects it must not cost
+        // the quote too.
+        let sent = match self.send_plain(text, reply).await {
+            Ok(sent) => sent,
+            Err(error) if reply.is_some_and(|anchor| anchor.quote.is_some()) => {
+                // The quote is the suspect: a fragment that is not an exact
+                // substring of the original fails the whole send. Keep the
+                // anchor, drop the fragment.
+                tracing::warn!(
+                    target: "telegram",
+                    "plain send with a quote failed, retrying with the anchor only: {:#}",
+                    error.source
+                );
+
+                let stripped = reply.map(ReplyAnchor::without_quote);
+                self.send_plain(text, stripped.as_ref()).await?
+            }
+            Err(error) => return Err(error),
+        };
+
         tracing::info!(target: "telegram", "sent message {}", sent.id);
         Ok(sent)
+    }
+
+    async fn send_plain(
+        &self,
+        text: &str,
+        reply: Option<&ReplyAnchor>,
+    ) -> Result<SentMessage, AttemptError> {
+        let body = plain_body(&self.chat_id, text, reply).map_err(AttemptError::rejected)?;
+        let response = self
+            .client
+            .post("sendMessage", &body)
+            .await
+            .map_err(AttemptError::transport)?;
+        parse_sent(&response).map_err(AttemptError::rejected)
     }
 
     async fn edit_once(&self, message_id: &str, text: &str) -> Result<(), AttemptError> {
