@@ -7,14 +7,14 @@
 //! outbound message goes through it.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::{Result, anyhow};
-use genai::chat::ChatMessage;
+use genai::chat::{ChatMessage, ContentPart};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
@@ -24,17 +24,21 @@ use crate::channel::SessionKey;
 use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode};
 use crate::channel::registry::ChannelRegistry;
 use crate::clock::Clock;
+use crate::config::reply_decision::ReplyDecisionConfig;
 use crate::config::super_agent::SuperAgentConfig;
 use crate::context;
 use crate::database::Database;
-use crate::database::events::StoredEvent;
+use crate::database::events::{EventQuery, StoredEvent};
 use crate::database::traces::RouterBatchRow;
 use crate::database::workers::WorkerReport;
 use crate::event::{EventId, EventOrigin, Timestamp};
 use crate::output::{NullSink, OutputSink};
 use crate::permissions::{Mode, Role, ToolGroup};
 use crate::projection::{self, Projected, Roster};
+use crate::reply_eval::ReplyEvaluator;
+use crate::session::history::SessionTurn;
 use crate::session::{ChannelBinding, Session, SessionSpec};
+use crate::tools::message::MessageTool;
 use crate::tools::outbound::ChannelOutbound;
 use crate::workspace::WorkspacePolicy;
 
@@ -104,6 +108,21 @@ pub fn spawn(
     base: PathBuf,
     clock: Clock,
 ) -> RouterHandle {
+    spawn_with_reply_decision(engine, database, registry, config, base, clock, None)
+}
+
+/// Spawn the router with an optional reply-decision config. Self-evaluation
+/// runs only for judge-admitted batches, so the plain `spawn` leaves it off.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_with_reply_decision(
+    engine: Arc<AgentEngine>,
+    database: Arc<Database>,
+    registry: Arc<ChannelRegistry>,
+    config: &SuperAgentConfig,
+    base: PathBuf,
+    clock: Clock,
+    reply_decision: Option<ReplyDecisionConfig>,
+) -> RouterHandle {
     let (tx, rx) = mpsc::channel(256);
     let observed = Arc::new(Mutex::new(VecDeque::new()));
     let window = Duration::from_millis(config.batch_window_ms);
@@ -123,6 +142,7 @@ pub fn spawn(
             max_batch,
             task_observed,
             rx,
+            reply_decision,
         )
         .await;
     });
@@ -142,6 +162,7 @@ async fn run(
     max_batch: usize,
     observed: Arc<Mutex<VecDeque<StoredEvent>>>,
     mut rx: mpsc::Receiver<RouterInput>,
+    reply_decision: Option<ReplyDecisionConfig>,
 ) {
     let key = SessionKey::from("agent:main:router");
     let history = match database.load_history(&key).await {
@@ -218,6 +239,7 @@ async fn run(
             observed_events,
             reports,
             &sink,
+            reply_decision.as_ref(),
         )
         .await
         {
@@ -289,6 +311,7 @@ async fn flush(
     observed: Vec<StoredEvent>,
     reports: Vec<WorkerReport>,
     sink: &Arc<dyn OutputSink>,
+    reply_decision: Option<&ReplyDecisionConfig>,
 ) -> Result<()> {
     // Observations never wake the router on their own; they only ride along
     // with a batch that an event or a report already triggered.
@@ -393,6 +416,13 @@ async fn flush(
         .await
         .map_err(|error| anyhow!("router turn failed: {error}"))?;
 
+    if let Some(config) = reply_decision
+        && config.self_eval
+        && !notes.is_empty()
+    {
+        self_evaluate(&turn, engine, database, config);
+    }
+
     let turn_idx = session.turn_count();
     if let Err(error) = database.append_turn(session.key(), turn_idx, &turn).await {
         warn!(target: "transcript", "persisting router turn {turn_idx} failed: {error:#}");
@@ -436,4 +466,102 @@ async fn flush(
     session.append_turn(turn);
 
     Ok(())
+}
+
+/// Score each reply the router actually delivered on a judge-admitted turn.
+/// Best effort: one detached task per thread, failures only logged.
+fn self_evaluate(
+    turn: &SessionTurn,
+    engine: &Arc<AgentEngine>,
+    database: &Arc<Database>,
+    config: &ReplyDecisionConfig,
+) {
+    let mut delivered: HashMap<String, String> = HashMap::new();
+    let sent: HashSet<&str> = turn
+        .steps()
+        .iter()
+        .flat_map(|step| step.data().content.iter())
+        .filter_map(|part| match part {
+            ContentPart::ToolResponse(response)
+                if response.content.starts_with(MessageTool::SENT_PREFIX) =>
+            {
+                Some(response.call_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+
+    for step in turn.steps() {
+        for part in step.data().content.iter() {
+            let ContentPart::ToolCall(call) = part else {
+                continue;
+            };
+            if call.fn_name != "message" || !sent.contains(call.call_id.as_str()) {
+                continue;
+            }
+            let Some(object) = call.fn_arguments.as_object() else {
+                continue;
+            };
+            if object.get("action").and_then(|value| value.as_str()) != Some("send") {
+                continue;
+            }
+            let text = object
+                .get("text")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            let thread = object
+                .get("thread")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            if text.is_empty() || thread.is_empty() {
+                continue;
+            }
+            // A turn may send several messages to one thread; score the last.
+            delivered.insert(thread.to_string(), text.to_string());
+        }
+    }
+
+    if delivered.is_empty() {
+        return;
+    }
+
+    let evaluator = ReplyEvaluator::new(engine.model(), config.clone());
+    for (thread, reply) in delivered {
+        let evaluator = evaluator.clone();
+        let database = database.clone();
+        tokio::spawn(async move {
+            let rows = database
+                .list_events(EventQuery {
+                    thread: Some(thread.clone()),
+                    limit: 4,
+                    ..Default::default()
+                })
+                .await;
+            let mut recent = match rows {
+                Ok((_, recent)) => recent,
+                Err(error) => {
+                    debug!(target: "reply", "self-eval could not load {thread}: {error:#}");
+                    return;
+                }
+            };
+            recent.reverse();
+            let Some(evaluation) = evaluator.evaluate(&thread, &recent, &reply).await else {
+                return;
+            };
+            match database
+                .append_reply_evaluation(&thread, &reply, evaluation.score, &evaluation.reason)
+                .await
+            {
+                Ok(_) => info!(
+                    target: "reply",
+                    "self-eval {thread}: {:.2} — {}",
+                    evaluation.score,
+                    evaluation.reason
+                ),
+                Err(error) => {
+                    warn!(target: "reply", "storing self-eval for {thread} failed: {error:#}")
+                }
+            }
+        });
+    }
 }

@@ -155,13 +155,17 @@ async fn main() -> Result<()> {
         config.access.clone(),
     );
     let router = config.super_agent.enabled.then(|| {
-        weftic::router::spawn(
+        weftic::router::spawn_with_reply_decision(
             engine.clone(),
             database.clone(),
             registry.clone(),
             &config.super_agent,
             config.workspace.base.clone(),
             config.clock,
+            config
+                .reply_decision
+                .enabled
+                .then(|| config.reply_decision.clone()),
         )
     });
     if let (Some(workers), Some(router)) = (&workers, &router) {

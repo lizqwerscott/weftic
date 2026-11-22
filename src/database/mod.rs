@@ -9,6 +9,7 @@ pub mod call_metrics;
 pub mod events;
 pub mod identities;
 pub mod jobs;
+pub mod replies;
 pub mod threads;
 pub mod traces;
 pub mod transcript;
@@ -79,6 +80,7 @@ impl Database {
         database.init_traces_schema().await?;
         database.init_jobs_schema().await?;
         database.init_watch_schema().await?;
+        database.init_reply_eval_schema().await?;
 
         Ok(database)
     }

@@ -92,6 +92,16 @@ cooldown_secs = 30
 # After the router answered on a thread, messages without the bot name stay
 # reviewable for this long (0 disables the follow-up path).
 followup_secs = 120
+# Lexical pre-filter: a direct request or a question plus "you" can reach the
+# judge without naming the bot. Threshold 2 means a bare question alone
+# (score 1) does not; a request such as "能不能帮我看看" (score 3+) does.
+heuristic_enabled = true
+heuristic_threshold = 2
+# After repeated "no" verdicts on one thread the wait doubles, capped here
+# (0 = no extra cap beyond cooldown_secs).
+backoff_max_secs = 600
+# Score each reply the router actually sent (only judge-admitted turns).
+self_eval = true
 max_judge_per_10min = 20
 # Verdicts below this confidence are treated as "do not reply".
 min_confidence = 0.5

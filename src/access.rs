@@ -47,6 +47,8 @@ pub struct SoftTrigger<'a> {
     /// The thread saw a router turn recently, so an un-addressed message may be
     /// a follow-up to that conversation.
     pub followup: bool,
+    /// A cheap lexical score (question / direct request) crossed its threshold.
+    pub heuristic: bool,
 }
 
 impl AccessPolicy {
@@ -115,7 +117,7 @@ impl AccessPolicy {
         let Some(soft) = soft else {
             return Admission::Denied;
         };
-        if soft.watch || soft.followup {
+        if soft.watch || soft.followup || soft.heuristic {
             return Admission::NeedsReview;
         }
         let Some(text) = text_of(parts) else {
@@ -132,6 +134,48 @@ impl AccessPolicy {
             Admission::Denied
         }
     }
+}
+
+/// Lexical score for an un-addressed group message. Positive signals are a
+/// direct request and a question aimed at someone; a short reaction ("哦",
+/// "哈哈") suppresses it. The manager compares this with
+/// `reply_decision.heuristic_threshold`.
+pub fn heuristic_score(text: &str) -> i32 {
+    let text = text.trim();
+    if text.is_empty() {
+        return 0;
+    }
+
+    let mut score = 0;
+    if [
+        "帮我",
+        "帮忙",
+        "能不能",
+        "可不可以",
+        "可以帮",
+        "麻烦",
+        "请帮",
+    ]
+    .iter()
+    .any(|word| text.contains(word))
+    {
+        score += 3;
+    }
+    let question = text.ends_with('?')
+        || text.ends_with('？')
+        || ["怎么", "为什么", "什么", "哪", "谁", "多少", "如何", "是否"]
+            .iter()
+            .any(|word| text.contains(word));
+    if question {
+        score += 1;
+    }
+    if text.contains('你') {
+        score += 1;
+    }
+    if text.chars().count() <= 3 && ["哦", "嗯", "好", "行", "哈哈", "草"].contains(&text) {
+        score -= 3;
+    }
+    score
 }
 
 /// `channel:target_id`, the same shape as `[permissions].owner` entries.
@@ -311,7 +355,8 @@ mod tests {
                 Some(SoftTrigger {
                     names: &names,
                     watch: false,
-                    followup: false
+                    followup: false,
+                    heuristic: false
                 })
             ),
             Admission::NeedsReview
@@ -330,7 +375,8 @@ mod tests {
                 Some(SoftTrigger {
                     names: &names,
                     watch: true,
-                    followup: false
+                    followup: false,
+                    heuristic: false
                 })
             ),
             Admission::NeedsReview
@@ -357,7 +403,8 @@ mod tests {
                 Some(SoftTrigger {
                     names: &names,
                     watch: false,
-                    followup: false
+                    followup: false,
+                    heuristic: false
                 })
             ),
             Admission::Granted
@@ -376,7 +423,8 @@ mod tests {
                 Some(SoftTrigger {
                     names: &names,
                     watch: false,
-                    followup: true
+                    followup: true,
+                    heuristic: false
                 })
             ),
             Admission::NeedsReview
@@ -390,6 +438,37 @@ mod tests {
         let event = platform_event(group("-100"), "铃喵 今天上线吗");
 
         assert_eq!(policy.decide(&event), Admission::Denied);
+    }
+
+    #[test]
+    fn a_heuristic_match_needs_review() {
+        let policy = policy(&[], &[("telegram:-100", &[])]);
+        let event = platform_event(group("-100"), "能不能帮我看看这个");
+        let names = Vec::new();
+
+        assert_eq!(
+            policy.decide_with(
+                &event,
+                Some(SoftTrigger {
+                    names: &names,
+                    watch: false,
+                    followup: false,
+                    heuristic: true
+                })
+            ),
+            Admission::NeedsReview
+        );
+    }
+
+    #[test]
+    fn heuristic_score_separates_requests_from_noise() {
+        assert_eq!(heuristic_score("能不能帮我看看这个？"), 4);
+        assert_eq!(heuristic_score("这个怎么弄"), 1);
+
+        assert_eq!(heuristic_score("你在干嘛"), 1);
+        assert_eq!(heuristic_score("哦"), -3);
+        assert_eq!(heuristic_score("哈哈哈"), 0);
+        assert_eq!(heuristic_score(""), 0);
     }
 
     #[test]

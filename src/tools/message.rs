@@ -48,7 +48,7 @@ impl MessageTool {
     /// The fixed prefix of a successful `send` result. The transcript backfill
     /// (§8.3) lifts the platform id out of this exact text, so it must stay
     /// stable.
-    const SENT_PREFIX: &str = "sent message ";
+    pub(crate) const SENT_PREFIX: &str = "sent message ";
 
     /// Lift the platform message id out of a successful `send` result, for the
     /// transcript backfill (§8.3). `None` for `edit` results and for any other

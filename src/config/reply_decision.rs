@@ -40,6 +40,33 @@ fn default_watch_note_max_chars() -> usize {
     200
 }
 
+fn default_heuristic_enabled() -> bool {
+    true
+}
+
+fn default_heuristic_threshold() -> i32 {
+    2
+}
+
+fn default_backoff_max_secs() -> u64 {
+    600
+}
+
+fn default_self_eval() -> bool {
+    true
+}
+
+/// Exponential delay after repeated declines on one thread: the base cooldown
+/// doubles per decline, capped. `max == 0` disables the growth.
+pub fn backoff_delay(base_secs: u64, declines: u32, max_secs: u64) -> u64 {
+    if max_secs == 0 || declines <= 1 {
+        return base_secs;
+    }
+    let shift = (declines - 1).min(6);
+    let grown = base_secs.saturating_mul(1u64 << shift);
+    grown.min(max_secs)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReplyDecisionConfig {
     /// Off by default: a judge call costs a model round-trip.
@@ -73,6 +100,20 @@ pub struct ReplyDecisionConfig {
     /// Maximum length of a watch note.
     #[serde(default = "default_watch_note_max_chars")]
     pub watch_note_max_chars: usize,
+    /// Score cheap lexical signals (direct requests, questions) before the
+    /// judge, so an un-addressed question can still reach it.
+    #[serde(default = "default_heuristic_enabled")]
+    pub heuristic_enabled: bool,
+    /// Minimum heuristic score for review (0 disables the threshold).
+    #[serde(default = "default_heuristic_threshold")]
+    pub heuristic_threshold: i32,
+    /// Cap for the exponential per-thread decline backoff (0 disables it).
+    #[serde(default = "default_backoff_max_secs")]
+    pub backoff_max_secs: u64,
+    /// After the router sent a reply on a judge-admitted turn, score that reply
+    /// and record it in `reply_evaluations`.
+    #[serde(default = "default_self_eval")]
+    pub self_eval: bool,
 }
 
 impl Default for ReplyDecisionConfig {
@@ -88,6 +129,10 @@ impl Default for ReplyDecisionConfig {
             followup_secs: default_followup_secs(),
             watch_ttl_secs: default_watch_ttl_secs(),
             watch_note_max_chars: default_watch_note_max_chars(),
+            heuristic_enabled: default_heuristic_enabled(),
+            heuristic_threshold: default_heuristic_threshold(),
+            backoff_max_secs: default_backoff_max_secs(),
+            self_eval: default_self_eval(),
         }
     }
 }
@@ -136,6 +181,52 @@ impl ReplyDecisionConfig {
         if self.max_judge_per_10min == 0 {
             bail!("reply_decision.max_judge_per_10min must be at least 1");
         }
+        if !(0..=10).contains(&self.heuristic_threshold) {
+            bail!(
+                "reply_decision.heuristic_threshold must be between 0 and 10, got {}",
+                self.heuristic_threshold
+            );
+        }
+        if self.backoff_max_secs > 86_400 {
+            bail!(
+                "reply_decision.backoff_max_secs must be between 0 and 86400, got {}",
+                self.backoff_max_secs
+            );
+        }
+        if self.backoff_max_secs != 0 && self.backoff_max_secs < self.cooldown_secs {
+            bail!(
+                "reply_decision.backoff_max_secs ({}) must be zero or at least cooldown_secs ({})",
+                self.backoff_max_secs,
+                self.cooldown_secs
+            );
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_until_the_cap() {
+        assert_eq!(backoff_delay(30, 0, 600), 30);
+        assert_eq!(backoff_delay(30, 1, 600), 30);
+        assert_eq!(backoff_delay(30, 2, 600), 60);
+        assert_eq!(backoff_delay(30, 3, 600), 120);
+        assert_eq!(backoff_delay(30, 4, 600), 240);
+        assert_eq!(backoff_delay(30, 5, 600), 480);
+        assert_eq!(backoff_delay(30, 6, 600), 600);
+        assert_eq!(backoff_delay(30, 20, 600), 600);
+    }
+
+    #[test]
+    fn a_zero_cap_disables_growth() {
+        assert_eq!(backoff_delay(30, 9, 0), 30);
+    }
+
+    #[test]
+    fn defaults_validate() {
+        assert!(ReplyDecisionConfig::default().validate().is_ok());
     }
 }

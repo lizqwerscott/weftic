@@ -38,6 +38,7 @@ pub mod media;
 pub mod output;
 pub mod permissions;
 pub mod projection;
+pub mod reply_eval;
 pub mod reply_judge;
 pub mod router;
 pub mod session;

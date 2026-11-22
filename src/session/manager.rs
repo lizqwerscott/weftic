@@ -105,6 +105,8 @@ pub struct SessionManager {
 struct ReviewState {
     /// A thread that produced a "no" waits before spending another call.
     last_decline_by_thread: HashMap<String, Instant>,
+    /// Consecutive declines on a thread; the wait doubles per decline.
+    declines_by_thread: HashMap<String, u32>,
     calls: VecDeque<Instant>,
 }
 
@@ -198,6 +200,10 @@ impl SessionManager {
         };
         // The gate runs before any turn is created; a denied event is still
         // recorded below (audit + dedup), it just never reaches a session.
+        let heuristic = review.is_some_and(|config| {
+            config.heuristic_enabled
+                && crate::access::heuristic_score(&event.plain_text()) >= config.heuristic_threshold
+        });
         let soft = self
             .reply_decision
             .as_ref()
@@ -206,6 +212,7 @@ impl SessionManager {
                 names: &config.names,
                 watch: watch.is_some(),
                 followup,
+                heuristic,
             });
         let admission = self.resolver.admit_with(&event, soft);
 
@@ -274,9 +281,12 @@ impl SessionManager {
                                     "watch"
                                 } else if named {
                                     "name"
-                                } else {
+                                } else if followup {
                                     "followup"
+                                } else {
+                                    "heuristic"
                                 };
+                                self.record_accept(thread.as_str());
                                 tracing::info!(target: "reply", "judge admitted `{thread}` ({cause}): {}", verdict.reason);
                                 Some(format!("{cause}: {}", verdict.reason))
                             }
@@ -336,16 +346,23 @@ impl SessionManager {
         if state.calls.len() >= config.max_judge_per_10min {
             return false;
         }
-        if let Some(last) = state.last_decline_by_thread.get(thread)
-            && now.duration_since(*last) < Duration::from_secs(config.cooldown_secs)
-        {
-            return false;
+        if let Some(last) = state.last_decline_by_thread.get(thread) {
+            let declines = state.declines_by_thread.get(thread).copied().unwrap_or(1);
+            let wait = crate::config::reply_decision::backoff_delay(
+                config.cooldown_secs,
+                declines,
+                config.backoff_max_secs,
+            );
+            if now.duration_since(*last) < Duration::from_secs(wait) {
+                return false;
+            }
         }
         state.calls.push_back(now);
         true
     }
 
-    /// Remember a "no" so the same thread does not re-ask immediately.
+    /// Remember a "no" so the same thread does not re-ask immediately; each
+    /// consecutive decline doubles the wait.
     fn record_decline(&self, thread: &str) {
         let mut state = self
             .review_state
@@ -354,6 +371,22 @@ impl SessionManager {
         state
             .last_decline_by_thread
             .insert(thread.to_owned(), Instant::now());
+        let declines = state
+            .declines_by_thread
+            .entry(thread.to_owned())
+            .or_insert(0);
+        *declines = declines.saturating_add(1);
+    }
+
+    /// A "yes" resets the thread's backoff; the next ambiguous message starts
+    /// from the base cooldown again.
+    fn record_accept(&self, thread: &str) {
+        let mut state = self
+            .review_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.declines_by_thread.remove(thread);
+        state.last_decline_by_thread.remove(thread);
     }
 
     /// Ask the judge about one message, with the recent thread as context.
@@ -2394,5 +2427,116 @@ mod tests {
             router.contains("followup: continuing the thread"),
             "{router}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_question_without_a_name_is_reviewed() {
+        let sender = MockChannelSender::new();
+        let target = DeliveryTarget::group(Channel::Telegram, "default", "-100");
+        let model = ScriptedModel::new(vec![
+            text_events(r#"{"notify":true,"reason":"needed a hand","confidence":0.9}"#),
+            tool_call_events(
+                "m1",
+                "message",
+                serde_json::json!({"action": "send", "text": "我看看", "thread": "telegram:group:default:-100:group"}),
+            ),
+            text_events("done"),
+        ]);
+        let media =
+            Arc::new(MediaStore::new(crate::workspace::temp_base("heuristic-media")).unwrap());
+        let prompts = SystemPromptManager::new(
+            &SystemPromptConfig {
+                character_path: PathBuf::from("./characters/default.md"),
+            },
+            ["router".to_string()],
+        )
+        .unwrap();
+        let mut tool_router = ToolRouter::new();
+        tool_router.register_builtin_tools().unwrap();
+        let engine = Arc::new(AgentEngine::new(
+            model.clone(),
+            media,
+            tool_router,
+            prompts,
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Telegram, MockRuntime::outbound(sender.clone()));
+        let registry = Arc::new(registry);
+        let mut templates = HashMap::new();
+        templates.insert(
+            Channel::Telegram,
+            ChannelTemplates::uniform("telegram_direct"),
+        );
+        let resolver = SessionResolver::new(
+            crate::workspace::temp_base("heuristic-session"),
+            templates,
+            registry.clone(),
+            Permissions::default(),
+            AccessPolicy {
+                dm_allow: Vec::new(),
+                groups: vec![GroupAccess {
+                    id: "telegram:-100".to_string(),
+                    deny: Vec::new(),
+                }],
+            },
+        );
+        let super_agent = crate::config::super_agent::SuperAgentConfig {
+            batch_window_ms: 50,
+            ..Default::default()
+        };
+        let manager = SessionManager::new(
+            engine.clone(),
+            resolver,
+            "main",
+            database.clone(),
+            Arc::new(MediaStore::new(crate::workspace::temp_base("heuristic-media-2")).unwrap()),
+            Clock::utc(),
+        )
+        .with_router(crate::router::spawn(
+            engine,
+            database.clone(),
+            registry,
+            &super_agent,
+            crate::workspace::temp_base("heuristic-router"),
+            Clock::utc(),
+        ))
+        .with_reply_decision(crate::config::reply_decision::ReplyDecisionConfig {
+            enabled: true,
+            names: vec!["铃喵".to_string()],
+            ..Default::default()
+        });
+
+        let event = Event::platform_text(
+            target,
+            ActorRef::new("member_x"),
+            "2".to_string(),
+            "你能帮我看看吗",
+        );
+        let (reply, reply_rx) = oneshot::channel();
+        let outcome = manager
+            .ingest(event, Arc::new(RecordingSink::default()), reply)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, IngestOutcome::Dispatched { .. }));
+        assert!(reply_rx.await.unwrap().is_ok());
+
+        for _ in 0..100 {
+            if !sender.sent().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(sender.sent()[0].text, "我看看");
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), 3, "judge + message tool + wrap-up");
+        let judge = request_json(&model, 0);
+        assert!(judge.contains("你能帮我看看吗"), "{judge}");
+        let router = request_json(&model, 1);
+        assert!(router.contains("[reply decision]"), "{router}");
+        assert!(router.contains("heuristic: needed a hand"), "{router}");
     }
 }
