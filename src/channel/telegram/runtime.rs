@@ -11,7 +11,7 @@ use crate::channel::telegram::client::{BotMe, TelegramClient};
 use crate::channel::telegram::poll::TelegramPoller;
 use crate::channel::telegram::send::TelegramSender;
 use crate::event::MediaHandle;
-use crate::media::{BoxedFetchFuture, MediaFetcher};
+use crate::media::{BoxedFetchFuture, MediaClass, MediaFetcher};
 
 /// Downloads Telegram media by `file_id`.
 pub struct TelegramMediaFetcher {
@@ -25,7 +25,11 @@ impl TelegramMediaFetcher {
 }
 
 impl MediaFetcher for TelegramMediaFetcher {
-    fn fetch<'a>(&'a self, handle: &MediaHandle) -> BoxedFetchFuture<'a, anyhow::Result<Vec<u8>>> {
+    fn fetch<'a>(
+        &'a self,
+        handle: &MediaHandle,
+        _class: MediaClass,
+    ) -> BoxedFetchFuture<'a, anyhow::Result<Vec<u8>>> {
         let file_id = handle.0.clone();
 
         Box::pin(async move {

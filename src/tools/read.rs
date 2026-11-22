@@ -49,17 +49,38 @@ fn sender_of(event: &Event) -> String {
     }
 }
 
+/// Every media line on an event, appended to a one-line preview so a
+/// `media://` handle survives a `read_thread` page too.
+fn media_suffix(event: &Event) -> String {
+    let lines = crate::projection::media_lines(event);
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", lines.join(" "))
+    }
+}
+
 fn neighbour_line(row: Option<crate::database::events::StoredEvent>) -> String {
     let Some(stored) = row else {
         return "none".to_owned();
     };
     let (text, _) = preview(&stored.event.plain_text(), PREVIEW_CHARS);
-    format!("m{} {}: {text}", stored.id.0, sender_of(&stored.event))
+    format!(
+        "m{} {}: {text}{}",
+        stored.id.0,
+        sender_of(&stored.event),
+        media_suffix(&stored.event)
+    )
 }
 
 fn message_line(id: EventId, event: &Event) -> String {
     let (text, _) = preview(&event.plain_text(), PREVIEW_CHARS);
-    format!("- m{} {}: {text}", id.0, sender_of(event))
+    format!(
+        "- m{} {}: {text}{}",
+        id.0,
+        sender_of(event),
+        media_suffix(event)
+    )
 }
 
 pub struct ReadTriggerTool {
@@ -87,7 +108,7 @@ impl Tool for ReadTriggerTool {
     const GROUP: ToolGroup = ToolGroup::Supervisor;
 
     fn description(&self) -> &str {
-        "Read one message by id (m108): its thread, the worker handling it,          neighbouring message ids, and the first 50 chars. Set full=true for the          spilled remainder."
+        "Read one message by id (m108): its thread, the worker handling it,          neighbouring message ids, and the first 50 chars. A media part keeps its own          line, `media: [media: media://… (mime) kind \"detail\"]`. Set full=true          for the spilled remainder."
     }
 
     fn system_description(&self) -> &str {
@@ -137,6 +158,11 @@ impl Tool for ReadTriggerTool {
                 let (previous, next) = self.database.neighbours(thread.as_str(), id).await?;
                 out.push_str(&format!("prev: {}\n", neighbour_line(previous)));
                 out.push_str(&format!("next: {}\n", neighbour_line(next)));
+            }
+
+            let media = crate::projection::media_lines(&stored.event);
+            if !media.is_empty() {
+                out.push_str(&format!("media: {}\n", media.join(" ")));
             }
 
             if args.full {
@@ -190,11 +216,11 @@ impl Tool for ReadThreadTool {
     const GROUP: ToolGroup = ToolGroup::Supervisor;
 
     fn description(&self) -> &str {
-        "Read a thread by id: counters, a page of recent messages, every trigger          and worker id, and the latest report. Set offset to page older messages."
+        "Read a thread by id: counters, a page of recent messages, every trigger          and worker id, and the latest report. Each preview keeps its media part as a          `[media: media://…]` line. Set offset to page older messages."
     }
 
     fn system_description(&self) -> &str {
-        "read_thread gives the shape of a thread: event count, a page of recent          message previews, all trigger ids and worker ids, and the latest report.          Set offset to the spilled count for older messages; follow a trigger          with read_trigger or a worker with read_worker. There is no transcript          dump."
+        "read_thread gives the shape of a thread: event count, a page of recent          message previews, all trigger ids and worker ids, and the latest report.          Set offset to the spilled count for older messages; follow a trigger          with read_trigger or a worker with read_worker. A media part shows its          `media://` handle inline, so a forwarded file is never just a file name.          There is no transcript dump."
     }
 
     fn parameters(&self) -> Value {
@@ -473,7 +499,7 @@ mod tests {
     use crate::channel::{Channel, DeliveryTarget};
     use crate::database::events::AppendOutcome;
     use crate::database::workers::WorkerRecord;
-    use crate::event::{ActorRef, Timestamp};
+    use crate::event::{ActorRef, Media, MediaHandle, Part, Timestamp};
     use crate::tools::test_context;
 
     async fn seed() -> (Arc<Database>, ThreadId, EventId) {
@@ -587,6 +613,90 @@ mod tests {
             error,
             "trigger must be a message id like m108, got `call_1`"
         );
+    }
+
+    fn document_event(target: DeliveryTarget, text: &str, file_name: &str, uri: &str) -> Event {
+        let mut event =
+            Event::platform_text(target, ActorRef::new("owner"), "webui".to_owned(), text);
+        let EventOrigin::Platform(platform) = &mut event.origin else {
+            panic!("helper must build a platform event");
+        };
+        platform.parts.push(Part::Document {
+            media: Media {
+                handle: MediaHandle("file".to_string()),
+                unique_id: MediaHandle("unique".to_string()),
+                uri: Some(uri.to_string()),
+                mime: Some("application/zip".to_string()),
+            },
+            file_name: Some(file_name.to_string()),
+            caption: None,
+        });
+        event
+    }
+
+    #[tokio::test]
+    async fn read_trigger_names_the_media_handle() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let event = document_event(
+            DeliveryTarget::direct(Channel::Webui, "default", "owner"),
+            "解压一下",
+            "全名.ctsu",
+            "media://inbound/edf24",
+        );
+        let AppendOutcome::Appended(id) = database.append_event(&event).await.unwrap() else {
+            panic!("seed event must be new");
+        };
+
+        let output = ReadTriggerTool::new(database)
+            .call(
+                ReadTriggerArgs {
+                    id: format!("m{}", id.0),
+                    full: false,
+                },
+                test_context(),
+            )
+            .await
+            .unwrap();
+
+        assert!(output.contains(
+            "media: [media: media://inbound/edf24 (application/zip) document \"全名.ctsu\"]\n"
+        ));
+        assert!(output.contains("text: 解压一下"));
+    }
+
+    #[tokio::test]
+    async fn read_thread_keeps_the_media_line_on_its_preview() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let event = document_event(
+            DeliveryTarget::group(Channel::Webui, "default", "busy"),
+            "解压一下",
+            "全名.ctsu",
+            "media://inbound/edf24",
+        );
+        let thread = database
+            .ensure_thread(&event)
+            .await
+            .unwrap()
+            .expect("webui group has a thread");
+        let AppendOutcome::Appended(id) = database.append_event(&event).await.unwrap() else {
+            panic!("seed event must be new");
+        };
+
+        let output = ReadThreadTool::new(database)
+            .call(
+                ReadThreadArgs {
+                    id: thread.as_str().to_owned(),
+                    offset: 0,
+                },
+                test_context(),
+            )
+            .await
+            .unwrap();
+
+        assert!(output.contains(&format!(
+            "- m{} owner: 解压一下 全名.ctsu [media: media://inbound/edf24 (application/zip) document \"全名.ctsu\"]",
+            id.0
+        )));
     }
 
     #[tokio::test]

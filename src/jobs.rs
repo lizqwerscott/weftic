@@ -209,6 +209,37 @@ impl Job {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+
+    /// Wait for the job to settle, for the caller's budget to expire, or for
+    /// the job to fall silent for `quiet`; the flag is true only in the last
+    /// case, and only while the job is still running.
+    async fn wait_quiet(&self, quiet: Duration, budget: Option<Duration>) -> (JobView, bool) {
+        let deadline = budget.map(|budget| tokio::time::Instant::now() + budget);
+        let mut quiet_since = tokio::time::Instant::now();
+        // Growth is measured on the output offset, not on unread bytes: the
+        // caller has not drained the ring yet, so `has_pending_output` stays
+        // true for the whole run and would hide the silence.
+        let mut seen = self.end_offset();
+        loop {
+            let view = self.snapshot();
+            if view.status.settled() {
+                return (view, false);
+            }
+            let written = self.end_offset();
+            if written != seen {
+                seen = written;
+                quiet_since = tokio::time::Instant::now();
+            } else if quiet_since.elapsed() >= quiet {
+                return (view, true);
+            }
+            if let Some(deadline) = deadline
+                && tokio::time::Instant::now() >= deadline
+            {
+                return (view, false);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -424,6 +455,22 @@ impl JobRegistry {
             return None;
         }
         Some(job.wait_settled(budget).await)
+    }
+
+    /// Like [`Self::wait`], but also returns early when the job stops
+    /// producing output while it is still running: `(view, quiet)`.
+    pub async fn wait_quiet(
+        &self,
+        id: &str,
+        owner: &str,
+        quiet: Duration,
+        budget: Option<Duration>,
+    ) -> Option<(JobView, bool)> {
+        let job = self.jobs.lock().unwrap().get(id).cloned()?;
+        if job.snapshot().owner != owner {
+            return None;
+        }
+        Some(job.wait_quiet(quiet, budget).await)
     }
 
     pub async fn read(

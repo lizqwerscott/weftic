@@ -77,6 +77,7 @@ pub mod testing {
     pub struct MockRuntime {
         capabilities: ChannelCapabilities,
         sender: Option<Arc<dyn ChannelSender>>,
+        fetcher: Option<Arc<dyn MediaFetcher>>,
     }
 
     impl MockRuntime {
@@ -86,6 +87,17 @@ pub mod testing {
             Arc::new(Self {
                 capabilities: ChannelCapabilities::new(StreamMode::InPlace, ReplyMode::Automatic),
                 sender: None,
+                fetcher: None,
+            })
+        }
+
+        /// The live profile plus a media downloader, for tests that exercise
+        /// the inbound transfer queue.
+        pub fn live_with_media(fetcher: Arc<dyn MediaFetcher>) -> Arc<Self> {
+            Arc::new(Self {
+                capabilities: ChannelCapabilities::new(StreamMode::InPlace, ReplyMode::Automatic),
+                sender: None,
+                fetcher: Some(fetcher),
             })
         }
 
@@ -94,6 +106,7 @@ pub mod testing {
             Arc::new(Self {
                 capabilities: ChannelCapabilities::new(StreamMode::Off, ReplyMode::MessageTool),
                 sender: Some(sender),
+                fetcher: None,
             })
         }
     }
@@ -105,6 +118,10 @@ pub mod testing {
 
         fn sender(&self, _target: &DeliveryTarget) -> Option<Arc<dyn ChannelSender>> {
             self.sender.clone()
+        }
+
+        fn media_fetcher(&self) -> Option<Arc<dyn MediaFetcher>> {
+            self.fetcher.clone()
         }
     }
 }

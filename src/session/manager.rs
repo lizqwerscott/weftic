@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
+use genai::chat::ChatMessage;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::warn;
@@ -19,13 +20,14 @@ use crate::database::events::{AppendOutcome, EventQuery, StoredEvent};
 use crate::database::watches::ThreadWatch;
 use crate::event::{Event, EventId, EventOrigin, Timestamp};
 use crate::identity::ObservedIdentity;
-use crate::media::{self, ImageInliner, MEDIA_FETCH_TIMEOUT, MediaFetcher, MediaStore};
+use crate::media::download::{self, DownloadRequest};
+use crate::media::{self, ImageInliner, MediaFetcher, MediaStore};
 use crate::output::OutputSink;
 use crate::projection::{self, InlineMedia, Projected, Roster};
 use crate::reply_judge::{JudgeFailure, JudgeOutcome, JudgeRequest, ReplyJudge};
 use crate::router::RouterHandle;
 use crate::session::Session;
-use crate::session::history::TurnStatus;
+use crate::session::history::{SessionTurn, TurnStatus};
 use crate::session::resolver::SessionResolver;
 
 const SESSION_QUEUE: usize = 16;
@@ -39,6 +41,10 @@ pub enum SessionInput {
         sink: Arc<dyn OutputSink>,
         reply: oneshot::Sender<anyhow::Result<()>>,
     },
+    /// Runtime feedback that belongs to this session alone (a job finishing),
+    /// never an inbound event: it opens a turn but is not ingested, routed or
+    /// fanned out to subscribers.
+    Notice { text: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +108,9 @@ pub struct SessionManager {
     router: Option<RouterHandle>,
     /// Live task workers; a subscribed thread's events bypass the router.
     workers: Option<Arc<crate::worker::WorkerManager>>,
+    /// The inbound transfer queue behind the media ledger; without it the
+    /// manager falls back to the pre-turn blocking fetch.
+    downloads: Option<Arc<crate::media::download::MediaDownloads>>,
     /// Soft reply decision; `None` keeps the hard-trigger-only gate.
     reply_decision: Option<ReplyDecisionConfig>,
     judge: Option<ReplyJudge>,
@@ -137,6 +146,7 @@ impl SessionManager {
             clock,
             router: None,
             workers: None,
+            downloads: None,
             reply_decision: None,
             judge: None,
             review_state: Arc::new(Mutex::new(ReviewState::default())),
@@ -153,6 +163,15 @@ impl SessionManager {
     /// to that worker instead of the router queue.
     pub fn with_workers(mut self, workers: Arc<crate::worker::WorkerManager>) -> Self {
         self.workers = Some(workers);
+        self
+    }
+
+    /// Download inbound attachments in the background, tracked in the ledger.
+    pub fn with_downloads(
+        mut self,
+        downloads: Arc<crate::media::download::MediaDownloads>,
+    ) -> Self {
+        self.downloads = Some(downloads);
         self
     }
 
@@ -242,10 +261,14 @@ impl SessionManager {
                     .await?
                     .ok_or_else(|| anyhow!("event {event_id:?} vanished right after append"))?;
 
+                // Record and start fetching attachments before anyone routes
+                // the event: the router and a live worker both see the handle.
+                self.enqueue_media(&stored).await;
+
                 if let (Some(workers), Some(thread)) =
                     (&self.workers, crate::thread::thread_of(&stored.event))
                 {
-                    let text = stored.event.plain_text();
+                    let text = crate::projection::event_text(&stored.event);
                     if workers.deliver(&thread, text, event_id).await {
                         self.database.mark_event_route(event_id, "direct").await?;
                         // The fast path skips the router's tool call, not its
@@ -603,6 +626,7 @@ impl SessionManager {
             session,
             rx,
             self.media.clone(),
+            self.downloads.clone(),
             fetcher,
             self.database.clone(),
             self.clock,
@@ -660,6 +684,61 @@ impl SessionManager {
     }
 }
 
+impl SessionManager {
+    /// Record every attachment in the event and start downloading it in the
+    /// background. The bytes land in the media store; the ledger row is what
+    /// `read` and the webui report progress from.
+    async fn enqueue_media(&self, stored: &StoredEvent) {
+        let (Some(downloads), EventOrigin::Platform(platform)) =
+            (&self.downloads, &stored.event.origin)
+        else {
+            return;
+        };
+
+        let channel = *platform.target.channel();
+        let Some(fetcher) = self.resolver.media_fetcher(channel) else {
+            return;
+        };
+
+        let thread =
+            crate::thread::thread_of(&stored.event).map(|thread| thread.as_str().to_owned());
+
+        for part in &platform.parts {
+            let Some(media) = media::part_media(part) else {
+                continue;
+            };
+            let Some(uri) = &media.uri else {
+                continue;
+            };
+            let Ok(id) = MediaStore::uri_id(uri) else {
+                continue;
+            };
+            // Bytes already on disk need no ledger row unless one exists; the
+            // ledger is the record of transfers, not of files.
+            if self.media.contains(id) {
+                continue;
+            }
+
+            let request = DownloadRequest {
+                id: id.to_string(),
+                event_id: Some(stored.id.0),
+                thread_id: thread.clone(),
+                channel: channel.to_string(),
+                class: media::MediaClass::of(part),
+                handle: media.handle.clone(),
+                file_name: download::part_file_name(part).map(str::to_owned),
+                mime: media.mime.clone(),
+                kind: download::part_kind(part).to_string(),
+                fetcher: Arc::clone(&fetcher),
+            };
+
+            if let Err(error) = downloads.enqueue(request).await {
+                warn!(target: "media", "queueing {uri} failed: {error:#}");
+            }
+        }
+    }
+}
+
 fn session_key_for(event: &Event, agent_id: &str) -> Result<SessionKey> {
     match &event.origin {
         EventOrigin::Platform(platform) => Ok(platform.target.to_session_key(agent_id)),
@@ -670,16 +749,41 @@ fn session_key_for(event: &Event, agent_id: &str) -> Result<SessionKey> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     engine: Arc<AgentEngine>,
     mut session: Session,
     mut rx: mpsc::Receiver<SessionInput>,
     media: Arc<MediaStore>,
+    downloads: Option<Arc<download::MediaDownloads>>,
     fetcher: Option<Arc<dyn MediaFetcher>>,
     database: Arc<Database>,
     clock: Clock,
 ) {
-    while let Some(input) = rx.recv().await {
+    // Finished jobs are reported on a session-private bus; a notice opens a
+    // turn of its own, so a long command never holds the model in one step.
+    let mut events = crate::jobs::global().subscribe();
+    let session_key = session.key().as_str().to_owned();
+    let mut subscribed = true;
+
+    loop {
+        let input = tokio::select! {
+            maybe = rx.recv() => match maybe {
+                Some(input) => input,
+                None => break,
+            },
+            event = events.recv(), if subscribed => match event {
+                Ok(event) if event.session_key == session_key => {
+                    SessionInput::Notice { text: event.text }
+                }
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    subscribed = false;
+                    continue;
+                }
+            },
+        };
         match input {
             SessionInput::Turn {
                 events,
@@ -687,11 +791,31 @@ async fn run_session(
                 sink,
                 reply,
             } => {
-                // Download any media the batch references before the turn, so
-                // `read` finds it. Off the poll loop, and best-effort.
-                if let Some(fetcher) = &fetcher {
-                    media::ensure_loaded(&events, fetcher.as_ref(), &media, MEDIA_FETCH_TIMEOUT)
-                        .await;
+                // Attachments download in the background; the turn only waits
+                // a short budget for them. With no queue wired (tests, an
+                // older driver) fall back to fetching in place.
+                match &downloads {
+                    Some(downloads) => {
+                        let records = downloads
+                            .await_events(&events, download::TURN_MEDIA_WAIT)
+                            .await;
+                        for record in records
+                            .iter()
+                            .filter(|record| !download::is_available(&record.status))
+                        {
+                            tracing::info!(
+                                target: "media",
+                                "turn starts without {} ({}); read will report it",
+                                record.id,
+                                record.progress()
+                            );
+                        }
+                    }
+                    None => {
+                        if let Some(fetcher) = &fetcher {
+                            media::ensure_loaded(&events, fetcher.as_ref(), &media).await;
+                        }
+                    }
                 }
 
                 // A vision-capable model gets images inlined; anything else (or
@@ -753,40 +877,7 @@ async fn run_session(
                             _ => Ok(()),
                         };
 
-                        let turn_idx = session.turn_count();
-                        if let Err(error) =
-                            database.append_turn(session.key(), turn_idx, &turn).await
-                        {
-                            tracing::error!(
-                                target: "transcript",
-                                "persisting turn {turn_idx} for `{}` failed: {error:#}",
-                                session.key().as_str()
-                            );
-                        }
-
-                        if let Err(error) = database
-                            .append_turn_meta(session.key(), turn_idx, &turn)
-                            .await
-                        {
-                            tracing::warn!(
-                                target: "transcript",
-                                "persisting turn trace {turn_idx} for `{}` failed: {error:#}",
-                                session.key().as_str()
-                            );
-                        }
-
-                        if let Err(error) = database
-                            .append_call_metrics(session.key(), turn_idx, turn.call_metrics())
-                            .await
-                        {
-                            tracing::warn!(
-                                target: "usage",
-                                "persisting usage for `{}` turn {turn_idx} failed: {error:#}",
-                                session.key().as_str()
-                            );
-                        }
-
-                        session.append_turn(turn);
+                        persist_turn(&database, &mut session, turn).await;
 
                         let _ = reply.send(outcome);
                     }
@@ -795,8 +886,59 @@ async fn run_session(
                     }
                 }
             }
+            SessionInput::Notice { text } => {
+                let now = Timestamp::now();
+                let sink: Arc<dyn OutputSink> = Arc::new(crate::output::NullSink);
+                match engine
+                    .run_turn(&session, ChatMessage::user(text), None, None, &sink, now)
+                    .await
+                {
+                    Ok(turn) => persist_turn(&database, &mut session, turn).await,
+                    Err(error) => tracing::warn!(
+                        target: "jobs",
+                        "notice turn for `{}` failed: {error:#}",
+                        session.key().as_str()
+                    ),
+                }
+            }
         }
     }
+}
+
+/// Record a finished turn on the session, its transcript and its usage table.
+async fn persist_turn(database: &Database, session: &mut Session, turn: SessionTurn) {
+    let turn_idx = session.turn_count();
+    if let Err(error) = database.append_turn(session.key(), turn_idx, &turn).await {
+        tracing::error!(
+            target: "transcript",
+            "persisting turn {turn_idx} for `{}` failed: {error:#}",
+            session.key().as_str()
+        );
+    }
+
+    if let Err(error) = database
+        .append_turn_meta(session.key(), turn_idx, &turn)
+        .await
+    {
+        tracing::warn!(
+            target: "transcript",
+            "persisting turn trace {turn_idx} for `{}` failed: {error:#}",
+            session.key().as_str()
+        );
+    }
+
+    if let Err(error) = database
+        .append_call_metrics(session.key(), turn_idx, turn.call_metrics())
+        .await
+    {
+        tracing::warn!(
+            target: "usage",
+            "persisting usage for `{}` turn {turn_idx} failed: {error:#}",
+            session.key().as_str()
+        );
+    }
+
+    session.append_turn(turn);
 }
 
 #[cfg(test)]
@@ -819,7 +961,10 @@ mod tests {
     use crate::config::reply_decision::ReplyDecisionConfig;
     use crate::config::system_prompt::SystemPromptConfig;
     use crate::database::events::EventQuery;
+    use crate::database::media::STATUS_READY;
     use crate::event::{ActorRef, DedupKey, Media, MediaHandle, Part};
+    use crate::media::download::MediaDownloads;
+    use crate::media::{BoxedFetchFuture, MediaClass, MediaFetcher};
     use crate::permissions::{Permissions, ToolGroup};
     use crate::system_prompt::SystemPromptManager;
     use crate::tools::{BoxedFuture, Tool, ToolContext, ToolRouter};
@@ -1054,6 +1199,41 @@ mod tests {
         assert_eq!(manager.database.call_metric_count(&key).await, 2);
     }
 
+    #[tokio::test]
+    async fn a_finished_job_notices_the_session_it_belongs_to() {
+        let model = ScriptedModel::new(vec![
+            tool_call_events(
+                "call_1",
+                "bash",
+                serde_json::json!({
+                    "description": "run",
+                    "command": "sleep 0.3; printf hello",
+                    "background": true
+                }),
+            ),
+            text_events("job started"),
+            text_events("notice handled"),
+        ]);
+        let manager = session_manager(model.clone()).await;
+
+        let (reply, _sink) = enqueue(&manager, event("start a background job")).await;
+        assert!(reply.await.unwrap().is_ok());
+
+        // The completion notice is private to the session: it opens a second
+        // turn without any new platform event, and the model sees the output.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while model.requests().len() < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the job notice never opened a turn: {} requests",
+                model.requests().len()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let last = request_json(&model, 2);
+        assert!(last.contains("hello"), "{last}");
+    }
     #[tokio::test]
     async fn the_sink_hears_a_turn_once_with_its_rolled_up_usage() {
         let model = ScriptedModel::new(vec![
@@ -2661,5 +2841,112 @@ mod tests {
         let router = request_json(&model, 1);
         assert!(router.contains("[reply decision]"), "{router}");
         assert!(router.contains("heuristic: needed a hand"), "{router}");
+    }
+
+    struct DocFetcher;
+
+    impl MediaFetcher for DocFetcher {
+        fn fetch<'a>(
+            &'a self,
+            _handle: &MediaHandle,
+            _class: MediaClass,
+        ) -> BoxedFetchFuture<'a, anyhow::Result<Vec<u8>>> {
+            Box::pin(async { Ok(b"%PDF-1.4 test".to_vec()) })
+        }
+    }
+
+    async fn manager_with_media(
+        model: Arc<ScriptedModel>,
+        database: Arc<Database>,
+    ) -> (SessionManager, Arc<MediaDownloads>, Arc<MediaStore>) {
+        let config = SystemPromptConfig {
+            character_path: PathBuf::from("./characters/default.md"),
+        };
+        let system_prompt_manager =
+            SystemPromptManager::new(&config, ["telegram_direct".to_string()]).unwrap();
+
+        let mut tool_router = ToolRouter::new();
+        tool_router.register_builtin_tools().unwrap();
+
+        let media = Arc::new(MediaStore::new(crate::workspace::temp_base("media-ledger")).unwrap());
+        let downloads = MediaDownloads::new(media.clone(), database.clone(), 2);
+
+        let engine = Arc::new(
+            AgentEngine::new(
+                model,
+                media.clone(),
+                tool_router,
+                system_prompt_manager,
+                10,
+                crate::config::budget::BudgetConfig::default(),
+            )
+            .with_database(database.clone()),
+        );
+
+        let mut templates = HashMap::new();
+        templates.insert(Channel::Webui, ChannelTemplates::uniform("telegram_direct"));
+
+        let mut registry = ChannelRegistry::new();
+        registry.register(
+            Channel::Webui,
+            MockRuntime::live_with_media(Arc::new(DocFetcher)),
+        );
+
+        let resolver = SessionResolver::new(
+            crate::workspace::temp_base("media-ledger-session"),
+            templates,
+            Arc::new(registry),
+            Permissions::default(),
+            AccessPolicy::default(),
+        );
+
+        let manager = SessionManager::new(
+            engine,
+            resolver,
+            "main",
+            database,
+            media.clone(),
+            Clock::utc(),
+        )
+        .with_downloads(downloads.clone());
+
+        (manager, downloads, media)
+    }
+
+    #[tokio::test]
+    async fn ingest_queues_the_attachment_into_the_media_ledger() {
+        let model = ScriptedModel::new(vec![text_events("收到")]);
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let (manager, downloads, media) = manager_with_media(model, database.clone()).await;
+
+        let mut event = event_to("webui", "解压一下");
+        let EventOrigin::Platform(platform) = &mut event.origin else {
+            panic!("helper must build a platform event");
+        };
+        platform.parts = vec![Part::Document {
+            media: Media::new(
+                MediaHandle("stable".to_string()),
+                MediaHandle("stable".to_string()),
+                Some("application/pdf".to_string()),
+            ),
+            file_name: Some("a.zip".to_string()),
+            caption: None,
+        }];
+
+        let (_reply_rx, _sink) = enqueue(&manager, event).await;
+
+        let id = MediaStore::id_for(&MediaHandle("stable".to_string()), Some("application/pdf"));
+        let records = downloads
+            .wait_ready(std::slice::from_ref(&id), Duration::from_secs(5))
+            .await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, STATUS_READY);
+
+        let path = records[0]
+            .path
+            .clone()
+            .expect("a ready transfer records its path");
+        assert_eq!(std::fs::read(&path).unwrap(), b"%PDF-1.4 test");
+        assert!(media.contains(&id));
     }
 }

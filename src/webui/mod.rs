@@ -1,10 +1,12 @@
-//! The read-only HTTP API the webui consumes.
+//! The HTTP API the webui consumes.
 //!
 //! It is intentionally a leaf: no channel, engine or session mutation lives here.
-//! Every route is a read over the same SQLite the gateway writes, plus a bearer
-//! token check. Off unless \`[webui].enabled\`.
+//! Every route reads the same SQLite the gateway writes, plus a bearer token
+//! check; the only writes are the media ledger's own housekeeping (delete one
+//! entry, prune stale ones), which touches nothing the gateway reads. Off unless \`[webui].enabled\`.
 
 pub mod handlers;
+pub mod media;
 pub mod views;
 
 use std::{path::PathBuf, sync::Arc};
@@ -21,7 +23,7 @@ use axum::{
 use serde_json::json;
 use tower_http::services::ServeDir;
 
-use crate::{config::webui::WebuiConfig, database::Database};
+use crate::{config::webui::WebuiConfig, database::Database, media::MediaStore};
 
 /// The single router session key (see \`src/router.rs\`).
 pub const ROUTER_SESSION_KEY: &str = "agent:main:router";
@@ -29,6 +31,7 @@ pub const ROUTER_SESSION_KEY: &str = "agent:main:router";
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Database>,
+    pub media: Arc<MediaStore>,
     pub token: String,
 }
 
@@ -44,6 +47,14 @@ impl ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             error: "not_found",
+            message: message.into(),
+        }
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            error: "bad_request",
             message: message.into(),
         }
     }
@@ -68,9 +79,10 @@ impl IntoResponse for ApiError {
 }
 
 /// Build the app without binding a port; tests drive it with \`oneshot\`.
-pub fn router(db: Arc<Database>, token: impl Into<String>) -> Router {
+pub fn router(db: Arc<Database>, media: Arc<MediaStore>, token: impl Into<String>) -> Router {
     let state = AppState {
         db,
+        media,
         token: token.into(),
     };
 
@@ -91,6 +103,10 @@ pub fn router(db: Arc<Database>, token: impl Into<String>) -> Router {
         .route("/api/workers", get(handlers::workers))
         .route("/api/jobs", get(handlers::jobs))
         .route("/api/reports", get(handlers::reports))
+        .route("/api/media", get(media::list))
+        .route("/api/media/prune", axum::routing::post(media::prune))
+        .route("/api/media/{id}", axum::routing::delete(media::delete))
+        .route("/media/{id}", get(media::file))
         .route("/api/{*rest}", any(api_not_found))
         .layer(middleware::from_fn_with_state(state.clone(), auth))
         .with_state(state)
@@ -100,8 +116,13 @@ pub fn router(db: Arc<Database>, token: impl Into<String>) -> Router {
 ///
 /// The SPA is static: no token is needed to load it, and every data request it
 /// makes still goes through the API's bearer check.
-pub fn app(db: Arc<Database>, token: impl Into<String>, assets: Option<PathBuf>) -> Router {
-    let api = router(db, token);
+pub fn app(
+    db: Arc<Database>,
+    media: Arc<MediaStore>,
+    token: impl Into<String>,
+    assets: Option<PathBuf>,
+) -> Router {
+    let api = router(db, media, token);
     match assets {
         Some(dir) => api.fallback_service(ServeDir::new(dir)),
         None => api,
@@ -113,7 +134,7 @@ async fn api_not_found() -> ApiError {
 }
 
 /// Serve until the process is asked to stop.
-pub async fn serve(db: Arc<Database>, config: &WebuiConfig) -> Result<()> {
+pub async fn serve(db: Arc<Database>, media: Arc<MediaStore>, config: &WebuiConfig) -> Result<()> {
     let token = config
         .token
         .clone()
@@ -129,9 +150,9 @@ pub async fn serve(db: Arc<Database>, config: &WebuiConfig) -> Result<()> {
                     dir.display()
                 );
             }
-            app(db, token, Some(dir))
+            app(db, media, token, Some(dir))
         }
-        None => app(db, token, None),
+        None => app(db, media, token, None),
     };
 
     if config.assets.is_some() {
@@ -191,7 +212,13 @@ mod tests {
 
     async fn app() -> Router {
         let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
-        router(db, "secret-token")
+        router(db, media_store(), "secret-token")
+    }
+
+    fn media_store() -> Arc<MediaStore> {
+        Arc::new(
+            MediaStore::new(crate::workspace::temp_base("webui-media")).expect("temp media store"),
+        )
     }
 
     async fn body_json(response: axum::response::Response) -> serde_json::Value {
@@ -207,7 +234,7 @@ mod tests {
         db.record_job_started("job-1", "agent:main:worker:w1", "cargo test", 1, "inst")
             .await
             .expect("record");
-        let app = router(db, "secret-token");
+        let app = router(db, media_store(), "secret-token");
 
         let response = app
             .oneshot(
@@ -278,7 +305,7 @@ mod tests {
         .expect("report");
         db.finish_worker("w1", "done").await.expect("finish");
 
-        (router(db, "t"), thread.as_str().to_string())
+        (router(db, media_store(), "t"), thread.as_str().to_string())
     }
 
     #[tokio::test]
@@ -306,7 +333,7 @@ mod tests {
         )
         .await
         .expect("decision");
-        let app = router(db, "secret-token");
+        let app = router(db, media_store(), "secret-token");
 
         let response = app
             .oneshot(
@@ -335,7 +362,7 @@ mod tests {
         db.append_reply_evaluation("thread-b", "嗯", 0.2, "too short")
             .await
             .expect("evaluation");
-        let app = router(db, "secret-token");
+        let app = router(db, media_store(), "secret-token");
 
         let response = app
             .oneshot(
@@ -535,7 +562,7 @@ mod tests {
             .await
             .expect("bind");
         let address = listener.local_addr().expect("address");
-        let app = router(db, "tcp-token");
+        let app = router(db, media_store(), "tcp-token");
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
 
         let body = reqwest::get(format!("http://{address}/api/health"))
@@ -580,7 +607,7 @@ mod tests {
         std::fs::write(dir.join("assets/app.js"), "console.log('app')").expect("asset");
 
         let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
-        let app = super::app(db, "secret-token", Some(dir));
+        let app = super::app(db, media_store(), "secret-token", Some(dir));
 
         let index = app.clone().oneshot(get("/")).await.expect("response");
         assert_eq!(index.status(), StatusCode::OK);
@@ -617,6 +644,74 @@ mod tests {
             .expect("response");
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         assert_eq!(body_json(missing).await["error"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn the_media_api_lists_serves_and_deletes_a_file() {
+        use crate::database::media::SentMedia;
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let media = media_store();
+        let path = media.root().join("out-1");
+        std::fs::write(&path, b"hello").expect("write bytes");
+        let path_text = path.display().to_string();
+        db.record_media_sent(SentMedia {
+            id: "out-1",
+            thread_id: None,
+            channel: "qq",
+            file_name: "hello.txt",
+            mime: Some("text/plain"),
+            size: 5,
+            path: &path_text,
+        })
+        .await
+        .expect("record sent file");
+
+        let app = router(db, media, "secret-token");
+
+        let listing = app
+            .clone()
+            .oneshot(get("/api/media?token=secret-token"))
+            .await
+            .expect("listing");
+        assert_eq!(listing.status(), StatusCode::OK);
+        let body = body_json(listing).await;
+        assert_eq!(body["usage"]["files"], 1);
+        assert_eq!(body["media"][0]["id"], "out-1");
+        assert_eq!(body["media"][0]["url"], "/media/out-1");
+
+        let file = app
+            .clone()
+            .oneshot(get("/media/out-1?token=secret-token"))
+            .await
+            .expect("file");
+        assert_eq!(file.status(), StatusCode::OK);
+        assert_eq!(file.headers()[header::CONTENT_TYPE], "text/plain");
+        let bytes = axum::body::to_bytes(file.into_body(), usize::MAX)
+            .await
+            .expect("file body");
+        assert_eq!(&bytes[..], b"hello");
+
+        let deleted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/media/out-1?token=secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("delete");
+        assert_eq!(deleted.status(), StatusCode::OK);
+        assert_eq!(body_json(deleted).await["file_removed"], true);
+        assert!(!path.exists(), "the bytes should be gone");
+
+        let gone = app
+            .oneshot(get("/media/out-1?token=secret-token"))
+            .await
+            .expect("missing file");
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

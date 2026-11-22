@@ -9,15 +9,33 @@ use tracing::warn;
 
 use crate::channel::DeliveryTarget;
 use crate::channel::qqbot::api::{
-    ApiClient, MediaFileType, MessageFormat, media_message_body, message_body,
+    ApiClient, DIRECT_UPLOAD_MAX_BYTES, MediaFileType, MessageFormat, media_message_body,
+    message_body,
 };
 use crate::channel::qqbot::msgid::MsgIdCache;
-use crate::channel::sender::{BoxedSendFuture, ChannelSender, OutboundFile, SentMessage};
+use crate::channel::sender::{
+    BoxedSendFuture, ChannelSender, FileSource, OutboundFile, SentMessage,
+};
 
 /// QQ rejects longer content; anything longer is split into several messages.
 pub const MAX_MESSAGE_CHARS: usize = 4000;
 
+/// The chunked upload accepts up to 200 MB, and every QQ upload class is
+/// capped there, so no larger file can go through this channel.
+pub const MAX_FILE_BYTES: usize = 200 * 1024 * 1024;
+
 const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Refuse a file the platform would refuse anyway, before any bytes hit the
+/// wire. The tool layer caps files too, but the sender is the last station
+/// before the upload.
+fn check_file_size(len: u64) -> Result<()> {
+    if len > MAX_FILE_BYTES as u64 {
+        anyhow::bail!("file is {len} bytes, QQ accepts at most {MAX_FILE_BYTES} bytes");
+    }
+
+    Ok(())
+}
 
 pub struct QqbotSender {
     api: Arc<ApiClient>,
@@ -102,10 +120,15 @@ impl ChannelSender for QqbotSender {
         true
     }
 
+    fn max_file_bytes(&self) -> usize {
+        MAX_FILE_BYTES
+    }
+
     fn send_file<'a>(&'a self, file: OutboundFile<'a>) -> BoxedSendFuture<'a, Result<SentMessage>> {
         Box::pin(async move {
+            check_file_size(file.len)?;
             let file_type = file_type_for(file.mime, file.file_name);
-            let file_info = self.upload(file_type, file.file_name, file.bytes).await?;
+            let file_info = self.upload(file_type, &file).await?;
 
             // A media message is one passive reply like any other text one.
             let passive = self.msgid.take(&self.target).await;
@@ -117,20 +140,41 @@ impl ChannelSender for QqbotSender {
 }
 
 impl QqbotSender {
-    async fn upload(
-        &self,
-        file_type: MediaFileType,
-        file_name: &str,
-        bytes: &[u8],
-    ) -> Result<String> {
+    async fn upload(&self, file_type: MediaFileType, file: &OutboundFile<'_>) -> Result<String> {
         let mut attempt = 0;
 
         loop {
-            match self
-                .api
-                .upload_media(&self.target, file_type, file_name, bytes)
-                .await
-            {
+            // The direct body carries the bytes base64-encoded, so the platform
+            // stops it at 5 MiB; anything larger goes up in parts, read from
+            // disk one block at a time.
+            let uploaded = if file.len <= DIRECT_UPLOAD_MAX_BYTES as u64 {
+                let bytes = file.read_all()?;
+
+                self.api
+                    .upload_media(&self.target, file_type, file.file_name, &bytes)
+                    .await
+            } else {
+                match file.source {
+                    FileSource::Path(path) => {
+                        self.api
+                            .upload_media_chunked_path(
+                                &self.target,
+                                file_type,
+                                file.file_name,
+                                file.len,
+                                path,
+                            )
+                            .await
+                    }
+                    FileSource::Bytes(bytes) => {
+                        self.api
+                            .upload_media_chunked(&self.target, file_type, file.file_name, bytes)
+                            .await
+                    }
+                }
+            };
+
+            match uploaded {
                 Ok(file_info) => return Ok(file_info),
                 Err(error) if error.retryable && attempt + 1 < self.max_attempts => {
                     attempt += 1;
@@ -192,6 +236,44 @@ pub fn split_text(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel::Channel;
+    use crate::channel::qqbot::token::TokenManager;
+
+    #[test]
+    fn a_file_upload_advertises_the_platform_hard_limit() {
+        let sender = QqbotSender::new(
+            ApiClient::new(TokenManager::new("app", "secret")),
+            DeliveryTarget::group(Channel::QQ, "default", "G1"),
+            MsgIdCache::new(),
+            3,
+            false,
+        );
+
+        assert_eq!(sender.max_file_bytes(), MAX_FILE_BYTES);
+
+        // The platform's 200 MB ceiling, above the 5 MiB direct-upload cap.
+        const {
+            assert!(MAX_FILE_BYTES == 200 * 1024 * 1024);
+            assert!(DIRECT_UPLOAD_MAX_BYTES == 5 * 1024 * 1024);
+            assert!(DIRECT_UPLOAD_MAX_BYTES < MAX_FILE_BYTES);
+        }
+    }
+
+    #[test]
+    fn a_file_over_the_platform_ceiling_is_refused_locally() {
+        check_file_size(MAX_FILE_BYTES as u64).expect("a file exactly at the ceiling");
+
+        assert_eq!(
+            check_file_size(MAX_FILE_BYTES as u64 + 1)
+                .expect_err("a file over the ceiling")
+                .to_string(),
+            format!(
+                "file is {} bytes, QQ accepts at most {} bytes",
+                MAX_FILE_BYTES + 1,
+                MAX_FILE_BYTES
+            )
+        );
+    }
 
     #[test]
     fn a_short_message_is_a_single_chunk() {

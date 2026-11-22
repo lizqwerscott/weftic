@@ -9,6 +9,7 @@ use serde_json::json;
 
 use anyhow::{Result, anyhow};
 
+use crate::database::media::is_available;
 use crate::permissions::ToolGroup;
 use crate::tools::MAX_LINE_LENGTH;
 
@@ -18,6 +19,8 @@ use super::{Tool, ToolContext, truncate_line};
 
 const READ_MAX_BYTES: usize = 50 * 1024;
 const READ_MAX_LINES: usize = 2000;
+/// How long `read` blocks on an attachment the gateway is still downloading.
+const MEDIA_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 enum ReadStopReason {
     EndOfFile,
@@ -77,7 +80,28 @@ impl Tool for ReadTool {
         args: ReadToolArgs,
         ctx: ToolContext,
     ) -> super::BoxedFuture<'a, Result<String>> {
-        Box::pin(async move { tokio::task::spawn_blocking(move || read_file(args, ctx)).await? })
+        Box::pin(async move {
+            // An attachment may still be in flight: the handle exists as soon
+            // as the event lands, the bytes do not. Wait a little, then report
+            // the transfer state instead of "does not exist".
+            if args.file_path.starts_with("media://")
+                && let Some(record) = ctx.settle_media(&args.file_path, MEDIA_READ_WAIT).await
+            {
+                if !is_available(&record.status) {
+                    return Ok(format!(
+                        "{} is not available yet: {}\nthe gateway is still fetching it; check again in a moment, or ask the media tool for the ledger",
+                        args.file_path,
+                        record.progress()
+                    ));
+                }
+
+                if let Some(db) = ctx.db.as_ref() {
+                    let _ = db.touch_media(&record.id).await;
+                }
+            }
+
+            tokio::task::spawn_blocking(move || read_file(args, ctx)).await?
+        })
     }
 }
 
@@ -469,6 +493,9 @@ mod tests {
             media: std::sync::Arc::new(store),
             spill: base.spill,
             session_key: base.session_key,
+            db: base.db,
+            attachments: base.attachments,
+            vision: base.vision,
         };
 
         (
@@ -512,6 +539,52 @@ mod tests {
         assert_eq!(
             out,
             format!("<binary media: 4 bytes>\npath: {}", path.display())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_attachment_that_failed_reports_the_reason_not_a_missing_file() {
+        use std::sync::Arc;
+
+        let db = Arc::new(
+            crate::database::Database::in_memory()
+                .await
+                .expect("in-memory db"),
+        );
+        db.insert_media_pending(crate::database::media::NewMedia {
+            id: "in-9",
+            event_id: None,
+            thread_id: None,
+            channel: "qq",
+            file_name: Some("clip.mp4"),
+            mime: None,
+            kind: "document",
+        })
+        .await
+        .expect("insert");
+        db.mark_media_failed("in-9", "qq media from `cdn` is 300 bytes (cap 200)")
+            .await
+            .expect("mark failed");
+
+        let (mut ctx, _, _) = media_context("read-failed", b"");
+        ctx.db = Some(db);
+
+        let out = ReadTool
+            .call(
+                ReadToolArgs {
+                    file_path: "media://inbound/in-9".to_string(),
+                    offset: None,
+                    limit: None,
+                },
+                ctx,
+            )
+            .await
+            .expect("read reports the ledger");
+
+        assert_eq!(
+            out,
+            "media://inbound/in-9 is not available yet: failed: qq media from `cdn` is 300 bytes (cap 200)\n\
+             the gateway is still fetching it; check again in a moment, or ask the media tool for the ledger"
         );
     }
 

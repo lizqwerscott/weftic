@@ -8,7 +8,7 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 
 use crate::channel::registry::ChannelRegistry;
-use crate::channel::sender::SentMessage;
+use crate::channel::sender::{OutboundFile, SentMessage};
 use crate::database::Database;
 use crate::thread::ThreadId;
 use crate::tools::BoxedFuture;
@@ -26,6 +26,16 @@ pub trait Outbound: Send + Sync {
         message_id: &'a str,
         text: &'a str,
     ) -> BoxedFuture<'a, Result<()>>;
+
+    fn send_file<'a>(
+        &'a self,
+        thread: &'a ThreadId,
+        file: OutboundFile<'a>,
+    ) -> BoxedFuture<'a, Result<SentMessage>>;
+
+    /// The largest file the thread's channel takes in one `send_file`, so the
+    /// tool can reject an oversized file before reading it.
+    fn file_limit<'a>(&'a self, thread: &'a ThreadId) -> BoxedFuture<'a, Result<usize>>;
 }
 
 /// Sends through the channel runtime that owns the thread's delivery target.
@@ -79,6 +89,27 @@ impl Outbound for ChannelOutbound {
         Box::pin(async move {
             let sender = self.sender(thread).await?;
             sender.edit_message(message_id, text).await
+        })
+    }
+
+    fn send_file<'a>(
+        &'a self,
+        thread: &'a ThreadId,
+        file: OutboundFile<'a>,
+    ) -> BoxedFuture<'a, Result<SentMessage>> {
+        Box::pin(async move {
+            let sender = self.sender(thread).await?;
+            if !sender.supports_files() {
+                return Err(anyhow!("this channel cannot send files"));
+            }
+            sender.send_file(file).await
+        })
+    }
+
+    fn file_limit<'a>(&'a self, thread: &'a ThreadId) -> BoxedFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let sender = self.sender(thread).await?;
+            Ok(sender.max_file_bytes())
         })
     }
 }

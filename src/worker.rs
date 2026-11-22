@@ -126,10 +126,12 @@ impl WorkerManager {
             .get(&sender)
             .map(String::as_str)
             .or(platform.envelope.sender_name.as_deref());
+        // The same renderer the projection uses: a forwarded file keeps its
+        // `media://` handle in the brief instead of collapsing to a file name.
         let source = source_block(
             trigger.0,
             platform,
-            &stored.event.plain_text(),
+            &crate::projection::event_text(&stored.event),
             who,
             &self.clock,
         );
@@ -325,10 +327,9 @@ impl WorkerManager {
         let key = SessionKey::from(format!("agent:main:worker:{id}"));
         let spec = SessionSpec {
             key: key.clone(),
-            workspace_policy: WorkspacePolicy::new(
-                self.base.join("workers").join(&id),
-                Role::Owner,
-            ),
+            // Workers share the router's root: the router delivers what a
+            // worker produces, so both must see the same paths.
+            workspace_policy: WorkspacePolicy::new(self.base.clone(), Role::Owner),
             template: self.template.clone(),
             mode: Mode::Chat,
             role: Role::Owner,
@@ -336,7 +337,12 @@ impl WorkerManager {
                 capabilities: ChannelCapabilities::new(StreamMode::Off, ReplyMode::Automatic),
                 sender: None,
             },
-            groups: vec![ToolGroup::File, ToolGroup::Exec, ToolGroup::Report],
+            groups: vec![
+                ToolGroup::File,
+                ToolGroup::Exec,
+                ToolGroup::Report,
+                ToolGroup::Media,
+            ],
             speaker: false,
             outbound: None,
         };

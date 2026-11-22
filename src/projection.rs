@@ -9,7 +9,7 @@ use crate::channel::ChannelChatType;
 use crate::clock::Clock;
 use crate::database::events::StoredEvent;
 use crate::event::{
-    ActorRef, Envelope, EventId, EventOrigin, ExternalReply, Media, Part, PlatformEvent,
+    ActorRef, Envelope, Event, EventId, EventOrigin, ExternalReply, Media, Part, PlatformEvent,
     PlatformKind, ReplyOrigin,
 };
 
@@ -291,80 +291,74 @@ fn body_lines(parts: &[Part], spill: Option<(usize, EventId)>) -> (Vec<BodyLine>
     let mut has_media = false;
 
     for part in parts {
-        match part {
-            Part::Text { text, .. } => {
-                lines.push(BodyLine::Text(inline_text(escape_text(text), spill)));
-            }
-            Part::Photo { media, caption } => {
-                has_media = true;
-                let fallback = media_line(media, "photo", None, "photo");
-                lines.push(BodyLine::Media {
-                    media: media.clone(),
-                    kind: "photo",
-                    fallback,
-                });
-                push_caption(&mut lines, caption, spill);
-            }
-            Part::Voice {
-                media,
-                duration_s,
-                caption,
-            } => {
-                has_media = true;
-                let detail = duration_s.map(|seconds| format!("{seconds}s"));
-                let placeholder = match &detail {
-                    Some(seconds) => format!("voice {seconds}"),
-                    None => "voice".to_string(),
-                };
-                let fallback = media_line(media, "voice", detail.as_deref(), &placeholder);
-                lines.push(BodyLine::Media {
-                    media: media.clone(),
-                    kind: "voice",
-                    fallback,
-                });
-                push_caption(&mut lines, caption, spill);
-            }
-            Part::Document {
-                media,
-                file_name,
-                caption,
-            } => {
-                has_media = true;
-                let placeholder = match file_name {
-                    Some(name) => format!("document: {name}"),
-                    None => "document".to_string(),
-                };
-                let fallback = media_line(media, "document", file_name.as_deref(), &placeholder);
-                lines.push(BodyLine::Media {
-                    media: media.clone(),
-                    kind: "document",
-                    fallback,
-                });
-                push_caption(&mut lines, caption, spill);
-            }
-            Part::Sticker { media } => {
-                has_media = true;
-                let fallback = media_line(media, "sticker", None, "sticker");
-                lines.push(BodyLine::Media {
-                    media: media.clone(),
-                    kind: "sticker",
-                    fallback,
-                });
-            }
+        if let Part::Text { text, .. } = part {
+            lines.push(BodyLine::Text(inline_text(escape_text(text), spill)));
+            continue;
+        }
+
+        let Some((media, kind, fallback)) = media_text(part) else {
+            continue;
+        };
+
+        has_media = true;
+        lines.push(BodyLine::Media {
+            media: media.clone(),
+            kind,
+            fallback,
+        });
+        if let Some(caption) = caption_of(part) {
+            lines.push(BodyLine::Text(inline_text(escape_text(caption), spill)));
         }
     }
 
     (lines, has_media)
 }
 
-fn push_caption(
-    lines: &mut Vec<BodyLine>,
-    caption: &Option<String>,
-    spill: Option<(usize, EventId)>,
-) {
-    if let Some(caption) = caption {
-        lines.push(BodyLine::Text(inline_text(escape_text(caption), spill)));
+/// The caption riding on a media part, if any.
+fn caption_of(part: &Part) -> Option<&str> {
+    match part {
+        Part::Photo { caption, .. }
+        | Part::Voice { caption, .. }
+        | Part::Document { caption, .. } => caption.as_deref(),
+        _ => None,
     }
+}
+
+/// The text line for one media part when it is not inlined: the gateway's
+/// `media://` handle once it has one, else a degraded placeholder. The single
+/// renderer behind the projection, `read_trigger`, `read_thread` and the worker
+/// brief, so a handle never degrades differently per reader.
+fn media_text(part: &Part) -> Option<(&Media, &'static str, String)> {
+    let (media, kind, detail, placeholder) = match part {
+        Part::Photo { media, .. } => (media, "photo", None, "photo".to_string()),
+        Part::Voice {
+            media, duration_s, ..
+        } => {
+            let detail = duration_s.map(|seconds| format!("{seconds}s"));
+            let placeholder = match &detail {
+                Some(seconds) => format!("voice {seconds}"),
+                None => "voice".to_string(),
+            };
+            (media, "voice", detail, placeholder)
+        }
+        Part::Document {
+            media, file_name, ..
+        } => {
+            let placeholder = match file_name {
+                Some(name) => format!("document: {name}"),
+                None => "document".to_string(),
+            };
+            (media, "document", file_name.clone(), placeholder)
+        }
+        Part::Sticker { media } => (media, "sticker", None, "sticker".to_string()),
+        Part::Text { .. } => return None,
+    };
+
+    Some((
+        media,
+        kind,
+        media_line(media, kind, detail.as_deref(), &placeholder),
+    ))
 }
 
 /// A media body line: the gateway's `media://` handle once it has one, else a
@@ -380,6 +374,48 @@ fn media_line(media: &Media, kind: &str, detail: Option<&str>, fallback: &str) -
         Some(detail) => format!("[media: {uri} ({mime}) {kind} \"{detail}\"]"),
         None => format!("[media: {uri} ({mime}) {kind}]"),
     }
+}
+
+/// Every media line on an event, in order: the references `read_trigger` and
+/// `read_thread` show next to the message text.
+pub fn media_lines(event: &Event) -> Vec<String> {
+    let EventOrigin::Platform(platform) = &event.origin else {
+        return Vec::new();
+    };
+
+    platform
+        .parts
+        .iter()
+        .filter_map(|part| media_text(part).map(|(_, _, line)| line))
+        .collect()
+}
+
+/// The text a reader that skips the projection shows for one event: its plain
+/// text plus one line per media part and caption, rendered by the same code as
+/// the projection. `Event::plain_text` drops the `media://` handle; this keeps
+/// it, so the worker brief and the supervisor tools see the same reference the
+/// router did.
+pub fn event_text(event: &Event) -> String {
+    let EventOrigin::Platform(platform) = &event.origin else {
+        return String::new();
+    };
+
+    let mut lines = Vec::new();
+    for part in &platform.parts {
+        match part {
+            Part::Text { text, .. } => lines.push(text.clone()),
+            _ => {
+                if let Some((_, _, line)) = media_text(part) {
+                    lines.push(line);
+                }
+                if let Some(caption) = caption_of(part) {
+                    lines.push(caption.to_string());
+                }
+            }
+        }
+    }
+
+    lines.join("\n")
 }
 
 /// Fold one message's reply into a single `↩` body line. A short quote overrides
@@ -865,6 +901,36 @@ mod tests {
             content(&projected),
             "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\n[media: media://inbound/x.tgs (application/x-tgsticker) sticker]"
         );
+    }
+
+    #[test]
+    fn event_text_keeps_the_media_handle() {
+        let mut event = text_event("解压一下", 0);
+        let EventOrigin::Platform(platform) = &mut event.origin else {
+            panic!("helper must build a platform event");
+        };
+        platform.parts.push(Part::Document {
+            media: Media {
+                handle: MediaHandle("file".to_string()),
+                unique_id: MediaHandle("unique".to_string()),
+                uri: Some("media://inbound/x.zip".to_string()),
+                mime: Some("application/zip".to_string()),
+            },
+            file_name: Some("a.ctsu".to_string()),
+            caption: Some("密码 ctsu".to_string()),
+        });
+
+        assert_eq!(
+            event_text(&event),
+            "解压一下\n[media: media://inbound/x.zip (application/zip) document \"a.ctsu\"]\n密码 ctsu"
+        );
+        assert_eq!(
+            media_lines(&event),
+            vec![
+                "[media: media://inbound/x.zip (application/zip) document \"a.ctsu\"]".to_string()
+            ]
+        );
+        assert_eq!(event.plain_text(), "解压一下\n密码 ctsu");
     }
 
     struct FakeInline;

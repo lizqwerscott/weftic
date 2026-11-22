@@ -183,8 +183,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::channel::sender::SentMessage;
     use crate::channel::sender::testing::MockChannelSender;
+    use crate::channel::sender::{OutboundFile, SentMessage};
     use crate::tools::{BoxedFuture, ToolRouter};
 
     fn router(sender: Arc<MockChannelSender>) -> ToolRouter {
@@ -252,6 +252,18 @@ mod tests {
                 ));
                 Ok(())
             })
+        }
+
+        fn send_file<'a>(
+            &'a self,
+            _thread: &'a ThreadId,
+            _file: OutboundFile<'a>,
+        ) -> BoxedFuture<'a, Result<SentMessage>> {
+            Box::pin(async move { Err(anyhow!("this mock sends text only")) })
+        }
+
+        fn file_limit<'a>(&'a self, _thread: &'a ThreadId) -> BoxedFuture<'a, Result<usize>> {
+            Box::pin(async move { Ok(0) })
         }
     }
 

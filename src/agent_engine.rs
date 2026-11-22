@@ -24,8 +24,8 @@ use crate::{
 };
 
 use genai::chat::{
-    ChatMessage, ChatRequest, ChatStreamEvent, MessageContent, StopReason, Tool as GenaiTool,
-    ToolCall, Usage,
+    ChatMessage, ChatRequest, ChatStreamEvent, ContentPart, MessageContent, StopReason,
+    Tool as GenaiTool, ToolCall, Usage,
 };
 use tracing::{error, info, warn};
 
@@ -102,6 +102,9 @@ pub struct AgentEngine {
     idle_turns: usize,
     idle_after: Duration,
     spill: crate::spill::SpillSettings,
+    /// The media ledger, when one is wired; tools use it to report transfer
+    /// state for a `media://` handle that has not landed yet.
+    database: Option<Arc<crate::database::Database>>,
 }
 
 impl AgentEngine {
@@ -124,7 +127,14 @@ impl AgentEngine {
             idle_turns: budget.idle_turns,
             idle_after: budget.idle_after(),
             spill: crate::spill::SpillSettings::default(),
+            database: None,
         }
+    }
+
+    /// Let tools read the media ledger (download progress, sent files).
+    pub fn with_database(mut self, database: Arc<crate::database::Database>) -> Self {
+        self.database = Some(database);
+        self
     }
 
     /// Where tool output is spilled; defaults to on, rooted at the session
@@ -245,7 +255,10 @@ impl AgentEngine {
             )),
             workspace,
             media: self.media.clone(),
+            db: self.database.clone(),
             session_key: session.key().clone(),
+            attachments: Arc::new(std::sync::Mutex::new(Vec::new())),
+            vision: self.vision(),
         };
 
         let mut state = TurnState {
@@ -517,10 +530,19 @@ impl AgentEngine {
                         .map(|response| estimate_tokens(&response.content))
                         .sum::<usize>();
 
+                // A tool that wants the model to see pixels queued them on the
+                // context: tool results are text only, so they travel as their
+                // own user message right after those results.
+                let attachments = state.ctx.take_attachments();
+
                 let current = std::mem::take(&mut state.steps);
-                state.steps = current
+                let mut steps = current
                     .append_message(assistant_msg)
                     .append_messages(tool_responses);
+                if let Some(message) = attachment_message(attachments) {
+                    steps = steps.append_message(message);
+                }
+                state.steps = steps;
                 steps_tokens += delta;
 
                 continue;
@@ -636,6 +658,22 @@ fn total_usage(calls: &[CallMetric]) -> Usage {
     }
 }
 
+/// The note that introduces a queued attachment, so the model knows where the
+/// pixels came from instead of finding a stray user message with an image.
+const ATTACHMENT_NOTE: &str = "Attachment read_media attached to this turn:";
+
+/// One user message carrying the binaries a tool queued during this step.
+/// `None` when nothing was queued, so an ordinary step appends nothing.
+fn attachment_message(mut parts: Vec<ContentPart>) -> Option<ChatMessage> {
+    if parts.is_empty() {
+        return None;
+    }
+
+    parts.insert(0, ContentPart::Text(ATTACHMENT_NOTE.to_string()));
+
+    Some(ChatMessage::user(MessageContent::from_parts(parts)))
+}
+
 fn saturate_i32(value: u64) -> i32 {
     value.min(i32::MAX as u64) as i32
 }
@@ -698,6 +736,27 @@ mod tests {
             error.to_string(),
             "fixed prompt overhead (900) fills the context window (800)"
         );
+    }
+
+    #[test]
+    fn queued_attachments_become_one_user_message_after_the_note() {
+        let image = ContentPart::from_binary_base64("image/jpeg", "ZmFrZQ==", None);
+
+        let message = attachment_message(vec![image]).expect("a user message");
+
+        assert_eq!(message.role, genai::chat::ChatRole::User);
+        let parts = message.content.parts();
+        assert_eq!(parts.len(), 2, "note plus one binary: {parts:?}");
+        assert_eq!(parts[0].as_text(), Some(ATTACHMENT_NOTE));
+        assert!(
+            matches!(parts[1], ContentPart::Binary(_)),
+            "expected a binary part: {parts:?}"
+        );
+    }
+
+    #[test]
+    fn a_step_without_attachments_appends_no_message() {
+        assert!(attachment_message(Vec::new()).is_none());
     }
 
     #[test]

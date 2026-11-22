@@ -56,14 +56,25 @@ async fn main() -> Result<()> {
     }
 
     let database = Arc::new(Database::new(config.storage.db_path()).await?);
+    match database.forget_missing_media().await {
+        Ok(gone) if !gone.is_empty() => info!(
+            "forgot {count} media row(s) whose bytes are gone",
+            count = gone.len()
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "could not reconcile the media ledger with the store"),
+    }
     if let Err(error) = weftic::jobs::global().attach((*database).clone()).await {
         tracing::warn!(%error, "could not attach the job registry to the database");
     }
+    let downloads =
+        weftic::media::download::MediaDownloads::new(media.clone(), database.clone(), 4);
     let webui = config.webui.enabled.then(|| {
         let db = database.clone();
+        let media = media.clone();
         let webui_config = config.webui.clone();
         tokio::spawn(async move {
-            if let Err(error) = weftic::webui::serve(db, &webui_config).await {
+            if let Err(error) = weftic::webui::serve(db, media, &webui_config).await {
                 tracing::error!(%error, "webui server stopped");
             }
         })
@@ -120,7 +131,8 @@ async fn main() -> Result<()> {
             config.engine.max_iterations,
             config.budget.clone(),
         )
-        .with_spill(config.spill.settings()),
+        .with_spill(config.spill.settings())
+        .with_database(database.clone()),
     );
     engine.init()?;
     if let Some(workers) = &workers {
@@ -180,6 +192,7 @@ async fn main() -> Result<()> {
         media,
         config.clock,
     );
+    manager = manager.with_downloads(downloads.clone());
     if let Some(router) = router {
         manager = manager.with_router(router);
     }

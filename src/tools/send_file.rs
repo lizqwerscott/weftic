@@ -5,8 +5,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::channel::sender::{ChannelSender, OutboundFile};
-use crate::media::MEDIA_MAX_BYTES;
 use crate::permissions::ToolGroup;
+use crate::thread::ThreadId;
+use crate::tools::outbound::Outbound;
 
 use super::{Tool, ToolContext};
 
@@ -14,18 +15,49 @@ use super::{Tool, ToolContext};
 pub struct SendFileToolArgs {
     path: String,
     caption: Option<String>,
+    /// Required when the router is the sender: one router speaks to many
+    /// threads. Platform sessions have a bound chat and may omit it.
+    thread: Option<String>,
+}
+
+enum Target {
+    Fixed(Arc<dyn ChannelSender>),
+    Threaded(Arc<dyn Outbound>),
 }
 
 /// Send one workspace file as an attachment. The channel sender decides how;
 /// this tool only enforces the two things every channel needs: the file is
-/// inside the workspace, and it fits the media size cap.
+/// inside the workspace, and it fits the delivery channel's size cap.
 pub struct SendFileTool {
-    sender: Arc<dyn ChannelSender>,
+    target: Target,
 }
 
 impl SendFileTool {
     pub fn new(sender: Arc<dyn ChannelSender>) -> Self {
-        Self { sender }
+        Self {
+            target: Target::Fixed(sender),
+        }
+    }
+
+    /// A router view: the destination is chosen per call by `thread`.
+    pub fn threaded(outbound: Arc<dyn Outbound>) -> Self {
+        Self {
+            target: Target::Threaded(outbound),
+        }
+    }
+
+    fn thread_arg(&self, thread: Option<String>) -> Result<ThreadId> {
+        match &self.target {
+            Target::Fixed(_) => Ok(ThreadId::from(thread.unwrap_or_default())),
+            Target::Threaded(_) => thread
+                .filter(|thread| !thread.is_empty())
+                .map(ThreadId::from)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "thread is required: the router must name the thread it sends the file to"
+                    )
+                }),
+        }
     }
 }
 
@@ -35,11 +67,25 @@ impl Tool for SendFileTool {
     const GROUP: ToolGroup = ToolGroup::Outbound;
 
     fn description(&self) -> &str {
-        "Send a file from the workspace as an attachment in the current conversation. path must resolve inside the workspace; caption is optional text sent alongside the file. Use the message tool for plain text."
+        match self.target {
+            Target::Fixed(_) => {
+                "Send a file from the workspace as an attachment in the current conversation. path must resolve inside the workspace; caption is optional text sent alongside the file. The destination is fixed to the conversation this turn came from. Use the message tool for plain text."
+            }
+            Target::Threaded(_) => {
+                "Send a file from the workspace as an attachment into a thread. path must resolve inside the workspace; caption is optional text sent alongside the file; every call must name its thread. A thread whose channel cannot send files rejects the call. Use the message tool for plain text."
+            }
+        }
     }
 
     fn system_description(&self) -> &str {
-        "Attach a file with the send_file tool: it takes a workspace path plus an optional caption. The channel caps each file at 20 MiB, and files outside the workspace cannot be sent."
+        match self.target {
+            Target::Fixed(_) => {
+                "Attach a file with the send_file tool: it takes a workspace path plus an optional caption. The channel caps each file; a file over the cap is rejected, and files outside the workspace cannot be sent."
+            }
+            Target::Threaded(_) => {
+                "Attach a file with the send_file tool, naming the thread like the message tool does. The thread's channel caps each file; a file over the cap is rejected, and files outside the workspace cannot be sent. Workers cannot send files, so deliver what they produce instead of telling the user to move it."
+            }
+        }
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -53,6 +99,10 @@ impl Tool for SendFileTool {
             "caption": {
               "type": "string",
               "description": "Optional message text sent with the file."
+            },
+            "thread": {
+              "type": "string",
+              "description": "Thread id from the runtime context (for example telegram:group:default:-100:topic%3A42). Required when sending as the router."
             }
           },
           "required": ["path"]
@@ -66,23 +116,57 @@ impl Tool for SendFileTool {
     ) -> super::BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
             let path = ctx.workspace.resolve(&args.path)?;
-            let file = read_attachment(&path)?;
             let file_name = file_name_of(&path)?;
             let mime = mime_for(&file_name).map(str::to_string);
+            let caption = args.caption.as_deref().filter(|text| !text.is_empty());
 
-            let sent = self
-                .sender
-                .send_file(OutboundFile {
-                    bytes: &file,
+            let (sent, thread, len) = match &self.target {
+                Target::Fixed(sender) => {
+                    let len = attachment_len(&path, sender.max_file_bytes())?;
+                    let file = OutboundFile::from_path(&path, len, &file_name)
+                        .with_mime(mime.as_deref())
+                        .with_caption(caption);
+                    (sender.send_file(file).await?, None, len)
+                }
+                Target::Threaded(outbound) => {
+                    let thread = self.thread_arg(args.thread)?;
+                    let len = attachment_len(&path, outbound.file_limit(&thread).await?)?;
+                    let file = OutboundFile::from_path(&path, len, &file_name)
+                        .with_mime(mime.as_deref())
+                        .with_caption(caption);
+                    let sent = outbound.send_file(&thread, file).await?;
+                    (sent, Some(thread), len)
+                }
+            };
+
+            // Keep a ledger row for what left the gateway: the WebUI lists it,
+            // and pruning must not forget it.
+            if let Some(db) = ctx.db.as_ref() {
+                let id = format!("out-{}", sent.id);
+                let path_text = path.display().to_string();
+                let record = crate::database::media::SentMedia {
+                    id: &id,
+                    thread_id: thread.as_ref().map(|thread| thread.as_str()),
+                    channel: channel_of(ctx.session_key.as_str()),
                     file_name: &file_name,
                     mime: mime.as_deref(),
-                    caption: args.caption.as_deref().filter(|text| !text.is_empty()),
-                })
-                .await?;
+                    size: len,
+                    path: &path_text,
+                };
+
+                if let Err(error) = db.record_media_sent(record).await {
+                    tracing::warn!(target: "media", "recording sent file {file_name} failed: {error}");
+                }
+            }
 
             Ok(format!("sent {file_name} as message {}", sent.id))
         })
     }
+}
+
+/// `agent:{agent}:{channel}:...` — the ledger only needs the channel part.
+fn channel_of(session_key: &str) -> &str {
+    session_key.split(':').nth(2).unwrap_or("unknown")
 }
 
 fn file_name_of(path: &Path) -> Result<String> {
@@ -92,9 +176,9 @@ fn file_name_of(path: &Path) -> Result<String> {
         .ok_or_else(|| anyhow!("cannot send a file without a name: {}", path.display()))
 }
 
-/// Read the file after checking its size, so a huge file is rejected before it
-/// is pulled into memory.
-fn read_attachment(path: &Path) -> Result<Vec<u8>> {
+/// Check the size before anything is read, then hand the path to the sender
+/// so a large file can be streamed instead of held in memory.
+fn attachment_len(path: &Path, limit: usize) -> Result<u64> {
     let meta = std::fs::metadata(path)
         .with_context(|| format!("reading file metadata {}", path.display()))?;
 
@@ -102,23 +186,14 @@ fn read_attachment(path: &Path) -> Result<Vec<u8>> {
         return Err(anyhow!("not a file: {}", path.display()));
     }
 
-    if meta.len() > MEDIA_MAX_BYTES as u64 {
+    if meta.len() > limit as u64 {
         return Err(anyhow!(
-            "file is {} bytes; the channel limit is {MEDIA_MAX_BYTES} bytes",
+            "file is {} bytes; the channel limit is {limit} bytes",
             meta.len()
         ));
     }
 
-    let bytes = std::fs::read(path).with_context(|| format!("reading file {}", path.display()))?;
-
-    if bytes.len() > MEDIA_MAX_BYTES {
-        return Err(anyhow!(
-            "file is {} bytes; the channel limit is {MEDIA_MAX_BYTES} bytes",
-            bytes.len()
-        ));
-    }
-
-    Ok(bytes)
+    Ok(meta.len())
 }
 
 /// The mime is a hint: it is what picks the attachment class on channels that
@@ -151,15 +226,16 @@ pub fn mime_for(file_name: &str) -> Option<&'static str> {
 }
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use genai::chat::ToolCall;
     use serde_json::json;
 
     use super::*;
+    use crate::channel::sender::SentMessage;
     use crate::channel::sender::testing::MockChannelSender;
     use crate::permissions::Role;
-    use crate::tools::ToolRouter;
+    use crate::tools::{BoxedFuture, ToolRouter};
     use crate::workspace::{Workspace, WorkspacePolicy};
 
     fn context(tag: &str, role: Role) -> (ToolContext, std::path::PathBuf) {
@@ -178,6 +254,9 @@ mod tests {
                 &crate::spill::SpillSettings::default(),
             )),
             session_key: crate::channel::SessionKey::from("agent:main:test"),
+            db: None,
+            attachments: Arc::new(std::sync::Mutex::new(Vec::new())),
+            vision: true,
         };
 
         (ctx, root)
@@ -290,6 +369,140 @@ mod tests {
             )
         );
         assert!(sender.files().is_empty());
+    }
+
+    /// `(thread, file name, bytes, caption)` per delivered file.
+    type SentFiles = Mutex<Vec<(String, String, Vec<u8>, Option<String>)>>;
+
+    struct MockOutbound {
+        files: SentFiles,
+    }
+
+    impl MockOutbound {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                files: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl Outbound for MockOutbound {
+        fn send<'a>(
+            &'a self,
+            _thread: &'a ThreadId,
+            _text: &'a str,
+        ) -> BoxedFuture<'a, Result<SentMessage>> {
+            Box::pin(async move { Err(anyhow!("this mock sends files only")) })
+        }
+
+        fn edit<'a>(
+            &'a self,
+            _thread: &'a ThreadId,
+            _message_id: &'a str,
+            _text: &'a str,
+        ) -> BoxedFuture<'a, Result<()>> {
+            Box::pin(async move { Err(anyhow!("this mock sends files only")) })
+        }
+
+        fn send_file<'a>(
+            &'a self,
+            thread: &'a ThreadId,
+            file: OutboundFile<'a>,
+        ) -> BoxedFuture<'a, Result<SentMessage>> {
+            Box::pin(async move {
+                let bytes = file.read_all()?;
+                self.files.lock().unwrap().push((
+                    thread.to_string(),
+                    file.file_name.to_string(),
+                    bytes,
+                    file.caption.map(str::to_string),
+                ));
+                Ok(SentMessage::new("file_1"))
+            })
+        }
+
+        fn file_limit<'a>(&'a self, _thread: &'a ThreadId) -> BoxedFuture<'a, Result<usize>> {
+            Box::pin(async move { Ok(2) })
+        }
+    }
+
+    async fn dispatch_threaded(
+        ctx: &ToolContext,
+        outbound: Arc<MockOutbound>,
+        args: serde_json::Value,
+    ) -> String {
+        let mut router = ToolRouter::new();
+        router.register(SendFileTool::threaded(outbound)).unwrap();
+
+        router
+            .dispatch(
+                ctx,
+                &ToolCall {
+                    call_id: "call_1".to_string(),
+                    fn_name: SendFileTool::NAME.to_string(),
+                    fn_arguments: args,
+                    thought_signatures: None,
+                },
+            )
+            .await
+            .content
+    }
+
+    #[tokio::test]
+    async fn a_threaded_send_file_uses_the_named_thread() {
+        let (ctx, root) = context("send-file-threaded", Role::Member);
+        std::fs::write(root.join("a.txt"), b"ok").unwrap();
+        let outbound = MockOutbound::new();
+
+        let content = dispatch_threaded(
+            &ctx,
+            outbound.clone(),
+            json!({"path": "a.txt", "thread": "qq:direct:default:alice:dm", "caption": "there"}),
+        )
+        .await;
+
+        assert_eq!(content, "sent a.txt as message file_1");
+        let files = outbound.files.lock().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "qq:direct:default:alice:dm");
+        assert_eq!(files[0].1, "a.txt");
+        assert_eq!(files[0].2, b"ok");
+        assert_eq!(files[0].3.as_deref(), Some("there"));
+    }
+
+    #[tokio::test]
+    async fn a_threaded_send_file_requires_a_thread() {
+        let (ctx, root) = context("send-file-no-thread", Role::Member);
+        std::fs::write(root.join("a.txt"), b"ok").unwrap();
+        let outbound = MockOutbound::new();
+
+        let content = dispatch_threaded(&ctx, outbound.clone(), json!({"path": "a.txt"})).await;
+
+        assert_eq!(
+            content,
+            "{\"error\":\"execution failed: thread is required: the router must name the thread it sends the file to\",\"tool\":\"send_file\"}"
+        );
+        assert!(outbound.files.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_file_over_the_channel_limit_is_rejected() {
+        let (ctx, root) = context("send-file-limit", Role::Member);
+        std::fs::write(root.join("big.bin"), b"12345").unwrap();
+        let outbound = MockOutbound::new();
+
+        let content = dispatch_threaded(
+            &ctx,
+            outbound.clone(),
+            json!({"path": "big.bin", "thread": "qq:direct:default:alice:dm"}),
+        )
+        .await;
+
+        assert_eq!(
+            content,
+            "{\"error\":\"execution failed: file is 5 bytes; the channel limit is 2 bytes\",\"tool\":\"send_file\"}"
+        );
+        assert!(outbound.files.lock().unwrap().is_empty());
     }
 
     #[test]

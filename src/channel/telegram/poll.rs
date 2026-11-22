@@ -279,7 +279,7 @@ mod tests {
     use crate::config::system_prompt::SystemPromptConfig;
     use crate::database::Database;
     use crate::event::{EventOrigin, MediaHandle};
-    use crate::media::{BoxedFetchFuture, MediaFetcher, MediaStore};
+    use crate::media::{BoxedFetchFuture, MediaClass, MediaFetcher, MediaStore};
     use crate::output::NullSink;
     use crate::permissions::Permissions;
     use crate::session::resolver::SessionResolver;
@@ -440,6 +440,7 @@ mod tests {
         fn fetch<'a>(
             &'a self,
             _handle: &MediaHandle,
+            _class: MediaClass,
         ) -> BoxedFetchFuture<'a, anyhow::Result<Vec<u8>>> {
             Box::pin(async move { Ok(b"\x89PNG\r\n\x1a\nfake".to_vec()) })
         }

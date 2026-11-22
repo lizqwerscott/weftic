@@ -5,11 +5,16 @@
 //! every URL is checked against the platform CDN hosts before the request
 //! goes out, and each redirect is re-checked.
 
+use std::io::Write;
+use std::path::Path;
+
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::Url;
 
 use crate::event::MediaHandle;
-use crate::media::{BoxedFetchFuture, MEDIA_MAX_BYTES, MediaFetcher};
+use crate::media::{
+    BoxedFetchFuture, FILE_MAX_BYTES, FetchProgress, MEDIA_MAX_BYTES, MediaClass, MediaFetcher,
+};
 
 /// The hosts QQ serves attachments from. Suffix-matched on a dot boundary, so
 /// `multimedia.nt.qq.com.cn` and `gchat.qpic.cn` both pass while `evilqq.com`
@@ -51,8 +56,18 @@ fn client() -> reqwest::Client {
 }
 
 impl MediaFetcher for QqbotMediaFetcher {
-    fn fetch<'a>(&'a self, handle: &MediaHandle) -> BoxedFetchFuture<'a, Result<Vec<u8>>> {
+    fn fetch<'a>(
+        &'a self,
+        handle: &MediaHandle,
+        class: MediaClass,
+    ) -> BoxedFetchFuture<'a, Result<Vec<u8>>> {
         let raw = handle.0.clone();
+        // A document may be as large as the platform allows; media the
+        // gateway inlines stays at the smaller cap.
+        let cap = match class {
+            MediaClass::Media => MEDIA_MAX_BYTES,
+            MediaClass::File => FILE_MAX_BYTES,
+        };
 
         Box::pin(async move {
             let url = checked_url(&raw)?;
@@ -72,9 +87,9 @@ impl MediaFetcher for QqbotMediaFetcher {
             }
 
             if let Some(length) = response.content_length()
-                && length > MEDIA_MAX_BYTES as u64
+                && length > cap as u64
             {
-                bail!("qq media from `{host}` is {length} bytes (cap {MEDIA_MAX_BYTES})");
+                bail!("qq media from `{host}` is {length} bytes (cap {cap})");
             }
 
             let bytes = response
@@ -82,14 +97,85 @@ impl MediaFetcher for QqbotMediaFetcher {
                 .await
                 .with_context(|| format!("reading qq media from `{host}`"))?;
 
-            if bytes.len() > MEDIA_MAX_BYTES {
+            if bytes.len() > cap {
                 bail!(
-                    "qq media from `{host}` is {} bytes (cap {MEDIA_MAX_BYTES})",
+                    "qq media from `{host}` is {} bytes (cap {cap})",
                     bytes.len()
                 );
             }
 
             Ok(bytes.to_vec())
+        })
+    }
+
+    /// Stream the body straight to `dest`: a document may be hundreds of
+    /// megabytes, so buffering it whole would defeat the point of the split
+    /// cap. The announced length is checked before the first byte lands, and
+    /// the running count is checked again as blocks arrive.
+    fn fetch_to<'a>(
+        &'a self,
+        handle: &'a MediaHandle,
+        class: MediaClass,
+        dest: &'a Path,
+        progress: &'a FetchProgress,
+    ) -> BoxedFetchFuture<'a, Result<u64>> {
+        let raw = handle.0.clone();
+        let cap = match class {
+            MediaClass::Media => MEDIA_MAX_BYTES,
+            MediaClass::File => FILE_MAX_BYTES,
+        };
+
+        Box::pin(async move {
+            let url = checked_url(&raw)?;
+            let host = url.host_str().unwrap_or_default().to_string();
+
+            let mut response = self
+                .http
+                .get(url)
+                .send()
+                .await
+                .with_context(|| format!("fetching qq media from `{host}`"))?;
+
+            let status = response.status();
+
+            if !status.is_success() {
+                bail!("qq media from `{host}` returned {status}");
+            }
+
+            if let Some(length) = response.content_length() {
+                if length > cap as u64 {
+                    bail!("qq media from `{host}` is {length} bytes (cap {cap})");
+                }
+                progress.set_total(length);
+            }
+
+            let file = std::fs::File::create(dest)
+                .with_context(|| format!("creating {}", dest.display()))?;
+            let mut writer = std::io::BufWriter::new(file);
+            let mut done = 0u64;
+
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .with_context(|| format!("reading qq media from `{host}`"))?
+            {
+                done += chunk.len() as u64;
+
+                if done > cap as u64 {
+                    bail!("qq media from `{host}` is over {cap} bytes");
+                }
+
+                writer
+                    .write_all(&chunk)
+                    .with_context(|| format!("writing {}", dest.display()))?;
+                progress.advance(chunk.len() as u64);
+            }
+
+            writer
+                .flush()
+                .with_context(|| format!("flushing {}", dest.display()))?;
+
+            Ok(done)
         })
     }
 }

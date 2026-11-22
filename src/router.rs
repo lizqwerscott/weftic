@@ -175,7 +175,10 @@ async fn run(
 
     let spec = SessionSpec {
         key: key.clone(),
-        workspace_policy: WorkspacePolicy::new(base.join("router"), Role::Owner),
+        // The router and every worker share one root on purpose: a worker's
+        // output must stay reachable for the router that delivers it, and the
+        // layout below the root is the model's to manage.
+        workspace_policy: WorkspacePolicy::new(base, Role::Owner),
         template,
         mode: Mode::Chat,
         role: Role::Owner,
@@ -183,7 +186,13 @@ async fn run(
             capabilities: ChannelCapabilities::new(StreamMode::Off, ReplyMode::Automatic),
             sender: None,
         },
-        groups: vec![ToolGroup::Outbound, ToolGroup::Supervisor],
+        groups: vec![
+            ToolGroup::Outbound,
+            ToolGroup::Supervisor,
+            // The router must be able to look at what the user sent, not only
+            // route the handle to someone else.
+            ToolGroup::Media,
+        ],
         speaker: true,
         outbound: Some(Arc::new(ChannelOutbound::new(registry, database.clone()))),
     };

@@ -25,6 +25,8 @@ pub enum ToolGroup {
     Supervisor,
     /// Worker-only reporting back to the router.
     Report,
+    /// Attachment bytes on demand: `read_media` hands an image to the model.
+    Media,
 }
 
 pub fn allowed_groups(mode: Mode, role: Role) -> Vec<ToolGroup> {
@@ -32,7 +34,12 @@ pub fn allowed_groups(mode: Mode, role: Role) -> Vec<ToolGroup> {
         Role::Member => vec![ToolGroup::Outbound],
         Role::Owner => match mode {
             Mode::Chat => vec![ToolGroup::Outbound],
-            Mode::Agent => vec![ToolGroup::Outbound, ToolGroup::File, ToolGroup::Exec],
+            Mode::Agent => vec![
+                ToolGroup::Outbound,
+                ToolGroup::File,
+                ToolGroup::Exec,
+                ToolGroup::Media,
+            ],
         },
     }
 }
@@ -80,7 +87,12 @@ mod tests {
 
         assert_eq!(
             groups,
-            vec![ToolGroup::Outbound, ToolGroup::File, ToolGroup::Exec]
+            vec![
+                ToolGroup::Outbound,
+                ToolGroup::File,
+                ToolGroup::Exec,
+                ToolGroup::Media,
+            ]
         );
     }
 

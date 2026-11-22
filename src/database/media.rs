@@ -1,0 +1,430 @@
+//! The media ledger: one row per inbound attachment (and per outbound send).
+//!
+//! The store on disk holds bytes; this table holds the *state* of a transfer —
+//! pending, downloading (with progress), ready, failed — so the model, the
+//! webui and the pruner all read one authoritative record instead of guessing
+//! from a file's presence.
+
+use anyhow::Result;
+use rusqlite::{OptionalExtension, params};
+
+use super::Database;
+
+pub const STATUS_PENDING: &str = "pending";
+pub const STATUS_DOWNLOADING: &str = "downloading";
+pub const STATUS_READY: &str = "ready";
+pub const STATUS_FAILED: &str = "failed";
+pub const STATUS_SENT: &str = "sent";
+
+pub const DIRECTION_INBOUND: &str = "inbound";
+pub const DIRECTION_OUTBOUND: &str = "outbound";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaRecord {
+    pub id: String,
+    pub direction: String,
+    pub event_id: Option<u64>,
+    pub thread_id: Option<String>,
+    pub channel: String,
+    pub file_name: Option<String>,
+    pub mime: Option<String>,
+    pub kind: String,
+    pub size: u64,
+    pub bytes_done: u64,
+    pub status: String,
+    pub path: Option<String>,
+    pub error: Option<String>,
+    pub created_at: u64,
+    pub ready_at: Option<u64>,
+    pub last_used_at: Option<u64>,
+}
+
+impl MediaRecord {
+    pub fn progress(&self) -> String {
+        match self.status.as_str() {
+            STATUS_DOWNLOADING => {
+                let done = human_bytes(self.bytes_done);
+                if let Some(percent) = self.bytes_done.saturating_mul(100).checked_div(self.size) {
+                    format!(
+                        "downloading {percent}% ({done} of {})",
+                        human_bytes(self.size)
+                    )
+                } else {
+                    format!("downloading {done}")
+                }
+            }
+            STATUS_READY | STATUS_SENT => format!("ready ({})", human_bytes(self.size)),
+            STATUS_FAILED => format!(
+                "failed: {}",
+                self.error.as_deref().unwrap_or("unknown reason")
+            ),
+            STATUS_PENDING => "queued".to_string(),
+            other => other.to_string(),
+        }
+    }
+}
+
+pub fn human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let value = bytes as f64;
+
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    if value < KIB * KIB {
+        return format!("{:.1} KiB", value / KIB);
+    }
+    if value < KIB * KIB * KIB {
+        return format!("{:.1} MiB", value / (KIB * KIB));
+    }
+
+    format!("{:.2} GiB", value / (KIB * KIB * KIB))
+}
+
+#[derive(Debug, Clone)]
+pub struct NewMedia<'a> {
+    pub id: &'a str,
+    pub event_id: Option<u64>,
+    pub thread_id: Option<&'a str>,
+    pub channel: &'a str,
+    pub file_name: Option<&'a str>,
+    pub mime: Option<&'a str>,
+    pub kind: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct SentMedia<'a> {
+    pub id: &'a str,
+    pub thread_id: Option<&'a str>,
+    pub channel: &'a str,
+    pub file_name: &'a str,
+    pub mime: Option<&'a str>,
+    pub size: u64,
+    pub path: &'a str,
+}
+
+/// Whether a ledger status means the bytes are on disk.
+pub fn is_available(status: &str) -> bool {
+    matches!(status, STATUS_READY | STATUS_SENT)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MediaUsage {
+    pub files: u64,
+    pub bytes: u64,
+    pub pending: u64,
+}
+
+const COLUMNS: &str = "id, direction, event_id, thread_id, channel, file_name, mime, kind, size, bytes_done, status, path, error, created_at, ready_at, last_used_at";
+
+fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRecord> {
+    Ok(MediaRecord {
+        id: row.get(0)?,
+        direction: row.get(1)?,
+        event_id: row.get::<_, Option<i64>>(2)?.map(|id| id as u64),
+        thread_id: row.get(3)?,
+        channel: row.get(4)?,
+        file_name: row.get(5)?,
+        mime: row.get(6)?,
+        kind: row.get(7)?,
+        size: row.get::<_, i64>(8)? as u64,
+        bytes_done: row.get::<_, i64>(9)? as u64,
+        status: row.get(10)?,
+        path: row.get(11)?,
+        error: row.get(12)?,
+        created_at: row.get::<_, i64>(13)? as u64,
+        ready_at: row.get::<_, Option<i64>>(14)?.map(|at| at as u64),
+        last_used_at: row.get::<_, Option<i64>>(15)?.map(|at| at as u64),
+    })
+}
+
+fn now_ms() -> u64 {
+    crate::event::Timestamp::now().as_millis() as u64
+}
+
+impl Database {
+    pub async fn init_media_schema(&self) -> Result<()> {
+        self.write(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS media (
+                   id           TEXT PRIMARY KEY,
+                   direction    TEXT NOT NULL,
+                   event_id     INTEGER,
+                   thread_id    TEXT,
+                   channel      TEXT NOT NULL DEFAULT '',
+                   file_name    TEXT,
+                   mime         TEXT,
+                   kind         TEXT NOT NULL DEFAULT 'file',
+                   size         INTEGER NOT NULL DEFAULT 0,
+                   bytes_done   INTEGER NOT NULL DEFAULT 0,
+                   status       TEXT NOT NULL,
+                   path         TEXT,
+                   error        TEXT,
+                   created_at   INTEGER NOT NULL,
+                   ready_at     INTEGER,
+                   last_used_at INTEGER
+                 );
+                 CREATE INDEX IF NOT EXISTS media_status ON media(status);
+                 CREATE INDEX IF NOT EXISTS media_thread ON media(thread_id);
+                 CREATE INDEX IF NOT EXISTS media_direction ON media(direction, created_at);",
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn insert_media_pending(&self, new: NewMedia<'_>) -> Result<bool> {
+        let NewMedia {
+            id,
+            event_id,
+            thread_id,
+            channel,
+            file_name,
+            mime,
+            kind,
+        } = new;
+        let at = now_ms() as i64;
+        let (id, thread_id, channel, file_name, mime, kind) = (
+            id.to_owned(),
+            thread_id.map(str::to_owned),
+            channel.to_owned(),
+            file_name.map(str::to_owned),
+            mime.map(str::to_owned),
+            kind.to_owned(),
+        );
+        let event_id = event_id.map(|id| id as i64);
+
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "INSERT OR IGNORE INTO media
+                   (id, direction, event_id, thread_id, channel, file_name, mime, kind,
+                    size, bytes_done, status, path, error, created_at, ready_at, last_used_at)
+                 VALUES (?1, 'inbound', ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 'pending', NULL, NULL, ?8, NULL, ?8)",
+                params![id, event_id, thread_id, channel, file_name, mime, kind, at],
+            )?;
+
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    pub async fn mark_media_downloading(&self, id: &str, size: Option<u64>) -> Result<()> {
+        let id = id.to_owned();
+        let size = size.map(|size| size as i64);
+        self.write(move |conn| {
+            conn.execute(
+                "UPDATE media SET status = 'downloading', size = COALESCE(?2, size) WHERE id = ?1",
+                params![id, size],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn update_media_progress(
+        &self,
+        id: &str,
+        done: u64,
+        size: Option<u64>,
+    ) -> Result<()> {
+        let id = id.to_owned();
+        let done = done as i64;
+        let size = size.map(|size| size as i64);
+        self.write(move |conn| {
+            conn.execute(
+                "UPDATE media SET bytes_done = ?2, size = COALESCE(?3, size) WHERE id = ?1",
+                params![id, done, size],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn mark_media_ready(&self, id: &str, size: u64, path: &str) -> Result<()> {
+        let id = id.to_owned();
+        let path = path.to_owned();
+        let at = now_ms() as i64;
+        self.write(move |conn| {
+            conn.execute(
+                "UPDATE media
+                    SET   status = 'ready', size = ?2, bytes_done = ?2, path = ?3,
+                          error = NULL, ready_at = ?4, last_used_at = ?4
+                  WHERE  id = ?1",
+                params![id, size as i64, path, at],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn mark_media_failed(&self, id: &str, error: &str) -> Result<()> {
+        let id = id.to_owned();
+        let error = error.to_owned();
+        self.write(move |conn| {
+            conn.execute(
+                "UPDATE media SET status = 'failed', error = ?2 WHERE id = ?1",
+                params![id, error],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn record_media_sent(&self, sent: SentMedia<'_>) -> Result<()> {
+        let SentMedia {
+            id,
+            thread_id,
+            channel,
+            file_name,
+            mime,
+            size,
+            path,
+        } = sent;
+        let (id, thread_id, channel, file_name, mime, path) = (
+            id.to_owned(),
+            thread_id.map(str::to_owned),
+            channel.to_owned(),
+            file_name.to_owned(),
+            mime.map(str::to_owned),
+            path.to_owned(),
+        );
+        let at = now_ms() as i64;
+        let size = size as i64;
+
+        self.write(move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO media
+                   (id, direction, event_id, thread_id, channel, file_name, mime, kind,
+                    size, bytes_done, status, path, error, created_at, ready_at, last_used_at)
+                 VALUES (?1, 'outbound', NULL, ?2, ?3, ?4, ?5, 'file', ?6, ?6, 'sent', ?7, NULL, ?8, ?8, ?8)",
+                params![id, thread_id, channel, file_name, mime, size, path, at],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn media_record(&self, id: &str) -> Result<Option<MediaRecord>> {
+        let id = id.to_owned();
+        self.read(move |conn| {
+            let sql = format!("SELECT {COLUMNS} FROM media WHERE id = ?1");
+            Ok(conn.query_row(&sql, params![id], row).optional()?)
+        })
+        .await
+    }
+
+    pub async fn list_media(
+        &self,
+        direction: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<MediaRecord>> {
+        let direction = direction.map(str::to_owned);
+        self.read(move |conn| {
+            let sql = format!(
+                "SELECT {COLUMNS} FROM media
+                  WHERE (?1 IS NULL OR direction = ?1)
+                  ORDER BY created_at DESC, id DESC
+                  LIMIT ?2"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![direction, limit as i64], row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Forget rows whose bytes are gone (the store's TTL prune, a manual `rm`,
+    /// a wiped workspace). Returns the ids that were dropped.
+    ///
+    /// Rows still in flight are left alone: they have no bytes yet by design.
+    pub async fn forget_missing_media(&self) -> Result<Vec<String>> {
+        let rows = self.list_media(None, 10_000).await?;
+        let mut gone = Vec::new();
+
+        for record in rows {
+            if !is_available(&record.status) {
+                continue;
+            }
+
+            let on_disk = record
+                .path
+                .as_deref()
+                .is_some_and(|path| std::path::Path::new(path).is_file());
+            if on_disk {
+                continue;
+            }
+
+            self.delete_media(&record.id).await?;
+            gone.push(record.id);
+        }
+
+        Ok(gone)
+    }
+
+    pub async fn media_usage(&self) -> Result<MediaUsage> {
+        self.read(|conn| {
+            let (files, bytes): (i64, i64) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM media WHERE status IN ('ready', 'sent')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let pending: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM media WHERE status IN ('pending', 'downloading')",
+                [],
+                |row| row.get(0),
+            )?;
+
+            Ok(MediaUsage {
+                files: files as u64,
+                bytes: bytes as u64,
+                pending: pending as u64,
+            })
+        })
+        .await
+    }
+
+    pub async fn touch_media(&self, id: &str) -> Result<()> {
+        let id = id.to_owned();
+        let at = now_ms() as i64;
+        self.write(move |conn| {
+            conn.execute(
+                "UPDATE media SET last_used_at = ?2 WHERE id = ?1",
+                params![id, at],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn delete_media(&self, id: &str) -> Result<Option<MediaRecord>> {
+        let Some(record) = self.media_record(id).await? else {
+            return Ok(None);
+        };
+        let id = id.to_owned();
+        self.write(move |conn| {
+            conn.execute("DELETE FROM media WHERE id = ?1", params![id])?;
+            Ok(())
+        })
+        .await?;
+
+        Ok(Some(record))
+    }
+
+    pub async fn stale_media(&self, cutoff: u64) -> Result<Vec<MediaRecord>> {
+        self.read(move |conn| {
+            let sql = format!(
+                "SELECT {COLUMNS} FROM media
+                  WHERE status IN ('ready', 'failed')
+                    AND COALESCE(last_used_at, ready_at, created_at) < ?1"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![cutoff as i64], row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+}

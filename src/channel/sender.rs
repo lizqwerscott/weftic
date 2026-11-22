@@ -1,5 +1,8 @@
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
+
+use anyhow::Context;
 
 pub type BoxedSendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -14,14 +17,78 @@ impl SentMessage {
     }
 }
 
-/// One outbound file: the bytes, the name the platform shows, an optional
-/// mime (which is what picks the QQ upload class), and an optional caption
-/// that becomes the message text.
+/// Where a file's bytes live. The tool layer always hands over a path, so a
+/// sender that can stream never holds more than one block in memory; tests and
+/// small in-memory callers may pass the bytes directly.
+pub enum FileSource<'a> {
+    Bytes(&'a [u8]),
+    Path(&'a Path),
+}
+
+/// One outbound file: where the bytes come from, their size, the name the
+/// platform shows, an optional mime (which is what picks the QQ upload class),
+/// and an optional caption that becomes the message text.
 pub struct OutboundFile<'a> {
-    pub bytes: &'a [u8],
+    pub source: FileSource<'a>,
+    /// The size of the source, known before any of it is read.
+    pub len: u64,
     pub file_name: &'a str,
     pub mime: Option<&'a str>,
     pub caption: Option<&'a str>,
+}
+
+impl<'a> OutboundFile<'a> {
+    pub fn from_bytes(bytes: &'a [u8], file_name: &'a str) -> Self {
+        Self {
+            source: FileSource::Bytes(bytes),
+            len: bytes.len() as u64,
+            file_name,
+            mime: None,
+            caption: None,
+        }
+    }
+
+    pub fn from_path(path: &'a Path, len: u64, file_name: &'a str) -> Self {
+        Self {
+            source: FileSource::Path(path),
+            len,
+            file_name,
+            mime: None,
+            caption: None,
+        }
+    }
+
+    pub fn with_mime(mut self, mime: Option<&'a str>) -> Self {
+        self.mime = mime;
+        self
+    }
+
+    pub fn with_caption(mut self, caption: Option<&'a str>) -> Self {
+        self.caption = caption;
+        self
+    }
+
+    /// Read the whole file. Senders that cannot stream large files use this;
+    /// it re-checks the length so a file that grew between the tool's size
+    /// check and the read cannot slip past the channel cap.
+    pub fn read_all(&self) -> anyhow::Result<Vec<u8>> {
+        let bytes = match self.source {
+            FileSource::Bytes(bytes) => bytes.to_vec(),
+            FileSource::Path(path) => {
+                std::fs::read(path).with_context(|| format!("reading file {}", path.display()))?
+            }
+        };
+
+        if bytes.len() as u64 != self.len {
+            anyhow::bail!(
+                "file is {} bytes, but {} bytes were announced",
+                bytes.len(),
+                self.len
+            );
+        }
+
+        Ok(bytes)
+    }
 }
 
 pub trait ChannelSender: Send + Sync {
@@ -40,6 +107,13 @@ pub trait ChannelSender: Send + Sync {
     /// advertises the tool when this is true.
     fn supports_files(&self) -> bool {
         false
+    }
+
+    /// The largest file this channel accepts in one `send_file` call, in
+    /// bytes. Channels override it when the platform's limit is not the
+    /// gateway-wide default.
+    fn max_file_bytes(&self) -> usize {
+        crate::media::MEDIA_MAX_BYTES
     }
 
     fn send_file<'a>(
@@ -156,7 +230,7 @@ pub mod testing {
                     file_name: file.file_name.to_owned(),
                     mime: file.mime.map(str::to_owned),
                     caption: file.caption.map(str::to_owned),
-                    bytes: file.bytes.to_vec(),
+                    bytes: file.read_all()?,
                 });
                 Ok(SentMessage::new(id))
             })
@@ -190,6 +264,37 @@ mod tests {
                     text: "again".to_string(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn a_sender_defaults_to_the_gateway_media_cap() {
+        assert_eq!(
+            MockChannelSender::new().max_file_bytes(),
+            crate::media::MEDIA_MAX_BYTES
+        );
+        assert_eq!(
+            MockChannelSender::text_only().max_file_bytes(),
+            crate::media::MEDIA_MAX_BYTES
+        );
+    }
+
+    #[test]
+    fn a_path_backed_file_reads_its_bytes_and_checks_the_length() {
+        let dir = crate::workspace::temp_base("outbound-file");
+        let path = dir.join("a.bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, b"abcdef").unwrap();
+
+        let file = OutboundFile::from_path(&path, 6, "a.bin");
+
+        assert_eq!(file.read_all().unwrap(), b"abcdef".to_vec());
+
+        let stale = OutboundFile::from_path(&path, 5, "a.bin");
+
+        assert_eq!(
+            stale.read_all().unwrap_err().to_string(),
+            "file is 6 bytes, but 5 bytes were announced"
         );
     }
 

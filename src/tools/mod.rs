@@ -5,9 +5,11 @@ pub mod glob;
 pub mod grep;
 pub mod handback;
 pub mod job;
+pub mod media;
 pub mod message;
 pub mod outbound;
 pub mod read;
+pub mod read_media;
 pub mod report;
 pub mod send_file;
 pub mod watch;
@@ -29,7 +31,9 @@ use crate::tools::{
     glob::GlobTool,
     grep::GrepTool,
     job::{JobKillTool, JobListTool, JobOutputTool},
+    media::MediaTool,
     message::MessageTool,
+    read_media::ReadMediaTool,
     send_file::SendFileTool,
 };
 use crate::workspace::Workspace;
@@ -84,6 +88,61 @@ pub struct ToolContext {
     /// The session the tool call belongs to; tools that act on behalf of a
     /// worker (report) or the router (message) resolve their identity here.
     pub session_key: crate::channel::SessionKey,
+    /// The media ledger, when one is wired; `media` and `read` report transfer
+    /// state from it instead of guessing from the file system.
+    pub db: Option<Arc<crate::database::Database>>,
+    /// Binaries a tool wants the model to see this turn. A tool result is text
+    /// only, so `read_media` queues the image here and the engine delivers it
+    /// as its own user message after the tool results.
+    pub attachments: Arc<std::sync::Mutex<Vec<genai::chat::ContentPart>>>,
+    /// Whether the model running this turn accepts image input; `read_media`
+    /// refuses instead of sending bytes the provider would reject.
+    pub vision: bool,
+}
+
+impl ToolContext {
+    /// Queue a binary for the next model step.
+    pub fn attach(&self, part: genai::chat::ContentPart) {
+        if let Ok(mut pending) = self.attachments.lock() {
+            pending.push(part);
+        }
+    }
+
+    /// Take everything queued for the next step, leaving the queue empty.
+    pub fn take_attachments(&self) -> Vec<genai::chat::ContentPart> {
+        match self.attachments.lock() {
+            Ok(mut pending) => std::mem::take(&mut *pending),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Wait for a `media://` handle to settle in the ledger, then return its
+    /// row. `None` means the handle is not a ledger entry at all (a plain
+    /// file, an event predating the ledger, or no database wired), so the
+    /// caller should fall back to reading the path directly.
+    pub async fn settle_media(
+        &self,
+        uri: &str,
+        budget: std::time::Duration,
+    ) -> Option<crate::database::media::MediaRecord> {
+        let db = self.db.as_ref()?;
+        let id = MediaStore::uri_id(uri).ok()?;
+        let deadline = tokio::time::Instant::now() + budget;
+
+        loop {
+            let record = db.media_record(id).await.ok().flatten()?;
+            let waiting = matches!(
+                record.status.as_str(),
+                crate::database::media::STATUS_PENDING | crate::database::media::STATUS_DOWNLOADING
+            );
+
+            if !waiting || tokio::time::Instant::now() >= deadline {
+                return Some(record);
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
 }
 
 /// An unconfined context rooted at `/`, for tests that operate on absolute
@@ -107,6 +166,9 @@ pub(crate) fn test_context() -> ToolContext {
             &crate::spill::SpillSettings::default(),
         )),
         session_key: crate::channel::SessionKey::from("agent:main:test"),
+        db: None,
+        attachments: Arc::new(std::sync::Mutex::new(Vec::new())),
+        vision: true,
     }
 }
 
@@ -214,6 +276,8 @@ impl ToolRouter {
         self.register(JobOutputTool)?;
         self.register(JobListTool)?;
         self.register(JobKillTool)?;
+        self.register(MediaTool)?;
+        self.register(ReadMediaTool)?;
 
         Ok(())
     }
@@ -248,7 +312,10 @@ impl ToolRouter {
 
         if speaker && allowed.contains(&ToolGroup::Outbound) {
             if let Some(outbound) = outbound {
-                let _ = view.register(MessageTool::threaded(outbound));
+                let _ = view.register(MessageTool::threaded(outbound.clone()));
+                // The router delivers what workers produce, so it needs the
+                // file half of the same seam.
+                let _ = view.register(SendFileTool::threaded(outbound));
             } else if reply == ReplyMode::MessageTool
                 && let Some(sender) = sender
             {
@@ -357,7 +424,8 @@ mod tests {
                 "bash",
                 "job_output",
                 "job_list",
-                "job_kill"
+                "job_kill",
+                "media"
             ]
         );
     }
@@ -384,6 +452,7 @@ mod tests {
                 "job_output",
                 "job_list",
                 "job_kill",
+                "media",
                 "message",
                 "send_file"
             ]
@@ -426,7 +495,10 @@ mod tests {
             None,
         );
 
-        assert_eq!(view.names(), vec!["read", "write", "edit", "glob", "grep"]);
+        assert_eq!(
+            view.names(),
+            vec!["read", "write", "edit", "glob", "grep", "media"]
+        );
     }
 
     #[test]

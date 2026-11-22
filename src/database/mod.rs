@@ -10,6 +10,7 @@ pub mod decisions;
 pub mod events;
 pub mod identities;
 pub mod jobs;
+pub mod media;
 pub mod replies;
 pub mod threads;
 pub mod traces;
@@ -80,6 +81,7 @@ impl Database {
         database.init_workers_schema().await?;
         database.init_traces_schema().await?;
         database.init_jobs_schema().await?;
+        database.init_media_schema().await?;
         database.init_watch_schema().await?;
         database.init_reply_decision_schema().await?;
         database.init_reply_eval_schema().await?;

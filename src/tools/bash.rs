@@ -10,6 +10,11 @@ use super::Tool;
 
 const BASH_DEFAULT_WAIT_MS: u64 = 120_000;
 const BASH_MAX_WAIT_MS: u64 = 600_000;
+/// A foreground call that has produced nothing for this long hands the job
+/// back to the model instead of holding the whole step open.
+const BASH_QUIET_MS: u64 = 10_000;
+const BASH_MIN_QUIET_MS: u64 = 1_000;
+const BASH_MAX_QUIET_MS: u64 = 300_000;
 
 #[derive(Deserialize)]
 pub struct BashToolArgs {
@@ -17,6 +22,7 @@ pub struct BashToolArgs {
     command: String,
     workdir: Option<String>,
     timeout_ms: Option<u64>,
+    idle_ms: Option<u64>,
     #[serde(default)]
     background: bool,
 }
@@ -29,7 +35,7 @@ impl Tool for BashTool {
     const GROUP: ToolGroup = ToolGroup::Exec;
 
     fn description(&self) -> &str {
-        "Run a shell command in a fresh shell and return its output. Long output is kept on disk under .weftic/spill and only the tail is returned; the footer gives the file path for read and grep. Every call is a job: with background: true the call returns a job id immediately and the job keeps running after the turn; a foreground call waits up to timeout_ms and, if the command is still running, is promoted to the background instead of being killed. Use job_output, job_list and job_kill to read and control jobs. Provide description before command. Before any delete or move, verify the resolved target path; guard variables in such paths so an unset variable fails instead of expanding to an empty string."
+        "Run a shell command in a fresh shell and return its output. Long output is kept on disk under .weftic/spill and only the tail is returned; the footer gives the file path for read and grep. Every call is a job: with background: true the call returns a job id immediately and the job keeps running after the turn; a foreground call returns as soon as the command settles, once it has produced no output for idle_ms (default 10000), or once timeout_ms elapses; in the last two cases the job is promoted to the background instead of being killed, and you get a notice when it finishes. Use job_output, job_list and job_kill to read and control jobs. Provide description before command. Before any delete or move, verify the resolved target path; guard variables in such paths so an unset variable fails instead of expanding to an empty string."
     }
 
     fn system_description(&self) -> &str {
@@ -50,7 +56,11 @@ impl Tool for BashTool {
             },
             "timeout_ms": {
               "type": "number",
-              "description": "How long a foreground call waits before the job is promoted to the background; default 120000, maximum 600000. It does not kill the command."
+              "description": "Upper bound on how long a foreground call waits before the job is promoted to the background; default 120000, maximum 600000. It does not kill the command."
+            },
+            "idle_ms": {
+              "type": "number",
+              "description": "How long a foreground call tolerates no new output before the job is promoted to the background; default 10000, minimum 1000, maximum 300000. Never exceeds timeout_ms."
             },
             "background": {
               "type": "boolean",
@@ -116,8 +126,18 @@ async fn bash(args: BashToolArgs, ctx: ToolContext) -> Result<String> {
         .timeout_ms
         .unwrap_or(BASH_DEFAULT_WAIT_MS)
         .min(BASH_MAX_WAIT_MS);
-    let view = jobs::global()
-        .wait(&job_id, &owner, Some(Duration::from_millis(wait_ms)))
+    let quiet_ms = args
+        .idle_ms
+        .unwrap_or(BASH_QUIET_MS)
+        .clamp(BASH_MIN_QUIET_MS, BASH_MAX_QUIET_MS)
+        .min(wait_ms);
+    let (view, quiet) = jobs::global()
+        .wait_quiet(
+            &job_id,
+            &owner,
+            Duration::from_millis(quiet_ms),
+            Some(Duration::from_millis(wait_ms)),
+        )
         .await
         .ok_or_else(|| anyhow!("job {job_id} vanished before it settled"))?;
 
@@ -132,7 +152,12 @@ async fn bash(args: BashToolArgs, ctx: ToolContext) -> Result<String> {
     }
 
     jobs::global().arm_notice(&job_id, &owner);
-    Ok(render_promoted(&view, &delta, lossy, &spilled, wait_ms))
+    let reason = if quiet {
+        format!("no output for {quiet_ms}ms")
+    } else {
+        format!("waited {wait_ms}ms")
+    };
+    Ok(render_promoted(&view, &delta, lossy, &spilled, &reason))
 }
 
 #[allow(clippy::items_after_test_module)]
@@ -149,6 +174,7 @@ mod tests {
             command: command.to_owned(),
             workdir: Some("/tmp".to_owned()),
             timeout_ms,
+            idle_ms: None,
             background,
         }
     }
@@ -196,6 +222,55 @@ mod tests {
             .expect("the promoted job is still registered");
         assert_eq!(view.status, jobs::Status::Completed);
         jobs::global().remove(&id);
+    }
+
+    #[tokio::test]
+    async fn a_silent_foreground_call_is_promoted_before_its_timeout() {
+        let mut args = args("printf started; sleep 5", Some(60_000), false);
+        args.idle_ms = Some(1_000);
+        let started = std::time::Instant::now();
+        let output = BashTool.call(args, test_context()).await.unwrap();
+        assert!(
+            output.contains("was promoted to the background (no output for 1000ms)"),
+            "{output}"
+        );
+        assert!(output.contains("started"), "{output}");
+        assert!(started.elapsed().as_secs() < 4, "returned too late");
+
+        let id = output
+            .trim_start_matches('[')
+            .split_whitespace()
+            .next()
+            .expect("promoted text names the job")
+            .to_owned();
+        // Peek at the status without blocking: the job is still running, it
+        // was only handed back to the session.
+        let view = jobs::global()
+            .wait(&id, "agent:main:test", Some(Duration::from_millis(50)))
+            .await
+            .expect("the promoted job is still registered");
+        assert_eq!(view.status, jobs::Status::Running);
+        JobKillTool
+            .call(JobKillArgs { job_id: id.clone() }, test_context())
+            .await
+            .unwrap();
+        jobs::global()
+            .wait(&id, "agent:main:test", Some(Duration::from_secs(5)))
+            .await;
+        jobs::global().remove(&id);
+    }
+
+    #[tokio::test]
+    async fn output_keeps_a_foreground_call_alive_past_its_idle_window() {
+        let mut args = args(
+            "for _ in 1 2 3 4 5 6; do printf x; sleep 0.2; done; printf done",
+            Some(60_000),
+            false,
+        );
+        args.idle_ms = Some(1_000);
+        let output = BashTool.call(args, test_context()).await.unwrap();
+        assert!(!output.contains("promoted"), "{output}");
+        assert!(output.contains("[exit code: 0]"), "{output}");
     }
 
     #[tokio::test]
@@ -262,11 +337,11 @@ fn render_promoted(
     delta: &str,
     lossy: bool,
     spilled: &[std::path::PathBuf],
-    wait_ms: u64,
+    reason: &str,
 ) -> String {
     let mut out = format!(
-        "[{} was promoted to the background after {}ms; still running]\n",
-        view.id, wait_ms
+        "[{} was promoted to the background ({reason}); still running]\n",
+        view.id
     );
     if lossy {
         out.push_str("[earlier output was evicted; showing the retained tail]\n");

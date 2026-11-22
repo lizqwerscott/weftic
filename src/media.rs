@@ -4,11 +4,18 @@
 //! are addressed by the stable `media://inbound/<id>` handle stored on the
 //! event. This is a *second* resolver next to `Workspace`; the two are kept
 //! separate on purpose.
+//!
+//! Transfers are tracked in the media ledger (`database::media`) and driven by
+//! `download::MediaDownloads`, so a large attachment downloads in the
+//! background while the turn that mentions it goes on.
+
+pub mod download;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -19,18 +26,135 @@ use crate::event::{Event, EventOrigin, Media, MediaHandle, Part};
 use crate::identity::fnv1a;
 use crate::projection::InlineMedia;
 
-/// Per-file cap; the public Telegram Bot API cannot serve more than 20 MiB.
+/// Cap for media the gateway inlines or previews (images, voice, video,
+/// stickers); the public Telegram Bot API cannot serve more than 20 MiB.
 pub const MEDIA_MAX_BYTES: usize = 20 * 1024 * 1024;
+/// Cap for a file the user sent as a document. This is a gateway preference,
+/// not a platform ceiling: QQ hands over a signed CDN URL with no size field,
+/// so the only inbound limit is ours. A document is streamed to disk and
+/// handed to the model as a path, never inlined.
+pub const FILE_MAX_BYTES: usize = 200 * 1024 * 1024;
 /// Downloaded media older than this is pruned on startup.
 pub const MEDIA_TTL: Duration = Duration::from_secs(60 * 60 * 24 * 7);
 /// How long a single media download may take before it is abandoned.
 pub const MEDIA_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Files are up to ten times the media cap, so they get their own budget.
+pub const FILE_FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub type BoxedFetchFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Fetch raw bytes for a platform media handle. Implemented per channel.
+/// What an inbound part is: something the model can look at (photo, voice,
+/// video, sticker) or a file transfer. The two have different caps and
+/// different fetch budgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaClass {
+    Media,
+    File,
+}
+
+impl MediaClass {
+    pub fn of(part: &Part) -> Self {
+        match part {
+            Part::Document { .. } => Self::File,
+            Part::Photo { .. } | Part::Voice { .. } | Part::Sticker { .. } => Self::Media,
+            Part::Text { .. } => Self::Media,
+        }
+    }
+
+    /// The largest body this class may download.
+    pub fn max_bytes(self) -> usize {
+        match self {
+            Self::Media => MEDIA_MAX_BYTES,
+            Self::File => FILE_MAX_BYTES,
+        }
+    }
+
+    pub fn fetch_timeout(self) -> Duration {
+        match self {
+            Self::Media => MEDIA_FETCH_TIMEOUT,
+            Self::File => FILE_FETCH_TIMEOUT,
+        }
+    }
+}
+
+/// Bytes landing so far in one transfer, shared between a streaming fetcher
+/// and whoever reports progress into the ledger.
+#[derive(Debug, Default)]
+pub struct FetchProgress {
+    done: AtomicU64,
+    /// `0` means the channel did not announce a length.
+    total: AtomicU64,
+}
+
+impl FetchProgress {
+    /// Start a transfer, with the announced length when the channel has one.
+    pub fn new(total: Option<u64>) -> Self {
+        Self {
+            done: AtomicU64::new(0),
+            total: AtomicU64::new(total.unwrap_or(0)),
+        }
+    }
+
+    pub fn done(&self) -> u64 {
+        self.done.load(Ordering::Relaxed)
+    }
+
+    /// The total, when the channel announced one up front or mid-body.
+    pub fn total(&self) -> Option<u64> {
+        match self.total.load(Ordering::Relaxed) {
+            0 => None,
+            total => Some(total),
+        }
+    }
+
+    pub fn set_total(&self, total: u64) {
+        self.total.store(total, Ordering::Relaxed);
+    }
+
+    /// Record `bytes` more as written, returning the new total written.
+    pub fn advance(&self, bytes: u64) -> u64 {
+        self.done.fetch_add(bytes, Ordering::Relaxed) + bytes
+    }
+}
+
+/// Fetch raw bytes for a platform media handle. Implemented per channel. The
+/// channel decides whether its own limits are tighter than `class.max_bytes()`.
 pub trait MediaFetcher: Send + Sync {
-    fn fetch<'a>(&'a self, handle: &MediaHandle) -> BoxedFetchFuture<'a, Result<Vec<u8>>>;
+    fn fetch<'a>(
+        &'a self,
+        handle: &MediaHandle,
+        class: MediaClass,
+    ) -> BoxedFetchFuture<'a, Result<Vec<u8>>>;
+
+    /// Stream one handle into `dest`, reporting progress as bytes land.
+    ///
+    /// The default buffers the whole body first, which is fine for a channel
+    /// whose cap is a few MiB; a channel that accepts large files overrides
+    /// this so memory stays at roughly one block.
+    fn fetch_to<'a>(
+        &'a self,
+        handle: &'a MediaHandle,
+        class: MediaClass,
+        dest: &'a Path,
+        progress: &'a FetchProgress,
+    ) -> BoxedFetchFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            let bytes = self.fetch(handle, class).await?;
+            if bytes.len() > class.max_bytes() {
+                bail!(
+                    "media too large: {} bytes (cap {})",
+                    bytes.len(),
+                    class.max_bytes()
+                );
+            }
+
+            std::fs::write(dest, &bytes).with_context(|| format!("writing {}", dest.display()))?;
+            progress.set_total(bytes.len() as u64);
+            progress.advance(bytes.len() as u64);
+
+            Ok(bytes.len() as u64)
+        })
+    }
 }
 
 pub struct MediaStore {
@@ -69,7 +193,7 @@ impl MediaStore {
     }
 
     /// The single path component behind a `media://inbound/<id>` URI.
-    fn uri_id(uri: &str) -> Result<&str> {
+    pub fn uri_id(uri: &str) -> Result<&str> {
         uri.strip_prefix("media://inbound/")
             .ok_or_else(|| anyhow!("invalid-path: expected `media://inbound/<id>`, got `{uri}`"))
     }
@@ -92,13 +216,15 @@ impl MediaStore {
         self.path(id).map(|path| path.is_file()).unwrap_or(false)
     }
 
-    /// Store `bytes` under `id` atomically.
+    /// Store `bytes` under `id` atomically, with the media cap.
     pub fn save(&self, id: &str, bytes: &[u8]) -> Result<()> {
-        if bytes.len() > MEDIA_MAX_BYTES {
-            bail!(
-                "media too large: {} bytes (cap {MEDIA_MAX_BYTES})",
-                bytes.len()
-            );
+        self.save_with_cap(id, bytes, MEDIA_MAX_BYTES)
+    }
+
+    /// Store `bytes` under `id`, rejecting anything over `cap`.
+    pub fn save_with_cap(&self, id: &str, bytes: &[u8], cap: usize) -> Result<()> {
+        if bytes.len() > cap {
+            bail!("media too large: {} bytes (cap {cap})", bytes.len());
         }
 
         let path = self.path(id)?;
@@ -196,18 +322,17 @@ fn extension_for(mime: &str) -> Option<&'static str> {
 /// Download and store any media the batch references but the store is missing.
 /// Best-effort: failures only warn, so a missing file degrades to an
 /// unavailable reference rather than failing the turn.
-pub async fn ensure_loaded(
-    events: &[StoredEvent],
-    fetcher: &dyn MediaFetcher,
-    store: &MediaStore,
-    timeout: Duration,
-) {
+pub async fn ensure_loaded(events: &[StoredEvent], fetcher: &dyn MediaFetcher, store: &MediaStore) {
     for stored in events {
         let EventOrigin::Platform(platform) = &stored.event.origin else {
             continue;
         };
 
-        for media in platform.parts.iter().filter_map(part_media) {
+        for part in &platform.parts {
+            let Some(media) = part_media(part) else {
+                continue;
+            };
+            let class = MediaClass::of(part);
             let Some(uri) = &media.uri else {
                 continue;
             };
@@ -218,8 +343,10 @@ pub async fn ensure_loaded(
                 continue;
             }
 
-            match tokio::time::timeout(timeout, fetcher.fetch(&media.handle)).await {
-                Ok(Ok(bytes)) => match store.save(id, &bytes) {
+            match tokio::time::timeout(class.fetch_timeout(), fetcher.fetch(&media.handle, class))
+                .await
+            {
+                Ok(Ok(bytes)) => match store.save_with_cap(id, &bytes, class.max_bytes()) {
                     Ok(()) => {
                         tracing::debug!(target: "media", "stored {uri} ({} bytes)", bytes.len());
                     }
@@ -260,7 +387,8 @@ pub fn tag_event(event: &mut Event) {
     }
 }
 
-fn part_media(part: &Part) -> Option<&Media> {
+/// The media a part carries, if it carries one.
+pub fn part_media(part: &Part) -> Option<&Media> {
     match part {
         Part::Photo { media, .. }
         | Part::Voice { media, .. }
@@ -365,7 +493,11 @@ mod tests {
     struct FakeFetcher(Option<Vec<u8>>);
 
     impl MediaFetcher for FakeFetcher {
-        fn fetch<'a>(&'a self, _handle: &MediaHandle) -> BoxedFetchFuture<'a, Result<Vec<u8>>> {
+        fn fetch<'a>(
+            &'a self,
+            _handle: &MediaHandle,
+            _class: MediaClass,
+        ) -> BoxedFetchFuture<'a, Result<Vec<u8>>> {
             let result = match &self.0 {
                 Some(bytes) => Ok(bytes.clone()),
                 None => Err(anyhow!("boom")),
@@ -428,6 +560,31 @@ mod tests {
     }
 
     #[test]
+    fn a_document_gets_the_file_cap_and_media_keeps_the_smaller_one() {
+        let document = Part::Document {
+            media: Media {
+                handle: handle("doc"),
+                unique_id: MediaHandle::default(),
+                uri: None,
+                mime: Some("application/zip".to_string()),
+            },
+            file_name: Some("a.zip".to_string()),
+            caption: None,
+        };
+        let photo = media_part("photo", None);
+
+        assert_eq!(MediaClass::of(&document), MediaClass::File);
+        assert_eq!(MediaClass::of(&photo), MediaClass::Media);
+        assert_eq!(MediaClass::of(&document).max_bytes(), FILE_MAX_BYTES);
+        assert_eq!(MediaClass::of(&photo).max_bytes(), MEDIA_MAX_BYTES);
+        assert_eq!(
+            MediaClass::of(&document).fetch_timeout(),
+            FILE_FETCH_TIMEOUT
+        );
+        assert_eq!(MediaClass::of(&photo).fetch_timeout(), MEDIA_FETCH_TIMEOUT);
+    }
+
+    #[test]
     fn save_rejects_a_file_over_the_cap() {
         let store = store();
         let too_big = vec![0u8; MEDIA_MAX_BYTES + 1];
@@ -462,7 +619,7 @@ mod tests {
         let events = vec![stored_media(media_part("file", Some(uri.clone())))];
 
         let fetcher = FakeFetcher(Some(b"bytes".to_vec()));
-        ensure_loaded(&events, &fetcher, &store, MEDIA_FETCH_TIMEOUT).await;
+        ensure_loaded(&events, &fetcher, &store).await;
 
         let id = MediaStore::id_for(&handle("file"), Some("image/jpeg"));
         assert_eq!(std::fs::read(store.root().join(&id)).unwrap(), b"bytes");
@@ -474,7 +631,7 @@ mod tests {
         let uri = MediaStore::uri(&handle("file"), Some("image/jpeg"));
         let events = vec![stored_media(media_part("file", Some(uri)))];
 
-        ensure_loaded(&events, &FakeFetcher(None), &store, MEDIA_FETCH_TIMEOUT).await;
+        ensure_loaded(&events, &FakeFetcher(None), &store).await;
 
         assert!(!store.contains(&MediaStore::id_for(&handle("file"), Some("image/jpeg"))));
     }
