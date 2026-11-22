@@ -1,9 +1,11 @@
 //! Normalizing QQ dispatches into domain events.
 //!
-//! Only the two message dispatches this channel subscribes to are modeled:
-//! `C2C_MESSAGE_CREATE` (a direct chat) and `GROUP_AT_MESSAGE_CREATE`
-//! (a group message that mentions the bot). Everything else — interactions,
-//! friend and group lifecycle — is ignored until a feature needs it.
+//! The message dispatches this channel subscribes to are modeled:
+//! `C2C_MESSAGE_CREATE` (a direct chat), `GROUP_AT_MESSAGE_CREATE` (a group
+//! message that mentions the bot) and `GROUP_MESSAGE_CREATE` (the full-mode
+//! variant: every group message, with `mentions[].is_you` marking a bot
+//! mention). Everything else — interactions, friend and group lifecycle — is
+//! ignored until a feature needs it.
 
 use serde_json::Value;
 
@@ -17,6 +19,9 @@ use crate::identity::member_ref;
 
 const C2C_MESSAGE_CREATE: &str = "C2C_MESSAGE_CREATE";
 const GROUP_AT_MESSAGE_CREATE: &str = "GROUP_AT_MESSAGE_CREATE";
+/// The full-mode group dispatch: sent for every group message once the bot has
+/// "receive all messages" enabled. The bot mention is carried in `mentions`.
+const GROUP_MESSAGE_CREATE: &str = "GROUP_MESSAGE_CREATE";
 
 pub struct QqbotAdapter {
     account_id: String,
@@ -49,7 +54,8 @@ impl ChannelAdapter for QqbotAdapter {
 
         let event = match kind {
             C2C_MESSAGE_CREATE => Some(self.direct(data)?),
-            GROUP_AT_MESSAGE_CREATE => Some(self.group(data)?),
+            GROUP_AT_MESSAGE_CREATE => Some(self.group(data, true)?),
+            GROUP_MESSAGE_CREATE => Some(self.group(data, mentions_bot(data))?),
             _ => None,
         };
 
@@ -62,27 +68,38 @@ impl QqbotAdapter {
         let openid = field(data, "author.user_openid")?;
         let target = DeliveryTarget::direct(Channel::QQ, &self.account_id, openid);
 
-        self.event(data, target, openid, Vec::new())
+        let content = field(data, "content")?;
+
+        self.event(data, target, openid, Vec::new(), content)
     }
 
-    fn group(&self, data: &Value) -> Result<Event, AdapterError> {
+    /// A group message. `mentioned` says whether the bot itself was @'d: in
+    /// full mode every message arrives, so the flag comes from `is_you`.
+    fn group(&self, data: &Value, mentioned: bool) -> Result<Event, AdapterError> {
         let group_openid = field(data, "group_openid")?;
         let member_openid = field(data, "author.member_openid")?;
         let target = DeliveryTarget::group(Channel::QQ, &self.account_id, group_openid);
 
-        // The dispatch only exists because the bot was mentioned, and QQ does
-        // not put the mention in the content: synthesize it so the access gate
-        // and the prompt both see a real mention of the bot.
-        let mention = Mention {
-            actor: None,
-            platform_id: None,
-            username: None,
-            name: "bot".to_string(),
-            is_bot: true,
-            is_self: true,
+        // In full mode QQ puts the mention in the content as `<@openid>`; turn
+        // it back into text so the model never sees raw openids.
+        let content = clean_group_content(field(data, "content")?, data);
+
+        // QQ does not put an @ of the bot in the content of the AT dispatch:
+        // synthesize it so the access gate and the prompt see a real mention.
+        let mentions = if mentioned {
+            vec![Mention {
+                actor: None,
+                platform_id: None,
+                username: None,
+                name: "bot".to_string(),
+                is_bot: true,
+                is_self: true,
+            }]
+        } else {
+            Vec::new()
         };
 
-        self.event(data, target, member_openid, vec![mention])
+        self.event(data, target, member_openid, mentions, &content)
     }
 
     fn event(
@@ -91,9 +108,9 @@ impl QqbotAdapter {
         target: DeliveryTarget,
         sender_platform_id: &str,
         mentions: Vec<Mention>,
+        content: &str,
     ) -> Result<Event, AdapterError> {
         let message_id = field(data, "id")?;
-        let content = field(data, "content")?;
         let sender = member_ref(Channel::QQ, &self.account_id, sender_platform_id);
 
         Ok(Event {
@@ -126,6 +143,54 @@ impl QqbotAdapter {
             })),
         })
     }
+}
+
+/// Whether the full-mode `mentions` list contains the bot itself. Only
+/// `is_you` is authoritative; an `@全体成员` entry has `scope = all` and does
+/// not address this bot directly.
+fn mentions_bot(data: &Value) -> bool {
+    data.get("mentions")
+        .and_then(Value::as_array)
+        .is_some_and(|mentions| {
+            mentions
+                .iter()
+                .any(|mention| mention.get("is_you").and_then(Value::as_bool) == Some(true))
+        })
+}
+
+/// Full-mode group messages embed mentions as `<@member_openid>` (and
+/// `<@all>`), while `mentions` carries the display names. Rewrite them into
+/// `@name` and drop any placeholder without a matching entry, so no openid
+/// leaks into the prompt.
+fn clean_group_content(content: &str, data: &Value) -> String {
+    let mut text = content.replace("<@all>", "@全体成员");
+
+    if let Some(mentions) = data.get("mentions").and_then(Value::as_array) {
+        for mention in mentions {
+            let id = mention
+                .get("member_openid")
+                .and_then(Value::as_str)
+                .or_else(|| mention.get("id").and_then(Value::as_str));
+            let name = mention
+                .get("member_nickname")
+                .and_then(Value::as_str)
+                .or_else(|| mention.get("username").and_then(Value::as_str))
+                .unwrap_or("成员");
+
+            if let Some(id) = id {
+                text = text.replace(&format!("<@{id}>"), &format!("@{name}"));
+            }
+        }
+    }
+
+    while let Some(start) = text.find("<@") {
+        let Some(end) = text[start..].find('>') else {
+            break;
+        };
+        text.replace_range(start..start + end + 1, "");
+    }
+
+    text.trim().to_string()
 }
 
 /// The message body as parts: the text (always present, possibly empty) then
@@ -337,6 +402,117 @@ mod tests {
         );
         assert_eq!(platform.envelope.mentions.len(), 1);
         assert!(platform.envelope.mentions[0].is_self);
+    }
+
+    fn full_group_payload(content: &str) -> Value {
+        json!({
+            "id": "msg-3",
+            "content": content,
+            "timestamp": "2026-01-02T03:04:05Z",
+            "group_openid": "group-1",
+            "author": {"member_openid": "member-1", "member_nickname": "小明"},
+            "mentions": [
+                {"member_openid": "bot-1", "username": "weftic", "is_you": true, "scope": "single"},
+                {"member_openid": "member-2", "username": "小红", "is_you": false, "scope": "single"}
+            ]
+        })
+    }
+
+    #[test]
+    fn a_full_mode_group_mention_is_normalized() {
+        let events = adapter()
+            .normalize(&raw(
+                GROUP_MESSAGE_CREATE,
+                full_group_payload("<@bot-1> 中午好"),
+            ))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(
+            platform.target,
+            DeliveryTarget::group(Channel::QQ, "default", "group-1")
+        );
+        assert_eq!(platform.envelope.mentions.len(), 1);
+        assert!(platform.envelope.mentions[0].is_self);
+        assert_eq!(
+            platform.parts,
+            vec![Part::Text {
+                text: "@weftic 中午好".to_string(),
+                entities: vec![]
+            }]
+        );
+    }
+
+    #[test]
+    fn a_full_mode_group_message_without_the_bot_is_kept_as_context() {
+        let mut payload = full_group_payload("<@member-2> 你好");
+        payload["mentions"] = json!([
+            {"member_openid": "member-2", "username": "小红", "is_you": false, "scope": "single"}
+        ]);
+
+        let events = adapter()
+            .normalize(&raw(GROUP_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert!(platform.envelope.mentions.is_empty());
+        assert_eq!(
+            platform.parts,
+            vec![Part::Text {
+                text: "@小红 你好".to_string(),
+                entities: vec![]
+            }]
+        );
+    }
+
+    #[test]
+    fn an_at_all_is_not_a_bot_mention() {
+        let mut payload = full_group_payload("<@all> 注意");
+        payload["mentions"] = json!([
+            {"member_openid": "all", "username": "全体成员", "is_you": false, "scope": "all"}
+        ]);
+
+        let events = adapter()
+            .normalize(&raw(GROUP_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert!(platform.envelope.mentions.is_empty());
+        assert_eq!(
+            platform.parts,
+            vec![Part::Text {
+                text: "@全体成员 注意".to_string(),
+                entities: vec![]
+            }]
+        );
+    }
+
+    #[test]
+    fn an_unmatched_mention_placeholder_is_removed() {
+        let mut payload = full_group_payload("<@ghost> hi");
+        payload["mentions"] = json!([]);
+
+        let events = adapter()
+            .normalize(&raw(GROUP_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert!(platform.envelope.mentions.is_empty());
+        assert_eq!(
+            platform.parts,
+            vec![Part::Text {
+                text: "hi".to_string(),
+                entities: vec![]
+            }]
+        );
     }
 
     #[test]
