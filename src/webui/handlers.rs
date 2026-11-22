@@ -182,6 +182,24 @@ pub struct ChatsParams {
     limit: Option<usize>,
 }
 
+/// Re-derive the chat ledger from the event log. Everything the ledger holds is
+/// a function of the events, so this is safe to run more than once and is the
+/// repair path for a database that predates the ledger.
+pub async fn rebuild_ledger(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let rebuilt = state
+        .db
+        .rebuild_ledger()
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "events": rebuilt.events,
+        "chats": rebuilt.chats,
+        "memberships": rebuilt.memberships,
+        "scoped": rebuilt.scoped,
+    })))
+}
+
 pub async fn chats(
     State(state): State<AppState>,
     Query(params): Query<ChatsParams>,

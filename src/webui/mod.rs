@@ -101,6 +101,10 @@ pub fn router(
         .route("/api/reply-decisions", get(handlers::reply_decisions))
         .route("/api/reply-evaluations", get(handlers::reply_evaluations))
         .route("/api/chats", get(handlers::chats))
+        .route(
+            "/api/ledger/rebuild",
+            axum::routing::post(handlers::rebuild_ledger),
+        )
         .route("/api/chats/{id}", get(handlers::chat_detail))
         .route("/api/scopes", get(handlers::scopes))
         .route("/api/scopes/union", post(handlers::set_union))
@@ -430,6 +434,37 @@ mod tests {
         assert_eq!(body["scopes"][0]["events"], 1);
         assert_eq!(body["scopes"][0]["chats"][0]["chat_type"], "group");
         assert_eq!(body["scopes"][0]["chats"][0]["title"], "-100");
+    }
+
+    #[tokio::test]
+    async fn the_ledger_api_rebuilds_what_the_events_already_hold() {
+        use crate::channel::{Channel, DeliveryTarget};
+        use crate::event::{ActorRef, Event};
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        for member in ["member_a", "member_b"] {
+            let event = Event::platform_text(
+                DeliveryTarget::group(Channel::Telegram, "default", "-100"),
+                ActorRef::new(member),
+                "1".to_string(),
+                "hi",
+            );
+            db.append_event(&event).await.expect("append");
+        }
+
+        let app = router(
+            db,
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        );
+
+        let response = post_json(app.clone(), "/api/ledger/rebuild", "{}").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (status, body) = get_json(app, "/api/chats").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["total"], 1, "the events were folded into one chat");
+        assert_eq!(body["chats"][0]["members"], 2);
     }
 
     #[tokio::test]

@@ -194,6 +194,54 @@ impl Database {
         .await
     }
 
+    /// Every stored event in ingest order: the input a ledger rebuild folds.
+    pub async fn all_events(&self) -> Result<Vec<EventRecord>> {
+        self.read(|conn| {
+            let mut statement =
+                conn.prepare("SELECT id, data, thread_id, route, scope FROM events ORDER BY id")?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+
+            let mut records = Vec::new();
+            for row in rows {
+                let (id, data, thread_id, route, scope) = row?;
+                let event: Event = serde_json::from_str(&data)
+                    .with_context(|| format!("deserializing stored event {id}"))?;
+                records.push(EventRecord {
+                    id: EventId(id as u64),
+                    event,
+                    thread_id,
+                    route,
+                    scope,
+                });
+            }
+
+            Ok(records)
+        })
+        .await
+    }
+
+    /// The scope snapshot on one event.
+    pub async fn event_scope(&self, id: EventId) -> Result<Option<String>> {
+        self.read(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT scope FROM events WHERE id = ?1",
+                    params![id.0 as i64],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+        .await
+    }
+
     pub async fn get_event(&self, id: EventId) -> Result<Option<StoredEvent>> {
         self.read(move |conn| {
             let data: Option<String> = conn

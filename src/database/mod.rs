@@ -12,6 +12,7 @@ pub mod decisions;
 pub mod events;
 pub mod identities;
 pub mod jobs;
+pub mod ledger;
 pub mod media;
 pub mod memory;
 pub mod persons;
