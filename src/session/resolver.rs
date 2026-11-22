@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::access::{AccessPolicy, Admission, SoftTrigger};
+use crate::access::{AccessPolicy, AccessStore, Admission, SoftTrigger};
 use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode};
 use crate::channel::registry::ChannelRegistry;
 use crate::channel::{Channel, ChannelChatType, DeliveryTarget, SessionKey};
@@ -20,7 +20,7 @@ pub struct SessionResolver {
     channel_templates: HashMap<Channel, ChannelTemplates>,
     registry: Arc<ChannelRegistry>,
     permissions: Permissions,
-    access: AccessPolicy,
+    access: Arc<AccessStore>,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +50,24 @@ impl SessionResolver {
         permissions: Permissions,
         access: AccessPolicy,
     ) -> Self {
+        Self::with_access_store(
+            workspace_base,
+            channel_templates,
+            registry,
+            permissions,
+            Arc::new(AccessStore::new(access)),
+        )
+    }
+
+    /// Same, with a policy store the runtime already holds — the webui swaps
+    /// the policy through this handle, so an edit lands without a restart.
+    pub fn with_access_store(
+        workspace_base: PathBuf,
+        channel_templates: HashMap<Channel, ChannelTemplates>,
+        registry: Arc<ChannelRegistry>,
+        permissions: Permissions,
+        access: Arc<AccessStore>,
+    ) -> Self {
         Self {
             workspace_base,
             channel_templates,
@@ -59,15 +77,20 @@ impl SessionResolver {
         }
     }
 
+    /// The live policy handle, so the webui can publish an edit.
+    pub fn access_store(&self) -> Arc<AccessStore> {
+        self.access.clone()
+    }
+
     /// The access gate: whether this inbound event may open a turn at all.
     /// Runs before a session is created (`SessionManager::ingest`).
     pub fn admit(&self, event: &Event) -> Admission {
-        self.access.decide(event)
+        self.access.policy().decide(event)
     }
 
     /// Admission with the optional soft-trigger layer (names/watch).
     pub fn admit_with(&self, event: &Event, soft: Option<SoftTrigger<'_>>) -> Admission {
-        self.access.decide_with(event, soft)
+        self.access.policy().decide_with(event, soft)
     }
 
     /// The media downloader for `channel`, if the channel has one.

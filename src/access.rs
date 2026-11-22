@@ -4,13 +4,16 @@
 //! silently (no refusal text, no turn); the caller still records it for
 //! audit/dedup.
 
+use std::sync::Arc;
+
+use arc_swap::ArcSwap;
 use serde::Deserialize;
 
 use crate::channel::{Channel, ChannelChatType, DeliveryTarget};
 use crate::event::{Envelope, Event, EventOrigin, Part};
 
 /// Surface + per-group access policy, loaded from `[access]`.
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 pub struct AccessPolicy {
     /// Principals allowed to open a DM, e.g. `telegram:123456`.
     #[serde(default)]
@@ -20,13 +23,41 @@ pub struct AccessPolicy {
     pub groups: Vec<GroupAccess>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct GroupAccess {
     /// Group target id, e.g. `telegram:-100123`.
     pub id: String,
     /// Members that must be ignored, e.g. `telegram:999`; default is allow-all.
     #[serde(default)]
     pub deny: Vec<String>,
+}
+
+/// The live policy: one immutable snapshot, swapped whole when the operator
+/// edits the rules. Readers never block and never see a half-applied edit.
+pub struct AccessStore {
+    policy: ArcSwap<AccessPolicy>,
+}
+
+impl AccessStore {
+    pub fn new(policy: AccessPolicy) -> Self {
+        Self {
+            policy: ArcSwap::from_pointee(policy),
+        }
+    }
+
+    pub fn policy(&self) -> Arc<AccessPolicy> {
+        self.policy.load_full()
+    }
+
+    pub fn replace(&self, policy: AccessPolicy) {
+        self.policy.store(Arc::new(policy));
+    }
+}
+
+impl Default for AccessStore {
+    fn default() -> Self {
+        Self::new(AccessPolicy::default())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -5,6 +5,7 @@ use tokio::task::JoinSet;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+use weftic::access::AccessStore;
 use weftic::agent_engine::AgentEngine;
 use weftic::config::{Config, model_provider::ChatModel};
 use weftic::database::Database;
@@ -67,14 +68,25 @@ async fn main() -> Result<()> {
     if let Err(error) = weftic::jobs::global().attach((*database).clone()).await {
         tracing::warn!(%error, "could not attach the job registry to the database");
     }
+    // The access gate lives in the database; `[access]` only seeds an empty
+    // table on first boot, so an edit through the webui survives a restart.
+    if database.access_rules().await?.is_empty() {
+        let seeded = database.seed_access_rules(&config.access).await?;
+        if seeded {
+            info!("seeded the access rules from [access]");
+        }
+    }
+    let access = Arc::new(AccessStore::new(database.access_policy().await?));
+
     let downloads =
         weftic::media::download::MediaDownloads::new(media.clone(), database.clone(), 4);
     let webui = config.webui.enabled.then(|| {
         let db = database.clone();
         let media = media.clone();
+        let access = access.clone();
         let webui_config = config.webui.clone();
         tokio::spawn(async move {
-            if let Err(error) = weftic::webui::serve(db, media, &webui_config).await {
+            if let Err(error) = weftic::webui::serve(db, media, access, &webui_config).await {
                 tracing::error!(%error, "webui server stopped");
             }
         })
@@ -159,12 +171,12 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let resolver = SessionResolver::new(
+    let resolver = SessionResolver::with_access_store(
         config.workspace.base.clone(),
         channel_templates,
         registry.clone(),
         config.permissions.clone(),
-        config.access.clone(),
+        access,
     );
     let router = config.super_agent.enabled.then(|| {
         weftic::router::spawn_with_reply_decision(

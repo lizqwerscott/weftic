@@ -23,7 +23,9 @@ use axum::{
 use serde_json::json;
 use tower_http::services::ServeDir;
 
-use crate::{config::webui::WebuiConfig, database::Database, media::MediaStore};
+use crate::{
+    access::AccessStore, config::webui::WebuiConfig, database::Database, media::MediaStore,
+};
 
 /// The single router session key (see \`src/router.rs\`).
 pub const ROUTER_SESSION_KEY: &str = "agent:main:router";
@@ -32,6 +34,9 @@ pub const ROUTER_SESSION_KEY: &str = "agent:main:router";
 pub struct AppState {
     pub db: Arc<Database>,
     pub media: Arc<MediaStore>,
+    /// The live gate. Editing a rule republishes this snapshot, so the new
+    /// policy applies to the next inbound event without a restart.
+    pub access: Arc<AccessStore>,
     pub token: String,
 }
 
@@ -79,10 +84,16 @@ impl IntoResponse for ApiError {
 }
 
 /// Build the app without binding a port; tests drive it with \`oneshot\`.
-pub fn router(db: Arc<Database>, media: Arc<MediaStore>, token: impl Into<String>) -> Router {
+pub fn router(
+    db: Arc<Database>,
+    media: Arc<MediaStore>,
+    access: Arc<AccessStore>,
+    token: impl Into<String>,
+) -> Router {
     let state = AppState {
         db,
         media,
+        access,
         token: token.into(),
     };
 
@@ -94,6 +105,12 @@ pub fn router(db: Arc<Database>, media: Arc<MediaStore>, token: impl Into<String
         .route("/api/reply-evaluations", get(handlers::reply_evaluations))
         .route("/api/chats", get(handlers::chats))
         .route("/api/chats/{id}", get(handlers::chat_detail))
+        .route("/api/access", get(handlers::access))
+        .route("/api/access/rules", post(handlers::add_access_rule))
+        .route(
+            "/api/access/rules/{id}",
+            axum::routing::delete(handlers::delete_access_rule),
+        )
         .route("/api/persons", get(handlers::persons))
         .route("/api/persons/claim", post(handlers::claim_person))
         .route("/api/persons/unlink", post(handlers::unlink_person))
@@ -129,10 +146,11 @@ pub fn router(db: Arc<Database>, media: Arc<MediaStore>, token: impl Into<String
 pub fn app(
     db: Arc<Database>,
     media: Arc<MediaStore>,
+    access: Arc<AccessStore>,
     token: impl Into<String>,
     assets: Option<PathBuf>,
 ) -> Router {
-    let api = router(db, media, token);
+    let api = router(db, media, access, token);
     match assets {
         Some(dir) => api.fallback_service(ServeDir::new(dir)),
         None => api,
@@ -144,7 +162,12 @@ async fn api_not_found() -> ApiError {
 }
 
 /// Serve until the process is asked to stop.
-pub async fn serve(db: Arc<Database>, media: Arc<MediaStore>, config: &WebuiConfig) -> Result<()> {
+pub async fn serve(
+    db: Arc<Database>,
+    media: Arc<MediaStore>,
+    access: Arc<AccessStore>,
+    config: &WebuiConfig,
+) -> Result<()> {
     let token = config
         .token
         .clone()
@@ -160,9 +183,9 @@ pub async fn serve(db: Arc<Database>, media: Arc<MediaStore>, config: &WebuiConf
                     dir.display()
                 );
             }
-            app(db, media, token, Some(dir))
+            app(db, media, access, token, Some(dir))
         }
-        None => app(db, media, token, None),
+        None => app(db, media, access, token, None),
     };
 
     if config.assets.is_some() {
@@ -222,7 +245,12 @@ mod tests {
 
     async fn app() -> Router {
         let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
-        router(db, media_store(), "secret-token")
+        router(
+            db,
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        )
     }
 
     fn media_store() -> Arc<MediaStore> {
@@ -282,7 +310,12 @@ mod tests {
         })
         .await
         .expect("observe");
-        let app = router(db, media_store(), "secret-token");
+        let app = router(
+            db,
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        );
 
         let response = post_json(
             app.clone(),
@@ -333,13 +366,90 @@ mod tests {
         assert_eq!(body["message"], "a claim needs at least one ref");
     }
 
+    async fn delete_json(app: Router, uri: &str) -> axum::response::Response {
+        app.oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(uri)
+                .header(header::AUTHORIZATION, "Bearer secret-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_access_api_edits_the_live_gate() {
+        use crate::access::AccessPolicy;
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let access = Arc::new(AccessStore::new(AccessPolicy::default()));
+        let app = router(db, media_store(), access.clone(), "secret-token");
+
+        let response = post_json(
+            app.clone(),
+            "/api/access/rules",
+            r#"{"kind":"dm","subject":"telegram:123"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let id = body["rule"]["id"].as_i64().expect("rule id");
+        assert_eq!(access.policy().dm_allow, vec!["telegram:123".to_string()]);
+
+        let response = post_json(
+            app.clone(),
+            "/api/access/rules",
+            r#"{"kind":"dm","subject":"telegram:123"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (_, listing) = get_json(app.clone(), "/api/access").await;
+        assert_eq!(listing["rules"].as_array().expect("rules").len(), 1);
+
+        let response = post_json(
+            app.clone(),
+            "/api/access/rules",
+            r#"{"kind":"deny","subject":"telegram:-100"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        assert_eq!(body["message"], "a deny rule needs an actor");
+
+        let response = post_json(
+            app.clone(),
+            "/api/access/rules",
+            r#"{"kind":"weird","subject":"telegram:1"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        assert_eq!(body["message"], "unknown access rule kind `weird`");
+
+        let response = delete_json(app.clone(), &format!("/api/access/rules/{id}")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(access.policy().dm_allow.is_empty());
+
+        let response = delete_json(app.clone(), &format!("/api/access/rules/{id}")).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = body_json(response).await;
+        assert_eq!(body["message"], format!("access rule {id} not found"));
+    }
+
     #[tokio::test]
     async fn jobs_api_lists_persisted_jobs() {
         let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
         db.record_job_started("job-1", "agent:main:worker:w1", "cargo test", 1, "inst")
             .await
             .expect("record");
-        let app = router(db, media_store(), "secret-token");
+        let app = router(
+            db,
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        );
 
         let response = app
             .oneshot(
@@ -410,7 +520,10 @@ mod tests {
         .expect("report");
         db.finish_worker("w1", "done").await.expect("finish");
 
-        (router(db, media_store(), "t"), thread.as_str().to_string())
+        (
+            router(db, media_store(), Arc::new(AccessStore::default()), "t"),
+            thread.as_str().to_string(),
+        )
     }
 
     #[tokio::test]
@@ -438,7 +551,12 @@ mod tests {
         )
         .await
         .expect("decision");
-        let app = router(db, media_store(), "secret-token");
+        let app = router(
+            db,
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        );
 
         let response = app
             .oneshot(
@@ -467,7 +585,12 @@ mod tests {
         db.append_reply_evaluation("thread-b", "嗯", 0.2, "too short")
             .await
             .expect("evaluation");
-        let app = router(db, media_store(), "secret-token");
+        let app = router(
+            db,
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        );
 
         let response = app
             .oneshot(
@@ -667,7 +790,12 @@ mod tests {
             .await
             .expect("bind");
         let address = listener.local_addr().expect("address");
-        let app = router(db, media_store(), "tcp-token");
+        let app = router(
+            db,
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "tcp-token",
+        );
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
 
         let body = reqwest::get(format!("http://{address}/api/health"))
@@ -712,7 +840,13 @@ mod tests {
         std::fs::write(dir.join("assets/app.js"), "console.log('app')").expect("asset");
 
         let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
-        let app = super::app(db, media_store(), "secret-token", Some(dir));
+        let app = super::app(
+            db,
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+            Some(dir),
+        );
 
         let index = app.clone().oneshot(get("/")).await.expect("response");
         assert_eq!(index.status(), StatusCode::OK);
@@ -772,7 +906,7 @@ mod tests {
         .await
         .expect("record sent file");
 
-        let app = router(db, media, "secret-token");
+        let app = router(db, media, Arc::new(AccessStore::default()), "secret-token");
 
         let listing = app
             .clone()

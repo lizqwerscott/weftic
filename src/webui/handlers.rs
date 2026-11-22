@@ -11,7 +11,10 @@ use serde_json::{Value, json};
 
 use crate::{
     channel::SessionKey,
-    database::{Database, call_metrics::CallMetricRow, events::EventQuery, persons::PersonRow},
+    database::{
+        Database, access::AccessRule, call_metrics::CallMetricRow, events::EventQuery,
+        persons::PersonRow,
+    },
     event::ActorRef,
     session::history::TurnStatus,
 };
@@ -225,6 +228,87 @@ fn chat_json(row: &crate::database::chats::ChatRow) -> Value {
         "members": row.members,
         "first_seen": super::views::iso(row.first_seen),
         "last_seen": super::views::iso(row.last_seen),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AccessRuleRequest {
+    kind: String,
+    subject: String,
+    #[serde(default)]
+    actor: Option<String>,
+}
+
+pub async fn access(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let db = &state.db;
+    let rules = db.access_rules().await.map_err(ApiError::internal)?;
+    let policy = state.access.policy();
+
+    Ok(Json(json!({
+        "rules": rules.iter().map(rule_json).collect::<Vec<_>>(),
+        "policy": {
+            "dm_allow": policy.dm_allow,
+            "groups": policy.groups.iter().map(|group| json!({
+                "id": group.id,
+                "deny": group.deny,
+            })).collect::<Vec<_>>(),
+        },
+    })))
+}
+
+pub async fn add_access_rule(
+    State(state): State<AppState>,
+    Json(body): Json<AccessRuleRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let id = state
+        .db
+        .add_access_rule(&body.kind, &body.subject, body.actor.as_deref())
+        .await
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    publish_access(&state).await?;
+
+    let rule = state
+        .db
+        .access_rule(id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found(format!("access rule {id} not found")))?;
+
+    Ok(Json(json!({ "rule": rule_json(&rule) })))
+}
+
+pub async fn delete_access_rule(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let removed = state
+        .db
+        .remove_access_rule(id)
+        .await
+        .map_err(ApiError::internal)?;
+    if !removed {
+        return Err(ApiError::not_found(format!("access rule {id} not found")));
+    }
+    publish_access(&state).await?;
+
+    Ok(Json(json!({ "removed": true, "id": id })))
+}
+
+/// Republish the gate after a rule change, so it applies to the next event.
+async fn publish_access(state: &AppState) -> Result<(), ApiError> {
+    let policy = state.db.access_policy().await.map_err(ApiError::internal)?;
+    state.access.replace(policy);
+
+    Ok(())
+}
+
+fn rule_json(rule: &AccessRule) -> Value {
+    json!({
+        "id": rule.id,
+        "kind": rule.kind,
+        "subject": rule.subject,
+        "actor": rule.actor,
+        "created_at": super::views::iso(rule.created_at),
     })
 }
 
