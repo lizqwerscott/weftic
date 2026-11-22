@@ -312,6 +312,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_api_shows_the_names_a_ref_was_seen_under() {
+        use crate::{channel::Channel, event::ActorRef, identity::ObservedIdentity};
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        for name in ["小明", "阿明"] {
+            db.observe_identity(&ObservedIdentity {
+                reference: ActorRef::new("member_a"),
+                channel: Channel::QQ,
+                account_id: "default".to_string(),
+                platform_id: "qq-1".to_string(),
+                name: Some(name.to_string()),
+                chat_scope: Some("group-1".to_string()),
+            })
+            .await
+            .expect("observe");
+        }
+        let app = router(
+            db,
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        );
+
+        let (status, unclaimed) = get_json(app.clone(), "/api/identities/unclaimed").await;
+        assert_eq!(status, StatusCode::OK);
+        let names = unclaimed["identities"][0]["names"]
+            .as_array()
+            .expect("names")
+            .iter()
+            .map(|entry| entry["name"].as_str().expect("name").to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["阿明".to_string(), "小明".to_string()]);
+
+        let response = post_json(
+            app.clone(),
+            "/api/persons/claim",
+            r#"{"refs":["member_a"],"display_name":"阿明"}"#,
+        )
+        .await;
+        let body = body_json(response).await;
+        let id = body["person"]["id"]
+            .as_str()
+            .expect("person id")
+            .to_string();
+
+        let (status, detail) = get_json(app.clone(), &format!("/api/persons/{id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            detail["identities"][0]["names"]
+                .as_array()
+                .expect("names")
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
     async fn the_persons_api_claims_lists_and_unlinks_refs() {
         use crate::{channel::Channel, event::ActorRef, identity::ObservedIdentity};
 

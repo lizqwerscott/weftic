@@ -30,6 +30,10 @@ use super::{
 const DEFAULT_LIMIT: usize = 200;
 const MAX_LIMIT: usize = 1000;
 
+/// How many earlier names to show per ref; a rename history longer than this
+/// says nothing the first few do not.
+const NAME_HISTORY_LIMIT: usize = 8;
+
 pub async fn health() -> Json<Value> {
     Json(json!({ "ok": true }))
 }
@@ -524,9 +528,24 @@ pub async fn person_detail(
     };
     let refs = db.person_refs(&id).await.map_err(ApiError::internal)?;
     let chats = db.person_chats(&id).await.map_err(ApiError::internal)?;
+    let actors: Vec<ActorRef> = refs
+        .iter()
+        .map(|reference| ActorRef::new(reference.clone()))
+        .collect();
+    let histories = db
+        .name_histories(&actors, NAME_HISTORY_LIMIT)
+        .await
+        .map_err(ApiError::internal)?;
 
     Ok(Json(json!({
-        "person": person_json(&PersonRow { person, refs }),
+        "person": person_json(&PersonRow { person, refs: refs.clone() }),
+        "identities": refs.iter().map(|reference| {
+            let actor = ActorRef::new(reference.clone());
+            json!({
+                "ref": reference,
+                "names": name_history_json(histories.get(&actor)),
+            })
+        }).collect::<Vec<_>>(),
         "chats": chats.iter().map(|chat| json!({
             "chat_id": chat.chat_id,
             "channel": chat.channel,
@@ -596,16 +615,46 @@ pub async fn unclaimed_identities(
         .unclaimed_refs(clamp_limit(params.limit))
         .await
         .map_err(ApiError::internal)?;
+    let refs: Vec<ActorRef> = rows
+        .iter()
+        .map(|row| ActorRef::new(row.reference.clone()))
+        .collect();
+    let histories = state
+        .db
+        .name_histories(&refs, NAME_HISTORY_LIMIT)
+        .await
+        .map_err(ApiError::internal)?;
 
     Ok(Json(json!({
         "total": rows.len(),
-        "identities": rows.iter().map(|row| json!({
-            "ref": row.reference,
-            "name": row.name,
-            "chats": row.chats,
-            "last_seen": super::views::iso(row.last_seen),
-        })).collect::<Vec<_>>(),
+        "identities": rows.iter().map(|row| {
+            let reference = ActorRef::new(row.reference.clone());
+            json!({
+                "ref": row.reference,
+                "name": row.name,
+                "names": name_history_json(histories.get(&reference)),
+                "chats": row.chats,
+                "last_seen": super::views::iso(row.last_seen),
+            })
+        }).collect::<Vec<_>>(),
     })))
+}
+
+/// The names a ref was seen under, newest sighting first.
+fn name_history_json(history: Option<&Vec<crate::database::identities::NameRecord>>) -> Value {
+    match history {
+        None => json!([]),
+        Some(records) => json!(
+            records
+                .iter()
+                .map(|record| json!({
+                    "name": record.name,
+                    "first_seen": super::views::iso(record.first_seen),
+                    "last_seen": super::views::iso(record.last_seen),
+                }))
+                .collect::<Vec<_>>()
+        ),
+    }
 }
 
 fn person_json(row: &PersonRow) -> Value {

@@ -14,6 +14,15 @@ use crate::database::Database;
 use crate::event::{ActorRef, Timestamp};
 use crate::identity::ObservedIdentity;
 
+/// One name a ref was seen under, with the first and the most recent
+/// sighting of exactly that name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameRecord {
+    pub name: String,
+    pub first_seen: i64,
+    pub last_seen: i64,
+}
+
 impl Database {
     pub(crate) async fn init_identity_schema(&self) -> Result<()> {
         self.write(|conn| {
@@ -27,14 +36,29 @@ impl Database {
                      updated_at   INTEGER NOT NULL
                  );
                  CREATE TABLE IF NOT EXISTS aliases (
-                     ref      TEXT NOT NULL,
-                     scope    TEXT NOT NULL,
-                     scope_id TEXT NOT NULL,
-                     name     TEXT NOT NULL,
-                     seen_at  INTEGER NOT NULL,
+                     ref       TEXT NOT NULL,
+                     scope     TEXT NOT NULL,
+                     scope_id  TEXT NOT NULL,
+                     name      TEXT NOT NULL,
+                     seen_at   INTEGER NOT NULL,
+                     last_seen INTEGER NOT NULL DEFAULT 0,
                      PRIMARY KEY (ref, scope, scope_id, name)
                  );",
             )?;
+
+            // A database written before the history kept only the first
+            // sighting; its last sighting is that same moment.
+            let has_last_seen: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('aliases') WHERE name = 'last_seen')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_last_seen {
+                conn.execute_batch(
+                    "ALTER TABLE aliases ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0;
+                     UPDATE aliases SET last_seen = seen_at WHERE last_seen = 0;",
+                )?;
+            }
 
             Ok(())
         })
@@ -69,15 +93,19 @@ impl Database {
             };
 
             conn.execute(
-                "INSERT OR IGNORE INTO aliases (ref, scope, scope_id, name, seen_at)
-                 VALUES (?1, 'channel', ?2, ?3, ?4)",
+                "INSERT INTO aliases (ref, scope, scope_id, name, seen_at, last_seen)
+                 VALUES (?1, 'channel', ?2, ?3, ?4, ?4)
+                 ON CONFLICT(ref, scope, scope_id, name) DO UPDATE SET
+                     last_seen = excluded.last_seen",
                 params![reference, account_id, name, now],
             )?;
 
             if let Some(chat_scope) = chat_scope {
                 conn.execute(
-                    "INSERT OR IGNORE INTO aliases (ref, scope, scope_id, name, seen_at)
-                     VALUES (?1, 'chat', ?2, ?3, ?4)",
+                    "INSERT INTO aliases (ref, scope, scope_id, name, seen_at, last_seen)
+                     VALUES (?1, 'chat', ?2, ?3, ?4, ?4)
+                     ON CONFLICT(ref, scope, scope_id, name) DO UPDATE SET
+                         last_seen = excluded.last_seen",
                     params![reference, chat_scope, name, now],
                 )?;
             }
@@ -140,6 +168,59 @@ impl Database {
             Ok(names)
         })
         .await
+    }
+
+    /// The rename history of a ref: every distinct name with the first and the
+    /// most recent sighting, newest sighting first. A name can come back after
+    /// a rename, so the dates are tracked per name instead of per ref.
+    pub async fn name_history(
+        &self,
+        reference: &ActorRef,
+        limit: usize,
+    ) -> Result<Vec<NameRecord>> {
+        let reference = reference.as_str().to_string();
+
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT name, MIN(seen_at), MAX(last_seen) FROM aliases
+                 WHERE ref = ?1 GROUP BY name
+                 ORDER BY MAX(last_seen) DESC, MIN(seen_at) DESC, MAX(rowid) DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![reference, limit as i64], |row| {
+                Ok(NameRecord {
+                    name: row.get(0)?,
+                    first_seen: row.get(1)?,
+                    last_seen: row.get(2)?,
+                })
+            })?;
+
+            let mut history = Vec::new();
+            for row in rows {
+                history.push(row?);
+            }
+
+            Ok(history)
+        })
+        .await
+    }
+
+    /// `name_history` for many refs at once; a ref with no name is absent.
+    pub async fn name_histories(
+        &self,
+        refs: &[ActorRef],
+        limit: usize,
+    ) -> Result<HashMap<ActorRef, Vec<NameRecord>>> {
+        let mut histories = HashMap::new();
+
+        for reference in refs {
+            let history = self.name_history(reference, limit).await?;
+            if !history.is_empty() {
+                histories.insert(reference.clone(), history);
+            }
+        }
+
+        Ok(histories)
     }
 }
 
@@ -205,6 +286,63 @@ mod tests {
             database.aliases(&ActorRef::new("member_1")).await.unwrap(),
             vec!["Ali".to_string(), "Alina".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn the_history_keeps_both_names_and_when_each_was_seen() {
+        let database = memory_database().await;
+
+        database
+            .observe_identity(&observation("member_1", Some("Ali")))
+            .await
+            .unwrap();
+        database
+            .observe_identity(&observation("member_1", Some("Alina")))
+            .await
+            .unwrap();
+
+        let history = database
+            .name_history(&ActorRef::new("member_1"), 10)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            history
+                .iter()
+                .map(|record| record.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Alina", "Ali"]
+        );
+        assert!(history[0].last_seen >= history[0].first_seen);
+        assert!(history[1].first_seen <= history[0].first_seen);
+    }
+
+    #[tokio::test]
+    async fn seeing_the_same_name_again_moves_only_its_last_sighting() {
+        let database = memory_database().await;
+
+        database
+            .observe_identity(&observation("member_1", Some("Ali")))
+            .await
+            .unwrap();
+        let first = database
+            .name_history(&ActorRef::new("member_1"), 10)
+            .await
+            .unwrap();
+        // Force a different clock reading for the second sighting.
+        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        database
+            .observe_identity(&observation("member_1", Some("Ali")))
+            .await
+            .unwrap();
+        let second = database
+            .name_history(&ActorRef::new("member_1"), 10)
+            .await
+            .unwrap();
+
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].first_seen, first[0].first_seen);
+        assert!(second[0].last_seen > first[0].last_seen);
     }
 
     #[tokio::test]
