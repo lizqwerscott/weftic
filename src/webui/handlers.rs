@@ -127,6 +127,12 @@ pub struct DecisionParams {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+pub struct EvaluationParams {
+    thread_id: Option<String>,
+    limit: Option<usize>,
+}
+
 pub async fn reply_decisions(
     State(state): State<AppState>,
     Query(params): Query<DecisionParams>,
@@ -144,6 +150,22 @@ pub async fn reply_decisions(
     Ok(Json(json!({
         "total": rows.len(),
         "decisions": rows.iter().map(decision_view).collect::<Vec<_>>(),
+    })))
+}
+
+pub async fn reply_evaluations(
+    State(state): State<AppState>,
+    Query(params): Query<EvaluationParams>,
+) -> Result<Json<Value>, ApiError> {
+    let rows = state
+        .db
+        .reply_evaluations(params.thread_id.as_deref(), clamp_limit(params.limit))
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "total": rows.len(),
+        "evaluations": rows.iter().map(evaluation_view).collect::<Vec<_>>(),
     })))
 }
 
@@ -193,6 +215,10 @@ pub async fn thread_detail(
         .reply_decisions(Some(&id), None, 20)
         .await
         .map_err(ApiError::internal)?;
+    let evaluations = db
+        .reply_evaluations(Some(&id), 20)
+        .await
+        .map_err(ApiError::internal)?;
 
     Ok(Json(json!({
         "thread": thread_view(&thread),
@@ -200,6 +226,7 @@ pub async fn thread_detail(
         "workers": workers.iter().map(worker_view).collect::<Vec<_>>(),
         "reports": reports.iter().map(report_view).collect::<Vec<_>>(),
         "reply_decisions": decisions.iter().map(decision_view).collect::<Vec<_>>(),
+        "reply_evaluations": evaluations.iter().map(evaluation_view).collect::<Vec<_>>(),
     })))
 }
 
@@ -548,6 +575,17 @@ fn decision_view(row: &crate::database::decisions::ReplyDecision) -> Value {
         "outcome": row.outcome,
         "notify": row.notify,
         "confidence": row.confidence,
+        "reason": clip(&row.reason, 500),
+        "at": super::views::iso(row.created_at),
+    })
+}
+
+fn evaluation_view(row: &crate::database::replies::ReplyEvaluation) -> Value {
+    json!({
+        "id": row.id,
+        "thread_id": row.thread_id,
+        "reply": clip(&row.reply, 1000),
+        "score": row.score,
         "reason": clip(&row.reason, 500),
         "at": super::views::iso(row.created_at),
     })

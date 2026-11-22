@@ -62,6 +62,36 @@ impl Database {
         .await
     }
 
+    /// Newest evaluations, optionally restricted to one thread.
+    pub async fn reply_evaluations(
+        &self,
+        thread: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ReplyEvaluation>> {
+        let thread = thread.map(str::to_owned);
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, thread_id, reply, score, reason, created_at
+                   FROM reply_evaluations
+                  WHERE (?1 IS NULL OR thread_id = ?1)
+                  ORDER BY id DESC
+                  LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![thread, limit as i64], |row| {
+                Ok(ReplyEvaluation {
+                    id: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    reply: row.get(2)?,
+                    score: row.get(3)?,
+                    reason: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
     /// Newest evaluations for a thread, for tests and inspection.
     pub async fn reply_evaluations_for(&self, thread: &str) -> Result<Vec<ReplyEvaluation>> {
         let thread = thread.to_owned();

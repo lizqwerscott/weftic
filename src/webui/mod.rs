@@ -79,6 +79,7 @@ pub fn router(db: Arc<Database>, token: impl Into<String>) -> Router {
         .route("/api/overview", get(handlers::overview))
         .route("/api/events", get(handlers::events))
         .route("/api/reply-decisions", get(handlers::reply_decisions))
+        .route("/api/reply-evaluations", get(handlers::reply_evaluations))
         .route("/api/threads", get(handlers::threads))
         .route("/api/threads/{id}", get(handlers::thread_detail))
         .route("/api/sessions", get(handlers::sessions))
@@ -323,6 +324,40 @@ mod tests {
         assert_eq!(body["decisions"][0]["outcome"], "granted");
         assert_eq!(body["decisions"][0]["thread_id"], "thread-a");
         assert!(body["decisions"][0]["at"].as_str().unwrap().ends_with('Z'));
+    }
+
+    #[tokio::test]
+    async fn reply_evaluations_api_filters_by_thread() {
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        db.append_reply_evaluation("thread-a", "在的", 0.8, "answered directly")
+            .await
+            .expect("evaluation");
+        db.append_reply_evaluation("thread-b", "嗯", 0.2, "too short")
+            .await
+            .expect("evaluation");
+        let app = router(db, "secret-token");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/reply-evaluations?thread_id=thread-a")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["evaluations"][0]["thread_id"], "thread-a");
+        assert_eq!(body["evaluations"][0]["score"], 0.8);
+        assert!(
+            body["evaluations"][0]["at"]
+                .as_str()
+                .unwrap()
+                .ends_with('Z')
+        );
     }
 
     #[tokio::test]
