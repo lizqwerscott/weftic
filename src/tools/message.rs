@@ -197,10 +197,10 @@ impl Tool for MessageTool {
     fn description(&self) -> &str {
         match self.target {
             Target::Fixed(_) => {
-                "Send or edit a message in the current conversation. action=send posts text; action=edit replaces the text of the message_id returned by an earlier send. Pass reply_to with a message id to quote that message. The destination is fixed to the conversation this turn came from; you cannot target another chat."
+                "Send or edit a message in the current conversation. action=send posts text; action=edit replaces the text of the message_id returned by an earlier send. Pass reply_to with a message id to quote that message; when a message header carries q=\"mN\", N is the id of the message it answers. The destination is fixed to the conversation this turn came from; you cannot target another chat."
             }
             Target::Threaded(_) => {
-                "Send or edit a message in a thread. action=send posts text to the thread named by thread; action=edit replaces the text of message_id in that thread. Pass reply_to with a message id to quote that message in the same thread. Every send must name its thread: you are the only voice, and you serve many threads."
+                "Send or edit a message in a thread. action=send posts text to the thread named by thread; action=edit replaces the text of message_id in that thread. Pass reply_to with a message id to quote that message in the same thread; when a message header carries q=\"mN\", N is the id of the message it answers. Every send must name its thread: you are the only voice, and you serve many threads."
             }
         }
     }
