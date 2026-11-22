@@ -29,6 +29,7 @@ use crate::router::RouterHandle;
 use crate::session::Session;
 use crate::session::history::{SessionTurn, TurnStatus};
 use crate::session::resolver::SessionResolver;
+use crate::thread::ChatDescriptor;
 
 const SESSION_QUEUE: usize = 16;
 /// Upper bound on how long shutdown waits for queued turns to finish.
@@ -247,7 +248,7 @@ impl SessionManager {
             AppendOutcome::Duplicate(event_id) => Ok(IngestOutcome::Duplicate { event_id }),
             AppendOutcome::Appended(event_id) => {
                 self.database.ensure_thread(&event).await?;
-                self.record_identity(&event).await;
+                self.record_presence(&event).await;
 
                 if admission == Admission::Denied {
                     self.database.mark_event_route(event_id, "blocked").await?;
@@ -571,15 +572,33 @@ impl SessionManager {
             .await
     }
 
-    /// Best-effort: record the sender's current name. The event itself is the
-    /// authority; a name we fail to record is re-observed on the next message.
-    async fn record_identity(&self, event: &Event) {
+    /// Best-effort: record who spoke, in which chat, under which name. The
+    /// event itself is the authority; anything we fail to record is re-observed
+    /// on the next message, so this never fails the ingest.
+    async fn record_presence(&self, event: &Event) {
         let Some(observed) = ObservedIdentity::from_event(event) else {
             return;
         };
 
         if let Err(error) = self.database.observe_identity(&observed).await {
             tracing::warn!(target: "identity", "recording the sender name failed: {error:#}");
+        }
+
+        let Some(chat) = ChatDescriptor::from_event(event) else {
+            return;
+        };
+
+        if let Err(error) = self.database.observe_chat(&chat).await {
+            tracing::warn!(target: "chats", "recording the chat failed: {error:#}");
+            return;
+        }
+
+        if let Err(error) = self
+            .database
+            .observe_membership(&chat.id, &observed.reference, observed.name.as_deref())
+            .await
+        {
+            tracing::warn!(target: "chats", "recording the membership failed: {error:#}");
         }
     }
 

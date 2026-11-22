@@ -92,6 +92,8 @@ pub fn router(db: Arc<Database>, media: Arc<MediaStore>, token: impl Into<String
         .route("/api/events", get(handlers::events))
         .route("/api/reply-decisions", get(handlers::reply_decisions))
         .route("/api/reply-evaluations", get(handlers::reply_evaluations))
+        .route("/api/chats", get(handlers::chats))
+        .route("/api/chats/{id}", get(handlers::chat_detail))
         .route("/api/threads", get(handlers::threads))
         .route("/api/threads/{id}", get(handlers::thread_detail))
         .route("/api/sessions", get(handlers::sessions))

@@ -116,6 +116,86 @@ pub fn thread_platform(event: &Event) -> Option<Channel> {
     }
 }
 
+/// The chat container a thread belongs to:
+/// `<channel>:<chat_type>:<account>:<target>`.
+///
+/// A chat outlives its threads — a group has one chat and many threads (one per
+/// topic or reply chain). Scope, membership and admission are chat-level facts.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ChatId(String);
+
+impl ChatId {
+    pub fn new(target: &DeliveryTarget) -> Self {
+        let account = utf8_percent_encode(target.account_id(), THREAD_FIELD_ENCODE_SET);
+        let target_id = utf8_percent_encode(target.target_id(), THREAD_FIELD_ENCODE_SET);
+        Self(format!(
+            "{}:{}:{}:{}",
+            target.channel(),
+            target.chat_type(),
+            account,
+            target_id
+        ))
+    }
+
+    /// The chat of an existing thread: every segment but the anchor.
+    pub fn from_thread(thread: &ThreadId) -> Self {
+        match thread.as_str().rsplit_once(':') {
+            Some((chat, _anchor)) => Self(chat.to_string()),
+            None => Self(thread.as_str().to_string()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ChatId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<String> for ChatId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for ChatId {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+/// The chat a message arrived in, as the chat ledger records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatDescriptor {
+    pub id: ChatId,
+    pub channel: Channel,
+    pub chat_type: ChannelChatType,
+    pub account_id: String,
+    pub platform_id: String,
+}
+
+impl ChatDescriptor {
+    pub fn from_event(event: &Event) -> Option<Self> {
+        let EventOrigin::Platform(platform) = &event.origin else {
+            return None;
+        };
+
+        let target = &platform.target;
+
+        Some(Self {
+            id: ChatId::new(target),
+            channel: *target.channel(),
+            chat_type: target.chat_type(),
+            account_id: target.account_id().to_string(),
+            platform_id: target.target_id().to_string(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +322,49 @@ mod tests {
         let thread = ThreadId::new(&target, "group");
 
         assert_eq!(thread.as_str(), "qq:group:a%3Ab:x%3Ay%2Fz:group");
+    }
+
+    #[test]
+    fn a_chat_is_the_thread_without_its_anchor() {
+        let target = DeliveryTarget::group(Channel::Telegram, "default", "-100");
+        let thread = ThreadId::new(&target, "topic:7");
+
+        assert_eq!(ChatId::new(&target).as_str(), "telegram:group:default:-100");
+        assert_eq!(
+            ChatId::from_thread(&thread).as_str(),
+            "telegram:group:default:-100"
+        );
+    }
+
+    #[test]
+    fn a_chat_encodes_like_its_thread() {
+        let target = DeliveryTarget::group(Channel::QQ, "a:b", "x:y/z");
+
+        assert_eq!(ChatId::new(&target).as_str(), "qq:group:a%3Ab:x%3Ay%2Fz");
+    }
+
+    #[test]
+    fn two_threads_of_one_group_share_their_chat() {
+        let hint = ThreadHint {
+            topic: Some("7".to_string()),
+            reply_root: None,
+        };
+        let topic = thread_of(&platform_event(group(), Some(hint), "10")).unwrap();
+        let whole = thread_of(&platform_event(group(), None, "11")).unwrap();
+
+        assert_ne!(topic, whole);
+        assert_eq!(ChatId::from_thread(&topic), ChatId::from_thread(&whole));
+    }
+
+    #[test]
+    fn a_descriptor_names_the_chat_a_message_arrived_in() {
+        let event = platform_event(group(), None, "10");
+        let chat = ChatDescriptor::from_event(&event).unwrap();
+
+        assert_eq!(chat.id.as_str(), "telegram:group:default:-100");
+        assert_eq!(chat.chat_type, ChannelChatType::Group);
+        assert_eq!(chat.account_id, "default");
+        assert_eq!(chat.platform_id, "-100");
     }
 
     #[test]

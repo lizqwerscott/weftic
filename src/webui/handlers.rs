@@ -169,6 +169,64 @@ pub async fn reply_evaluations(
     })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ChatsParams {
+    limit: Option<usize>,
+}
+
+pub async fn chats(
+    State(state): State<AppState>,
+    Query(params): Query<ChatsParams>,
+) -> Result<Json<Value>, ApiError> {
+    let rows = state
+        .db
+        .list_chats(clamp_limit(params.limit))
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "total": rows.len(),
+        "chats": rows.iter().map(chat_json).collect::<Vec<_>>(),
+    })))
+}
+
+pub async fn chat_detail(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let db = &state.db;
+    let Some(chat) = db.chat(&id).await.map_err(ApiError::internal)? else {
+        return Err(ApiError::not_found(format!("chat {id} not found")));
+    };
+    let members = db.chat_members(&id).await.map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "chat": chat_json(&chat),
+        "members": members.iter().map(|member| json!({
+            "ref": member.member_ref,
+            "alias": member.alias,
+            "display_name": member.display_name,
+            "first_seen": super::views::iso(member.first_seen),
+            "last_seen": super::views::iso(member.last_seen),
+            "messages": member.messages,
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+fn chat_json(row: &crate::database::chats::ChatRow) -> Value {
+    json!({
+        "id": row.id,
+        "channel": row.channel,
+        "chat_type": row.chat_type,
+        "account_id": row.account_id,
+        "platform_id": row.platform_id,
+        "title": row.title,
+        "members": row.members,
+        "first_seen": super::views::iso(row.first_seen),
+        "last_seen": super::views::iso(row.last_seen),
+    })
+}
+
 pub async fn threads(
     State(state): State<AppState>,
     Query(params): Query<PageParams>,
