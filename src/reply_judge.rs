@@ -49,6 +49,40 @@ pub struct Verdict {
     pub confidence: f64,
 }
 
+/// Why the judge produced no verdict. Every variant is fail-closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JudgeFailure {
+    CallFailed,
+    Timeout,
+    ParseFailed,
+    LowConfidence,
+    Unavailable,
+    EmptyText,
+}
+
+impl JudgeFailure {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CallFailed => "call_failed",
+            Self::Timeout => "timeout",
+            Self::ParseFailed => "parse_failed",
+            Self::LowConfidence => "low_confidence",
+            Self::Unavailable => "unavailable",
+            Self::EmptyText => "empty_text",
+        }
+    }
+}
+
+/// The result of one judge run: either a verdict, or the reason there is none.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JudgeOutcome {
+    Verdict(Verdict),
+    Failed {
+        failure: JudgeFailure,
+        detail: String,
+    },
+}
+
 pub struct ReplyJudge {
     model: Arc<dyn ChatModel>,
     config: ReplyDecisionConfig,
@@ -63,9 +97,8 @@ impl ReplyJudge {
         &self.config
     }
 
-    /// Run the judge. `None` means "do not wake the router" (either the model
-    /// said no, or the call failed and we fail closed).
-    pub async fn judge(&self, request: &JudgeRequest<'_>) -> Option<Verdict> {
+    /// Run the judge. A `Failed` outcome means "do not wake the router".
+    pub async fn judge(&self, request: &JudgeRequest<'_>) -> JudgeOutcome {
         let messages = vec![
             ChatMessage::system(SYSTEM_PROMPT),
             ChatMessage::user(self.prompt(request)),
@@ -97,17 +130,26 @@ impl ReplyJudge {
                 Ok(Ok(text)) => text,
                 Ok(Err(error)) => {
                     debug!(target: "reply", "judge call failed: {error:#}");
-                    return None;
+                    return JudgeOutcome::Failed {
+                        failure: JudgeFailure::CallFailed,
+                        detail: clamp(&format!("{error:#}"), 300),
+                    };
                 }
                 Err(_) => {
                     debug!(target: "reply", "judge timed out after {}ms", self.config.timeout_ms);
-                    return None;
+                    return JudgeOutcome::Failed {
+                        failure: JudgeFailure::Timeout,
+                        detail: format!("timed out after {}ms", self.config.timeout_ms),
+                    };
                 }
             };
 
         let Some(verdict) = parse_verdict(&text) else {
             debug!(target: "reply", "judge returned unparseable text: {text:?}");
-            return None;
+            return JudgeOutcome::Failed {
+                failure: JudgeFailure::ParseFailed,
+                detail: clamp(&format!("unparseable: {text}"), 300),
+            };
         };
         if verdict.confidence < self.config.min_confidence {
             debug!(
@@ -117,9 +159,15 @@ impl ReplyJudge {
                 self.config.min_confidence,
                 verdict.reason
             );
-            return None;
+            return JudgeOutcome::Failed {
+                failure: JudgeFailure::LowConfidence,
+                detail: format!(
+                    "confidence {:.2} below {}: {}",
+                    verdict.confidence, self.config.min_confidence, verdict.reason
+                ),
+            };
         }
-        Some(verdict)
+        JudgeOutcome::Verdict(verdict)
     }
 
     fn prompt(&self, request: &JudgeRequest<'_>) -> String {

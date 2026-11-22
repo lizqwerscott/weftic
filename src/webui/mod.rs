@@ -78,6 +78,7 @@ pub fn router(db: Arc<Database>, token: impl Into<String>) -> Router {
         .route("/api/health", get(handlers::health))
         .route("/api/overview", get(handlers::overview))
         .route("/api/events", get(handlers::events))
+        .route("/api/reply-decisions", get(handlers::reply_decisions))
         .route("/api/threads", get(handlers::threads))
         .route("/api/threads/{id}", get(handlers::thread_detail))
         .route("/api/sessions", get(handlers::sessions))
@@ -277,6 +278,51 @@ mod tests {
         db.finish_worker("w1", "done").await.expect("finish");
 
         (router(db, "t"), thread.as_str().to_string())
+    }
+
+    #[tokio::test]
+    async fn reply_decisions_api_filters_by_thread() {
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        db.append_reply_decision(
+            1,
+            "thread-a",
+            "name",
+            "granted",
+            true,
+            Some(0.9),
+            "asked the bot",
+        )
+        .await
+        .expect("decision");
+        db.append_reply_decision(
+            2,
+            "thread-b",
+            "heuristic",
+            "timeout",
+            false,
+            None,
+            "timed out after 4000ms",
+        )
+        .await
+        .expect("decision");
+        let app = router(db, "secret-token");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/reply-decisions?thread_id=thread-a")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["decisions"][0]["outcome"], "granted");
+        assert_eq!(body["decisions"][0]["thread_id"], "thread-a");
+        assert!(body["decisions"][0]["at"].as_str().unwrap().ends_with('Z'));
     }
 
     #[tokio::test]

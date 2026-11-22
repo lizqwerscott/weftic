@@ -120,6 +120,33 @@ pub struct PageParams {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+pub struct DecisionParams {
+    thread_id: Option<String>,
+    outcome: Option<String>,
+    limit: Option<usize>,
+}
+
+pub async fn reply_decisions(
+    State(state): State<AppState>,
+    Query(params): Query<DecisionParams>,
+) -> Result<Json<Value>, ApiError> {
+    let rows = state
+        .db
+        .reply_decisions(
+            params.thread_id.as_deref(),
+            params.outcome.as_deref(),
+            clamp_limit(params.limit),
+        )
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "total": rows.len(),
+        "decisions": rows.iter().map(decision_view).collect::<Vec<_>>(),
+    })))
+}
+
 pub async fn threads(
     State(state): State<AppState>,
     Query(params): Query<PageParams>,
@@ -159,7 +186,11 @@ pub async fn thread_detail(
         .await
         .map_err(ApiError::internal)?;
     let (_, reports) = db
-        .list_reports(Some(id), MAX_LIMIT)
+        .list_reports(Some(id.clone()), MAX_LIMIT)
+        .await
+        .map_err(ApiError::internal)?;
+    let decisions = db
+        .reply_decisions(Some(&id), None, 20)
         .await
         .map_err(ApiError::internal)?;
 
@@ -168,6 +199,7 @@ pub async fn thread_detail(
         "events": events.iter().map(event_view).collect::<Vec<_>>(),
         "workers": workers.iter().map(worker_view).collect::<Vec<_>>(),
         "reports": reports.iter().map(report_view).collect::<Vec<_>>(),
+        "reply_decisions": decisions.iter().map(decision_view).collect::<Vec<_>>(),
     })))
 }
 
@@ -505,6 +537,20 @@ fn recently_active(last: Option<i64>) -> bool {
 
 fn clamp_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
+}
+
+fn decision_view(row: &crate::database::decisions::ReplyDecision) -> Value {
+    json!({
+        "id": row.id,
+        "event_id": row.event_id,
+        "thread_id": row.thread_id,
+        "cause": row.cause,
+        "outcome": row.outcome,
+        "notify": row.notify,
+        "confidence": row.confidence,
+        "reason": clip(&row.reason, 500),
+        "at": super::views::iso(row.created_at),
+    })
 }
 
 fn clip(text: &str, max: usize) -> String {

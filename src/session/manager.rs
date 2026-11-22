@@ -22,7 +22,7 @@ use crate::identity::ObservedIdentity;
 use crate::media::{self, ImageInliner, MEDIA_FETCH_TIMEOUT, MediaFetcher, MediaStore};
 use crate::output::OutputSink;
 use crate::projection::{self, InlineMedia, Projected, Roster};
-use crate::reply_judge::{JudgeRequest, ReplyJudge, Verdict};
+use crate::reply_judge::{JudgeFailure, JudgeOutcome, JudgeRequest, ReplyJudge};
 use crate::router::RouterHandle;
 use crate::session::Session;
 use crate::session::history::TurnStatus;
@@ -57,6 +57,14 @@ pub enum IngestOutcome {
     Ignored {
         event_id: EventId,
     },
+}
+
+/// Whether a soft-trigger event may spend a judge call right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JudgeGate {
+    Allowed,
+    Cooldown,
+    Budget,
 }
 
 #[derive(Clone)]
@@ -261,42 +269,102 @@ impl SessionManager {
                     let note = if admission == Admission::NeedsReview {
                         let thread = crate::thread::thread_of(&stored.event)
                             .ok_or_else(|| anyhow!("review event has no thread"))?;
-                        if !self.judge_allowed(thread.as_str()) {
-                            self.database.mark_event_route(event_id, "blocked").await?;
-                            tracing::info!(target: "reply", "judge budget/cooldown skipped `{thread}`");
-                            return Ok(IngestOutcome::Ignored { event_id });
+                        let named = self.reply_decision.as_ref().is_some_and(|config| {
+                            let text = stored.event.plain_text().to_lowercase();
+                            config
+                                .names
+                                .iter()
+                                .any(|name| !name.is_empty() && text.contains(&name.to_lowercase()))
+                        });
+                        let cause = if watch.is_some() {
+                            "watch"
+                        } else if named {
+                            "name"
+                        } else if followup {
+                            "followup"
+                        } else {
+                            "heuristic"
+                        };
+                        match self.judge_gate(thread.as_str()) {
+                            JudgeGate::Allowed => {}
+                            JudgeGate::Cooldown => {
+                                self.record_decision(
+                                    event_id,
+                                    thread.as_str(),
+                                    cause,
+                                    "cooldown",
+                                    false,
+                                    None,
+                                    "thread is cooling down after a decline",
+                                )
+                                .await;
+                                self.database.mark_event_route(event_id, "blocked").await?;
+                                tracing::info!(target: "reply", "judge cooldown skipped `{thread}` ({cause})");
+                                return Ok(IngestOutcome::Ignored { event_id });
+                            }
+                            JudgeGate::Budget => {
+                                self.record_decision(
+                                    event_id,
+                                    thread.as_str(),
+                                    cause,
+                                    "budget",
+                                    false,
+                                    None,
+                                    "judge budget exhausted (max_judge_per_10min)",
+                                )
+                                .await;
+                                self.database.mark_event_route(event_id, "blocked").await?;
+                                tracing::info!(target: "reply", "judge budget skipped `{thread}` ({cause})");
+                                return Ok(IngestOutcome::Ignored { event_id });
+                            }
                         }
                         match self
                             .run_judge(&stored, thread.as_str(), watch.as_ref())
                             .await
                         {
-                            Some(verdict) if verdict.notify => {
-                                let named = self.reply_decision.as_ref().is_some_and(|config| {
-                                    let text = stored.event.plain_text().to_lowercase();
-                                    config.names.iter().any(|name| {
-                                        !name.is_empty() && text.contains(&name.to_lowercase())
-                                    })
-                                });
-                                let cause = if watch.is_some() {
-                                    "watch"
-                                } else if named {
-                                    "name"
-                                } else if followup {
-                                    "followup"
-                                } else {
-                                    "heuristic"
-                                };
+                            JudgeOutcome::Verdict(verdict) if verdict.notify => {
                                 self.record_accept(thread.as_str());
+                                self.record_decision(
+                                    event_id,
+                                    thread.as_str(),
+                                    cause,
+                                    "granted",
+                                    true,
+                                    Some(verdict.confidence),
+                                    &verdict.reason,
+                                )
+                                .await;
                                 tracing::info!(target: "reply", "judge admitted `{thread}` ({cause}): {}", verdict.reason);
                                 Some(format!("{cause}: {}", verdict.reason))
                             }
-                            Some(verdict) => {
-                                tracing::info!(target: "reply", "judge declined `{thread}`: {}", verdict.reason);
+                            JudgeOutcome::Verdict(verdict) => {
                                 self.record_decline(thread.as_str());
+                                self.record_decision(
+                                    event_id,
+                                    thread.as_str(),
+                                    cause,
+                                    "declined",
+                                    false,
+                                    Some(verdict.confidence),
+                                    &verdict.reason,
+                                )
+                                .await;
+                                tracing::info!(target: "reply", "judge declined `{thread}`: {}", verdict.reason);
                                 self.database.mark_event_route(event_id, "blocked").await?;
                                 return Ok(IngestOutcome::Ignored { event_id });
                             }
-                            None => {
+                            JudgeOutcome::Failed { failure, detail } => {
+                                self.record_decision(
+                                    event_id,
+                                    thread.as_str(),
+                                    cause,
+                                    failure.as_str(),
+                                    false,
+                                    None,
+                                    &detail,
+                                )
+                                .await;
+                                tracing::info!(target: "reply", "judge {} `{thread}`: {detail}", failure.as_str());
                                 self.database.mark_event_route(event_id, "blocked").await?;
                                 return Ok(IngestOutcome::Ignored { event_id });
                             }
@@ -331,9 +399,9 @@ impl SessionManager {
 
     /// Whether this thread may spend a judge call now: per-thread cooldown,
     /// plus the global ten-minute budget.
-    fn judge_allowed(&self, thread: &str) -> bool {
+    fn judge_gate(&self, thread: &str) -> JudgeGate {
         let Some(config) = &self.reply_decision else {
-            return false;
+            return JudgeGate::Cooldown;
         };
         let now = Instant::now();
         let mut state = self
@@ -344,7 +412,7 @@ impl SessionManager {
             .calls
             .retain(|call| now.duration_since(*call) < Duration::from_secs(600));
         if state.calls.len() >= config.max_judge_per_10min {
-            return false;
+            return JudgeGate::Budget;
         }
         if let Some(last) = state.last_decline_by_thread.get(thread) {
             let declines = state.declines_by_thread.get(thread).copied().unwrap_or(1);
@@ -354,11 +422,41 @@ impl SessionManager {
                 config.backoff_max_secs,
             );
             if now.duration_since(*last) < Duration::from_secs(wait) {
-                return false;
+                return JudgeGate::Cooldown;
             }
         }
         state.calls.push_back(now);
-        true
+        JudgeGate::Allowed
+    }
+
+    /// Best effort: a decision that cannot be persisted must not change the
+    /// ingest outcome, but the failure should be visible in the logs.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_decision(
+        &self,
+        event_id: EventId,
+        thread: &str,
+        cause: &str,
+        outcome: &str,
+        notify: bool,
+        confidence: Option<f64>,
+        reason: &str,
+    ) {
+        if let Err(error) = self
+            .database
+            .append_reply_decision(
+                event_id.0 as i64,
+                thread,
+                cause,
+                outcome,
+                notify,
+                confidence,
+                reason,
+            )
+            .await
+        {
+            warn!(target: "reply", "recording the judge decision failed: {error:#}");
+        }
     }
 
     /// Remember a "no" so the same thread does not re-ask immediately; each
@@ -396,9 +494,14 @@ impl SessionManager {
         stored: &StoredEvent,
         thread: &str,
         watch: Option<&ThreadWatch>,
-    ) -> Option<Verdict> {
-        let judge = self.judge.as_ref()?;
-        let config = self.reply_decision.as_ref()?;
+    ) -> JudgeOutcome {
+        let (Some(judge), Some(config)) = (self.judge.as_ref(), self.reply_decision.as_ref())
+        else {
+            return JudgeOutcome::Failed {
+                failure: JudgeFailure::Unavailable,
+                detail: "no judge is configured".to_owned(),
+            };
+        };
         let (_, mut recent) = self
             .database
             .list_events(EventQuery {
@@ -407,17 +510,26 @@ impl SessionManager {
                 ..Default::default()
             })
             .await
-            .ok()?;
+            .unwrap_or_else(|error| {
+                warn!(target: "reply", "loading judge context failed: {error:#}");
+                (0, Vec::new())
+            });
         recent.retain(|event| event.id != stored.id);
         recent.truncate(config.context_messages);
         recent.reverse();
 
         let EventOrigin::Platform(platform) = &stored.event.origin else {
-            return None;
+            return JudgeOutcome::Failed {
+                failure: JudgeFailure::Unavailable,
+                detail: "not a platform event".to_owned(),
+            };
         };
         let text = stored.event.plain_text();
         if text.trim().is_empty() {
-            return None;
+            return JudgeOutcome::Failed {
+                failure: JudgeFailure::EmptyText,
+                detail: "message has no text".to_owned(),
+            };
         }
         let sender = platform
             .envelope
@@ -2298,6 +2410,17 @@ mod tests {
             router.contains("name: asked the bot"),
             "router did not see the reason: {router}"
         );
+
+        let decisions = manager
+            .database
+            .reply_decisions(Some(thread.as_str()), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(decisions.len(), 1, "one decision for the reviewed message");
+        assert_eq!(decisions[0].outcome, "granted");
+        assert_eq!(decisions[0].cause, "name");
+        assert!(decisions[0].notify);
+        assert_eq!(decisions[0].confidence, Some(0.9));
     }
     #[tokio::test]
     async fn a_followup_after_the_router_spoke_is_reviewed() {

@@ -6,6 +6,7 @@ use deadpool_sqlite::{Config, Hook, HookError, Manager, Pool, Runtime};
 use rusqlite::Connection;
 
 pub mod call_metrics;
+pub mod decisions;
 pub mod events;
 pub mod identities;
 pub mod jobs;
@@ -80,6 +81,7 @@ impl Database {
         database.init_traces_schema().await?;
         database.init_jobs_schema().await?;
         database.init_watch_schema().await?;
+        database.init_reply_decision_schema().await?;
         database.init_reply_eval_schema().await?;
 
         Ok(database)
