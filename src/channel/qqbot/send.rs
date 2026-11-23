@@ -84,6 +84,42 @@ pub fn file_type_for(mime: Option<&str>, file_name: &str) -> MediaFileType {
     }
 }
 
+/// QQ's markdown renderer collapses consecutive newlines, so the `\n\n` a
+/// model writes for a paragraph break renders as a single line break. A line
+/// holding only U+200B survives the collapse and leaves the visible blank
+/// line. Apply this before `split_text`, and only for markdown: plain text
+/// keeps its newlines as written.
+pub fn markdown_paragraphs(text: &str) -> String {
+    const BLANK: &str = "\u{200b}";
+
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+    let mut blank_run = false;
+
+    for line in normalized.split('\n') {
+        if !in_fence && line.trim().is_empty() {
+            blank_run = true;
+            continue;
+        }
+
+        if blank_run {
+            if !lines.is_empty() {
+                lines.push(BLANK);
+            }
+            blank_run = false;
+        }
+
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+        }
+
+        lines.push(line);
+    }
+
+    lines.join("\n")
+}
+
 impl ChannelSender for QqbotSender {
     fn send_message<'a>(
         &'a self,
@@ -91,7 +127,11 @@ impl ChannelSender for QqbotSender {
         reply: Option<&'a ReplyAnchor>,
     ) -> BoxedSendFuture<'a, Result<SentMessage>> {
         Box::pin(async move {
-            let chunks = split_text(text);
+            let rendered = match self.format {
+                MessageFormat::Markdown => markdown_paragraphs(text),
+                MessageFormat::Text => text.to_string(),
+            };
+            let chunks = split_text(&rendered);
 
             if chunks.is_empty() {
                 anyhow::bail!("refusing to send an empty qq message");
@@ -315,6 +355,40 @@ mod tests {
         let text = "a".repeat(MAX_MESSAGE_CHARS * 2 + 1);
 
         assert_eq!(split_text(&text).concat(), text);
+    }
+
+    #[test]
+    fn a_paragraph_break_becomes_a_zero_width_line() {
+        assert_eq!(markdown_paragraphs("a\n\nb"), "a\n\u{200b}\nb");
+    }
+
+    #[test]
+    fn a_single_newline_is_left_alone() {
+        assert_eq!(markdown_paragraphs("a\nb"), "a\nb");
+    }
+
+    #[test]
+    fn a_run_of_blank_lines_collapses_to_one() {
+        assert_eq!(markdown_paragraphs("a\n\n\n\nb"), "a\n\u{200b}\nb");
+    }
+
+    #[test]
+    fn carriage_returns_are_normalized_before_the_break_is_rewritten() {
+        assert_eq!(markdown_paragraphs("a\r\n\r\nb"), "a\n\u{200b}\nb");
+        assert_eq!(markdown_paragraphs("a\r\rb"), "a\n\u{200b}\nb");
+    }
+
+    #[test]
+    fn leading_and_trailing_blank_lines_are_dropped() {
+        assert_eq!(markdown_paragraphs("\n\na\n\n"), "a");
+    }
+
+    #[test]
+    fn a_fenced_code_block_keeps_its_blank_lines() {
+        assert_eq!(
+            markdown_paragraphs("a\n\n```\nx\n\ny\n```\n\nb"),
+            "a\n\u{200b}\n```\nx\n\ny\n```\n\u{200b}\nb"
+        );
     }
 
     #[test]
