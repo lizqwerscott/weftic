@@ -214,6 +214,10 @@ pub fn mime_for(file_name: &str) -> Option<&'static str> {
         "silk" => "audio/silk",
         "wav" => "audio/wav",
         "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        "opus" => "audio/opus",
+        "flac" => "audio/flac",
         "pdf" => "application/pdf",
         "json" => "application/json",
         "zip" => "application/zip",
@@ -519,6 +523,8 @@ mod tests {
     fn known_extensions_map_to_a_mime() {
         assert_eq!(mime_for("a.png"), Some("image/png"));
         assert_eq!(mime_for("a.JPEG"), Some("image/jpeg"));
+        assert_eq!(mime_for("a.m4a"), Some("audio/mp4"));
+        assert_eq!(mime_for("a.ogg"), Some("audio/ogg"));
         assert_eq!(mime_for("a.tar"), None);
         assert_eq!(mime_for("no-extension"), None);
     }

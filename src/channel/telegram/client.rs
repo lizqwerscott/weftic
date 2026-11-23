@@ -4,6 +4,7 @@
 //! token and the HTTP connection pool live in exactly one place.
 
 use anyhow::{Context, Result, anyhow};
+use reqwest::multipart::Form;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -12,18 +13,26 @@ const API_BASE: &str = "https://api.telegram.org";
 pub struct TelegramClient {
     http: reqwest::Client,
     token: String,
+    base: String,
 }
 
 impl TelegramClient {
     pub fn new(token: impl Into<String>) -> Self {
+        Self::with_base(token, API_BASE)
+    }
+
+    /// Build a client against another Bot API origin. Tests point this at a
+    /// local mock so no request leaves the machine.
+    pub fn with_base(token: impl Into<String>, base: impl Into<String>) -> Self {
         Self {
             http: reqwest::Client::new(),
             token: token.into(),
+            base: base.into(),
         }
     }
 
     fn url(&self, method: &str) -> String {
-        format!("{API_BASE}/bot{}/{}", self.token, method)
+        format!("{}/bot{}/{}", self.base, self.token, method)
     }
 
     /// POST a method and return the raw body; only transport failures error.
@@ -31,6 +40,25 @@ impl TelegramClient {
         self.http
             .post(self.url(method))
             .json(body)
+            .send()
+            .await
+            .map_err(|error| anyhow!("calling telegram {method}: {}", error.without_url()))?
+            .text()
+            .await
+            .map_err(|error| {
+                anyhow!(
+                    "reading telegram {method} response: {}",
+                    error.without_url()
+                )
+            })
+    }
+
+    /// POST a multipart method and return the raw body; only transport
+    /// failures error.
+    pub async fn post_file(&self, method: &str, form: Form) -> Result<String> {
+        self.http
+            .post(self.url(method))
+            .multipart(form)
             .send()
             .await
             .map_err(|error| anyhow!("calling telegram {method}: {}", error.without_url()))?
@@ -79,7 +107,7 @@ impl TelegramClient {
 
     /// Download a file's bytes from the `/file/bot<token>/<file_path>` route.
     pub async fn download_file(&self, file_path: &str) -> Result<Vec<u8>> {
-        let url = format!("{API_BASE}/file/bot{}/{file_path}", self.token);
+        let url = format!("{}/file/bot{}/{file_path}", self.base, self.token);
 
         let response = self
             .http

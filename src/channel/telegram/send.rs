@@ -2,11 +2,23 @@
 
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
+use reqwest::Body;
+use reqwest::multipart::{Form, Part};
 use serde_json::Value;
+use tokio::fs::File;
 
-use crate::channel::sender::{BoxedSendFuture, ChannelSender, ReplyAnchor, SentMessage};
+use crate::channel::sender::{
+    BoxedSendFuture, ChannelSender, FileSource, OutboundFile, ReplyAnchor, SentMessage,
+};
 use crate::channel::telegram::client::{Envelope, TelegramClient};
+
+/// Telegram Bot API: an uploaded document may be at most 50 MiB.
+const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+/// `sendPhoto` is capped lower than documents; larger images go as documents.
+const PHOTO_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// The Bot API rejects captions longer than this.
+const CAPTION_MAX_CHARS: usize = 1024;
 
 pub struct TelegramSender {
     client: Arc<TelegramClient>,
@@ -110,6 +122,70 @@ impl TelegramSender {
         tracing::info!(target: "telegram", "edited message {message_id}");
         Ok(())
     }
+
+    async fn send_file_once(&self, file: &OutboundFile<'_>) -> Result<SentMessage, AttemptError> {
+        let (method, field) = upload_method(file);
+        let form = self
+            .file_form(file, field)
+            .await
+            .map_err(AttemptError::rejected)?;
+        let response = self
+            .client
+            .post_file(method, form)
+            .await
+            .map_err(AttemptError::transport)?;
+        let sent = parse_sent_with(method, &response).map_err(AttemptError::rejected)?;
+
+        tracing::info!(
+            target: "telegram",
+            "sent file {} as {method} message {}",
+            file.file_name,
+            sent.id
+        );
+        Ok(sent)
+    }
+
+    /// The multipart body for one upload: `chat_id`, the optional caption, and
+    /// the bytes themselves. A path streams from disk; bytes go in as-is.
+    async fn file_form(&self, file: &OutboundFile<'_>, field: &str) -> Result<Form> {
+        let part = match &file.source {
+            FileSource::Bytes(bytes) => {
+                Part::bytes(bytes.to_vec()).file_name(file.file_name.to_owned())
+            }
+            FileSource::Path(path) => {
+                let handle = File::open(path)
+                    .await
+                    .with_context(|| format!("opening file {} to send", path.display()))?;
+                let len = handle
+                    .metadata()
+                    .await
+                    .with_context(|| format!("reading file metadata {}", path.display()))?
+                    .len();
+
+                if len != file.len {
+                    return Err(anyhow!(
+                        "file is {len} bytes, but {} bytes were announced",
+                        file.len
+                    ));
+                }
+
+                Part::stream_with_length(Body::from(handle), len)
+                    .file_name(file.file_name.to_owned())
+            }
+        };
+
+        let mime = file.mime.unwrap_or("application/octet-stream");
+        let part = part
+            .mime_str(mime)
+            .map_err(|error| anyhow!("invalid mime `{mime}` for {}: {error}", file.file_name))?;
+
+        let mut form = Form::new().text("chat_id", self.chat_id.clone());
+        if let Some(caption) = file.caption.map(truncate_caption).filter(|c| !c.is_empty()) {
+            form = form.text("caption", caption);
+        }
+
+        Ok(form.part(field.to_owned(), part))
+    }
 }
 
 impl ChannelSender for TelegramSender {
@@ -156,6 +232,38 @@ impl ChannelSender for TelegramSender {
                         tracing::warn!(
                             target: "telegram",
                             "edit attempt {attempt}/{} failed: {error}",
+                            self.max_attempts
+                        );
+                        if !error.retryable || attempt >= self.max_attempts {
+                            return Err(error.source);
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn supports_files(&self) -> bool {
+        true
+    }
+
+    fn max_file_bytes(&self) -> usize {
+        MAX_FILE_BYTES as usize
+    }
+
+    fn send_file<'a>(&'a self, file: OutboundFile<'a>) -> BoxedSendFuture<'a, Result<SentMessage>> {
+        Box::pin(async move {
+            check_file_size(file.len)?;
+            let mut attempt = 0;
+
+            loop {
+                attempt += 1;
+                match self.send_file_once(&file).await {
+                    Ok(sent) => return Ok(sent),
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "telegram",
+                            "file send attempt {attempt}/{} failed: {error}",
                             self.max_attempts
                         );
                         if !error.retryable || attempt >= self.max_attempts {
@@ -250,16 +358,66 @@ fn plain_edit_body(chat_id: &str, message_id: &str, text: &str) -> serde_json::V
 }
 
 fn parse_sent(body: &str) -> Result<SentMessage> {
-    let result = Envelope::<Value>::decode("sendMessage", body)?
-        .into_result("sendMessage")?
-        .ok_or_else(|| anyhow!("telegram sendMessage returned no result"))?;
+    parse_sent_with("sendMessage", body)
+}
+
+fn parse_sent_with(method: &str, body: &str) -> Result<SentMessage> {
+    let result = Envelope::<Value>::decode(method, body)?
+        .into_result(method)?
+        .ok_or_else(|| anyhow!("telegram {method} returned no result"))?;
 
     let message_id = result
         .get("message_id")
         .and_then(Value::as_i64)
-        .ok_or_else(|| anyhow!("telegram sendMessage response has no message_id"))?;
+        .ok_or_else(|| anyhow!("telegram {method} response has no message_id"))?;
 
     Ok(SentMessage::new(message_id.to_string()))
+}
+
+/// The Bot API method and the multipart field that carries the bytes. The mime
+/// decides; the extension is only a fallback for callers that did not set one.
+fn upload_method(file: &OutboundFile<'_>) -> (&'static str, &'static str) {
+    let mime = file.mime.unwrap_or_default();
+    let extension = file
+        .file_name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let is = |prefix: &str| mime.starts_with(prefix);
+    let extension_is = |set: &[&str]| set.contains(&extension.as_str());
+
+    if is("image/gif") || extension == "gif" {
+        ("sendAnimation", "animation")
+    } else if is("video/") || extension_is(&["mp4", "mov"]) {
+        ("sendVideo", "video")
+    } else if is("audio/ogg") || is("audio/opus") || extension_is(&["ogg", "opus"]) {
+        ("sendVoice", "voice")
+    } else if is("audio/") || extension_is(&["mp3", "wav", "m4a", "silk", "flac"]) {
+        ("sendAudio", "audio")
+    } else if (is("image/") || extension_is(&["png", "jpg", "jpeg", "webp", "bmp"]))
+        && file.len <= PHOTO_MAX_BYTES
+    {
+        ("sendPhoto", "photo")
+    } else {
+        ("sendDocument", "document")
+    }
+}
+
+/// The Bot API rejects captions over 1024 characters; cut on a char boundary
+/// rather than split a multi-byte character.
+fn truncate_caption(caption: &str) -> String {
+    caption.chars().take(CAPTION_MAX_CHARS).collect()
+}
+
+fn check_file_size(len: u64) -> Result<()> {
+    if len > MAX_FILE_BYTES {
+        return Err(anyhow!(
+            "file is {len} bytes, telegram accepts at most {MAX_FILE_BYTES} bytes"
+        ));
+    }
+
+    Ok(())
 }
 
 fn parse_edited(body: &str) -> Result<()> {
@@ -417,5 +575,170 @@ mod tests {
             error.to_string(),
             "telegram sendMessage failed: chat not found"
         );
+    }
+
+    fn file_with<'a>(name: &'a str, mime: Option<&'a str>) -> OutboundFile<'a> {
+        OutboundFile::from_bytes(b"x", name).with_mime(mime)
+    }
+
+    #[test]
+    fn upload_method_follows_the_file_type() {
+        let cases = [
+            ("note.md", Some("text/markdown"), "sendDocument", "document"),
+            ("photo.png", Some("image/png"), "sendPhoto", "photo"),
+            ("anim.gif", Some("image/gif"), "sendAnimation", "animation"),
+            ("clip.mp4", Some("video/mp4"), "sendVideo", "video"),
+            ("track.mp3", Some("audio/mpeg"), "sendAudio", "audio"),
+            ("voice.ogg", Some("audio/ogg"), "sendVoice", "voice"),
+            ("raw.bin", None, "sendDocument", "document"),
+            ("photo.bmp", None, "sendPhoto", "photo"),
+        ];
+
+        for (name, mime, method, field) in cases {
+            assert_eq!(
+                upload_method(&file_with(name, mime)),
+                (method, field),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_big_image_goes_as_a_document() {
+        let file = OutboundFile {
+            len: PHOTO_MAX_BYTES + 1,
+            ..file_with("big.png", Some("image/png"))
+        };
+
+        assert_eq!(upload_method(&file), ("sendDocument", "document"));
+    }
+
+    #[test]
+    fn captions_are_cut_at_1024_characters() {
+        let caption = "喵".repeat(CAPTION_MAX_CHARS + 5);
+        let truncated = truncate_caption(&caption);
+
+        assert_eq!(truncated.chars().count(), CAPTION_MAX_CHARS);
+        assert!(truncated.chars().all(|character| character == '喵'));
+        assert_eq!(truncate_caption("short"), "short");
+    }
+
+    #[test]
+    fn oversized_files_are_rejected_before_any_upload() {
+        let error = check_file_size(MAX_FILE_BYTES + 1).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "file is {} bytes, telegram accepts at most {MAX_FILE_BYTES} bytes",
+                MAX_FILE_BYTES + 1
+            )
+        );
+        check_file_size(MAX_FILE_BYTES).unwrap();
+    }
+
+    #[test]
+    fn file_send_errors_name_the_upload_method() {
+        let error = parse_sent_with(
+            "sendDocument",
+            r#"{"ok":false,"description":"Bad Request: file is too big"}"#,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "telegram sendDocument failed: Bad Request: file is too big"
+        );
+    }
+
+    #[tokio::test]
+    async fn sending_a_file_uploads_multipart_and_parses_the_message_id() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::body::Bytes;
+        use axum::http::{HeaderMap, Uri};
+
+        let captured = Arc::new(Mutex::new(None));
+        let sink = captured.clone();
+
+        let app = axum::Router::new().fallback(move |headers: HeaderMap, uri: Uri, body: Bytes| {
+            let sink = sink.clone();
+            async move {
+                let content_type = headers
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                let content_length = headers
+                    .get(axum::http::header::CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(0);
+
+                *sink.lock().unwrap() = Some((
+                    uri.path().to_string(),
+                    content_type,
+                    content_length,
+                    body.to_vec(),
+                ));
+
+                axum::Json(serde_json::json!({"ok": true, "result": {"message_id": 7}}))
+            }
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = Arc::new(TelegramClient::with_base(
+            "token",
+            format!("http://{address}"),
+        ));
+        let sender = TelegramSender::new(client, "12345", 1);
+
+        let path = std::env::temp_dir().join(format!(
+            "weftic-telegram-{}-{}.md",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, b"# hello").unwrap();
+        let len = std::fs::metadata(&path).unwrap().len();
+
+        let file = OutboundFile::from_path(&path, len, "note.md")
+            .with_mime(Some("text/markdown"))
+            .with_caption(Some("summary"));
+        let sent = sender.send_file(file).await.unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(sent, SentMessage::new("7"));
+
+        let (request_path, content_type, content_length, body) = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the mock recorded a request");
+        assert_eq!(request_path, "/bottoken/sendDocument");
+        assert!(
+            content_type.starts_with("multipart/form-data; boundary="),
+            "{content_type}"
+        );
+        // Every part has a known size, so the upload carries an exact
+        // Content-Length instead of going out chunked.
+        assert_eq!(content_length as usize, body.len());
+
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("name=\"chat_id\""), "{body}");
+        assert!(body.contains("12345"), "{body}");
+        assert!(body.contains("name=\"caption\""), "{body}");
+        assert!(body.contains("summary"), "{body}");
+        assert!(body.contains("name=\"document\""), "{body}");
+        assert!(body.contains("filename=\"note.md\""), "{body}");
+        assert!(body.contains("Content-Type: text/markdown"), "{body}");
+        assert!(body.contains("# hello"), "{body}");
     }
 }
