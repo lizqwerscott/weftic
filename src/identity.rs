@@ -141,6 +141,7 @@ mod tests {
                 kind: RuntimeKind::Notice,
                 scope: InternalScope::Heartbeat,
                 correlation_id: None,
+                body: String::new(),
             }),
         };
 

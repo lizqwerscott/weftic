@@ -218,6 +218,10 @@ pub struct WorkerView {
     pub name: String,
     pub created_at: String,
     pub finished_at: Option<String>,
+    pub last_active_at: String,
+    pub closed_at: Option<String>,
+    pub resume_count: u32,
+    pub close_reason: String,
     pub reports_count: usize,
     pub turns: usize,
 }
@@ -263,6 +267,10 @@ pub fn worker_view(row: &WorkerListRow) -> WorkerView {
         name: row.worker.name.clone(),
         created_at: iso(row.worker.created_at),
         finished_at: row.worker.finished_at.map(iso),
+        last_active_at: iso(row.worker.last_active_at),
+        closed_at: row.worker.closed_at.map(iso),
+        resume_count: row.worker.resume_count,
+        close_reason: row.worker.close_reason.clone(),
         reports_count: row.reports_count,
         turns: row.turns,
     }

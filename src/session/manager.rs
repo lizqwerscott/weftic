@@ -1872,6 +1872,12 @@ mod tests {
         tools
             .register(crate::tools::handback::HandbackTool::new(workers.clone()))
             .unwrap();
+        tools
+            .register(crate::tools::resume::ResumeTaskTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::close::CloseTaskTool::new(workers.clone()))
+            .unwrap();
 
         let router_engine = Arc::new(AgentEngine::new(
             router_model.clone(),
@@ -2031,6 +2037,12 @@ mod tests {
         tools
             .register(crate::tools::handback::HandbackTool::new(workers.clone()))
             .unwrap();
+        tools
+            .register(crate::tools::resume::ResumeTaskTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::close::CloseTaskTool::new(workers.clone()))
+            .unwrap();
         let prompts = || {
             SystemPromptManager::new(
                 &SystemPromptConfig {
@@ -2181,7 +2193,7 @@ mod tests {
                     .map(|message| message.content.texts().join(""))
                     .collect::<Vec<_>>()
                     .join("\n");
-                if prompt.contains("[observed · 未处理]") {
+                if prompt.contains("[observed · 已交给你的分身]") {
                     observed_prompt = Some(prompt);
                     break;
                 }
@@ -2286,6 +2298,12 @@ mod tests {
             .unwrap();
         tools
             .register(crate::tools::handback::HandbackTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::resume::ResumeTaskTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::close::CloseTaskTool::new(workers.clone()))
             .unwrap();
         let router_engine = Arc::new(AgentEngine::new(
             router_model.clone(),
@@ -2471,6 +2489,12 @@ mod tests {
         tools
             .register(crate::tools::handback::HandbackTool::new(workers.clone()))
             .unwrap();
+        tools
+            .register(crate::tools::resume::ResumeTaskTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::close::CloseTaskTool::new(workers.clone()))
+            .unwrap();
         let router_engine = Arc::new(AgentEngine::new(
             router_model.clone(),
             media.clone(),
@@ -2562,6 +2586,11 @@ mod tests {
                 brief: "第二件事".to_string(),
                 name: "第二件事".to_string(),
                 trigger_event_id: Some(2),
+                scope: String::new(),
+                last_active_at: 0,
+                closed_at: None,
+                resume_count: 0,
+                close_reason: String::new(),
                 created_at: crate::event::Timestamp::now().as_millis(),
                 finished_at: None,
             })

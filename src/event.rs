@@ -18,6 +18,9 @@ impl Event {
     /// Best-effort plain text, for paths that do not render the full projection
     /// (the fast path hands a live worker just the new event).
     pub fn plain_text(&self) -> String {
+        if let EventOrigin::Runtime(runtime) = &self.origin {
+            return runtime.body.clone();
+        }
         let EventOrigin::Platform(platform) = &self.origin else {
             return String::new();
         };
@@ -120,6 +123,21 @@ pub struct RuntimeEvent {
     pub kind: RuntimeKind,
     pub scope: InternalScope,
     pub correlation_id: Option<CorrelationId>,
+    /// The text the memory ledger keeps for this event. Runtime events are
+    /// internal, so this is the only place their content exists.
+    #[serde(default)]
+    pub body: String,
+}
+
+impl RuntimeEvent {
+    /// Who a memory line should attribute this event to. A worker's outcome is
+    /// the worker's work, so it is not folded into a generic runtime bucket.
+    pub fn speaker(&self) -> String {
+        match &self.scope {
+            InternalScope::WorkerTask { worker } => format!("worker:{worker}"),
+            _ => format!("runtime:{:?}", self.kind),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -138,6 +156,8 @@ pub enum RuntimeKind {
     WorkPlan,
     ToolDone,
     Notice,
+    /// A task worker was closed; its conclusion becomes long-term memory.
+    WorkerOutcome,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -159,6 +179,7 @@ pub enum InternalScope {
     Cron { job: String, run: String },
     Heartbeat,
     WorkPlan { name: String },
+    WorkerTask { worker: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -474,6 +495,7 @@ mod tests {
                 kind: RuntimeKind::ToolDone,
                 scope: InternalScope::Heartbeat,
                 correlation_id: Some(CorrelationId("call_1".to_string())),
+                body: String::new(),
             }),
         };
 
@@ -486,6 +508,27 @@ mod tests {
             runtime.correlation_id,
             Some(CorrelationId("call_1".to_string()))
         );
+    }
+
+    #[test]
+    fn a_worker_outcome_keeps_its_body_and_speaks_as_the_worker() {
+        let event = Event {
+            delivery: Delivery::Durable,
+            origin: EventOrigin::Runtime(RuntimeEvent {
+                kind: RuntimeKind::WorkerOutcome,
+                scope: InternalScope::WorkerTask {
+                    worker: "w7".to_string(),
+                },
+                correlation_id: None,
+                body: "任务「查黄仁勋」结束。\n结论：没有回归".to_string(),
+            }),
+        };
+
+        assert_eq!(event.plain_text(), "任务「查黄仁勋」结束。\n结论：没有回归");
+        let EventOrigin::Runtime(runtime) = &event.origin else {
+            panic!("runtime origin must stay runtime");
+        };
+        assert_eq!(runtime.speaker(), "worker:w7");
     }
 
     #[test]

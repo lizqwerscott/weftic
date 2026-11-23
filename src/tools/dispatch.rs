@@ -20,13 +20,15 @@ pub struct DispatchTool {
     web: bool,
 }
 
-const DESCRIPTION: &str = "Start a task worker for one message. The worker reads that message \
-     itself and runs in an isolated workspace with file/exec tools; it reports back and can never \
-     message the thread itself.";
+const DESCRIPTION: &str = "Start one of your own background workers for one message. It reads \
+     that message itself and runs in an isolated workspace with file/exec tools; it is your second \
+     pair of hands, so relay its result in the first person, as your own work. It reports back and \
+     can never message the thread itself.";
 
-const DESCRIPTION_WITH_WEB: &str = "Start a task worker for one message. The worker reads that \
-     message itself and runs in an isolated workspace with file, exec, media and web tools \
-     (web_search searches, web_fetch reads one URL); it reports back and can never message the \
+const DESCRIPTION_WITH_WEB: &str = "Start one of your own background workers for one message. It \
+     reads that message itself and runs in an isolated workspace with file, exec, media and web \
+     tools (web_search searches, web_fetch reads one URL); it is your second pair of hands, so relay \
+     its result in the first person, as your own work. It reports back and can never message the \
      thread itself.";
 
 impl DispatchTool {
@@ -83,7 +85,11 @@ impl Tool for DispatchTool {
          and, when the gateway enables them, search the web and fetch pages — \
          so \"go find out what the web says about X\" is dispatchable work, not \
          something to answer from memory. Its report comes back to you later; \
-         you decide whether and how to tell the human."
+         you decide whether and how to tell the human. The worker is your own \
+         hands, not a colleague: relay its report in the first person, never as \
+         a third party who \"looked it up\". If the task already exists and is only \
+         sleeping, resume_task wakes it; dispatching again starts a fresh worker \
+         that remembers nothing."
     }
 
     fn parameters(&self) -> Value {

@@ -12,6 +12,17 @@ use crate::database::Database;
 use crate::event::Timestamp;
 use crate::thread::ThreadId;
 
+/// Every column of `worker_state`, in the order [`worker_row`] reads them.
+/// Spelled once so a new column cannot drift between queries.
+const WORKER_COLUMNS: &str = "id, kind, thread_id, session_key, role, status, brief, name, \
+     created_at, finished_at, trigger_event_id, scope, last_active_at, closed_at, \
+     resume_count, close_reason";
+
+/// [`WORKER_COLUMNS`] qualified for a query that joins or aliases the table.
+const WORKER_COLUMNS_ALIASED: &str = "w.id, w.kind, w.thread_id, w.session_key, w.role, \
+     w.status, w.brief, w.name, w.created_at, w.finished_at, w.trigger_event_id, w.scope, \
+     w.last_active_at, w.closed_at, w.resume_count, w.close_reason";
+
 fn worker_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkerRecord> {
     Ok(WorkerRecord {
         id: row.get(0)?,
@@ -25,6 +36,11 @@ fn worker_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkerRecord> {
         created_at: row.get(8)?,
         finished_at: row.get(9)?,
         trigger_event_id: row.get(10)?,
+        scope: row.get(11)?,
+        last_active_at: row.get(12)?,
+        closed_at: row.get(13)?,
+        resume_count: u32::try_from(row.get::<_, i64>(14)?).unwrap_or(0),
+        close_reason: row.get(15)?,
     })
 }
 
@@ -44,6 +60,16 @@ pub struct WorkerRecord {
     pub trigger_event_id: Option<i64>,
     pub created_at: i64,
     pub finished_at: Option<i64>,
+    /// The audience scope the worker belongs to, written when it sleeps and
+    /// kept current by [`Database::relabel`]. Empty on rows made before the
+    /// column existed until startup reconciles them from their home thread.
+    pub scope: String,
+    /// Last time the worker did anything (a turn, a report, or falling asleep).
+    pub last_active_at: i64,
+    /// When a human/router closed the task; closed rows keep everything.
+    pub closed_at: Option<i64>,
+    pub resume_count: u32,
+    pub close_reason: String,
 }
 
 /// A worker plus the aggregate counters the webui shows.
@@ -99,40 +125,60 @@ impl Database {
                  );
                  CREATE INDEX IF NOT EXISTS worker_reports_worker ON worker_reports(worker_id);",
             )?;
-            let finished: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM pragma_table_info('worker_state') WHERE name = 'finished_at'",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if finished.is_none() {
-                conn.execute_batch("ALTER TABLE worker_state ADD COLUMN finished_at INTEGER;")?;
-            }
-            let named: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM pragma_table_info('worker_state') WHERE name = 'name'",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if named.is_none() {
-                conn.execute_batch(
+
+            // Columns added after the first deployment. Each is nullable or
+            // defaulted so the ALTER succeeds on a table with rows in it.
+            for (name, ddl) in [
+                ("finished_at", "ALTER TABLE worker_state ADD COLUMN finished_at INTEGER;"),
+                (
+                    "name",
                     "ALTER TABLE worker_state ADD COLUMN name TEXT NOT NULL DEFAULT '';",
-                )?;
-            }
-            let triggered: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM pragma_table_info('worker_state') WHERE name = 'trigger_event_id'",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if triggered.is_none() {
-                conn.execute_batch(
+                ),
+                (
+                    "trigger_event_id",
                     "ALTER TABLE worker_state ADD COLUMN trigger_event_id INTEGER;",
-                )?;
+                ),
+                (
+                    "scope",
+                    "ALTER TABLE worker_state ADD COLUMN scope TEXT NOT NULL DEFAULT '';",
+                ),
+                (
+                    "last_active_at",
+                    "ALTER TABLE worker_state ADD COLUMN last_active_at INTEGER NOT NULL DEFAULT 0;",
+                ),
+                (
+                    "closed_at",
+                    "ALTER TABLE worker_state ADD COLUMN closed_at INTEGER;",
+                ),
+                (
+                    "resume_count",
+                    "ALTER TABLE worker_state ADD COLUMN resume_count INTEGER NOT NULL DEFAULT 0;",
+                ),
+                (
+                    "close_reason",
+                    "ALTER TABLE worker_state ADD COLUMN close_reason TEXT NOT NULL DEFAULT '';",
+                ),
+            ] {
+                let present: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM pragma_table_info('worker_state') WHERE name = ?1",
+                        params![name],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if present.is_none() {
+                    conn.execute_batch(ddl)?;
+                }
             }
+            // After the column exists, so an old table upgrades cleanly.
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS worker_state_scope
+                     ON worker_state(scope, status, last_active_at);",
+            )?;
+            conn.execute(
+                "UPDATE worker_state SET last_active_at = created_at WHERE last_active_at = 0",
+                [],
+            )?;
             Ok(())
         })
         .await
@@ -144,8 +190,10 @@ impl Database {
             conn.execute(
                 "INSERT INTO worker_state
                    (id, kind, thread_id, session_key, role, status, brief, name,
-                    trigger_event_id, created_at, finished_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    trigger_event_id, created_at, finished_at, scope, last_active_at,
+                    closed_at, resume_count, close_reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                         ?15, ?16)",
                 params![
                     worker.id,
                     worker.kind,
@@ -158,6 +206,11 @@ impl Database {
                     worker.trigger_event_id,
                     worker.created_at,
                     worker.finished_at,
+                    worker.scope,
+                    worker.last_active_at,
+                    worker.closed_at,
+                    i64::from(worker.resume_count),
+                    worker.close_reason,
                 ],
             )?;
             Ok(())
@@ -170,29 +223,15 @@ impl Database {
     /// broadcasts to all of them.
     pub async fn live_workers_for(&self, thread: &ThreadId) -> Result<Vec<WorkerRecord>> {
         let thread_id = thread.as_str().to_owned();
+        let sql = format!(
+            "SELECT {WORKER_COLUMNS}
+               FROM worker_state
+              WHERE thread_id = ?1 AND status IN ('running', 'idle')
+              ORDER BY created_at, id"
+        );
         self.read(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, kind, thread_id, session_key, role, status, brief, name,
-                        created_at, finished_at, trigger_event_id
-                   FROM worker_state
-                  WHERE thread_id = ?1 AND status IN ('running', 'idle')
-                  ORDER BY created_at, id",
-            )?;
-            let rows = stmt.query_map(params![thread_id], |row| {
-                Ok(WorkerRecord {
-                    id: row.get(0)?,
-                    kind: row.get(1)?,
-                    thread_id: row.get(2)?,
-                    session_key: row.get(3)?,
-                    role: row.get(4)?,
-                    status: row.get(5)?,
-                    brief: row.get(6)?,
-                    name: row.get(7)?,
-                    created_at: row.get(8)?,
-                    finished_at: row.get(9)?,
-                    trigger_event_id: row.get(10)?,
-                })
-            })?;
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![thread_id], worker_row)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await
@@ -203,29 +242,15 @@ impl Database {
     /// one hop away.
     pub async fn workers_for_thread(&self, thread: &ThreadId) -> Result<Vec<WorkerRecord>> {
         let thread_id = thread.as_str().to_owned();
+        let sql = format!(
+            "SELECT {WORKER_COLUMNS}
+               FROM worker_state
+              WHERE thread_id = ?1
+              ORDER BY created_at, id"
+        );
         self.read(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, kind, thread_id, session_key, role, status, brief, name,
-                        created_at, finished_at, trigger_event_id
-                   FROM worker_state
-                  WHERE thread_id = ?1
-                  ORDER BY created_at, id",
-            )?;
-            let rows = stmt.query_map(params![thread_id], |row| {
-                Ok(WorkerRecord {
-                    id: row.get(0)?,
-                    kind: row.get(1)?,
-                    thread_id: row.get(2)?,
-                    session_key: row.get(3)?,
-                    role: row.get(4)?,
-                    status: row.get(5)?,
-                    brief: row.get(6)?,
-                    name: row.get(7)?,
-                    created_at: row.get(8)?,
-                    finished_at: row.get(9)?,
-                    trigger_event_id: row.get(10)?,
-                })
-            })?;
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![thread_id], worker_row)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await
@@ -296,12 +321,15 @@ impl Database {
             .await?;
         Ok(count as usize)
     }
+    /// End a worker. A closed row is the human's decision, so a late turn
+    /// finishing after `close_task` must not overwrite it.
     pub async fn finish_worker(&self, id: &str, status: &str) -> Result<()> {
         let id = id.to_owned();
         let status = status.to_owned();
         self.write(move |conn| {
             conn.execute(
-                "UPDATE worker_state SET status = ?1, finished_at = ?3 WHERE id = ?2",
+                "UPDATE worker_state SET status = ?1, finished_at = ?3
+                  WHERE id = ?2 AND status <> 'closed'",
                 params![status, id, Timestamp::now().as_millis()],
             )?;
             Ok(())
@@ -309,13 +337,152 @@ impl Database {
         .await
     }
 
-    /// Close the workers a previous process left live. Their inboxes died with
-    /// that process, so leaving a row `running` would let a later dispatch
-    /// "reuse" a worker that can never answer.
+    /// Put a live worker to sleep: it keeps its session, workspace and reports
+    /// but stops following the thread. Returns false when the row was no longer
+    /// live (closed underneath us).
+    pub async fn sleep_worker(&self, id: &str, scope: &str, now: Timestamp) -> Result<bool> {
+        let id = id.to_owned();
+        let scope = scope.to_owned();
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "UPDATE worker_state
+                    SET status = 'dormant', last_active_at = ?3, scope = ?2
+                  WHERE id = ?1 AND status IN ('running', 'idle')",
+                params![id, scope, now.as_millis()],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// Wake a sleeping worker. The transition is atomic so two router turns
+    /// cannot both resume the same task.
+    pub async fn wake_worker(&self, id: &str, scope: &str, now: Timestamp) -> Result<bool> {
+        let id = id.to_owned();
+        let scope = scope.to_owned();
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "UPDATE worker_state
+                    SET status = 'running', last_active_at = ?3, scope = ?2,
+                        resume_count = resume_count + 1
+                  WHERE id = ?1 AND status = 'dormant'",
+                params![id, scope, now.as_millis()],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// Close a task for good. Everything it produced stays reachable; only the
+    /// status changes.
+    pub async fn close_worker(&self, id: &str, reason: &str, now: Timestamp) -> Result<bool> {
+        let id = id.to_owned();
+        let reason = reason.to_owned();
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "UPDATE worker_state
+                    SET status = 'closed', closed_at = ?3, last_active_at = ?3,
+                        close_reason = ?2
+                  WHERE id = ?1 AND status IN ('running', 'idle', 'dormant')",
+                params![id, reason, now.as_millis()],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// Record activity without changing status.
+    pub async fn touch_worker(&self, id: &str, now: Timestamp) -> Result<()> {
+        let id = id.to_owned();
+        self.write(move |conn| {
+            conn.execute(
+                "UPDATE worker_state SET last_active_at = ?2 WHERE id = ?1",
+                params![id, now.as_millis()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Re-anchor a worker to the scope its home thread now resolves to. Called
+    /// at startup and after a scope merge for rows the old ledger predates.
+    pub async fn set_worker_scope(&self, id: &str, scope: &str) -> Result<()> {
+        let id = id.to_owned();
+        let scope = scope.to_owned();
+        self.write(move |conn| {
+            conn.execute(
+                "UPDATE worker_state SET scope = ?2 WHERE id = ?1",
+                params![id, scope],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Sleeping tasks in one scope, most recently active first. The router
+    /// re-ranks these by "is it this batch's thread" before showing three.
+    pub async fn dormant_workers_for_scope(
+        &self,
+        scope: &str,
+        limit: usize,
+    ) -> Result<Vec<WorkerRecord>> {
+        let scope = scope.to_owned();
+        let sql = format!(
+            "SELECT {WORKER_COLUMNS}
+               FROM worker_state
+              WHERE kind = 'task' AND status = 'dormant' AND scope = ?1
+              ORDER BY last_active_at DESC, id
+              LIMIT ?2"
+        );
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![scope, limit as i64], worker_row)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// Sleeping tasks regardless of scope, for the startup reconcile.
+    pub async fn dormant_workers(&self, limit: usize) -> Result<Vec<WorkerRecord>> {
+        let sql = format!(
+            "SELECT {WORKER_COLUMNS}
+               FROM worker_state
+              WHERE status = 'dormant'
+              ORDER BY last_active_at DESC, id
+              LIMIT ?1"
+        );
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![limit as i64], worker_row)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// How much transcript a resumed worker is carrying: turns and characters.
+    /// Characters are the cheap stand-in for tokens in the resume preamble.
+    pub async fn history_size(&self, session_key: &SessionKey) -> Result<(usize, usize)> {
+        let key = session_key.to_string();
+        self.read(move |conn| {
+            let (turns, chars): (i64, i64) = conn.query_row(
+                "SELECT COUNT(DISTINCT turn_idx), COALESCE(SUM(LENGTH(content)), 0)
+                   FROM messages WHERE session_key = ?1",
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok((turns as usize, chars as usize))
+        })
+        .await
+    }
+
+    /// Recover workers a previous process left live. They were running when the
+    /// process died, so there is no live inbox — but their transcript is
+    /// intact, so they become dormant instead of dead and can be resumed.
     pub async fn interrupt_orphaned_workers(&self) -> Result<usize> {
         self.write(move |conn| {
             let changed = conn.execute(
-                "UPDATE worker_state SET status = 'done', finished_at = ?1
+                "UPDATE worker_state
+                    SET status = 'dormant', finished_at = NULL, last_active_at = ?1
                   WHERE status IN ('running', 'idle')",
                 params![Timestamp::now().as_millis()],
             )?;
@@ -326,32 +493,9 @@ impl Database {
 
     pub async fn worker_by_id(&self, id: &str) -> Result<Option<WorkerRecord>> {
         let id = id.to_string();
-        self.read(move |conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT id, kind, thread_id, session_key, role, status, brief, name,
-                            created_at, finished_at, trigger_event_id
-                       FROM worker_state WHERE id = ?1",
-                    params![id],
-                    |row| {
-                        Ok(WorkerRecord {
-                            id: row.get(0)?,
-                            kind: row.get(1)?,
-                            thread_id: row.get(2)?,
-                            session_key: row.get(3)?,
-                            role: row.get(4)?,
-                            status: row.get(5)?,
-                            brief: row.get(6)?,
-                            name: row.get(7)?,
-                            created_at: row.get(8)?,
-                            finished_at: row.get(9)?,
-                            trigger_event_id: row.get(10)?,
-                        })
-                    },
-                )
-                .optional()?)
-        })
-        .await
+        let sql = format!("SELECT {WORKER_COLUMNS} FROM worker_state WHERE id = ?1");
+        self.read(move |conn| Ok(conn.query_row(&sql, params![id], worker_row).optional()?))
+            .await
     }
 
     pub async fn reports_by_worker(
@@ -389,18 +533,9 @@ impl Database {
         session_key: &SessionKey,
     ) -> Result<Option<WorkerRecord>> {
         let key = session_key.to_string();
-        self.read(move |conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT id, kind, thread_id, session_key, role, status, brief, name,
-                            created_at, finished_at, trigger_event_id
-                       FROM worker_state WHERE session_key = ?1",
-                    params![key],
-                    worker_row,
-                )
-                .optional()?)
-        })
-        .await
+        let sql = format!("SELECT {WORKER_COLUMNS} FROM worker_state WHERE session_key = ?1");
+        self.read(move |conn| Ok(conn.query_row(&sql, params![key], worker_row).optional()?))
+            .await
     }
 
     /// The highest worker number ever recorded (`w7` → 7), zero when no worker
@@ -423,18 +558,9 @@ impl Database {
 
     pub async fn worker(&self, id: &str) -> Result<Option<WorkerRecord>> {
         let id = id.to_string();
-        self.read(move |conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT id, kind, thread_id, session_key, role, status, brief, name,
-                            created_at, finished_at, trigger_event_id
-                       FROM worker_state WHERE id = ?1",
-                    params![id],
-                    worker_row,
-                )
-                .optional()?)
-        })
-        .await
+        let sql = format!("SELECT {WORKER_COLUMNS} FROM worker_state WHERE id = ?1");
+        self.read(move |conn| Ok(conn.query_row(&sql, params![id], worker_row).optional()?))
+            .await
     }
 
     pub async fn append_worker_report(
@@ -595,33 +721,21 @@ impl Database {
                 params![status, thread],
                 |row| row.get(0),
             )?;
-            let mut stmt = conn.prepare(
-                "SELECT w.id, w.kind, w.thread_id, w.session_key, w.role, w.status, w.brief,
-                        w.name, w.created_at, w.finished_at, w.trigger_event_id,
+            let sql = format!(
+                "SELECT {WORKER_COLUMNS_ALIASED},
                         (SELECT COUNT(*) FROM worker_reports r WHERE r.worker_id = w.id),
                         (SELECT COUNT(DISTINCT m.turn_idx) FROM messages m
                           WHERE m.session_key = w.session_key)
                    FROM worker_state w
                   WHERE (?1 IS NULL OR w.status = ?1) AND (?2 IS NULL OR w.thread_id = ?2)
-                  ORDER BY w.created_at DESC, w.id DESC LIMIT ?3",
-            )?;
+                  ORDER BY w.created_at DESC, w.id DESC LIMIT ?3"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![status, thread, limit as i64], |row| {
                 Ok(WorkerListRow {
-                    worker: WorkerRecord {
-                        id: row.get(0)?,
-                        kind: row.get(1)?,
-                        thread_id: row.get(2)?,
-                        session_key: row.get(3)?,
-                        role: row.get(4)?,
-                        status: row.get(5)?,
-                        brief: row.get(6)?,
-                        name: row.get(7)?,
-                        created_at: row.get(8)?,
-                        finished_at: row.get(9)?,
-                        trigger_event_id: row.get(10)?,
-                    },
-                    reports_count: row.get::<_, i64>(11)? as usize,
-                    turns: row.get::<_, i64>(12)? as usize,
+                    worker: worker_row(row)?,
+                    reports_count: row.get::<_, i64>(16)? as usize,
+                    turns: row.get::<_, i64>(17)? as usize,
                 })
             })?;
             let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -695,6 +809,10 @@ mod tests {
     use super::*;
     use crate::channel::{Channel, DeliveryTarget};
 
+    fn at(ms: i64) -> Timestamp {
+        Timestamp::from_millis(ms)
+    }
+
     async fn db() -> Database {
         Database::in_memory().await.unwrap()
     }
@@ -719,11 +837,16 @@ mod tests {
             trigger_event_id: None,
             created_at: 0,
             finished_at: None,
+            scope: String::new(),
+            last_active_at: 0,
+            closed_at: None,
+            resume_count: 0,
+            close_reason: String::new(),
         }
     }
 
     #[tokio::test]
-    async fn workers_left_live_by_a_dead_process_are_closed_on_startup() {
+    async fn workers_left_live_by_a_dead_process_go_to_sleep_on_startup() {
         let db = db().await;
         db.create_worker(&worker("w1", "agent:main:worker:w1"))
             .await
@@ -741,13 +864,140 @@ mod tests {
         assert_eq!(db.interrupt_orphaned_workers().await.unwrap(), 2);
         for id in ["w1", "w2"] {
             let worker = db.worker(id).await.unwrap().unwrap();
-            assert_eq!(worker.status, "done");
-            assert!(worker.finished_at.is_some());
+            assert_eq!(worker.status, "dormant");
+            assert!(worker.finished_at.is_none());
         }
         let untouched = db.worker("w3").await.unwrap().unwrap();
         assert_eq!(untouched.status, "done");
         assert_eq!(untouched.finished_at, finished);
         assert_eq!(db.interrupt_orphaned_workers().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn sleeping_a_task_keeps_its_session_and_records_the_scope() {
+        let db = db().await;
+        db.create_worker(&worker("w1", "agent:main:worker:w1"))
+            .await
+            .unwrap();
+
+        assert!(db.sleep_worker("w1", "group:g", at(500)).await.unwrap());
+        let slept = db.worker("w1").await.unwrap().unwrap();
+        assert_eq!(slept.status, "dormant");
+        assert_eq!(slept.scope, "group:g");
+        assert_eq!(slept.last_active_at, 500);
+        assert!(slept.finished_at.is_none());
+        assert_eq!(slept.session_key, "agent:main:worker:w1");
+        assert!(!db.sleep_worker("w1", "group:g", at(600)).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn waking_a_task_counts_the_resume() {
+        let db = db().await;
+        db.create_worker(&worker("w1", "agent:main:worker:w1"))
+            .await
+            .unwrap();
+        db.sleep_worker("w1", "group:g", at(500)).await.unwrap();
+
+        assert!(db.wake_worker("w1", "group:g", at(900)).await.unwrap());
+        let woken = db.worker("w1").await.unwrap().unwrap();
+        assert_eq!(woken.status, "running");
+        assert_eq!(woken.resume_count, 1);
+        assert_eq!(woken.last_active_at, 900);
+        assert!(!db.wake_worker("w1", "group:g", at(1_000)).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn closing_a_task_cannot_be_undone_by_a_late_finish() {
+        let db = db().await;
+        db.create_worker(&worker("w1", "agent:main:worker:w1"))
+            .await
+            .unwrap();
+
+        assert!(
+            db.close_worker("w1", "主人说不用了", at(700))
+                .await
+                .unwrap()
+        );
+        let closed = db.worker("w1").await.unwrap().unwrap();
+        assert_eq!(closed.status, "closed");
+        assert_eq!(closed.close_reason, "主人说不用了");
+        assert_eq!(closed.closed_at, Some(700));
+        assert!(closed.finished_at.is_none());
+
+        db.finish_worker("w1", "done").await.unwrap();
+        assert_eq!(
+            db.worker("w1").await.unwrap().unwrap().status,
+            "closed",
+            "a late finish must not reopen a closed task"
+        );
+        assert!(!db.close_worker("w1", "again", at(800)).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn sleeping_tasks_are_listed_by_scope_newest_first() {
+        let db = db().await;
+        for (id, scope, stamp) in [
+            ("w1", "scope:a", 100_i64),
+            ("w2", "scope:a", 300),
+            ("w3", "scope:b", 200),
+            ("w4", "", 400),
+        ] {
+            db.create_worker(&worker(id, &format!("agent:main:worker:{id}")))
+                .await
+                .unwrap();
+            db.sleep_worker(id, scope, at(stamp)).await.unwrap();
+        }
+        db.create_worker(&worker("w5", "agent:main:worker:w5"))
+            .await
+            .unwrap();
+
+        let ids = |workers: Vec<WorkerRecord>| {
+            workers
+                .into_iter()
+                .map(|worker| worker.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(db.dormant_workers_for_scope("scope:a", 10).await.unwrap()),
+            vec!["w2".to_string(), "w1".to_string()]
+        );
+        assert_eq!(
+            ids(db.dormant_workers_for_scope("scope:a", 1).await.unwrap()),
+            vec!["w2".to_string()]
+        );
+        assert_eq!(
+            ids(db.dormant_workers_for_scope("scope:b", 10).await.unwrap()),
+            vec!["w3".to_string()]
+        );
+        assert!(
+            db.dormant_workers_for_scope("scope:c", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn history_size_counts_turns_and_characters() {
+        use crate::session::history::{SessionStep, SessionTurn};
+
+        let db = db().await;
+        let key = SessionKey::from("agent:main:worker:w1".to_string());
+        assert_eq!(db.history_size(&key).await.unwrap(), (0, 0));
+
+        let turn = SessionTurn::from_steps(vec![SessionStep::new(
+            genai::chat::ChatMessage::user("查一下黄仁勋"),
+            None,
+        )]);
+        db.append_turn(&key, 0, &turn).await.unwrap();
+        let (turns, chars) = db.history_size(&key).await.unwrap();
+        assert_eq!(turns, 1);
+        assert!(chars > 0);
+
+        db.append_turn(&key, 1, &turn).await.unwrap();
+        let (turns, more) = db.history_size(&key).await.unwrap();
+        assert_eq!(turns, 2);
+        assert!(more > chars);
     }
 
     #[tokio::test]

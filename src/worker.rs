@@ -25,13 +25,24 @@ use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode};
 use crate::clock::Clock;
 use crate::database::Database;
 use crate::database::workers::WorkerRecord;
-use crate::event::{EventId, EventOrigin, PlatformEvent, Timestamp};
+use crate::event::{
+    Delivery, Event, EventId, EventOrigin, InternalScope, PlatformEvent, RuntimeEvent, RuntimeKind,
+    Timestamp,
+};
 use crate::output::{NullSink, OutputSink};
 use crate::permissions::{Mode, Role, ToolGroup};
 use crate::router::{RouterHandle, RouterRegistry};
 use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::thread::ThreadId;
 use crate::workspace::WorkspacePolicy;
+
+/// What a resumed task woke into: where it lives now and how much history it
+/// already has.
+pub struct ResumedTask {
+    pub id: String,
+    pub thread: String,
+    pub turns: usize,
+}
 
 /// Spawns, runs, and collects task workers. One instance is shared by the
 /// dispatch/report tools and the router.
@@ -242,6 +253,7 @@ impl WorkerManager {
         let id = self.next_worker_id().await?;
         let session_key = format!("agent:main:worker:{id}");
         let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
+        let scope = self.scope_of(&thread).await?;
         // Register the inbox before the row becomes visible: `deliver` looks the
         // worker up in the database, and a row without an inbox would silently
         // drop the event for that worker.
@@ -260,6 +272,11 @@ impl WorkerManager {
                 brief: brief.clone(),
                 name: short_name(&name, &brief),
                 trigger_event_id: Some(trigger.0 as i64),
+                scope: scope.clone(),
+                last_active_at: now.as_millis(),
+                closed_at: None,
+                resume_count: 0,
+                close_reason: String::new(),
                 created_at: now.as_millis(),
             })
             .await
@@ -384,6 +401,222 @@ impl WorkerManager {
         Ok(worker.id)
     }
 
+    /// Put an idle worker to sleep: it stops following its threads and drops
+    /// its inbox, but keeps its transcript, workspace and reports. Sleep is not
+    /// an ending: resume_task wakes the same session later.
+    async fn sleep(&self, id: &str, thread: &ThreadId) {
+        let scope = match self.scope_of(thread).await {
+            Ok(scope) => scope,
+            Err(error) => {
+                warn!(target: "worker", "reading the scope of {thread} failed: {error:#}");
+                crate::scope::OWNER_SCOPE.to_string()
+            }
+        };
+        let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
+        match self.database.sleep_worker(id, &scope, now).await {
+            Ok(true) => info!(target: "worker", "worker {id} is sleeping; resume_task can wake it"),
+            Ok(false) => warn!(target: "worker", "worker {id} could not sleep: its status changed"),
+            Err(error) => warn!(target: "worker", "sleeping worker {id} failed: {error:#}"),
+        }
+        self.inboxes.lock().unwrap().remove(id);
+        if let Err(error) = self.database.unsubscribe_all(id).await {
+            warn!(target: "worker", "unsubscribing sleeping worker {id} failed: {error:#}");
+        }
+    }
+
+    /// Wake a sleeping task into its old session. The first message tells it
+    /// where it left off; the note is only what happened since.
+    pub async fn resume_task(
+        self: &Arc<Self>,
+        id: &str,
+        note: &str,
+        scope: &str,
+    ) -> Result<ResumedTask> {
+        let note = note.trim();
+        if note.is_empty() {
+            bail!("resume_task needs a note about what follows");
+        }
+        let worker = self
+            .database
+            .worker(id)
+            .await?
+            .ok_or_else(|| anyhow!("worker {id} does not exist"))?;
+        if worker.kind != "task" {
+            bail!("worker {id} is a {} worker, not a task", worker.kind);
+        }
+        if worker.status != "dormant" {
+            bail!("worker {id} is {}, not dormant", worker.status);
+        }
+        let thread = ThreadId::from(worker.thread_id.clone());
+        let home_scope = self.scope_of(&thread).await?;
+        if !scope.is_empty() && home_scope != scope {
+            bail!("worker {id} belongs to scope {home_scope}, not {scope}");
+        }
+        let engine = self
+            .engine
+            .get()
+            .cloned()
+            .ok_or_else(|| anyhow!("worker engine is not attached"))?;
+        let running = self.database.running_task_count().await?;
+        if running >= self.max_workers {
+            bail!(
+                "too many running task workers ({running} of {})",
+                self.max_workers
+            );
+        }
+
+        let key = SessionKey::from(worker.session_key.clone());
+        let (turns, chars) = self.database.history_size(&key).await?;
+        let latest = self
+            .database
+            .reports_by_worker(id, 1)
+            .await?
+            .into_iter()
+            .next();
+        let conclusion = latest
+            .as_ref()
+            .map(|report| report.digest.clone())
+            .filter(|digest| !digest.trim().is_empty())
+            .unwrap_or_else(|| "上次没有交回结论".to_string());
+        let refs = latest
+            .as_ref()
+            .map(|report| report.refs.clone())
+            .unwrap_or_default();
+        let refs_line = if refs.is_empty() {
+            String::new()
+        } else {
+            format!("\n产物：{}", refs.join("、"))
+        };
+        let first = format!(
+            "## 接着上次\n上次结论：{conclusion}{refs_line}\n历史：{turns} 轮（约 {chars} 字）；超出上下文预算的最早几轮这次看不到，但记录都在。\n\n## 新消息\n{note}"
+        );
+
+        let (tx, rx) = mpsc::channel::<WorkerInput>(32);
+        self.inboxes.lock().unwrap().insert(id.to_string(), tx);
+        let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
+        if !self.database.wake_worker(id, &home_scope, now).await? {
+            self.inboxes.lock().unwrap().remove(id);
+            bail!("worker {id} is no longer dormant");
+        }
+        if let Err(error) = self.subscribe(id, &thread).await {
+            self.inboxes.lock().unwrap().remove(id);
+            let _ = self.database.sleep_worker(id, &home_scope, now).await;
+            return Err(error);
+        }
+
+        let me = Arc::clone(self);
+        let worker_id = id.to_string();
+        let run_thread = thread.clone();
+        tokio::spawn(async move {
+            me.run_worker(engine, worker_id, run_thread, first, rx)
+                .await;
+        });
+
+        Ok(ResumedTask {
+            id: id.to_string(),
+            thread: thread.as_str().to_string(),
+            turns,
+        })
+    }
+
+    /// Close a task for good: status closed, inbox dropped, subscriptions gone,
+    /// and its outcome written as an internal event so the memory ledger can
+    /// keep what the task learned.
+    pub async fn close_task(&self, id: &str, scope: &str, reason: &str) -> Result<String> {
+        let worker = self
+            .database
+            .worker(id)
+            .await?
+            .ok_or_else(|| anyhow!("worker {id} does not exist"))?;
+        let thread = ThreadId::from(worker.thread_id.clone());
+        let home_scope = self.scope_of(&thread).await?;
+        if !scope.is_empty() && home_scope != scope {
+            bail!("worker {id} belongs to scope {home_scope}, not {scope}");
+        }
+        let reason = reason.trim();
+        let reason = if reason.is_empty() {
+            "任务结束"
+        } else {
+            reason
+        };
+        let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
+        if !self.database.close_worker(id, reason, now).await? {
+            bail!("worker {id} is already closed");
+        }
+        self.inboxes.lock().unwrap().remove(id);
+        if let Err(error) = self.database.unsubscribe_all(id).await {
+            warn!(target: "worker", "unsubscribing closed worker {id} failed: {error:#}");
+        }
+
+        let latest = self
+            .database
+            .reports_by_worker(id, 1)
+            .await?
+            .into_iter()
+            .next();
+        let name = if worker.name.trim().is_empty() {
+            worker.brief.clone()
+        } else {
+            worker.name.clone()
+        };
+        let mut body = format!("任务「{name}」结束（{reason}）。");
+        if let Some(report) = &latest {
+            if !report.digest.trim().is_empty() {
+                body.push_str(&format!("\n结论：{}", report.digest.trim()));
+            }
+            if !report.refs.is_empty() {
+                body.push_str(&format!("\n产物：{}", report.refs.join("、")));
+            }
+        }
+        body.push_str(&format!("\n线程：{thread}"));
+
+        let event = Event {
+            delivery: Delivery::Durable,
+            origin: EventOrigin::Runtime(RuntimeEvent {
+                kind: RuntimeKind::WorkerOutcome,
+                scope: InternalScope::WorkerTask {
+                    worker: id.to_string(),
+                },
+                correlation_id: None,
+                body,
+            }),
+        };
+        match self.database.append_event(&event).await? {
+            crate::database::events::AppendOutcome::Appended(event_id) => {
+                self.database.set_event_scope(event_id, &home_scope).await?;
+            }
+            crate::database::events::AppendOutcome::Duplicate(_) => {}
+        }
+
+        Ok(id.to_string())
+    }
+
+    /// Re-anchor sleeping workers recorded before the scope column existed (or
+    /// under a scope that has since been merged) to their home thread's live
+    /// scope. Runs once at startup; a handful of rows at most.
+    pub async fn reconcile_scopes(&self) -> Result<usize> {
+        let mut fixed = 0;
+        for worker in self.database.dormant_workers(1000).await? {
+            if !worker.scope.is_empty() {
+                continue;
+            }
+            let thread = ThreadId::from(worker.thread_id.clone());
+            match self.scope_of(&thread).await {
+                Ok(scope) => {
+                    self.database.set_worker_scope(&worker.id, &scope).await?;
+                    fixed += 1;
+                }
+                Err(error) => {
+                    warn!(target: "worker", "reconciling worker {} scope failed: {error:#}", worker.id);
+                }
+            }
+        }
+        if fixed > 0 {
+            info!(target: "worker", "re-anchored {fixed} sleeping workers to their scopes");
+        }
+        Ok(fixed)
+    }
+
     async fn run_worker(
         &self,
         engine: Arc<AgentEngine>,
@@ -464,8 +697,9 @@ impl WorkerManager {
                             if crate::jobs::global().has_live(&worker_session) {
                                 continue;
                             }
-                            info!(target: "worker", "worker {id} idle for {:?}, stopping", self.idle_timeout);
-                            break;
+                            info!(target: "worker", "worker {id} idle for {:?}, sleeping", self.idle_timeout);
+                            self.sleep(&id, &thread).await;
+                            return;
                         }
                     }
                 }
@@ -502,6 +736,9 @@ impl WorkerManager {
                         warn!(target: "worker", "persisting worker {id} usage failed: {error:#}");
                     }
                     session.append_turn(turn);
+                    if let Err(error) = self.database.touch_worker(&id, now).await {
+                        warn!(target: "worker", "marking worker {id} active failed: {error:#}");
+                    }
                 }
                 Err(error) => {
                     warn!(target: "worker", "worker {id} failed: {error}");
@@ -512,6 +749,10 @@ impl WorkerManager {
             match self.database.worker_status(&id).await {
                 Ok(Some(current)) if current == "handed_back" => {
                     status = "handed_back";
+                    break;
+                }
+                Ok(Some(current)) if current == "closed" => {
+                    status = "closed";
                     break;
                 }
                 Ok(_) => {}
@@ -526,7 +767,10 @@ impl WorkerManager {
 
         // Flip the status before dropping the inbox: a delivery that races us
         // must see `done` and fall back to the router, not into a dead channel.
-        self.finish(&id, status).await;
+        // A closed task was already ended by `close_task`; do not overwrite it.
+        if status != "closed" {
+            self.finish(&id, status).await;
+        }
         self.inboxes.lock().unwrap().remove(&id);
         if let Err(error) = self.database.unsubscribe_all(&id).await {
             warn!(target: "worker", "unsubscribing worker {id} failed: {error:#}");
@@ -622,6 +866,11 @@ mod tests {
                 brief: "修复 CI".to_string(),
                 name: "修 CI".to_string(),
                 trigger_event_id: Some(7),
+                scope: String::new(),
+                last_active_at: 0,
+                closed_at: None,
+                resume_count: 0,
+                close_reason: String::new(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -665,6 +914,11 @@ mod tests {
                     brief: "修复 CI".to_string(),
                     name: "修 CI".to_string(),
                     trigger_event_id: Some(7),
+                    scope: String::new(),
+                    last_active_at: 0,
+                    closed_at: None,
+                    resume_count: 0,
+                    close_reason: String::new(),
                     created_at: 0,
                 })
                 .await
@@ -716,6 +970,11 @@ mod tests {
                 brief: "修复 CI".to_string(),
                 name: "修 CI".to_string(),
                 trigger_event_id: Some(7),
+                scope: String::new(),
+                last_active_at: 0,
+                closed_at: None,
+                resume_count: 0,
+                close_reason: String::new(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -731,5 +990,115 @@ mod tests {
         // Its own scope is fine, and subscribing twice is idempotent.
         workers.subscribe("w1", &home).await.unwrap();
         workers.subscribe("w1", &home).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resuming_a_sleeping_task_continues_its_own_session() {
+        use crate::config::budget::BudgetConfig;
+        use crate::config::model_provider::testing::{ScriptedModel, text_events};
+        use crate::config::system_prompt::SystemPromptConfig;
+        use crate::media::MediaStore;
+        use crate::session::history::{SessionTurn, TurnStatus};
+        use crate::system_prompt::SystemPromptManager;
+        use crate::tools::ToolRouter;
+        use genai::chat::{ChatMessage, ChatRequest, MessageContent};
+
+        let model = ScriptedModel::new(vec![text_events("好了")]);
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let media = Arc::new(MediaStore::new(crate::workspace::temp_base("resume-media")).unwrap());
+        let prompts = SystemPromptManager::new(
+            &SystemPromptConfig {
+                character_path: std::path::PathBuf::from("./characters/default.md"),
+            },
+            ["worker_task".to_string()],
+        )
+        .unwrap();
+        let mut tools = ToolRouter::new();
+        tools.register_builtin_tools().unwrap();
+        let engine = Arc::new(AgentEngine::new(
+            model.clone(),
+            media,
+            tools,
+            prompts,
+            100,
+            BudgetConfig::default(),
+        ));
+        let workers = WorkerManager::new(
+            database.clone(),
+            crate::workspace::temp_base("resume-workers"),
+            "worker_task".to_string(),
+            4,
+            Clock::utc(),
+            Duration::from_secs(5),
+        );
+        workers.attach_engine(engine).unwrap();
+
+        let thread = ThreadId::from("telegram:direct:default:1:dm");
+        database
+            .create_worker(&WorkerRecord {
+                id: "w1".to_string(),
+                kind: "task".to_string(),
+                thread_id: thread.to_string(),
+                session_key: "agent:main:worker:w1".to_string(),
+                role: "ops".to_string(),
+                status: "dormant".to_string(),
+                brief: "查黄仁勋".to_string(),
+                name: "查黄仁勋".to_string(),
+                trigger_event_id: Some(7),
+                scope: crate::scope::OWNER_SCOPE.to_string(),
+                last_active_at: 0,
+                closed_at: None,
+                resume_count: 0,
+                close_reason: String::new(),
+                created_at: 0,
+                finished_at: None,
+            })
+            .await
+            .unwrap();
+        let key = crate::channel::SessionKey::from("agent:main:worker:w1");
+        let chat = ChatRequest::default()
+            .append_message(ChatMessage::user("查黄仁勋回归英伟达了吗"))
+            .append_message(ChatMessage::assistant(MessageContent::from_text("我去查")));
+        let turn = SessionTurn::new(&chat, None, TurnStatus::Complete, Vec::new());
+        database.append_turn(&key, 0, &turn).await.unwrap();
+
+        let resumed = workers
+            .resume_task("w1", "群里又问董事会最新说法", crate::scope::OWNER_SCOPE)
+            .await
+            .unwrap();
+        assert_eq!(resumed.turns, 1);
+        assert_eq!(resumed.thread, thread.as_str());
+
+        let mut status = String::new();
+        for _ in 0..500 {
+            status = database.worker("w1").await.unwrap().unwrap().status;
+            if status == "idle" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            status, "idle",
+            "the resumed worker should have taken its turn"
+        );
+
+        let record = database.worker("w1").await.unwrap().unwrap();
+        assert_eq!(record.resume_count, 1);
+        let prompt = model.requests()[0]
+            .messages
+            .iter()
+            .map(|message| message.content.texts().join(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(prompt.contains("## 接着上次"), "prompt: {prompt}");
+        assert!(
+            prompt.contains("## 新消息\n群里又问董事会最新说法"),
+            "prompt: {prompt}"
+        );
+        assert!(prompt.contains("历史：1 轮"), "prompt: {prompt}");
+        assert!(
+            prompt.contains("查黄仁勋回归英伟达了吗"),
+            "the old transcript should be reloaded: {prompt}"
+        );
     }
 }

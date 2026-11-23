@@ -68,6 +68,12 @@ fn relabel(tx: &rusqlite::Transaction<'_>, from: &str, into: &str) -> Result<Rel
         "UPDATE memory_segments SET scope = ?1 WHERE scope = ?2",
         params![into, from],
     )?;
+    // A worker's home scope moves with the chats that were merged, so the
+    // router's sleeping-task index keeps finding it.
+    tx.execute(
+        "UPDATE worker_state SET scope = ?1 WHERE scope = ?2",
+        params![into, from],
+    )?;
 
     // Two cursors become one that covers both: the merged scope must not re-fold
     // events either side had already folded.

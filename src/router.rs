@@ -456,7 +456,7 @@ async fn observed_block(database: &Arc<Database>, observed: &[StoredEvent]) -> O
         }
     };
 
-    let mut lines = vec!["[observed · 未处理]".to_string()];
+    let mut lines = vec!["[observed · 已交给你的分身]".to_string()];
     for stored in observed {
         let EventOrigin::Platform(platform) = &stored.event.origin else {
             continue;
@@ -477,7 +477,7 @@ fn report_block(reports: &[WorkerReport]) -> Option<String> {
     if reports.is_empty() {
         return None;
     }
-    let mut lines = vec!["[worker reports]".to_string()];
+    let mut lines = vec!["[你的分身交回的结果]".to_string()];
     for report in reports {
         let mut line = format!(
             "- {} (thread {}) intent={} digest={}",
@@ -489,6 +489,86 @@ fn report_block(reports: &[WorkerReport]) -> Option<String> {
         lines.push(line);
     }
     Some(lines.join("\n"))
+}
+
+/// Up to three sleeping tasks in this scope that this batch might be
+/// continuing: the ones on the batch's own threads first, then the most
+/// recently active. The router decides whether to wake one, ask, or ignore.
+async fn dormant_block(
+    database: &Arc<Database>,
+    scope: &str,
+    threads: &[crate::thread::ThreadId],
+    clock: &Clock,
+    limit: usize,
+) -> Option<String> {
+    let mut workers = match database.dormant_workers_for_scope(scope, 20).await {
+        Ok(workers) => workers,
+        Err(error) => {
+            warn!(target: "router", "listing sleeping tasks failed: {error:#}");
+            return None;
+        }
+    };
+    if workers.is_empty() {
+        return None;
+    }
+    workers.sort_by_key(|worker| {
+        let here = threads
+            .iter()
+            .any(|thread| thread.as_str() == worker.thread_id);
+        (!here, std::cmp::Reverse(worker.last_active_at))
+    });
+
+    let now = clock.now().unix_timestamp();
+    let mut lines = vec!["[这个 scope 里睡着的任务]".to_string()];
+    for worker in workers.into_iter().take(limit) {
+        let latest = database
+            .reports_by_worker(&worker.id, 1)
+            .await
+            .ok()
+            .and_then(|mut reports| reports.pop());
+        let digest = latest
+            .map(|report| preview(&report.digest.replace('\n', " "), 80))
+            .filter(|digest| !digest.is_empty())
+            .unwrap_or_else(|| "没交回结论".to_string());
+        let name = if worker.name.trim().is_empty() {
+            preview(&worker.brief, 20)
+        } else {
+            worker.name.clone()
+        };
+        let here = threads
+            .iter()
+            .any(|thread| thread.as_str() == worker.thread_id);
+        let place = if here { "这里" } else { "另一个会话" };
+        lines.push(format!(
+            "- {}「{}」上次：{}（{}，{}）",
+            worker.id,
+            name,
+            digest,
+            ago_text(now - worker.last_active_at),
+            place
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
+fn preview(text: &str, limit: usize) -> String {
+    let text = text.trim();
+    let mut out: String = text.chars().take(limit).collect();
+    if text.chars().count() > limit {
+        out.push('…');
+    }
+    out
+}
+
+/// Coarse relative time for the batch index; a task asleep for days is common
+/// enough that exact minutes stop mattering.
+pub(crate) fn ago_text(seconds: i64) -> String {
+    match seconds {
+        s if s < 60 => "刚刚".to_string(),
+        s if s < 3_600 => format!("{} 分钟前", s / 60),
+        s if s < 86_400 => format!("{} 小时前", s / 3_600),
+        _ => format!("{} 天前", seconds / 86_400),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -610,6 +690,11 @@ async fn flush(
         if let Some(reports) = &reports_block {
             text.push_str("\n\n");
             text.push_str(reports);
+        }
+        if let Some(sleeping) = dormant_block(database, &session.scope(), &threads, clock, 3).await
+        {
+            text.push_str("\n\n");
+            text.push_str(&sleeping);
         }
         (ChatMessage::user(text), carrier, Some(source_event_id), now)
     };
@@ -772,7 +857,9 @@ fn self_evaluate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::workers::WorkerRecord;
     use crate::scope::OWNER_SCOPE;
+    use crate::thread::ThreadId;
 
     #[test]
     fn each_scope_gets_its_own_router_key() {
@@ -788,6 +875,110 @@ mod tests {
             router_session_key("dm:person_a"),
             router_session_key("dm:person_b")
         );
+    }
+
+    fn sleeping(id: &str, thread: &ThreadId, name: &str, seen: i64) -> WorkerRecord {
+        WorkerRecord {
+            id: id.to_string(),
+            kind: "task".to_string(),
+            thread_id: thread.to_string(),
+            session_key: format!("agent:main:worker:{id}"),
+            role: "ops".to_string(),
+            status: "running".to_string(),
+            brief: "查一下这件事".to_string(),
+            name: name.to_string(),
+            trigger_event_id: Some(1),
+            created_at: seen,
+            finished_at: None,
+            scope: String::new(),
+            last_active_at: 0,
+            closed_at: None,
+            resume_count: 0,
+            close_reason: String::new(),
+        }
+    }
+
+    async fn put_to_sleep(db: &Database, worker: &WorkerRecord, scope: &str, seen: i64) {
+        db.create_worker(worker).await.unwrap();
+        db.sleep_worker(&worker.id, scope, Timestamp::from_millis(seen))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sleeping_tasks_on_the_batch_thread_come_first() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let here = ThreadId::from("qq:group:default:g:group");
+        let elsewhere = ThreadId::from("qq:group:default:other:group");
+        put_to_sleep(&db, &sleeping("w1", &here, "旧任务", 1_000), "s", 1_000).await;
+        put_to_sleep(
+            &db,
+            &sleeping("w2", &elsewhere, "别处的任务", 5_000),
+            "s",
+            5_000,
+        )
+        .await;
+        put_to_sleep(&db, &sleeping("w3", &here, "新任务", 3_000), "s", 3_000).await;
+        db.append_worker_report(
+            "w1",
+            &here,
+            "done",
+            "查到了：没有回归\n结论见文件",
+            &[],
+            Timestamp::from_millis(1_100),
+        )
+        .await
+        .unwrap();
+
+        let block = dormant_block(&db, "s", &[here], &Clock::utc(), 3)
+            .await
+            .expect("a block");
+
+        assert!(block.starts_with("[这个 scope 里睡着的任务]"), "{block}");
+        let lines: Vec<&str> = block.lines().collect();
+        assert_eq!(lines.len(), 4, "{block}");
+        assert!(lines[1].starts_with("- w3「新任务」"), "{block}");
+        assert!(lines[2].starts_with("- w1「旧任务」"), "{block}");
+        assert!(lines[3].starts_with("- w2「别处的任务」"), "{block}");
+        assert!(lines[2].contains("查到了：没有回归 结论见文件"), "{block}");
+        assert!(lines[2].contains("这里"), "{block}");
+        assert!(lines[3].contains("另一个会话"), "{block}");
+    }
+
+    #[tokio::test]
+    async fn sleeping_tasks_in_another_scope_are_not_indexed() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let thread = ThreadId::from("qq:group:default:g:group");
+        put_to_sleep(
+            &db,
+            &sleeping("w1", &thread, "别人的任务", 1_000),
+            "other",
+            1_000,
+        )
+        .await;
+
+        assert!(
+            dormant_block(&db, "s", &[thread], &Clock::utc(), 3)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_index_stops_at_three_tasks() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let thread = ThreadId::from("qq:group:default:g:group");
+        for (index, id) in ["w1", "w2", "w3", "w4"].into_iter().enumerate() {
+            let seen = 1_000 + index as i64;
+            put_to_sleep(&db, &sleeping(id, &thread, id, seen), "s", seen).await;
+        }
+
+        let block = dormant_block(&db, "s", &[thread], &Clock::utc(), 3)
+            .await
+            .expect("a block");
+        assert_eq!(block.lines().count(), 4, "{block}");
+        assert!(block.contains("- w4「w4」"), "{block}");
+        assert!(!block.contains("- w1「w1」"), "{block}");
     }
 
     #[test]

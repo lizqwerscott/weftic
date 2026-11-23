@@ -898,6 +898,11 @@ mod tests {
             brief: "定位登录 502".to_string(),
             name: "定位 502".to_string(),
             trigger_event_id: None,
+            scope: String::new(),
+            last_active_at: 0,
+            closed_at: None,
+            resume_count: 0,
+            close_reason: String::new(),
             created_at: Timestamp::now().as_millis(),
             finished_at: None,
         })

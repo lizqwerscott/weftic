@@ -89,6 +89,16 @@ pub async fn overview(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             "threads": threads,
             "sessions": keys.len(),
             "workers_running": workers_running,
+            "workers_dormant": statuses
+                .iter()
+                .find(|(status, _)| status == "dormant")
+                .map(|(_, count)| *count)
+                .unwrap_or_default(),
+            "workers_closed": statuses
+                .iter()
+                .find(|(status, _)| status == "closed")
+                .map(|(_, count)| *count)
+                .unwrap_or_default(),
             "workers_failed": workers_failed,
             "reports": reports,
         },

@@ -9,18 +9,20 @@ use weftic::access::AccessStore;
 use weftic::agent_engine::AgentEngine;
 use weftic::config::{Config, model_provider::ChatModel};
 use weftic::database::Database;
-use weftic::media::{MEDIA_TTL, MediaStore};
+use weftic::media::MediaStore;
 use weftic::memory::MemoryService;
 use weftic::registry_channels;
 use weftic::session::manager::SessionManager;
 use weftic::session::resolver::SessionResolver;
 use weftic::system_prompt::SystemPromptManager;
 use weftic::tools::ToolRouter;
+use weftic::tools::close::CloseTaskTool;
 use weftic::tools::dispatch::DispatchTool;
 use weftic::tools::handback::HandbackTool;
 use weftic::tools::memory::MemoryRecallTool;
 use weftic::tools::read::{ReadThreadTool, ReadTriggerTool, ReadWorkerTool};
 use weftic::tools::report::ReportTool;
+use weftic::tools::resume::ResumeTaskTool;
 use weftic::tools::watch::WatchTool;
 use weftic::tools::web::{WebClient, WebFetchTool, WebSearchTool};
 use weftic::worker::WorkerManager;
@@ -49,10 +51,6 @@ async fn main() -> Result<()> {
     let model: Arc<dyn ChatModel> = Arc::new(config.model_register.resolve(&probe)?);
 
     let media = Arc::new(MediaStore::new(config.storage.media_dir())?);
-    let pruned = media.prune(MEDIA_TTL);
-    if pruned > 0 {
-        info!("pruned {pruned} stale media file(s)");
-    }
 
     let swept = weftic::spill::sweep_workspaces(&config.workspace.base, &config.spill.settings());
     if swept > 0 {
@@ -116,6 +114,8 @@ async fn main() -> Result<()> {
         tool_router.register(DispatchTool::new(workers.clone(), config.web.enabled))?;
         tool_router.register(ReportTool::new(workers.clone()))?;
         tool_router.register(HandbackTool::new(workers.clone()))?;
+        tool_router.register(ResumeTaskTool::new(workers.clone()))?;
+        tool_router.register(CloseTaskTool::new(workers.clone()))?;
     }
     if config.super_agent.enabled {
         tool_router.register(ReadTriggerTool::new(database.clone()))?;
@@ -167,6 +167,9 @@ async fn main() -> Result<()> {
     engine.init()?;
     if let Some(workers) = &workers {
         workers.attach_engine(engine.clone())?;
+        if let Err(error) = workers.reconcile_scopes().await {
+            tracing::warn!(%error, "could not re-anchor sleeping workers");
+        }
     }
 
     // One background service closes every scope's pending window into a

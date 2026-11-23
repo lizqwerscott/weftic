@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::database::Database;
 use crate::database::events::EventQuery;
-use crate::event::{Event, EventId, EventOrigin};
+use crate::event::{Event, EventId, EventOrigin, Timestamp};
 use crate::permissions::ToolGroup;
 use crate::thread::ThreadId;
 use crate::tools::dispatch::trigger_id;
@@ -473,6 +473,23 @@ impl Tool for ReadWorkerTool {
             if let Some(trigger) = worker.trigger_event_id {
                 out.push_str(&format!("trigger: m{trigger}\n"));
             }
+            if worker.status == "dormant" {
+                let idle = (Timestamp::now().as_millis() - worker.last_active_at) / 1000;
+                out.push_str(&format!(
+                    "sleeping: last active {}, resumed {} times\n",
+                    crate::router::ago_text(idle.max(0)),
+                    worker.resume_count
+                ));
+            }
+            if let Some(closed_at) = worker.closed_at {
+                out.push_str(&format!(
+                    "closed: {} ({})\n",
+                    crate::router::ago_text(
+                        ((Timestamp::now().as_millis() - closed_at) / 1000).max(0)
+                    ),
+                    worker.close_reason.trim()
+                ));
+            }
             if let Some(report) = reports.first() {
                 let (digest, _) = preview(&report.digest, 60);
                 out.push_str(&format!("progress: {} — {digest}\n", report.intent));
@@ -540,6 +557,11 @@ mod tests {
                 brief: "look into the failing build".to_owned(),
                 name: "查 build".to_owned(),
                 trigger_event_id: Some(trigger.0 as i64),
+                scope: String::new(),
+                last_active_at: 0,
+                closed_at: None,
+                resume_count: 0,
+                close_reason: String::new(),
                 created_at: 0,
                 finished_at: None,
             })

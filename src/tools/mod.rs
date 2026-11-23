@@ -1,4 +1,5 @@
 pub mod bash;
+pub mod close;
 pub mod dispatch;
 pub mod files;
 pub mod glob;
@@ -12,6 +13,7 @@ pub mod outbound;
 pub mod read;
 pub mod read_media;
 pub mod report;
+pub mod resume;
 pub mod send_file;
 pub mod watch;
 pub mod web;

@@ -279,7 +279,7 @@ fn segment_id(handle: &str) -> Result<i64> {
 fn sender_of(event: &Event) -> String {
     match &event.origin {
         EventOrigin::Platform(platform) => platform.envelope.sender.as_str().to_owned(),
-        EventOrigin::Runtime(runtime) => format!("runtime:{:?}", runtime.kind),
+        EventOrigin::Runtime(runtime) => runtime.speaker(),
     }
 }
 

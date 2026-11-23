@@ -377,6 +377,7 @@ mod tests {
                 kind: crate::event::RuntimeKind::Heartbeat,
                 scope: crate::event::InternalScope::Heartbeat,
                 correlation_id: None,
+                body: String::new(),
             }),
         };
 

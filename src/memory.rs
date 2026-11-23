@@ -455,7 +455,7 @@ fn sender_of(event: &crate::event::Event) -> String {
         crate::event::EventOrigin::Platform(platform) => {
             platform.envelope.sender.as_str().to_string()
         }
-        crate::event::EventOrigin::Runtime(runtime) => format!("runtime:{:?}", runtime.kind),
+        crate::event::EventOrigin::Runtime(runtime) => runtime.speaker(),
     }
 }
 
@@ -585,6 +585,40 @@ mod tests {
         let prompt = requests[0].messages[1].content.texts().join("");
         assert!(prompt.contains("[scope] chat:-100"), "{prompt}");
         assert!(prompt.contains("周五上线定了吗"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn a_worker_outcome_body_reaches_the_distill_prompt() {
+        use crate::event::{Delivery, EventOrigin, InternalScope, RuntimeEvent, RuntimeKind};
+
+        let database = database().await;
+        scoped_event(&database, "chat:-100", "黄仁勋回归了吗").await;
+        let outcome = Event {
+            delivery: Delivery::Durable,
+            origin: EventOrigin::Runtime(RuntimeEvent {
+                kind: RuntimeKind::WorkerOutcome,
+                scope: InternalScope::WorkerTask {
+                    worker: "w7".to_string(),
+                },
+                correlation_id: None,
+                body: "任务「查黄仁勋」结束。\n结论：没有回归".to_string(),
+            }),
+        };
+        let AppendOutcome::Appended(id) = database.append_event(&outcome).await.unwrap() else {
+            panic!("the outcome event should be new")
+        };
+        database.set_event_scope(id, "chat:-100").await.unwrap();
+
+        let model = ScriptedModel::text_reply(DIGEST);
+        let service = MemoryService::new(database.clone(), model.clone(), config());
+        assert!(service.close_scope("chat:-100").await.unwrap());
+
+        let prompt = model.requests()[0].messages[1].content.texts().join("");
+        assert!(
+            prompt.contains("worker:w7: 任务「查黄仁勋」结束。"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("结论：没有回归"), "{prompt}");
     }
 
     #[tokio::test]
