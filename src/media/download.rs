@@ -5,6 +5,7 @@
 //! a short budget; if the transfer is still running the model gets a
 //! `media://` reference plus its progress instead of a silent miss.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,6 +53,9 @@ pub struct DownloadRequest {
     pub file_name: Option<String>,
     pub mime: Option<String>,
     pub kind: String,
+    /// Where the bytes are copied once the transfer commits, inside the
+    /// scope's inbox; the store remains the canonical ledger copy.
+    pub inbox: Option<std::path::PathBuf>,
     pub fetcher: Arc<dyn MediaFetcher>,
 }
 
@@ -99,6 +103,9 @@ impl MediaDownloads {
             && path.is_file()
         {
             let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+            // Copy first: a row that reads `ready` must already be visible in
+            // the inbox.
+            copy_to_inbox(&path, request.inbox.as_deref());
             self.db
                 .mark_media_ready(&request.id, size, &path.to_string_lossy())
                 .await?;
@@ -182,6 +189,9 @@ impl MediaDownloads {
 
         std::fs::rename(&partial, &destination)
             .map_err(|error| anyhow::anyhow!("committing {}: {error}", destination.display()))?;
+        // Copy first: a row that reads `ready` must already be visible in the
+        // inbox.
+        copy_to_inbox(&destination, request.inbox.as_deref());
         self.db
             .mark_media_ready(&request.id, size, &destination.to_string_lossy())
             .await?;
@@ -281,6 +291,29 @@ pub fn part_file_name(part: &Part) -> Option<&str> {
 
 pub use crate::database::media::is_available;
 
+/// Copy a committed transfer into the scope inbox. The inbox is a visible,
+/// durable convenience for the model; the store stays the ledger's copy, so a
+/// copy failure must never turn a successful transfer into a failure.
+fn copy_to_inbox(source: &Path, inbox: Option<&Path>) {
+    let Some(destination) = inbox else {
+        return;
+    };
+    if let Some(parent) = destination.parent()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        tracing::warn!(target: "media", "creating inbox {} failed: {error}", parent.display());
+        return;
+    }
+    if let Err(error) = std::fs::copy(source, destination) {
+        tracing::warn!(
+            target: "media",
+            "copying {} to {} failed: {error}",
+            source.display(),
+            destination.display()
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +369,7 @@ mod tests {
             file_name: Some("x.zip".to_string()),
             mime: Some("application/zip".to_string()),
             kind: "document".to_string(),
+            inbox: None,
             fetcher,
         }
     }
@@ -373,6 +407,29 @@ mod tests {
             std::fs::read(store.path("abc.zip").unwrap()).unwrap(),
             b"zip bytes"
         );
+    }
+
+    #[tokio::test]
+    async fn a_committed_transfer_is_copied_into_the_scope_inbox() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let store =
+            Arc::new(MediaStore::new(crate::workspace::temp_base("downloads-inbox")).unwrap());
+        let downloads = MediaDownloads::new(Arc::clone(&store), Arc::clone(&db), 1);
+        let fetcher: Arc<dyn MediaFetcher> = Arc::new(FakeFetcher {
+            bytes: b"zip bytes",
+            calls: AtomicUsize::new(0),
+            fail: false,
+        });
+        let inbox = crate::workspace::temp_base("downloads-inbox-target").join("inbox/7/x.zip");
+        let mut request = request("inbox.zip", fetcher);
+        request.inbox = Some(inbox.clone());
+
+        downloads.enqueue(request).await.unwrap();
+        downloads
+            .wait_ready(&["inbox.zip".to_string()], Duration::from_secs(5))
+            .await;
+
+        assert_eq!(std::fs::read(&inbox).unwrap(), b"zip bytes");
     }
 
     #[tokio::test]

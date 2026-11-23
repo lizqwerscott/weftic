@@ -9,6 +9,7 @@ use crate::database::media::{
     DIRECTION_INBOUND, MediaRecord, MediaUsage, human_bytes, is_available,
 };
 use crate::permissions::ToolGroup;
+use crate::tools::scope_access::ScopeAccess;
 
 use super::{Tool, ToolContext};
 
@@ -74,12 +75,17 @@ impl Tool for MediaTool {
             })?;
 
             let Some(id) = args.id.as_deref() else {
-                return list(&db, args.direction.as_deref(), args.limit).await;
+                return list(&db, &ctx.scope, args.direction.as_deref(), args.limit).await;
             };
 
             let id = id.strip_prefix("media://inbound/").unwrap_or(id);
             match db.media_record(id).await? {
-                Some(record) => Ok(describe(&record)),
+                Some(record) => {
+                    ScopeAccess::new(&db, &ctx.scope)
+                        .permits_media(&record)
+                        .await?;
+                    Ok(describe(&record))
+                }
                 None => Ok(format!(
                     "no ledger entry for {id}: the file was not recorded (an event predating the ledger, or a path outside the media store)"
                 )),
@@ -88,7 +94,12 @@ impl Tool for MediaTool {
     }
 }
 
-async fn list(db: &Arc<Database>, direction: Option<&str>, limit: Option<u32>) -> Result<String> {
+async fn list(
+    db: &Arc<Database>,
+    scope: &str,
+    direction: Option<&str>,
+    limit: Option<u32>,
+) -> Result<String> {
     let direction = match direction {
         None => None,
         Some("inbound") => Some(DIRECTION_INBOUND),
@@ -102,6 +113,14 @@ async fn list(db: &Arc<Database>, direction: Option<&str>, limit: Option<u32>) -
     let limit = limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
 
     let records = db.list_media(direction, limit).await?;
+    let access = ScopeAccess::new(db, scope);
+    let mut visible = Vec::with_capacity(records.len());
+    for record in records {
+        if access.permits_media(&record).await.is_ok() {
+            visible.push(record);
+        }
+    }
+    let records = visible;
     let usage = db.media_usage().await?;
 
     if records.is_empty() {
@@ -173,6 +192,9 @@ mod tests {
     #[tokio::test]
     async fn the_ledger_lists_a_pending_attachment_and_a_sent_file() {
         let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        db.record_chat_scope("telegram:group:default:-100", "owner", "chat")
+            .await
+            .expect("record the chat scope");
         db.insert_media_pending(NewMedia {
             id: "in-1",
             event_id: Some(7),

@@ -268,6 +268,12 @@ impl Tool for MessageTool {
                         Target::Threaded(_) => Some(self.thread_arg(args.thread.clone())?),
                     };
 
+                    if let (Some(thread), Some(db)) = (thread.as_ref(), ctx.db.as_deref()) {
+                        crate::tools::scope_access::ScopeAccess::new(db, &ctx.scope)
+                            .permits_thread(thread)
+                            .await?;
+                    }
+
                     let reply = match args.reply_to.as_deref().filter(|id| !id.is_empty()) {
                         Some(reply_to) => Some(
                             self.reply_anchor(&ctx, reply_to, args.quote.clone(), thread.as_ref())
@@ -312,6 +318,11 @@ impl Tool for MessageTool {
                         Target::Fixed(sender) => sender.edit_message(&message_id, &text).await?,
                         Target::Threaded(outbound) => {
                             let thread = self.thread_arg(args.thread)?;
+                            if let Some(db) = ctx.db.as_deref() {
+                                crate::tools::scope_access::ScopeAccess::new(db, &ctx.scope)
+                                    .permits_thread(&thread)
+                                    .await?;
+                            }
                             outbound.edit(&thread, &message_id, &text).await?
                         }
                     }
@@ -840,6 +851,9 @@ mod tests {
         let event = telegram_event("chat-1", Some("777"));
         let id = stored(&db, &event).await;
         let thread = db.ensure_thread(&event).await.unwrap().unwrap();
+        db.record_chat_scope("telegram:direct:default:chat-1", "owner", "owner")
+            .await
+            .unwrap();
         let outbound = MockOutbound::new();
         let mut router = ToolRouter::new();
         router

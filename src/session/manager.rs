@@ -30,7 +30,8 @@ use crate::scope::ScopeChoice;
 use crate::session::Session;
 use crate::session::history::{SessionTurn, TurnStatus};
 use crate::session::resolver::SessionResolver;
-use crate::thread::ChatDescriptor;
+use crate::thread::{ChatDescriptor, ChatId};
+use crate::workspace::{Room, WorkspaceResolver};
 
 const SESSION_QUEUE: usize = 16;
 /// Upper bound on how long shutdown waits for queued turns to finish.
@@ -100,6 +101,7 @@ struct SessionEntry {
 pub struct SessionManager {
     engine: Arc<AgentEngine>,
     resolver: SessionResolver,
+    workspaces: WorkspaceResolver,
     sessions: Mutex<HashMap<SessionKey, SessionEntry>>,
     database: Arc<Database>,
     media: Arc<MediaStore>,
@@ -139,9 +141,13 @@ impl SessionManager {
         media: Arc<MediaStore>,
         clock: Clock,
     ) -> Self {
+        let workspaces =
+            WorkspaceResolver::new(resolver.workspace_base().to_path_buf(), database.clone());
+
         Self {
             engine,
             resolver,
+            workspaces,
             sessions: Mutex::new(HashMap::new()),
             database,
             media,
@@ -695,9 +701,19 @@ impl SessionManager {
 
         // Load the transcript before spawning the session task. This is DB I/O
         // and must not run while holding the registry mutex (§5.1).
-        let spec = self.resolver.spec_for(key)?;
+        let target = key
+            .parse()
+            .ok_or_else(|| anyhow!("malformed session key `{key}`"))?;
+        let chat = ChatId::new(&target);
+        let scope = match self.database.chat_scope(chat.as_str()).await? {
+            Some(record) => record.scope,
+            None => format!("chat:{}", chat.as_str()),
+        };
+        let view = self.workspaces.for_scope(&scope, Room::Session).await?;
+        let spec = self.resolver.spec_for(key, view.policy())?;
         let history = self.database.load_history(key).await?;
         let session = Session::new_with_history(spec, history)?;
+        session.set_scope(&scope);
 
         let fetcher = key.parse().and_then(|target| {
             let channel = *target.channel();
@@ -785,6 +801,27 @@ impl SessionManager {
 
         let thread =
             crate::thread::thread_of(&stored.event).map(|thread| thread.as_str().to_owned());
+        // Copies land in the scope's inbox so every chat of the scope can see
+        // the attachment as an ordinary file, not only through media://.
+        let chat = ChatId::new(&platform.target);
+        let scope = match self.database.chat_scope(chat.as_str()).await {
+            Ok(Some(record)) => record.scope,
+            _ => format!("chat:{chat}"),
+        };
+        let inbox_dir = match self.database.resolve_scope(&scope).await {
+            Ok(scope) => {
+                let workspaces = WorkspaceResolver::new(
+                    self.resolver.workspace_base().to_path_buf(),
+                    self.database.clone(),
+                );
+                workspaces
+                    .for_scope(&scope, Room::Session)
+                    .await
+                    .ok()
+                    .map(|view| view.home.join("inbox").join(stored.id.0.to_string()))
+            }
+            Err(_) => None,
+        };
 
         for part in &platform.parts {
             let Some(media) = media::part_media(part) else {
@@ -797,11 +834,23 @@ impl SessionManager {
                 continue;
             };
             // Bytes already on disk need no ledger row unless one exists; the
-            // ledger is the record of transfers, not of files.
+            // ledger is the record of transfers, not of files. Still copy them
+            // into the inbox, since the store itself is not visible to the model.
             if self.media.contains(id) {
+                if let Some(dir) = &inbox_dir {
+                    let name = inbox_file_name(download::part_file_name(part), id);
+                    let destination = dir.join(name);
+                    let _ = std::fs::create_dir_all(dir);
+                    if let Ok(source) = self.media.path(id) {
+                        let _ = std::fs::copy(&source, &destination);
+                    }
+                }
                 continue;
             }
 
+            let inbox = inbox_dir
+                .as_ref()
+                .map(|dir| dir.join(inbox_file_name(download::part_file_name(part), id)));
             let request = DownloadRequest {
                 id: id.to_string(),
                 event_id: Some(stored.id.0),
@@ -812,6 +861,7 @@ impl SessionManager {
                 file_name: download::part_file_name(part).map(str::to_owned),
                 mime: media.mime.clone(),
                 kind: download::part_kind(part).to_string(),
+                inbox,
                 fetcher: Arc::clone(&fetcher),
             };
 
@@ -819,6 +869,23 @@ impl SessionManager {
                 warn!(target: "media", "queueing {uri} failed: {error:#}");
             }
         }
+    }
+}
+
+/// A single path component for an inbox copy: the platform's file name when it
+/// is safe, the store id otherwise. The name is never used for the media store
+/// itself, so this only has to keep the inbox tidy.
+fn inbox_file_name(raw: Option<&str>, id: &str) -> String {
+    let candidate = raw
+        .unwrap_or(id)
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(id)
+        .trim();
+    if candidate.is_empty() || candidate == "." || candidate == ".." {
+        id.to_owned()
+    } else {
+        candidate.to_owned()
     }
 }
 

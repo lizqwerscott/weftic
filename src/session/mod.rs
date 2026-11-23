@@ -88,6 +88,17 @@ impl Session {
         Arc::clone(&self.workspace)
     }
 
+    /// Swap the view for the next turn. A long-lived router calls this after a
+    /// merge or unmerge moved the scope's home; ordinary sessions keep the
+    /// view they were built with.
+    pub fn set_workspace(
+        &mut self,
+        policy: &crate::workspace::WorkspacePolicy,
+    ) -> anyhow::Result<()> {
+        self.workspace = Arc::new(Workspace::new(policy)?);
+        Ok(())
+    }
+
     pub fn append_turn(&mut self, turn: SessionTurn) {
         let tokens = turn_token_count(&turn);
         self.history.turns.push(turn);

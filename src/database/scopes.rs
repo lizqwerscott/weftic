@@ -75,6 +75,21 @@ fn relabel(tx: &rusqlite::Transaction<'_>, from: &str, into: &str) -> Result<Rel
         params![into, from],
     )?;
 
+    // The old scope's directories follow the chats: its home becomes an extra
+    // root of the merged scope, where the resolver will keep it alongside the
+    // directories it re-derives from the chats. Dropping the home flag leaves
+    // the next resolve free to pick one for the merged audience.
+    tx.execute(
+        "INSERT OR IGNORE INTO scope_workspaces (scope_id, workspace_id, is_home, created_at)
+         SELECT ?1, workspace_id, 0, created_at
+           FROM scope_workspaces WHERE scope_id = ?2",
+        params![into, from],
+    )?;
+    tx.execute(
+        "DELETE FROM scope_workspaces WHERE scope_id = ?1",
+        params![from],
+    )?;
+
     // Two cursors become one that covers both: the merged scope must not re-fold
     // events either side had already folded.
     let cursor = tx
@@ -408,9 +423,11 @@ impl Database {
     ///
     /// This restores where *new* events go, not where old ones went: a merge
     /// re-labelled rows without remembering their previous name, so the history
-    /// it joined stays joined. Splitting a scope back apart would need a
-    /// re-derive pass over the payload, which is not something undo should do
-    /// silently.
+    /// it joined stays joined. The workspace bindings are the same: the merge
+    /// moved them onto the target scope, so the split-off scope starts with a
+    /// fresh view rather than inheriting the canonical scope's home. Splitting a
+    /// scope back apart would need a re-derive pass over the payload, which is
+    /// not something undo should do silently.
     pub async fn unmerge_scope(&self, from: &str) -> Result<bool> {
         let from = from.to_string();
 

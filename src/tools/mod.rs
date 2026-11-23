@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod bash;
 pub mod close;
 pub mod dispatch;
@@ -14,6 +15,7 @@ pub mod read;
 pub mod read_media;
 pub mod report;
 pub mod resume;
+pub mod scope_access;
 pub mod send_file;
 pub mod watch;
 pub mod web;
@@ -30,6 +32,7 @@ use crate::channel::sender::ChannelSender;
 use crate::media::MediaStore;
 use crate::permissions::ToolGroup;
 use crate::tools::{
+    admin::AdminBashTool,
     bash::BashTool,
     files::{EditTool, ReadTool, WriteTool},
     glob::GlobTool,
@@ -153,16 +156,15 @@ impl ToolContext {
     }
 }
 
-/// An unconfined context rooted at `/`, for tests that operate on absolute
-/// paths and do not care about containment.
+/// A context rooted at `/` with `/` as its only root, for tests that operate
+/// on absolute paths.
 #[cfg(test)]
 pub(crate) fn test_context() -> ToolContext {
     use std::path::PathBuf;
 
-    use crate::permissions::Role;
     use crate::workspace::WorkspacePolicy;
 
-    let policy = WorkspacePolicy::new(PathBuf::from("/"), Role::Owner);
+    let policy = WorkspacePolicy::new(PathBuf::from("/"));
     ToolContext {
         workspace: Arc::new(Workspace::new(&policy).expect("root `/` must exist")),
         media: Arc::new(
@@ -282,6 +284,7 @@ impl ToolRouter {
         self.register(GlobTool)?;
         self.register(GrepTool)?;
         self.register(BashTool)?;
+        self.register(AdminBashTool)?;
         self.register(JobOutputTool)?;
         self.register(JobListTool)?;
         self.register(JobKillTool)?;

@@ -9,6 +9,7 @@ use figment::{
 use crate::access::AccessPolicy;
 use crate::clock::Clock;
 use crate::config::{
+    admin::AdminConfig,
     budget::BudgetConfig,
     channel::{ChannelConfig, ChannelTemplates},
     clock::ClockConfig,
@@ -27,6 +28,7 @@ use crate::config::{
 use crate::permissions::Permissions;
 use crate::{channel::Channel, config::workspace::WorkspaceConfig};
 
+pub mod admin;
 pub mod budget;
 pub mod channel;
 pub mod clock;
@@ -61,6 +63,7 @@ pub struct Config {
     pub worker: WorkerConfig,
     pub web: WebConfig,
     pub webui: WebuiConfig,
+    pub admin: AdminConfig,
 }
 
 impl Config {
@@ -157,6 +160,13 @@ impl Config {
         }
         webui.validate()?;
 
+        let admin = if app_config.contains("admin") {
+            app_config.extract_inner("admin")?
+        } else {
+            AdminConfig::default()
+        };
+        admin.validate()?;
+
         let storage = if app_config.contains("storage") {
             app_config.extract_inner("storage")?
         } else {
@@ -206,6 +216,7 @@ impl Config {
             worker,
             web,
             webui,
+            admin,
         })
     }
 

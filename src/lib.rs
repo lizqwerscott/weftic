@@ -36,12 +36,14 @@ pub mod inbound;
 pub mod jobs;
 pub mod media;
 pub mod memory;
+pub mod migration;
 pub mod output;
 pub mod permissions;
 pub mod projection;
 pub mod reply_eval;
 pub mod reply_judge;
 pub mod router;
+pub mod sandbox;
 pub mod scope;
 pub mod session;
 pub mod spill;
@@ -50,7 +52,7 @@ pub mod thread;
 pub mod tools;
 pub mod webui;
 pub mod worker;
-mod workspace;
+pub mod workspace;
 
 pub async fn registry_channels(config: &Config) -> Result<Arc<ChannelRegistry>> {
     let mut registry = ChannelRegistry::new();

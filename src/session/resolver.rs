@@ -21,6 +21,8 @@ pub struct SessionResolver {
     registry: Arc<ChannelRegistry>,
     permissions: Permissions,
     access: Arc<AccessStore>,
+    /// Whether owner sessions may see the host-level admin_bash tool.
+    admin: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -74,12 +76,24 @@ impl SessionResolver {
             registry,
             permissions,
             access,
+            admin: false,
         }
+    }
+
+    /// Enable admin_bash for owner sessions (`[admin].enabled`).
+    pub fn with_admin(mut self, enabled: bool) -> Self {
+        self.admin = enabled;
+        self
     }
 
     /// The live policy handle, so the webui can publish an edit.
     pub fn access_store(&self) -> Arc<AccessStore> {
         self.access.clone()
+    }
+
+    /// The configured workspace base, used to build the scope resolver.
+    pub fn workspace_base(&self) -> &std::path::Path {
+        &self.workspace_base
     }
 
     /// The access gate: whether this inbound event may open a turn at all.
@@ -98,7 +112,11 @@ impl SessionResolver {
         self.registry.runtime(channel)?.media_fetcher()
     }
 
-    pub fn spec_for(&self, key: &SessionKey) -> Result<SessionSpec, ResolveError> {
+    pub fn spec_for(
+        &self,
+        key: &SessionKey,
+        workspace_policy: WorkspacePolicy,
+    ) -> Result<SessionSpec, ResolveError> {
         let target = key
             .parse()
             .ok_or_else(|| ResolveError::MalformedKey { key: key.clone() })?;
@@ -128,13 +146,10 @@ impl SessionResolver {
             },
         };
 
-        let derive = self.workspace_base.join(format!(
-            "{channel}/{}/{}",
-            target.chat_type(),
-            target.target_id()
-        ));
-
-        let workspace_policy = WorkspacePolicy::new(derive, role);
+        let mut groups = crate::permissions::allowed_groups(mode, role);
+        if self.admin && role == Role::Owner && mode == Mode::Agent {
+            groups.push(crate::permissions::ToolGroup::Admin);
+        }
 
         Ok(SessionSpec {
             key: key.clone(),
@@ -143,7 +158,7 @@ impl SessionResolver {
             mode,
             role,
             binding,
-            groups: crate::permissions::allowed_groups(mode, role),
+            groups,
             speaker: true,
             outbound: None,
         })
@@ -217,13 +232,12 @@ mod tests {
         let key =
             DeliveryTarget::direct(Channel::Webui, "default", "lizqwer").to_session_key("main");
 
-        let spec = resolver().spec_for(&key).unwrap();
+        let spec = resolver()
+            .spec_for(&key, WorkspacePolicy::new("/work"))
+            .unwrap();
 
         assert_eq!(spec.key, key);
-        assert_eq!(
-            spec.workspace_policy,
-            WorkspacePolicy::new(PathBuf::from("/work/webui/direct/lizqwer"), Role::Owner)
-        );
+        assert_eq!(spec.workspace_policy, WorkspacePolicy::new("/work"));
         assert_eq!(spec.template, "agent");
         assert_eq!(spec.role, Role::Owner);
         assert_eq!(spec.mode, Mode::Agent);
@@ -236,7 +250,9 @@ mod tests {
         let key =
             DeliveryTarget::direct(Channel::Telegram, "default", "123456").to_session_key("main");
 
-        let spec = resolver().spec_for(&key).unwrap();
+        let spec = resolver()
+            .spec_for(&key, WorkspacePolicy::new("/work"))
+            .unwrap();
 
         assert_eq!(spec.role, Role::Owner);
         assert_eq!(spec.mode, Mode::Agent);
@@ -249,7 +265,9 @@ mod tests {
         let key =
             DeliveryTarget::direct(Channel::Telegram, "default", "999").to_session_key("main");
 
-        let spec = resolver().spec_for(&key).unwrap();
+        let spec = resolver()
+            .spec_for(&key, WorkspacePolicy::new("/work"))
+            .unwrap();
 
         assert_eq!(spec.role, Role::Member);
         assert_eq!(spec.mode, Mode::Chat);
@@ -260,21 +278,22 @@ mod tests {
         let key =
             DeliveryTarget::group(Channel::Telegram, "default", "-100").to_session_key("main");
 
-        let spec = resolver().spec_for(&key).unwrap();
+        let spec = resolver()
+            .spec_for(&key, WorkspacePolicy::new("/work"))
+            .unwrap();
 
         assert_eq!(spec.role, Role::Member);
         assert_eq!(spec.mode, Mode::Chat);
-        assert_eq!(
-            spec.workspace_policy,
-            WorkspacePolicy::new(PathBuf::from("/work/telegram/group/-100"), Role::Member)
-        );
+        assert_eq!(spec.workspace_policy, WorkspacePolicy::new("/work"));
     }
 
     #[test]
     fn unconfigured_channel_is_rejected() {
         let key = DeliveryTarget::direct(Channel::QQ, "default", "1").to_session_key("main");
 
-        let error = resolver().spec_for(&key).unwrap_err();
+        let error = resolver()
+            .spec_for(&key, WorkspacePolicy::new("/work"))
+            .unwrap_err();
 
         assert_eq!(error.to_string(), "no template configured for channel `qq`");
     }
@@ -283,7 +302,9 @@ mod tests {
     fn malformed_key_is_rejected() {
         let key = SessionKey::from("not-a-key");
 
-        let error = resolver().spec_for(&key).unwrap_err();
+        let error = resolver()
+            .spec_for(&key, WorkspacePolicy::new("/work"))
+            .unwrap_err();
 
         assert_eq!(error.to_string(), "malformed session key `not-a-key`");
     }

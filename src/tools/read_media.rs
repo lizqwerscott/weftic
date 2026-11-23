@@ -13,6 +13,7 @@ use serde_json::json;
 
 use crate::database::media::{MediaRecord, human_bytes, is_available};
 use crate::permissions::ToolGroup;
+use crate::tools::scope_access::ScopeAccess;
 use crate::tools::{BoxedFuture, Tool, ToolContext};
 
 /// How long a read waits for a download in flight before answering with the
@@ -91,6 +92,12 @@ impl Tool for ReadMediaTool {
                     "no ledger entry for {id}: the gateway keeps no bytes for it, so there is nothing to attach"
                 ));
             };
+
+            if let Some(db) = ctx.db.as_ref() {
+                ScopeAccess::new(db, &ctx.scope)
+                    .permits_media(&record)
+                    .await?;
+            }
 
             if !is_available(&record.status) {
                 return Ok(format!(

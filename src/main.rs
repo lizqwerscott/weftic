@@ -58,6 +58,13 @@ async fn main() -> Result<()> {
     }
 
     let database = Arc::new(Database::new(config.storage.db_path()).await?);
+    // Before any channel starts: move old chat directories under the scoped
+    // layout and archive what cannot be attributed.
+    weftic::migration::migrate_workspaces(&config.workspace.base, &database).await?;
+    let rooms = weftic::workspace::sweep_worker_rooms(&config.workspace.base);
+    if rooms > 0 {
+        info!("removed {rooms} stale worker scratch directories");
+    }
     match database.forget_missing_media().await {
         Ok(gone) if !gone.is_empty() => info!(
             "forgot {count} media row(s) whose bytes are gone",
@@ -210,7 +217,8 @@ async fn main() -> Result<()> {
         registry.clone(),
         config.permissions.clone(),
         access,
-    );
+    )
+    .with_admin(config.admin.enabled);
     // One router per scope, started on demand: an event for a scope nobody has
     // written to yet is what creates that scope's router.
     let routers = config.super_agent.enabled.then(|| {

@@ -41,7 +41,7 @@ use crate::session::history::SessionTurn;
 use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::tools::message::MessageTool;
 use crate::tools::outbound::ChannelOutbound;
-use crate::workspace::WorkspacePolicy;
+use crate::workspace::{Room, WorkspaceResolver};
 
 /// What the router is woken for: a platform event, or a worker report.
 enum RouterInput {
@@ -282,12 +282,19 @@ async fn run(
         }
     };
 
+    // The router sees the scope as one view: every chat workspace in the scope
+    // is a root, so a worker's output stays reachable without copying it.
+    let workspaces = WorkspaceResolver::new(base, database.clone());
+    let view = match workspaces.for_scope(&scope, Room::Router).await {
+        Ok(view) => view,
+        Err(error) => {
+            warn!(target: "router", "resolving the workspace of scope {scope} failed: {error:#}");
+            return;
+        }
+    };
     let spec = SessionSpec {
         key: key.clone(),
-        // The router and every worker share one root on purpose: a worker's
-        // output must stay reachable for the router that delivers it, and the
-        // layout below the root is the model's to manage.
-        workspace_policy: WorkspacePolicy::new(base, Role::Owner),
+        workspace_policy: view.policy(),
         template,
         mode: Mode::Chat,
         role: Role::Owner,
@@ -353,6 +360,19 @@ async fn run(
             .lock()
             .map(|mut queue| queue.drain(..).collect())
             .unwrap_or_default();
+
+        // A merge can move the scope home while this router lives, so refresh
+        // the view before every batch. A failure keeps the previous view.
+        match workspaces.for_scope(&scope, Room::Router).await {
+            Ok(view) => {
+                if let Err(error) = session.set_workspace(&view.policy()) {
+                    warn!(target: "router", "refreshing the workspace of scope {scope} failed: {error:#}");
+                }
+            }
+            Err(error) => {
+                warn!(target: "router", "re-resolving the workspace of scope {scope} failed: {error:#}");
+            }
+        }
 
         if let Err(error) = flush(
             &engine,

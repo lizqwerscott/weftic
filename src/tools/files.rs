@@ -12,6 +12,7 @@ use anyhow::{Result, anyhow};
 use crate::database::media::is_available;
 use crate::permissions::ToolGroup;
 use crate::tools::MAX_LINE_LENGTH;
+use crate::tools::scope_access::ScopeAccess;
 
 use super::{Tool, ToolContext, truncate_line};
 
@@ -87,6 +88,12 @@ impl Tool for ReadTool {
             if args.file_path.starts_with("media://")
                 && let Some(record) = ctx.settle_media(&args.file_path, MEDIA_READ_WAIT).await
             {
+                if let Some(db) = ctx.db.as_ref() {
+                    ScopeAccess::new(db, &ctx.scope)
+                        .permits_media(&record)
+                        .await?;
+                }
+
                 if !is_available(&record.status) {
                     return Ok(format!(
                         "{} is not available yet: {}\nthe gateway is still fetching it; check again in a moment, or ask the media tool for the ledger",

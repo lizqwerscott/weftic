@@ -130,6 +130,11 @@ impl Tool for SendFileTool {
                 }
                 Target::Threaded(outbound) => {
                     let thread = self.thread_arg(args.thread)?;
+                    if let Some(db) = ctx.db.as_deref() {
+                        crate::tools::scope_access::ScopeAccess::new(db, &ctx.scope)
+                            .permits_thread(&thread)
+                            .await?;
+                    }
                     let len = attachment_len(&path, outbound.file_limit(&thread).await?)?;
                     let file = OutboundFile::from_path(&path, len, &file_name)
                         .with_mime(mime.as_deref())
@@ -238,12 +243,11 @@ mod tests {
     use super::*;
     use crate::channel::sender::SentMessage;
     use crate::channel::sender::testing::MockChannelSender;
-    use crate::permissions::Role;
     use crate::tools::{BoxedFuture, ToolRouter};
     use crate::workspace::{Workspace, WorkspacePolicy};
 
-    fn context(tag: &str, role: Role) -> (ToolContext, std::path::PathBuf) {
-        let policy = WorkspacePolicy::new(crate::workspace::temp_base(tag), role);
+    fn context(tag: &str) -> (ToolContext, std::path::PathBuf) {
+        let policy = WorkspacePolicy::new(crate::workspace::temp_base(tag));
         let workspace = Arc::new(Workspace::new(&policy).expect("test workspace"));
         let root = workspace.cwd().to_path_buf();
 
@@ -291,7 +295,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_workspace_file_is_sent_with_its_name_and_mime() {
-        let (ctx, root) = context("send-file-basic", Role::Member);
+        let (ctx, root) = context("send-file-basic");
         std::fs::write(root.join("notes.txt"), b"hello").unwrap();
         let sender = MockChannelSender::new();
 
@@ -309,7 +313,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_caption_is_forwarded_and_an_empty_one_is_dropped() {
-        let (ctx, root) = context("send-file-caption", Role::Member);
+        let (ctx, root) = context("send-file-caption");
         std::fs::write(root.join("a.png"), b"\x89PNG").unwrap();
 
         let sender = MockChannelSender::new();
@@ -333,7 +337,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_path_outside_the_workspace_is_rejected() {
-        let (ctx, root) = context("send-file-escape", Role::Member);
+        let (ctx, root) = context("send-file-escape");
         let outside = crate::workspace::temp_base("send-file-outside");
         std::fs::create_dir_all(&outside).unwrap();
         let file = outside.join("secret.txt");
@@ -360,7 +364,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_directory_is_rejected() {
-        let (ctx, root) = context("send-file-dir", Role::Member);
+        let (ctx, root) = context("send-file-dir");
         std::fs::create_dir_all(root.join("sub")).unwrap();
         let sender = MockChannelSender::new();
 
@@ -464,7 +468,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_threaded_send_file_uses_the_named_thread() {
-        let (ctx, root) = context("send-file-threaded", Role::Member);
+        let (ctx, root) = context("send-file-threaded");
         std::fs::write(root.join("a.txt"), b"ok").unwrap();
         let outbound = MockOutbound::new();
 
@@ -486,7 +490,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_threaded_send_file_requires_a_thread() {
-        let (ctx, root) = context("send-file-no-thread", Role::Member);
+        let (ctx, root) = context("send-file-no-thread");
         std::fs::write(root.join("a.txt"), b"ok").unwrap();
         let outbound = MockOutbound::new();
 
@@ -501,7 +505,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_file_over_the_channel_limit_is_rejected() {
-        let (ctx, root) = context("send-file-limit", Role::Member);
+        let (ctx, root) = context("send-file-limit");
         std::fs::write(root.join("big.bin"), b"12345").unwrap();
         let outbound = MockOutbound::new();
 

@@ -290,8 +290,7 @@ mod tests {
             .expect("spill file");
         std::fs::write(dir.join("a.rs"), "x").expect("source file");
 
-        let policy =
-            crate::workspace::WorkspacePolicy::new(dir.clone(), crate::permissions::Role::Owner);
+        let policy = crate::workspace::WorkspacePolicy::new(dir.clone());
         let mut ctx = crate::tools::test_context();
         ctx.workspace =
             std::sync::Arc::new(crate::workspace::Workspace::new(&policy).expect("temp workspace"));

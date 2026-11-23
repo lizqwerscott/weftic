@@ -35,7 +35,7 @@ impl Tool for BashTool {
     const GROUP: ToolGroup = ToolGroup::Exec;
 
     fn description(&self) -> &str {
-        "Run a shell command in a fresh shell and return its output. Long output is kept on disk under .weftic/spill and only the tail is returned; the footer gives the file path for read and grep. Every call is a job: with background: true the call returns a job id immediately and the job keeps running after the turn; a foreground call returns as soon as the command settles, once it has produced no output for idle_ms (default 10000), or once timeout_ms elapses; in the last two cases the job is promoted to the background instead of being killed, and you get a notice when it finishes. Use job_output, job_list and job_kill to read and control jobs. Provide description before command. Before any delete or move, verify the resolved target path; guard variables in such paths so an unset variable fails instead of expanding to an empty string."
+        "Run a shell command in a fresh shell and return its output. The command runs inside bubblewrap: it can read the workspace roots and the system directories, cannot see the host home, has a private PID namespace and /tmp, and shares the network. If bubblewrap is not installed this tool refuses to run, so there is no unsandboxed fallback. Long output is kept on disk under .weftic/spill and only the tail is returned; the footer gives the file path for read and grep. Every call is a job: with background: true the call returns a job id immediately and the job keeps running after the turn; a foreground call returns as soon as the command settles, once it has produced no output for idle_ms (default 10000), or once timeout_ms elapses; in the last two cases the job is promoted to the background instead of being killed, and you get a notice when it finishes. Use job_output, job_list and job_kill to read and control jobs. Provide description before command. Before any delete or move, verify the resolved target path; guard variables in such paths so an unset variable fails instead of expanding to an empty string."
     }
 
     fn system_description(&self) -> &str {
@@ -68,7 +68,7 @@ impl Tool for BashTool {
             },
             "workdir": {
               "type": "string",
-              "description": "Working directory. Optional; defaults to the workspace root. Relative paths resolve against the workspace root."
+              "description": "Working directory. Optional; defaults to the workspace cwd. Relative paths resolve against the workspace cwd and must stay inside the workspace roots."
             }
           },
           "required": ["description", "command"]
@@ -105,6 +105,8 @@ async fn bash(args: BashToolArgs, ctx: ToolContext) -> Result<String> {
         ));
     }
 
+    let sandbox = crate::sandbox::Sandbox::for_workspace(&ctx.workspace)?;
+
     let owner = ctx.session_key.as_str().to_owned();
     let job_id = jobs::global()
         .start(
@@ -112,6 +114,7 @@ async fn bash(args: BashToolArgs, ctx: ToolContext) -> Result<String> {
             workdir,
             Some((*ctx.spill).clone()),
             owner.clone(),
+            Some(sandbox),
         )
         .await?;
 
@@ -167,12 +170,24 @@ mod tests {
     use crate::channel::SessionKey;
     use crate::tools::job::{JobKillArgs, JobKillTool};
     use crate::tools::test_context;
+    use crate::workspace::{Workspace, WorkspacePolicy, temp_base};
+
+    /// A context with a real, temporary workspace root: the shared test context
+    /// is rooted at /, which the sandbox refuses to bind read-write.
+    fn context() -> ToolContext {
+        let mut context = test_context();
+        let base = temp_base("bash-sandbox");
+        context.workspace = std::sync::Arc::new(
+            Workspace::new(&WorkspacePolicy::new(&base)).expect("temporary workspace"),
+        );
+        context
+    }
 
     fn args(command: &str, timeout_ms: Option<u64>, background: bool) -> BashToolArgs {
         BashToolArgs {
             description: "run".to_owned(),
             command: command.to_owned(),
-            workdir: Some("/tmp".to_owned()),
+            workdir: None,
             timeout_ms,
             idle_ms: None,
             background,
@@ -189,7 +204,7 @@ mod tests {
     #[tokio::test]
     async fn a_foreground_call_returns_output_and_exit_code() {
         let output = BashTool
-            .call(args("printf hello", None, false), test_context())
+            .call(args("printf hello", None, false), context())
             .await
             .unwrap();
         assert!(output.starts_with("hello"), "{output}");
@@ -199,10 +214,7 @@ mod tests {
     #[tokio::test]
     async fn a_slow_foreground_call_is_promoted_instead_of_killed() {
         let output = BashTool
-            .call(
-                args("printf started; sleep 2", Some(100), false),
-                test_context(),
-            )
+            .call(args("printf started; sleep 2", Some(100), false), context())
             .await
             .unwrap();
         assert!(
@@ -229,7 +241,7 @@ mod tests {
         let mut args = args("printf started; sleep 5", Some(60_000), false);
         args.idle_ms = Some(1_000);
         let started = std::time::Instant::now();
-        let output = BashTool.call(args, test_context()).await.unwrap();
+        let output = BashTool.call(args, context()).await.unwrap();
         assert!(
             output.contains("was promoted to the background (no output for 1000ms)"),
             "{output}"
@@ -251,7 +263,7 @@ mod tests {
             .expect("the promoted job is still registered");
         assert_eq!(view.status, jobs::Status::Running);
         JobKillTool
-            .call(JobKillArgs { job_id: id.clone() }, test_context())
+            .call(JobKillArgs { job_id: id.clone() }, context())
             .await
             .unwrap();
         jobs::global()
@@ -268,7 +280,7 @@ mod tests {
             false,
         );
         args.idle_ms = Some(1_000);
-        let output = BashTool.call(args, test_context()).await.unwrap();
+        let output = BashTool.call(args, context()).await.unwrap();
         assert!(!output.contains("promoted"), "{output}");
         assert!(output.contains("[exit code: 0]"), "{output}");
     }
@@ -276,12 +288,12 @@ mod tests {
     #[tokio::test]
     async fn a_background_job_can_be_killed_by_its_owner() {
         let output = BashTool
-            .call(args("sleep 30", None, true), test_context())
+            .call(args("sleep 30", None, true), context())
             .await
             .unwrap();
         let id = started_id(&output);
         let stopped = JobKillTool
-            .call(JobKillArgs { job_id: id.clone() }, test_context())
+            .call(JobKillArgs { job_id: id.clone() }, context())
             .await
             .unwrap();
         assert_eq!(stopped, format!("stopping {id}"));
@@ -292,7 +304,7 @@ mod tests {
             .expect("the job is still registered");
         assert_eq!(view.status, jobs::Status::Killed);
 
-        let mut other = test_context();
+        let mut other = context();
         other.session_key = SessionKey::from("agent:main:other");
         let denied = JobKillTool
             .call(JobKillArgs { job_id: id.clone() }, other)

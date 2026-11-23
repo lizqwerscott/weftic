@@ -6,6 +6,7 @@ use deadpool_sqlite::{Config, Hook, HookError, Manager, Pool, Runtime};
 use rusqlite::Connection;
 
 pub mod access;
+pub mod admin;
 pub mod call_metrics;
 pub mod chats;
 pub mod decisions;
@@ -24,6 +25,7 @@ pub mod traces;
 pub mod transcript;
 pub mod watches;
 pub mod workers;
+pub mod workspaces;
 
 const PRAGMAS: &str = "
     PRAGMA journal_mode = WAL;
@@ -98,6 +100,8 @@ impl Database {
         database.init_reply_decision_schema().await?;
         database.init_reply_eval_schema().await?;
         database.init_quote_schema().await?;
+        database.init_workspace_schema().await?;
+        database.init_admin_schema().await?;
 
         Ok(database)
     }

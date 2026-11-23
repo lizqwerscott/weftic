@@ -127,9 +127,14 @@ impl Tool for ReadTriggerTool {
         })
     }
 
-    fn call<'a>(&'a self, args: Self::Args, _ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
+    fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
             let id = trigger_id(&args.id)?;
+            if let Some(db) = ctx.db.as_deref() {
+                crate::tools::scope_access::ScopeAccess::new(db, &ctx.scope)
+                    .permits_event(id)
+                    .await?;
+            }
             let stored = self
                 .database
                 .get_event(id)
@@ -235,9 +240,14 @@ impl Tool for ReadThreadTool {
         })
     }
 
-    fn call<'a>(&'a self, args: Self::Args, _ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
+    fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
             let thread = ThreadId::from(args.id);
+            if let Some(db) = ctx.db.as_deref() {
+                crate::tools::scope_access::ScopeAccess::new(db, &ctx.scope)
+                    .permits_thread(&thread)
+                    .await?;
+            }
             let offset = args.offset;
             let row = self.database.thread_row(thread.as_str()).await?;
             let (total, recent) = self
@@ -408,8 +418,11 @@ impl Tool for ReadWorkerTool {
         })
     }
 
-    fn call<'a>(&'a self, args: Self::Args, _ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
+    fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
+            crate::tools::scope_access::ScopeAccess::new(&self.database, &ctx.scope)
+                .permits_worker(&args.id)
+                .await?;
             let worker = self
                 .database
                 .worker_by_id(&args.id)
@@ -557,7 +570,7 @@ mod tests {
                 brief: "look into the failing build".to_owned(),
                 name: "查 build".to_owned(),
                 trigger_event_id: Some(trigger.0 as i64),
-                scope: String::new(),
+                scope: "owner".to_owned(),
                 last_active_at: 0,
                 closed_at: None,
                 resume_count: 0,

@@ -193,7 +193,7 @@ pub fn sweep_workspaces(base: &Path, settings: &SpillSettings) -> usize {
     let mut removed = 0;
     let mut frontier = vec![(base.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = frontier.pop() {
-        if depth > 4 {
+        if depth > 8 {
             continue;
         }
         let root = dir.join(".weftic").join("spill");

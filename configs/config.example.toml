@@ -76,6 +76,13 @@ max_batch = 20
 # Prompt template under prompts/.
 template = "router"
 
+[admin]
+# Host-level escape hatch. When true, owner sessions get admin_bash: a shell
+# that runs directly on the host, outside bubblewrap, with every call recorded
+# in the admin_audit table. Keep false unless you deliberately need it; the
+# normal bash tool is already sandboxed to the workspace roots.
+enabled = false
+
 [memory]
 # Folded memory: a quiet or busy scope closes a window of its event log into a
 # segment (summary + decisions + open loops + people + cues), frozen with the

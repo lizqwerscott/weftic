@@ -295,6 +295,7 @@ impl JobRegistry {
         workdir: PathBuf,
         spill: Option<SpillStore>,
         session_key: String,
+        sandbox: Option<crate::sandbox::Sandbox>,
     ) -> Result<String> {
         let id = format!(
             "job-{}-{}",
@@ -347,6 +348,7 @@ impl JobRegistry {
                 kill_rx,
                 db,
                 max_lifetime,
+                sandbox,
             )
             .await;
             let view = job.snapshot();
@@ -533,6 +535,7 @@ pub fn global() -> &'static JobRegistry {
     REGISTRY.get_or_init(JobRegistry::new)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_process(
     job: Arc<Job>,
     command: String,
@@ -541,8 +544,17 @@ async fn run_process(
     mut kill_rx: oneshot::Receiver<String>,
     db: Option<Database>,
     max_lifetime: Duration,
+    sandbox: Option<crate::sandbox::Sandbox>,
 ) {
-    let mut cmd = Command::new("bash");
+    let mut cmd = match &sandbox {
+        Some(sandbox) => {
+            let mut cmd = Command::new(sandbox.program());
+            cmd.args(sandbox.arguments(&workdir));
+            cmd.arg("bash");
+            cmd
+        }
+        None => Command::new("bash"),
+    };
     cmd.arg("-c")
         .arg(&command)
         .current_dir(&workdir)
@@ -787,7 +799,7 @@ mod tests {
         registry.attach(db.clone()).await.unwrap();
         let dir = scratch("restart");
         let id = registry
-            .start("echo persisted", dir.clone(), None, "s1".to_owned())
+            .start("echo persisted", dir.clone(), None, "s1".to_owned(), None)
             .await
             .unwrap();
         assert!(settled(&registry, &id).await);
@@ -842,7 +854,13 @@ mod tests {
         registry.attach(db.clone()).await.unwrap();
         let dir = scratch("ring");
         let id = registry
-            .start("printf 'hello ring'", dir.clone(), None, "s1".to_owned())
+            .start(
+                "printf 'hello ring'",
+                dir.clone(),
+                None,
+                "s1".to_owned(),
+                None,
+            )
             .await
             .unwrap();
         assert!(settled(&registry, &id).await);
@@ -878,7 +896,7 @@ mod tests {
         let dir = scratch("cap");
         let registry = JobRegistry::new().with_max_lifetime(Duration::from_millis(200));
         let id = registry
-            .start("sleep 30", dir.clone(), None, "s1".to_owned())
+            .start("sleep 30", dir.clone(), None, "s1".to_owned(), None)
             .await
             .unwrap();
         assert!(settled(&registry, &id).await);
@@ -905,6 +923,7 @@ mod tests {
                 dir.clone(),
                 None,
                 "s1".to_owned(),
+                None,
             )
             .await
             .unwrap();
@@ -943,7 +962,7 @@ mod tests {
         let registry = JobRegistry::new();
         let command = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
         let id = registry
-            .start(&command, dir.clone(), None, "s1".to_owned())
+            .start(&command, dir.clone(), None, "s1".to_owned(), None)
             .await
             .unwrap();
 
@@ -979,7 +998,7 @@ mod tests {
         let mut events = registry.subscribe();
         let dir = scratch("arm");
         let id = registry
-            .start("printf armed", dir.clone(), None, "s1".to_owned())
+            .start("printf armed", dir.clone(), None, "s1".to_owned(), None)
             .await
             .unwrap();
         assert!(settled(&registry, &id).await);
@@ -999,7 +1018,7 @@ mod tests {
         let registry = JobRegistry::new();
         let dir = scratch("live");
         let id = registry
-            .start("sleep 5", dir.clone(), None, "s1".to_owned())
+            .start("sleep 5", dir.clone(), None, "s1".to_owned(), None)
             .await
             .unwrap();
         assert!(registry.has_live("s1"));

@@ -34,7 +34,7 @@ use crate::permissions::{Mode, Role, ToolGroup};
 use crate::router::{RouterHandle, RouterRegistry};
 use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::thread::ThreadId;
-use crate::workspace::WorkspacePolicy;
+use crate::workspace::{Room, WorkspaceResolver};
 
 /// What a resumed task woke into: where it lives now and how much history it
 /// already has.
@@ -165,8 +165,15 @@ impl WorkerManager {
         trigger: EventId,
         note: String,
         name: String,
+        workspace: Option<String>,
     ) -> Result<(String, bool)> {
         let note = note.trim().to_string();
+        if let Some(workspace) = &workspace {
+            let scope = self.scope_of(&thread).await?;
+            WorkspaceResolver::new(self.base.clone(), self.database.clone())
+                .for_workspace(&scope, workspace, Room::Worker("selection".to_owned()))
+                .await?;
+        }
         if let Some(id) = self
             .database
             .live_worker_for_trigger(&thread, trigger.0 as i64)
@@ -208,7 +215,9 @@ impl WorkerManager {
         } else {
             format!("{source}\n\n## 路由注记\n{note}")
         };
-        let id = self.spawn_task(thread, first, note, name, trigger).await?;
+        let id = self
+            .spawn_task(thread, first, note, name, trigger, workspace)
+            .await?;
         Ok((id, false))
     }
 
@@ -230,6 +239,7 @@ impl WorkerManager {
         brief: String,
         name: String,
         trigger: EventId,
+        workspace: Option<String>,
     ) -> Result<String> {
         if first_message.trim().is_empty() {
             bail!("a task worker needs a message");
@@ -292,8 +302,16 @@ impl WorkerManager {
         let me = Arc::clone(self);
         let worker_id = id.clone();
         tokio::spawn(async move {
-            me.run_worker(engine, worker_id, thread, first_message, rx)
-                .await;
+            me.run_worker(
+                engine,
+                worker_id,
+                thread,
+                scope,
+                workspace,
+                first_message,
+                rx,
+            )
+            .await;
         });
 
         Ok(id)
@@ -508,7 +526,7 @@ impl WorkerManager {
         let worker_id = id.to_string();
         let run_thread = thread.clone();
         tokio::spawn(async move {
-            me.run_worker(engine, worker_id, run_thread, first, rx)
+            me.run_worker(engine, worker_id, run_thread, home_scope, None, first, rx)
                 .await;
         });
 
@@ -617,20 +635,37 @@ impl WorkerManager {
         Ok(fixed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_worker(
         &self,
         engine: Arc<AgentEngine>,
         id: String,
         thread: ThreadId,
+        scope: String,
+        workspace: Option<String>,
         first_message: String,
         mut rx: mpsc::Receiver<WorkerInput>,
     ) {
         let key = SessionKey::from(format!("agent:main:worker:{id}"));
+        let workspaces = WorkspaceResolver::new(self.base.clone(), self.database.clone());
+        let room = Room::Worker(id.clone());
+        let resolved = match &workspace {
+            Some(workspace) => workspaces.for_workspace(&scope, workspace, room).await,
+            None => workspaces.for_scope(&scope, room).await,
+        };
+        let view = match resolved {
+            Ok(view) => view,
+            Err(error) => {
+                warn!(target: "worker", "resolving the workspace of worker {id} failed: {error:#}");
+                self.finish(&id, "failed").await;
+                self.inboxes.lock().unwrap().remove(&id);
+                let _ = self.database.unsubscribe(&thread, &id).await;
+                return;
+            }
+        };
         let spec = SessionSpec {
             key: key.clone(),
-            // Workers share the router's root: the router delivers what a
-            // worker produces, so both must see the same paths.
-            workspace_policy: WorkspacePolicy::new(self.base.clone(), Role::Owner),
+            workspace_policy: view.policy(),
             template: self.template.clone(),
             mode: Mode::Chat,
             role: Role::Owner,
@@ -660,6 +695,8 @@ impl WorkerManager {
                 return;
             }
         };
+
+        session.set_scope(&scope);
 
         let sink: Arc<dyn OutputSink> = Arc::new(NullSink);
         info!(target: "worker", "worker {id} started for thread {thread}");
@@ -890,6 +927,7 @@ mod tests {
                 EventId(7),
                 " 修复 CI ".to_string(),
                 "修 CI".to_string(),
+                None,
             )
             .await
             .unwrap();

@@ -29,6 +29,8 @@ pub enum ToolGroup {
     Media,
     /// The model's web tools: `web_search` and `web_fetch`.
     Web,
+    /// Host-level escape hatch: admin_bash, only when [admin].enabled.
+    Admin,
 }
 
 pub fn allowed_groups(mode: Mode, role: Role) -> Vec<ToolGroup> {

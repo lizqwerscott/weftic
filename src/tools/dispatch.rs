@@ -21,12 +21,12 @@ pub struct DispatchTool {
 }
 
 const DESCRIPTION: &str = "Start one of your own background workers for one message. It reads \
-     that message itself and runs in an isolated workspace with file/exec tools; it is your second \
+     that message itself and runs in this scope's workspace with file/exec tools; it is your second \
      pair of hands, so relay its result in the first person, as your own work. It reports back and \
      can never message the thread itself.";
 
 const DESCRIPTION_WITH_WEB: &str = "Start one of your own background workers for one message. It \
-     reads that message itself and runs in an isolated workspace with file, exec, media and web \
+     reads that message itself and runs in this scope's workspace with file, exec, media and web \
      tools (web_search searches, web_fetch reads one URL); it is your second pair of hands, so relay \
      its result in the first person, as your own work. It reports back and can never message the \
      thread itself.";
@@ -52,6 +52,27 @@ pub struct DispatchArgs {
     /// the head of the note when missing.
     #[serde(default)]
     pub name: String,
+    /// Which workspace the worker should see: `origin` (the whole scope,
+    /// the default) or `workspace:<id>` to narrow it to one workspace of this
+    /// scope.
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+fn workspace_selector(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
+    };
+    if raw == "origin" {
+        return Ok(None);
+    }
+    let Some(id) = raw.strip_prefix("workspace:") else {
+        bail!("workspace must be `origin` or `workspace:<id>`, got `{raw}`");
+    };
+    if id.is_empty() {
+        bail!("workspace selector is missing its id");
+    }
+    Ok(Some(id.to_owned()))
 }
 
 /// Parse a batch message id (`m108`) into the stored event id.
@@ -89,7 +110,8 @@ impl Tool for DispatchTool {
          hands, not a colleague: relay its report in the first person, never as \
          a third party who \"looked it up\". If the task already exists and is only \
          sleeping, resume_task wakes it; dispatching again starts a fresh worker \
-         that remembers nothing."
+         that remembers nothing. By default the worker sees every workspace of your \
+         scope; pass workspace=workspace:<id> to narrow it to one of them."
     }
 
     fn parameters(&self) -> Value {
@@ -99,7 +121,8 @@ impl Tool for DispatchTool {
                 "thread": {"type": "string", "description": "thread id from runtime context"},
                 "trigger": {"type": "string", "description": "the message that asked for the work, e.g. m108"},
                 "note": {"type": "string", "maxLength": 30, "description": "at most 30 characters of routing context; never a plan or acceptance criteria"},
-                "name": {"type": "string", "description": "5-10 character label for the session list, e.g. 查 CCPE mod"}
+                "name": {"type": "string", "description": "5-10 character label for the session list, e.g. 查 CCPE mod"},
+                "workspace": {"type": "string", "description": "which workspace the worker sees: `origin` (the whole scope, default) or `workspace:<id>` to narrow it to one workspace of this scope"}
             },
             "required": ["thread", "trigger"],
             "additionalProperties": false
@@ -113,9 +136,10 @@ impl Tool for DispatchTool {
                 bail!("dispatch note must be at most 30 characters");
             }
             let thread = ThreadId::from(args.thread);
+            let workspace = workspace_selector(args.workspace.as_deref())?;
             let (id, reused) = self
                 .workers
-                .dispatch_task(thread.clone(), trigger, args.note, args.name)
+                .dispatch_task(thread.clone(), trigger, args.note, args.name, workspace)
                 .await?;
             if reused {
                 Ok(format!(
@@ -141,6 +165,29 @@ mod tests {
         assert!(DESCRIPTION_WITH_WEB.contains("web_search"));
         assert!(DESCRIPTION_WITH_WEB.contains("web_fetch"));
         assert!(!DESCRIPTION.contains("web_search"));
+    }
+
+    #[test]
+    fn workspace_selectors_name_the_origin_or_one_workspace() {
+        assert_eq!(workspace_selector(None).unwrap(), None);
+        assert_eq!(workspace_selector(Some("  ")).unwrap(), None);
+        assert_eq!(workspace_selector(Some("origin")).unwrap(), None);
+        assert_eq!(
+            workspace_selector(Some("workspace:chat:qq:direct:default:2")).unwrap(),
+            Some("chat:qq:direct:default:2".to_owned())
+        );
+
+        let error = workspace_selector(Some("everywhere"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "workspace must be `origin` or `workspace:<id>`, got `everywhere`"
+        );
+        let error = workspace_selector(Some("workspace:"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "workspace selector is missing its id");
     }
 
     #[test]

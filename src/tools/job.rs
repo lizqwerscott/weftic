@@ -197,6 +197,7 @@ mod tests {
                 PathBuf::from("/tmp"),
                 None,
                 "agent:main:test".into(),
+                None,
             )
             .await
             .unwrap();
@@ -217,6 +218,7 @@ mod tests {
                 PathBuf::from("/tmp"),
                 None,
                 "agent:main:test".into(),
+                None,
             )
             .await
             .unwrap();
