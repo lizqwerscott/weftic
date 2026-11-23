@@ -131,6 +131,9 @@ pub fn router(
         .route("/api/persons/claim", post(handlers::claim_person))
         .route("/api/persons/unlink", post(handlers::unlink_person))
         .route("/api/persons/{id}", get(handlers::person_detail))
+        .route("/api/memory/scopes", get(handlers::memory_scopes))
+        .route("/api/memory/segments", get(handlers::memory_segments))
+        .route("/api/memory/segments/{id}", get(handlers::memory_segment))
         .route(
             "/api/identities/unclaimed",
             get(handlers::unclaimed_identities),
@@ -418,6 +421,116 @@ mod tests {
         let scope = scopes["scopes"][0]["scope"].as_str().expect("scope");
         assert_eq!(scope, format!("dm:{id}"));
         assert_eq!(scopes["scopes"][0]["events"], 1);
+    }
+
+    #[tokio::test]
+    async fn the_memory_api_lists_scopes_segments_and_a_segments_events() {
+        use crate::channel::{Channel, DeliveryTarget};
+        use crate::database::events::AppendOutcome;
+        use crate::database::memory::{NewSegment, STATUS_OK};
+        use crate::event::{ActorRef, Event};
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let event = Event::platform_text(
+            DeliveryTarget::group(Channel::Telegram, "default", "-100"),
+            ActorRef::new("member_a"),
+            "1".to_string(),
+            "we shipped v4",
+        );
+        let AppendOutcome::Appended(event_id) = db.append_event(&event).await.expect("append")
+        else {
+            panic!("the event should be new");
+        };
+        db.set_event_scope(event_id, "chat:-100")
+            .await
+            .expect("scope");
+        let segment = db
+            .record_segment(NewSegment {
+                scope: "chat:-100",
+                event_lo: event_id.0 as i64,
+                event_hi: event_id.0 as i64,
+                digest: r#"{"summary":"shipped v4","decisions":["ship"],"open_loops":[],"people":[],"cues":["v4"]}"#,
+                model: "scripted",
+                prompt_ver: "seg-v1",
+                status: STATUS_OK,
+                search: "shipped v4",
+            })
+            .await
+            .expect("segment");
+        db.record_person_facts(
+            segment,
+            &[("member_a".to_string(), "writes rust".to_string())],
+        )
+        .await
+        .expect("facts");
+
+        let app = router(
+            db,
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        );
+
+        let (status, scopes) = get_json(app.clone(), "/api/memory/scopes").await;
+        assert_eq!(status, StatusCode::OK);
+        let row = scopes["scopes"]
+            .as_array()
+            .expect("scopes")
+            .iter()
+            .find(|row| row["scope"] == "chat:-100")
+            .expect("scope row");
+        assert_eq!(row["segments"], 1, "{row}");
+        assert_eq!(row["pending"], 0, "{row}");
+
+        let (status, list) = get_json(app.clone(), "/api/memory/segments?scope=chat:-100").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list["segments"][0]["summary"], "shipped v4", "{list}");
+        assert_eq!(list["segments"][0]["status"], "ok", "{list}");
+
+        let (status, detail) =
+            get_json(app.clone(), &format!("/api/memory/segments/{segment}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["events"][0]["text"], "we shipped v4", "{detail}");
+        assert_eq!(detail["facts"][0]["fact"], "writes rust", "{detail}");
+        assert_eq!(
+            detail["segment"]["handle"],
+            format!("s{segment}"),
+            "{detail}"
+        );
+    }
+
+    #[tokio::test]
+    async fn person_detail_reads_the_facts_of_every_claimed_ref() {
+        use crate::event::ActorRef;
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let id = db
+            .claim(
+                &[ActorRef::new("member_a"), ActorRef::new("member_b")],
+                Some("Alice".to_string()),
+                false,
+            )
+            .await
+            .expect("claim");
+        db.record_person_facts(1, &[("member_a".to_string(), "writes rust".to_string())])
+            .await
+            .expect("fact a");
+        db.record_person_facts(
+            2,
+            &[("member_b".to_string(), "lives in Shanghai".to_string())],
+        )
+        .await
+        .expect("fact b");
+
+        let app = router(
+            db,
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        );
+        let (status, detail) = get_json(app, &format!("/api/persons/{id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["facts"].as_array().expect("facts").len(), 2);
     }
     #[tokio::test]
     async fn the_persons_api_claims_lists_and_unlinks_refs() {

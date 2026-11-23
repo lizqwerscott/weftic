@@ -12,10 +12,14 @@ use serde_json::{Value, json};
 use crate::{
     channel::SessionKey,
     database::{
-        Database, access::AccessRule, call_metrics::CallMetricRow, events::EventQuery,
+        Database,
+        access::AccessRule,
+        call_metrics::CallMetricRow,
+        events::{EventQuery, StoredEvent},
+        memory::{STATUS_FAILED, Segment},
         persons::PersonRow,
     },
-    event::ActorRef,
+    event::{ActorRef, EventOrigin},
     session::history::TurnStatus,
 };
 
@@ -29,6 +33,13 @@ use super::{
 
 const DEFAULT_LIMIT: usize = 200;
 const MAX_LIMIT: usize = 1000;
+/// Memory segments are long; the drawer reads 50 at a time.
+const DEFAULT_SEGMENTS: usize = 50;
+const MAX_SEGMENTS: usize = 200;
+/// Events inlined under one segment in the detail panel.
+const SEGMENT_EVENTS: usize = 200;
+/// How many facts the person drawer shows.
+const DEFAULT_FACTS: usize = 100;
 
 /// How many earlier names to show per ref; a rename history longer than this
 /// says nothing the first few do not.
@@ -536,6 +547,10 @@ pub async fn person_detail(
         .name_histories(&actors, NAME_HISTORY_LIMIT)
         .await
         .map_err(ApiError::internal)?;
+    let facts = db
+        .person_facts_for(&id, DEFAULT_FACTS)
+        .await
+        .map_err(ApiError::internal)?;
 
     Ok(Json(json!({
         "person": person_json(&PersonRow { person, refs: refs.clone() }),
@@ -554,6 +569,143 @@ pub async fn person_detail(
             "alias": chat.alias,
             "last_seen": super::views::iso(chat.last_seen),
         })).collect::<Vec<_>>(),
+        "facts": facts.iter().map(fact_json).collect::<Vec<_>>(),
+    })))
+}
+
+/// A segment as the memory page reads it: the digest expanded, plus the raw
+/// error text for a failed attempt so the page can explain the retry.
+fn segment_json(segment: &Segment) -> Value {
+    let digest = crate::memory::digest_of(segment);
+    json!({
+        "id": segment.id,
+        "handle": segment.handle(),
+        "scope": segment.scope,
+        "event_lo": segment.event_lo,
+        "event_hi": segment.event_hi,
+        "status": segment.status,
+        "model": segment.model,
+        "prompt_ver": segment.prompt_ver,
+        "created_at": super::views::iso(segment.created_at),
+        "summary": digest.summary,
+        "decisions": digest.decisions,
+        "open_loops": digest.open_loops,
+        "people": digest.people.iter().map(|person| json!({
+            "actor": person.actor,
+            "fact": person.fact,
+        })).collect::<Vec<_>>(),
+        "cues": digest.cues,
+        "error": (segment.status == STATUS_FAILED).then(|| segment.digest.clone()),
+    })
+}
+
+fn stored_event_json(stored: &StoredEvent) -> Value {
+    let mut view = json!({
+        "id": stored.id.0,
+        "sender": "",
+        "name": Value::Null,
+        "text": crate::projection::event_text(&stored.event),
+        "at": Value::Null,
+    });
+    if let EventOrigin::Platform(platform) = &stored.event.origin {
+        view["sender"] = json!(platform.envelope.sender.as_str());
+        view["name"] = json!(platform.envelope.sender_name);
+        view["at"] = json!(super::views::iso(platform.envelope.date.as_millis()));
+    }
+    view
+}
+
+fn fact_json(row: &crate::database::memory::PersonFactRecord) -> Value {
+    json!({
+        "actor_ref": row.actor_ref,
+        "fact": row.fact,
+        "segment_id": row.segment_id,
+        "updated_at": super::views::iso(row.updated_at),
+    })
+}
+
+pub async fn memory_scopes(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let rows = state.db.memory_scopes().await.map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "total": rows.len(),
+        "scopes": rows.iter().map(|row| json!({
+            "scope": row.scope,
+            "last_event_id": row.last_event_id,
+            "last_distilled_at": (row.last_distilled_at > 0)
+                .then(|| super::views::iso(row.last_distilled_at)),
+            "pending": row.pending,
+            "segments": row.segments,
+            "ok": row.ok,
+            "failed": row.failed,
+            "last_segment_at": row.last_segment_at.map(super::views::iso),
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MemorySegmentsQuery {
+    scope: String,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
+}
+
+pub async fn memory_segments(
+    State(state): State<AppState>,
+    Query(params): Query<MemorySegmentsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = params
+        .limit
+        .unwrap_or(DEFAULT_SEGMENTS)
+        .clamp(1, MAX_SEGMENTS);
+    let offset = params.offset.unwrap_or(0);
+    let db = &state.db;
+    let total = db
+        .segment_count(&params.scope)
+        .await
+        .map_err(ApiError::internal)?;
+    let rows = db
+        .segments_of_scope(&params.scope, limit, offset)
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "scope": params.scope,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "segments": rows.iter().map(segment_json).collect::<Vec<_>>(),
+    })))
+}
+
+pub async fn memory_segment(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let db = &state.db;
+    let Some(segment) = db.segment(id).await.map_err(ApiError::internal)? else {
+        return Err(ApiError::not_found(format!("segment s{id} not found")));
+    };
+    let events = db
+        .events_in_scope(
+            &segment.scope,
+            segment.event_lo,
+            segment.event_hi,
+            SEGMENT_EVENTS,
+        )
+        .await
+        .map_err(ApiError::internal)?;
+    let facts = db
+        .facts_of_segment(segment.id)
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "segment": segment_json(&segment),
+        "events": events.iter().map(stored_event_json).collect::<Vec<_>>(),
+        "facts": facts.iter().map(fact_json).collect::<Vec<_>>(),
     })))
 }
 

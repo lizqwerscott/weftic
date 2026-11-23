@@ -5,7 +5,8 @@
 //! restart resumes where distillation stopped instead of redoing the log.
 
 use anyhow::{Context, Result};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, params, params_from_iter};
+use std::collections::{HashMap, HashSet};
 
 use crate::database::Database;
 use crate::database::events::StoredEvent;
@@ -55,9 +56,9 @@ pub struct NewSegment<'a> {
     pub search: &'a str,
 }
 
-/// One stable fact about one person. Facts are keyed by the platform ref they
-/// were seen under, so claiming two refs into one person merges their facts
-/// without touching a row here.
+/// One stable fact about one person. Rows are stored per platform ref, but a
+/// claim makes the refs one person: reads expand `person_links`, merge the
+/// rows and dedupe on `fact_key`, so claiming never shows a fact twice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersonFactRecord {
     pub actor_ref: String,
@@ -65,6 +66,20 @@ pub struct PersonFactRecord {
     /// The segment the fact was last confirmed in.
     pub segment_id: i64,
     pub updated_at: i64,
+}
+
+/// What the webui shows for one scope: cursor progress plus segment counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeMemory {
+    pub scope: String,
+    pub last_event_id: i64,
+    pub last_distilled_at: i64,
+    /// Events after the cursor, which the next distill will fold in.
+    pub pending: i64,
+    pub segments: i64,
+    pub ok: i64,
+    pub failed: i64,
+    pub last_segment_at: Option<i64>,
 }
 
 /// A scope with undistilled events, as the service sees it on one tick.
@@ -354,66 +369,258 @@ impl Database {
     }
 
     /// The newest facts of each of `refs`, at most `limit` per person.
+    ///
+    /// Claimed refs share one fact set: every ref is expanded through
+    /// `person_links`, the rows are merged and deduped on `fact_key` with the
+    /// newest text winning, so a claim neither hides facts nor shows them
+    /// twice. Facts of one person are reported under the ref asked for, which
+    /// keeps the carrier's per-speaker names intact.
     pub async fn person_facts(
         &self,
         refs: &[String],
+        limit: usize,
+    ) -> Result<Vec<PersonFactRecord>> {
+        self.facts_of_refs(refs.to_vec(), limit).await
+    }
+
+    /// Every known fact of one ref, expanding it to the whole claimed person.
+    pub async fn person_facts_of(
+        &self,
+        actor_ref: &str,
+        limit: usize,
+    ) -> Result<Vec<PersonFactRecord>> {
+        self.facts_of_refs(vec![actor_ref.to_owned()], limit).await
+    }
+
+    /// Every known fact of a claimed person, newest first.
+    pub async fn person_facts_for(
+        &self,
+        person_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PersonFactRecord>> {
+        let refs = self.person_refs(person_id).await?;
+        self.facts_of_refs(refs, limit).await
+    }
+
+    async fn facts_of_refs(
+        &self,
+        refs: Vec<String>,
         limit: usize,
     ) -> Result<Vec<PersonFactRecord>> {
         if refs.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
 
-        let refs = refs.to_vec();
         let limit = limit as i64;
-        self.read(move |conn| {
-            let placeholders = (1..=refs.len())
-                .map(|index| format!("?{index}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
-                "SELECT actor_ref, fact, segment_id, updated_at FROM (
-                     SELECT actor_ref, fact, segment_id, updated_at,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY actor_ref
-                                ORDER BY updated_at DESC, rowid DESC
-                            ) AS rank
-                       FROM person_facts
-                      WHERE actor_ref IN ({placeholders})
-                 )
-                 WHERE rank <= ?{}
-                 ORDER BY actor_ref, rank",
-                refs.len() + 1
-            );
-            let mut statement = conn.prepare(&sql)?;
-            let mut binds: Vec<&dyn rusqlite::ToSql> = refs
+        let read = move |conn: &mut rusqlite::Connection| -> Result<Vec<PersonFactRecord>> {
+            // The person each asked ref belongs to, then every ref of those
+            // persons: a claim turns N refs into one readable fact set.
+            let mut asked_person: HashMap<String, String> = HashMap::new();
+            let mut person_refs: HashMap<String, Vec<String>> = HashMap::new();
+            {
+                let placeholders = placeholders(refs.len());
+                let mut statement = conn.prepare(&format!(
+                    "SELECT ref, person_id FROM person_links WHERE ref IN ({placeholders})"
+                ))?;
+                let rows = statement.query_map(params_from_iter(refs.iter()), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (reference, person) = row?;
+                    asked_person.insert(reference, person);
+                }
+            }
+            {
+                let mut ids: Vec<String> = asked_person.values().cloned().collect();
+                ids.sort();
+                ids.dedup();
+                if !ids.is_empty() {
+                    let placeholders = placeholders(ids.len());
+                    let mut statement = conn.prepare(&format!(
+                        "SELECT person_id, ref FROM person_links WHERE person_id IN ({placeholders})"
+                    ))?;
+                    let rows = statement.query_map(params_from_iter(ids.iter()), |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?;
+                    for row in rows {
+                        let (person, reference) = row?;
+                        person_refs.entry(person).or_default().push(reference);
+                    }
+                }
+            }
+
+            let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+            let mut seen = HashSet::new();
+            for reference in &refs {
+                let key = asked_person
+                    .get(reference)
+                    .cloned()
+                    .unwrap_or_else(|| format!("ref:{reference}"));
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let members = person_refs
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| vec![reference.clone()]);
+                groups.push((reference.clone(), members));
+            }
+
+            let mut all_refs: Vec<String> = groups
                 .iter()
-                .map(|value| value as &dyn rusqlite::ToSql)
+                .flat_map(|(_, members)| members.iter().cloned())
                 .collect();
-            binds.push(&limit);
-            let rows = statement.query_map(binds.as_slice(), person_fact_row)?;
+            all_refs.sort();
+            all_refs.dedup();
+            if all_refs.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let placeholders = placeholders(all_refs.len());
+            let mut statement = conn.prepare(&format!(
+                "SELECT actor_ref, fact_key, fact, segment_id, updated_at
+                   FROM person_facts
+                  WHERE actor_ref IN ({placeholders})
+                  ORDER BY updated_at DESC, rowid DESC"
+            ))?;
+            let rows = statement.query_map(params_from_iter(all_refs.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?;
+
+            let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut facts = Vec::new();
+            for (actor_ref, members) in &groups {
+                let members: HashSet<&str> = members.iter().map(String::as_str).collect();
+                let mut seen_keys = HashSet::new();
+                let mut kept = 0_i64;
+                for (row_ref, key, fact, segment_id, updated_at) in &rows {
+                    if !members.contains(row_ref.as_str()) || !seen_keys.insert(key.as_str()) {
+                        continue;
+                    }
+                    if kept >= limit {
+                        break;
+                    }
+                    facts.push(PersonFactRecord {
+                        actor_ref: actor_ref.clone(),
+                        fact: fact.clone(),
+                        segment_id: *segment_id,
+                        updated_at: *updated_at,
+                    });
+                    kept += 1;
+                }
+            }
+
+            Ok(facts)
+        };
+
+        self.read(read).await
+    }
+
+    /// Every scope the memory layer knows about, with its cursor, how many
+    /// events sit after it, and how many segments exist in each state.
+    pub async fn memory_scopes(&self) -> Result<Vec<ScopeMemory>> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "WITH known(scope) AS (
+                     SELECT scope FROM memory_cursors
+                     UNION SELECT scope FROM memory_segments
+                     UNION SELECT scope FROM events WHERE scope IS NOT NULL
+                 )
+                 SELECT k.scope,
+                        COALESCE(c.last_event_id, 0),
+                        COALESCE(c.last_distilled_at, 0),
+                        (SELECT COUNT(*) FROM events e
+                          WHERE e.scope = k.scope
+                            AND e.id > COALESCE(c.last_event_id, 0)),
+                        (SELECT COUNT(*) FROM memory_segments s WHERE s.scope = k.scope),
+                        (SELECT COUNT(*) FROM memory_segments s
+                          WHERE s.scope = k.scope AND s.status = 'ok'),
+                        (SELECT COUNT(*) FROM memory_segments s
+                          WHERE s.scope = k.scope AND s.status = 'failed'),
+                        (SELECT MAX(s.created_at) FROM memory_segments s
+                          WHERE s.scope = k.scope AND s.status = 'ok')
+                   FROM known k
+                   LEFT JOIN memory_cursors c ON c.scope = k.scope
+                  ORDER BY COALESCE(c.last_distilled_at, 0) DESC, k.scope",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok(ScopeMemory {
+                    scope: row.get(0)?,
+                    last_event_id: row.get(1)?,
+                    last_distilled_at: row.get(2)?,
+                    pending: row.get(3)?,
+                    segments: row.get(4)?,
+                    ok: row.get(5)?,
+                    failed: row.get(6)?,
+                    last_segment_at: row.get(7)?,
+                })
+            })?;
 
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await
     }
 
-    /// Every known fact of one person, newest first.
-    pub async fn person_facts_of(
+    /// One page of a scope's segments in every state, newest window first.
+    pub async fn segments_of_scope(
         &self,
-        actor_ref: &str,
+        scope: &str,
         limit: usize,
-    ) -> Result<Vec<PersonFactRecord>> {
-        let actor_ref = actor_ref.to_owned();
+        offset: usize,
+    ) -> Result<Vec<Segment>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let scope = scope.to_owned();
         let limit = limit as i64;
+        let offset = offset as i64;
+        self.read(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT id, scope, event_lo, event_hi, digest, model, prompt_ver, status,
+                        created_at
+                   FROM memory_segments
+                  WHERE scope = ?1
+                  ORDER BY event_lo DESC, id DESC
+                  LIMIT ?2 OFFSET ?3",
+            )?;
+            let rows = statement.query_map(params![scope, limit, offset], segment_row)?;
+
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// How many segments a scope has, failed attempts included.
+    pub async fn segment_count(&self, scope: &str) -> Result<i64> {
+        let scope = scope.to_owned();
+        self.read(move |conn| {
+            let count = conn.query_row(
+                "SELECT COUNT(*) FROM memory_segments WHERE scope = ?1",
+                params![scope],
+                |row| row.get(0),
+            )?;
+
+            Ok(count)
+        })
+        .await
+    }
+
+    /// The facts a single segment contributed.
+    pub async fn facts_of_segment(&self, segment_id: i64) -> Result<Vec<PersonFactRecord>> {
         self.read(move |conn| {
             let mut statement = conn.prepare(
                 "SELECT actor_ref, fact, segment_id, updated_at
                    FROM person_facts
-                  WHERE actor_ref = ?1
-                  ORDER BY updated_at DESC, rowid DESC
-                  LIMIT ?2",
+                  WHERE segment_id = ?1
+                  ORDER BY updated_at DESC, rowid DESC",
             )?;
-            let rows = statement.query_map(params![actor_ref, limit], person_fact_row)?;
+            let rows = statement.query_map(params![segment_id], person_fact_row)?;
 
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
@@ -625,6 +832,13 @@ fn person_fact_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersonFactRecord
         segment_id: row.get(2)?,
         updated_at: row.get(3)?,
     })
+}
+
+fn placeholders(count: usize) -> String {
+    (1..=count)
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Normalises a fact so the same statement seen twice lands on one row:
@@ -855,6 +1069,179 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn claiming_two_refs_reads_their_facts_as_one_set() {
+        let database = database().await;
+        database
+            .record_person_facts(1, &[("member_a".to_string(), "writes rust".to_string())])
+            .await
+            .unwrap();
+        database
+            .record_person_facts(2, &[("member_b".to_string(), "写 Rust".to_string())])
+            .await
+            .unwrap();
+
+        database
+            .claim(
+                &[ActorRef::new("member_a"), ActorRef::new("member_b")],
+                Some("Alice".to_string()),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let via_a = database
+            .person_facts(&["member_a".to_string()], 10)
+            .await
+            .unwrap();
+        assert_eq!(via_a.len(), 2, "{via_a:?}");
+        assert!(
+            via_a.iter().all(|row| row.actor_ref == "member_a"),
+            "{via_a:?}"
+        );
+
+        let via_b = database.person_facts_of("member_b", 10).await.unwrap();
+        assert_eq!(via_b.len(), 2, "{via_b:?}");
+
+        database.unclaim(&ActorRef::new("member_b")).await.unwrap();
+        let after = database.person_facts_of("member_b", 10).await.unwrap();
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert_eq!(after[0].fact, "写 Rust");
+    }
+
+    #[tokio::test]
+    async fn one_fact_seen_under_two_refs_keeps_the_newest_copy() {
+        let database = database().await;
+        database
+            .record_person_facts(
+                3,
+                &[("member_a".to_string(), "ships on fridays".to_string())],
+            )
+            .await
+            .unwrap();
+        database
+            .record_person_facts(
+                4,
+                &[("member_b".to_string(), "Ships on Fridays.".to_string())],
+            )
+            .await
+            .unwrap();
+
+        database
+            .claim(
+                &[ActorRef::new("member_a"), ActorRef::new("member_b")],
+                Some("Alice".to_string()),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let rows = database.person_facts_of("member_a", 10).await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].fact, "Ships on Fridays.");
+        assert_eq!(rows[0].segment_id, 4, "the newest copy wins");
+    }
+
+    #[tokio::test]
+    async fn a_scope_lists_its_segments_and_the_facts_they_added() {
+        let database = database().await;
+        let segment = record(&database, "chat:-100", "shipped v4", "shipped v4").await;
+        database
+            .record_person_facts(
+                segment,
+                &[("member_a".to_string(), "writes rust".to_string())],
+            )
+            .await
+            .unwrap();
+
+        let scopes = database.memory_scopes().await.unwrap();
+        let row = scopes
+            .iter()
+            .find(|row| row.scope == "chat:-100")
+            .expect("scope row");
+        assert_eq!(row.segments, 1, "{row:?}");
+        assert_eq!(row.ok, 1, "{row:?}");
+        assert_eq!(row.failed, 0, "{row:?}");
+        assert_eq!(row.pending, 0, "{row:?}");
+        assert_eq!(
+            row.last_event_id, 1,
+            "the cursor sits on the segment's last event"
+        );
+        assert!(row.last_segment_at.is_some(), "{row:?}");
+
+        let segments = database
+            .segments_of_scope("chat:-100", 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].id, segment);
+        assert_eq!(database.segment_count("chat:-100").await.unwrap(), 1);
+
+        let facts = database.facts_of_segment(segment).await.unwrap();
+        assert_eq!(facts.len(), 1, "{facts:?}");
+        assert_eq!(facts[0].fact, "writes rust");
+    }
+
+    #[tokio::test]
+    async fn a_failed_attempt_does_not_move_the_last_closed_time() {
+        let database = database().await;
+        let closed = record(&database, "chat:-100", "shipped", "").await;
+        let closed_at = database.segment(closed).await.unwrap().unwrap().created_at;
+        database
+            .record_segment(NewSegment {
+                scope: "chat:-100",
+                event_lo: 1,
+                event_hi: 1,
+                digest: "model said no",
+                model: "scripted",
+                prompt_ver: "seg-v1",
+                status: STATUS_FAILED,
+                search: "",
+            })
+            .await
+            .unwrap();
+
+        let scopes = database.memory_scopes().await.unwrap();
+        let row = scopes
+            .iter()
+            .find(|row| row.scope == "chat:-100")
+            .expect("scope row");
+        assert_eq!(row.failed, 1, "{row:?}");
+        assert_eq!(
+            row.last_segment_at,
+            Some(closed_at),
+            "a retried failure is not a close"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_attempt_alone_leaves_the_scope_never_closed() {
+        let database = database().await;
+        scoped_event(&database, "chat:-100", "one").await;
+        database
+            .record_segment(NewSegment {
+                scope: "chat:-100",
+                event_lo: 1,
+                event_hi: 1,
+                digest: "model said no",
+                model: "scripted",
+                prompt_ver: "seg-v1",
+                status: STATUS_FAILED,
+                search: "",
+            })
+            .await
+            .unwrap();
+
+        let scopes = database.memory_scopes().await.unwrap();
+        let row = scopes
+            .iter()
+            .find(|row| row.scope == "chat:-100")
+            .expect("scope row");
+        assert_eq!(row.segments, 1, "{row:?}");
+        assert_eq!(row.failed, 1, "{row:?}");
+        assert_eq!(row.last_segment_at, None, "{row:?}");
     }
 
     #[test]
