@@ -224,7 +224,6 @@ mod tests {
                 quote_ref: None,
                 thread: Some(ThreadHint {
                     topic: Some(topic.to_string()),
-                    reply_root: None,
                 }),
                 parts: vec![Part::Text {
                     text: "hi".to_string(),

@@ -1,8 +1,8 @@
 //! Threads: the deterministic event stream a message belongs to (§v4 §3.1).
 //!
-//! A thread is keyed by platform, chat container, and anchor: a forum topic,
-//! the message a reply points at, or the chat itself. Threads are what
-//! subscriptions attach to and what the router's `message` tool addresses.
+//! A thread is keyed by platform, chat container, and anchor: a forum topic or
+//! the chat itself. Threads are what subscriptions attach to and what the
+//! router's `message` tool addresses.
 
 use std::fmt;
 
@@ -13,15 +13,17 @@ use crate::channel::{Channel, ChannelChatType, DeliveryTarget};
 use crate::event::{Event, EventOrigin};
 
 /// The fields of a message that decide its thread anchor.
+///
+/// Only a real forum topic forks a thread. A reply is a display detail, not a
+/// conversation boundary: folding it into the anchor turned every "reply + @bot"
+/// in a plain group into its own thread, with its own worker that the previous
+/// thread's worker never saw again.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ThreadHint {
-    /// A forum topic id (Telegram `message_thread_id`).
+    /// A forum topic id (Telegram `message_thread_id`), set only when the chat
+    /// really has topics enabled.
     #[serde(default)]
     pub topic: Option<String>,
-    /// The message this one replies to; the immediate parent is the best anchor
-    /// the platform gives us without walking the chain ourselves.
-    #[serde(default)]
-    pub reply_root: Option<String>,
 }
 
 const THREAD_FIELD_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -87,7 +89,7 @@ pub fn thread_of(event: &Event) -> Option<ThreadId> {
     Some(ThreadId::new(&platform.target, &anchor_of(event)?))
 }
 
-/// The anchor that keys the thread: topic, reply parent, chat, or `dm`.
+/// The anchor that keys the thread: forum topic, chat, or `dm`.
 pub fn anchor_of(event: &Event) -> Option<String> {
     let EventOrigin::Platform(platform) = &event.origin else {
         return None;
@@ -95,16 +97,12 @@ pub fn anchor_of(event: &Event) -> Option<String> {
 
     Some(match platform.target.chat_type() {
         ChannelChatType::Direct => "dm".to_string(),
-        ChannelChatType::Group => {
-            let hint = platform.thread.as_ref();
-            match hint.and_then(|hint| hint.topic.clone()) {
-                Some(topic) => format!("topic:{topic}"),
-                None => hint
-                    .and_then(|hint| hint.reply_root.clone())
-                    .map(|root| format!("msg:{root}"))
-                    .unwrap_or_else(|| "group".to_string()),
-            }
-        }
+        ChannelChatType::Group => platform
+            .thread
+            .as_ref()
+            .and_then(|hint| hint.topic.clone())
+            .map(|topic| format!("topic:{topic}"))
+            .unwrap_or_else(|| "group".to_string()),
     })
 }
 
@@ -248,7 +246,6 @@ mod tests {
     fn a_forum_topic_is_one_thread() {
         let hint = ThreadHint {
             topic: Some("42".to_string()),
-            reply_root: Some("7".to_string()),
         };
         let first = thread_of(&platform_event(group(), Some(hint.clone()), "10"));
         let second = thread_of(&platform_event(group(), Some(hint), "11"));
@@ -266,7 +263,6 @@ mod tests {
             group(),
             Some(ThreadHint {
                 topic: Some("42".to_string()),
-                reply_root: None,
             }),
             "10",
         ));
@@ -274,7 +270,6 @@ mod tests {
             group(),
             Some(ThreadHint {
                 topic: Some("99".to_string()),
-                reply_root: None,
             }),
             "10",
         ));
@@ -283,20 +278,14 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_anchors_on_its_parent() {
+    fn a_reply_stays_in_the_chat_thread() {
         let reply = thread_of(&platform_event(
             group(),
-            Some(ThreadHint {
-                topic: None,
-                reply_root: Some("7".to_string()),
-            }),
+            Some(ThreadHint { topic: None }),
             "10",
         ));
 
-        assert_eq!(
-            reply.unwrap().as_str(),
-            "telegram:group:default:-100:msg%3A7"
-        );
+        assert_eq!(reply.unwrap().as_str(), "telegram:group:default:-100:group");
     }
 
     #[test]
@@ -349,7 +338,6 @@ mod tests {
     fn two_threads_of_one_group_share_their_chat() {
         let hint = ThreadHint {
             topic: Some("7".to_string()),
-            reply_root: None,
         };
         let topic = thread_of(&platform_event(group(), Some(hint), "10")).unwrap();
         let whole = thread_of(&platform_event(group(), None, "11")).unwrap();

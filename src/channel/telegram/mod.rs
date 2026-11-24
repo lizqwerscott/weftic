@@ -84,17 +84,16 @@ impl TelegramAdapter {
             None
         };
 
-        // Forum topics are the first anchor; a plain reply's parent is the
-        // fallback. Direct chats stay one thread and need no hint.
-        let thread = matches!(message.chat.kind.as_str(), "group" | "supergroup")
-            .then(|| crate::thread::ThreadHint {
-                topic: message.message_thread_id.map(|id| id.to_string()),
-                reply_root: message
-                    .reply_to_message
-                    .as_deref()
-                    .map(|replied| replied.message_id.to_string()),
-            })
-            .filter(|hint| hint.topic.is_some() || hint.reply_root.is_some());
+        // Only a real forum topic forks a thread. A plain reply, or a reply to a
+        // channel post, stays in the chat's one thread: Telegram fills
+        // `message_thread_id` with the replied message's id even when the chat
+        // has no topics at all, so the field alone proves nothing.
+        let thread = (matches!(message.chat.kind.as_str(), "group" | "supergroup")
+            && message.chat.is_forum == Some(true)
+            && message.is_topic_message == Some(true))
+        .then(|| message.message_thread_id.map(|id| id.to_string()))
+        .flatten()
+        .map(|topic| crate::thread::ThreadHint { topic: Some(topic) });
 
         let envelope = Envelope {
             sender,
@@ -255,13 +254,15 @@ fn service_kind(message: &Message) -> Option<ServiceKind> {
 
 const REPLY_SNIPPET_MAX_CHARS: usize = 200;
 
+/// The whole quoted message. Anything shorter is a display decision, and it
+/// belongs to whoever renders the line: truncating here lost the text a worker
+/// needed to understand what it was being asked about.
 fn reply_snippet(replied: &Message) -> Option<String> {
-    let raw = match (&replied.text, &replied.caption) {
-        (Some(text), _) => text.clone(),
-        (None, Some(caption)) => caption.clone(),
-        (None, None) => media_placeholder(replied)?, // 纯媒体 → 占位符
-    };
-    Some(truncate_chars(&raw, REPLY_SNIPPET_MAX_CHARS))
+    match (&replied.text, &replied.caption) {
+        (Some(text), _) => Some(text.clone()),
+        (None, Some(caption)) => Some(caption.clone()),
+        (None, None) => media_placeholder(replied), // 纯媒体 → 占位符
+    }
 }
 
 fn media_placeholder(message: &Message) -> Option<String> {
@@ -491,6 +492,10 @@ struct Message {
     reply_to_message: Option<Box<Message>>,
     /// Forum topic id; set on the topic's messages in a supergroup.
     message_thread_id: Option<i64>,
+    /// Telegram marks a message that belongs to a forum topic. A plain reply in
+    /// a chat without topics does not count, even though it also fills
+    /// `message_thread_id` with the id of the message it answers.
+    is_topic_message: Option<bool>,
     external_reply: Option<ExternalReplyInfo>,
     quote: Option<TextQuote>,
     photo: Option<Vec<PhotoSize>>,
@@ -508,6 +513,9 @@ struct Chat {
     #[serde(rename = "type")]
     kind: String,
     title: Option<String>,
+    /// Supergroups with topics enabled. Without it every message in the chat is
+    /// one conversation, replies included.
+    is_forum: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -907,8 +915,14 @@ mod tests {
                 "message_id": 30,
                 "from": {"id": 5, "is_bot": false, "first_name": "Dee"},
                 "date": 1_700_000_400,
-                "chat": {"id": -100, "type": "supergroup", "title": "dev"},
+                "chat": {
+                    "id": -100,
+                    "type": "supergroup",
+                    "title": "dev",
+                    "is_forum": true
+                },
                 "message_thread_id": 42,
+                "is_topic_message": true,
                 "text": "in topic"
             }
         });
@@ -923,13 +937,12 @@ mod tests {
             platform.thread,
             Some(crate::thread::ThreadHint {
                 topic: Some("42".to_string()),
-                reply_root: None,
             })
         );
     }
 
     #[test]
-    fn a_group_reply_records_its_parent_as_the_thread_hint() {
+    fn a_plain_group_reply_stays_in_the_chat_thread() {
         let payload = json!({
             "update_id": 151,
             "message": {
@@ -954,13 +967,7 @@ mod tests {
         let EventOrigin::Platform(platform) = &events[0].origin else {
             panic!("expected a platform event");
         };
-        assert_eq!(
-            platform.thread,
-            Some(crate::thread::ThreadHint {
-                topic: None,
-                reply_root: Some("7".to_string()),
-            })
-        );
+        assert!(platform.thread.is_none(), "thread: {:?}", platform.thread);
     }
 
     #[test]
@@ -1237,13 +1244,17 @@ mod tests {
     }
 
     #[test]
-    fn reply_snippet_is_bounded_by_character_count() {
+    fn reply_snippet_keeps_the_whole_quoted_text() {
         let long = "a".repeat(REPLY_SNIPPET_MAX_CHARS + 10);
+        let replied: Message = serde_json::from_value(json!({
+            "message_id": 1,
+            "date": 0,
+            "chat": {"id": 1, "type": "private"},
+            "text": long
+        }))
+        .unwrap();
 
-        assert_eq!(
-            truncate_chars(&long, REPLY_SNIPPET_MAX_CHARS),
-            format!("{}…", "a".repeat(REPLY_SNIPPET_MAX_CHARS))
-        );
+        assert_eq!(reply_snippet(&replied), Some(long));
     }
 
     #[test]
