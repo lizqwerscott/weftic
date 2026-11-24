@@ -9,7 +9,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::channel::SessionKey;
 use crate::database::Database;
-use crate::event::Timestamp;
+use crate::event::{EventId, Timestamp};
 use crate::thread::ThreadId;
 
 /// Every column of `worker_state`, in the order [`worker_row`] reads them.
@@ -22,6 +22,15 @@ const WORKER_COLUMNS: &str = "id, kind, thread_id, session_key, role, status, br
 const WORKER_COLUMNS_ALIASED: &str = "w.id, w.kind, w.thread_id, w.session_key, w.role, \
      w.status, w.brief, w.name, w.created_at, w.finished_at, w.trigger_event_id, w.scope, \
      w.last_active_at, w.closed_at, w.resume_count, w.close_reason";
+
+/// SQLite integers are signed; event ids never are.
+fn as_i64(event: EventId) -> i64 {
+    i64::try_from(event.0).unwrap_or(i64::MAX)
+}
+
+fn as_event(id: i64) -> EventId {
+    EventId(u64::try_from(id).unwrap_or(0))
+}
 
 fn worker_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkerRecord> {
     Ok(WorkerRecord {
@@ -123,7 +132,19 @@ impl Database {
                      created_at     INTEGER NOT NULL,
                      PRIMARY KEY (thread_id, subscriber_key)
                  );
-                 CREATE INDEX IF NOT EXISTS worker_reports_worker ON worker_reports(worker_id);",
+                 CREATE INDEX IF NOT EXISTS worker_reports_worker ON worker_reports(worker_id);
+                 CREATE TABLE IF NOT EXISTS worker_events (
+                     event_id   INTEGER NOT NULL,
+                     worker_id  TEXT NOT NULL,
+                     thread_id  TEXT NOT NULL,
+                     status     TEXT NOT NULL,
+                     note       TEXT,
+                     created_at INTEGER NOT NULL,
+                     settled_at INTEGER,
+                     PRIMARY KEY (event_id, worker_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS worker_events_worker
+                     ON worker_events(worker_id, status);",
             )?;
 
             // Columns added after the first deployment. Each is nullable or
@@ -604,6 +625,124 @@ impl Database {
         let mut report = report;
         report.id = id;
         Ok(report)
+    }
+
+    /// Which human messages a worker is responsible for, and what it did with
+    /// them. The fast path records every event it hands a live worker, so a
+    /// message cannot disappear just because the worker stayed silent: whatever
+    /// is still `owned` when the worker goes to wait is handed back to the
+    /// router (see [`Database::settle_owned_worker_events`]).
+    pub async fn record_worker_event(
+        &self,
+        worker_id: &str,
+        thread_id: &ThreadId,
+        event_id: EventId,
+        now: Timestamp,
+    ) -> Result<()> {
+        let worker_id = worker_id.to_owned();
+        let thread_id = thread_id.as_str().to_owned();
+        let event = as_i64(event_id);
+        let at = now.as_millis();
+        self.write(move |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO worker_events
+                   (event_id, worker_id, thread_id, status, created_at)
+                 VALUES (?1, ?2, ?3, 'owned', ?4)",
+                params![event, worker_id, thread_id, at],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Events this worker still owns, oldest first.
+    pub async fn owned_worker_events(&self, worker_id: &str) -> Result<Vec<EventId>> {
+        let worker_id = worker_id.to_owned();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT event_id FROM worker_events
+                  WHERE worker_id = ?1 AND status = 'owned'
+                  ORDER BY event_id",
+            )?;
+            let rows = stmt.query_map(params![worker_id], |row| row.get::<_, i64>(0))?;
+            Ok(rows
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(as_event)
+                .collect())
+        })
+        .await
+    }
+
+    pub async fn worker_event_status(
+        &self,
+        worker_id: &str,
+        event_id: EventId,
+    ) -> Result<Option<String>> {
+        let worker_id = worker_id.to_owned();
+        let event = as_i64(event_id);
+        self.read(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT status FROM worker_events WHERE worker_id = ?1 AND event_id = ?2",
+                    params![worker_id, event],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    /// Move these events out of `owned`, recording what the worker did with
+    /// them. Rows that already left `owned` stay put: a second tool call in the
+    /// same turn must not rewrite the first outcome. Returns the ids that
+    /// actually moved, i.e. the events the router has to account for.
+    pub async fn settle_worker_events(
+        &self,
+        worker_id: &str,
+        event_ids: &[EventId],
+        status: &str,
+        note: Option<&str>,
+        now: Timestamp,
+    ) -> Result<Vec<EventId>> {
+        if event_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let worker_id = worker_id.to_owned();
+        let status = status.to_owned();
+        let note = note.map(str::to_owned);
+        let at = now.as_millis();
+        let events = event_ids.iter().copied().map(as_i64).collect::<Vec<_>>();
+        self.write(move |conn| {
+            let mut moved = Vec::new();
+            for event in events {
+                let changed = conn.execute(
+                    "UPDATE worker_events SET status = ?3, note = ?4, settled_at = ?5
+                      WHERE worker_id = ?1 AND event_id = ?2 AND status = 'owned'",
+                    params![worker_id, event, status, note, at],
+                )?;
+                if changed > 0 {
+                    moved.push(event);
+                }
+            }
+            Ok(moved)
+        })
+        .await
+        .map(|moved| moved.into_iter().map(as_event).collect())
+    }
+
+    /// Settle everything the worker still owns. This is the wait-point sweep:
+    /// what it leaves behind is exactly what the router has to pick up.
+    pub async fn settle_owned_worker_events(
+        &self,
+        worker_id: &str,
+        status: &str,
+        note: Option<&str>,
+        now: Timestamp,
+    ) -> Result<Vec<EventId>> {
+        let owned = self.owned_worker_events(worker_id).await?;
+        self.settle_worker_events(worker_id, &owned, status, note, now)
+            .await
     }
 
     pub async fn subscribe(&self, thread: &ThreadId, subscriber: &str, kind: &str) -> Result<()> {
@@ -1097,5 +1236,83 @@ mod tests {
         assert_eq!(db.running_task_count().await.unwrap(), 0);
         db.unsubscribe(&thread(), "w1").await.unwrap();
         assert!(db.subscribers(&thread()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_owned_event_is_settled_once_and_keeps_its_first_outcome() {
+        let db = db().await;
+        db.record_worker_event("w1", &thread(), EventId(41), at(100))
+            .await
+            .unwrap();
+        db.record_worker_event("w1", &thread(), EventId(42), at(101))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.owned_worker_events("w1").await.unwrap(),
+            vec![EventId(41), EventId(42)]
+        );
+
+        let moved = db
+            .settle_worker_events("w1", &[EventId(41), EventId(42)], "answered", None, at(200))
+            .await
+            .unwrap();
+        assert_eq!(moved, vec![EventId(41), EventId(42)]);
+        assert!(db.owned_worker_events("w1").await.unwrap().is_empty());
+
+        assert!(
+            db.settle_worker_events(
+                "w1",
+                &[EventId(41)],
+                "declined",
+                Some("not mine"),
+                at(300)
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+            "a settled event must not be settled again"
+        );
+        assert_eq!(
+            db.worker_event_status("w1", EventId(41))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("answered")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_wait_point_settles_exactly_what_that_worker_owns() {
+        let db = db().await;
+        db.record_worker_event("w1", &thread(), EventId(7), at(10))
+            .await
+            .unwrap();
+        db.record_worker_event("w1", &thread(), EventId(8), at(11))
+            .await
+            .unwrap();
+        db.record_worker_event("w2", &thread(), EventId(9), at(12))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            db.settle_owned_worker_events("w1", "missed", Some("no exit"), at(20))
+                .await
+                .unwrap(),
+            vec![EventId(7), EventId(8)]
+        );
+        assert_eq!(
+            db.worker_event_status("w1", EventId(8))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("missed")
+        );
+        assert_eq!(db.owned_worker_events("w2").await.unwrap(), vec![EventId(9)]);
+        assert!(
+            db.settle_owned_worker_events("w1", "missed", None, at(30))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }
