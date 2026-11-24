@@ -428,13 +428,7 @@ impl WorkerManager {
         let Some(inbox) = self.inboxes.lock().unwrap().get(worker_id).cloned() else {
             return false;
         };
-        if inbox
-            .try_send(WorkerInput {
-                text,
-                event_id: Some(event_id),
-            })
-            .is_err()
-        {
+        if inbox.try_send(WorkerInput { text }).is_err() {
             return false;
         }
         let now = self.now();
@@ -552,7 +546,7 @@ impl WorkerManager {
                 maybe = rx.recv() => return maybe,
                 event = jobs.recv() => match event {
                     Ok(event) if event.session_key == worker_session => {
-                        return Some(WorkerInput { text: event.text, event_id: None });
+                        return Some(WorkerInput { text: event.text });
                     }
                     Ok(_) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -761,10 +755,7 @@ impl WorkerManager {
                 })?;
             let text = format!("## 路由改派\n{note}");
             sender
-                .send(WorkerInput {
-                    text,
-                    event_id: None,
-                })
+                .send(WorkerInput { text })
                 .await
                 .map_err(|_| anyhow!("worker {id} stopped before the note could be queued"))?;
 
@@ -1010,7 +1001,6 @@ impl WorkerManager {
 
         let mut next = Some(WorkerInput {
             text: first_message,
-            event_id: None,
         });
         let mut jobs = crate::jobs::global().subscribe();
         let worker_session = key.as_str().to_owned();
@@ -1042,7 +1032,7 @@ impl WorkerManager {
                                     maybe = rx.recv() => return maybe,
                                     event = jobs.recv() => match event {
                                         Ok(event) if event.session_key == worker_session => {
-                                            return Some(WorkerInput { text: event.text, event_id: None });
+                                            return Some(WorkerInput { text: event.text });
                                         }
                                         Ok(_) => continue,
                                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1166,7 +1156,7 @@ fn last_assistant_text(turn: &SessionTurn) -> String {
 }
 
 /// The worker's first message: the original trigger, not a rewritten brief.
-fn source_block(
+pub(crate) fn source_block(
     id: u64,
     platform: &PlatformEvent,
     text: &str,
@@ -1242,15 +1232,14 @@ fn clip_to(text: String, max: usize) -> String {
 /// One unit of work for a live worker: the brief first, then direct events.
 pub(crate) struct WorkerInput {
     pub(crate) text: String,
-    pub(crate) event_id: Option<EventId>,
 }
 
 impl WorkerInput {
+    /// A delivered event arrives already rendered as a `## 来源` block: the
+    /// sender, the time and the quote are part of the text, because a worker
+    /// deciding whether a message is its own has to know who is talking.
     fn render(&self) -> String {
-        match self.event_id {
-            Some(id) => format!("[thread event #{}] {}", id.0, self.text),
-            None => self.text.clone(),
-        }
+        self.text.clone()
     }
 }
 
@@ -1381,8 +1370,8 @@ mod tests {
             .wait_for_quiet("w1", &mut rx, &mut jobs, "agent:main:worker:w1")
             .await;
         assert_eq!(
-            next.map(|input| (input.text, input.event_id)),
-            Some(("梭哈中国航天".to_string(), Some(EventId(153))))
+            next.map(|input| input.text),
+            Some("梭哈中国航天".to_string())
         );
         assert_eq!(
             workers.database.owned_worker_events("w1").await.unwrap(),

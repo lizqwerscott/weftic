@@ -49,10 +49,52 @@ pub async fn owner(
     let EventOrigin::Platform(platform) = &stored.event.origin else {
         return Ok(None);
     };
-    if let Some(id) = by_reply_chain(db, platform.as_ref(), &live).await? {
-        return Ok(Some(id));
+    let candidate = match by_reply_chain(db, platform.as_ref(), &live).await? {
+        Some(id) => Some(id),
+        None => by_sender(platform.as_ref(), &live, now_ms),
+    };
+    let Some(id) = candidate else {
+        return Ok(None);
+    };
+
+    // A person whose last two messages this topic handed back is not the
+    // topic's business any more: sending a third one straight there would only
+    // produce a third decline. Let the router decide instead.
+    if breaker_tripped(db, &id, platform).await? {
+        return Ok(None);
     }
-    Ok(by_sender(platform.as_ref(), &live, now_ms))
+    Ok(Some(id))
+}
+
+/// How many settled events the breaker looks at.
+const BREAKER_WINDOW: usize = 2;
+
+/// True when this topic's last `BREAKER_WINDOW` settled events are all
+/// declines of messages from the same sender, i.e. the topic keeps rejecting
+/// that person and a third direct delivery would just be declined again.
+async fn breaker_tripped(db: &Database, topic: &str, platform: &PlatformEvent) -> Result<bool> {
+    let recent = db
+        .recent_settled_worker_events(topic, BREAKER_WINDOW)
+        .await?;
+    if recent.len() < BREAKER_WINDOW {
+        return Ok(false);
+    }
+    if recent.iter().any(|(_, status)| status != "declined") {
+        return Ok(false);
+    }
+    for (event_id, _) in recent {
+        let Some(stored) = db.get_event(event_id).await? else {
+            return Ok(false);
+        };
+        let sender = match &stored.event.origin {
+            EventOrigin::Platform(platform) => platform.envelope.sender.clone(),
+            _ => return Ok(false),
+        };
+        if sender != platform.envelope.sender {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Walk the quoted message back through the store. A message that answers a
@@ -265,6 +307,98 @@ mod tests {
         assert_eq!(
             owner(&db, &follow, &thread(), 1_000).await.unwrap(),
             Some("w1".to_string())
+        );
+    }
+
+    /// Record one event as declined by `topic`, the way a worker's decline
+    /// tool would settle it.
+    async fn decline(db: &Database, topic: &str, event: &StoredEvent, at: i64) {
+        let at = Timestamp::from_millis(at);
+        db.record_worker_event(topic, &thread(), event.id, at)
+            .await
+            .unwrap();
+        db.settle_worker_events(topic, &[event.id], "declined", Some("不是我的"), at)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_topic_that_declined_twice_stops_taking_that_persons_messages() {
+        let db = database().await;
+        let root = store(&db, &message("100", "member_a", None)).await;
+        running_topic(&db, thread().as_str(), root.id).await;
+
+        decline(
+            &db,
+            "w1",
+            &store(&db, &message("101", "member_a", None)).await,
+            10,
+        )
+        .await;
+        decline(
+            &db,
+            "w1",
+            &store(&db, &message("102", "member_a", None)).await,
+            20,
+        )
+        .await;
+
+        let third = store(&db, &message("103", "member_a", None)).await;
+        assert_eq!(
+            owner(&db, &third, &thread(), 1_000).await.unwrap(),
+            None,
+            "two declines in a row send the next message to the router"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_decline_does_not_trip_the_breaker() {
+        let db = database().await;
+        let root = store(&db, &message("100", "member_a", None)).await;
+        running_topic(&db, thread().as_str(), root.id).await;
+
+        decline(
+            &db,
+            "w1",
+            &store(&db, &message("101", "member_a", None)).await,
+            10,
+        )
+        .await;
+
+        let second = store(&db, &message("102", "member_a", None)).await;
+        assert_eq!(
+            owner(&db, &second, &thread(), 1_000).await.unwrap(),
+            Some("w1".to_string()),
+            "a single decline is not a pattern"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_decline_of_someone_else_does_not_block_this_person() {
+        let db = database().await;
+        let root = store(&db, &message("100", "member_a", None)).await;
+        running_topic(&db, thread().as_str(), root.id).await;
+
+        decline(
+            &db,
+            "w1",
+            &store(&db, &message("101", "member_c", None)).await,
+            10,
+        )
+        .await;
+        decline(
+            &db,
+            "w1",
+            &store(&db, &message("102", "member_d", None)).await,
+            20,
+        )
+        .await;
+
+        let mine = store(&db, &message("103", "member_a", None)).await;
+        assert_eq!(
+            owner(&db, &mine, &thread(), 1_000).await.unwrap(),
+            Some("w1".to_string()),
+            "the breaker is per person, not per topic"
         );
     }
 

@@ -288,7 +288,22 @@ impl SessionManager {
                 if let (Some(workers), Some(thread)) =
                     (&self.workers, crate::thread::thread_of(&stored.event))
                 {
-                    let text = crate::projection::event_body(&stored.event);
+                    // The same block a dispatch brief uses: a worker has to
+                    // know who is talking and when before it can decide whether
+                    // the message is its own.
+                    let text = match &stored.event.origin {
+                        crate::event::EventOrigin::Platform(platform) => {
+                            let who = self.speaker(platform).await;
+                            crate::worker::source_block(
+                                event_id.0,
+                                platform,
+                                &crate::projection::event_body(&stored.event),
+                                who.as_deref(),
+                                &self.clock,
+                            )
+                        }
+                        _ => crate::projection::event_body(&stored.event),
+                    };
                     // Only a message a person typed is something a worker can
                     // owe an answer to; stickers, bot posts and service events
                     // ride along as context and never enter its ledger.
@@ -810,6 +825,21 @@ impl SessionManager {
     /// Record every attachment in the event and start downloading it in the
     /// background. The bytes land in the media store; the ledger row is what
     /// `read` and the webui report progress from.
+    /// Who said it, by the name the roster knows: a worker deciding whether a
+    /// message is its own needs the person, not an internal actor id.
+    async fn speaker(&self, platform: &crate::event::PlatformEvent) -> Option<String> {
+        let sender = platform.envelope.sender.clone();
+        let names = self
+            .database
+            .current_names(std::slice::from_ref(&sender))
+            .await
+            .ok()?;
+        names
+            .get(&sender)
+            .cloned()
+            .or_else(|| platform.envelope.sender_name.clone())
+    }
+
     async fn enqueue_media(&self, stored: &StoredEvent) {
         let (Some(downloads), EventOrigin::Platform(platform)) =
             (&self.downloads, &stored.event.origin)
@@ -3156,19 +3186,32 @@ mod tests {
             "w2 must not see a message w1 owns"
         );
 
-        let mut seen = false;
+        let mut rendered = String::new();
         for _ in 0..250 {
             let history = database
                 .load_history(&SessionKey::from("agent:main:worker:w1"))
                 .await
                 .unwrap();
-            if format!("{:?}", history.to_chat_request()).contains("这条只该到 w1") {
-                seen = true;
+            rendered = format!("{:?}", history.to_chat_request());
+            if rendered.contains("这条只该到 w1") {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(seen, "w1 did not receive its own follow-up");
+        assert!(
+            rendered.contains("这条只该到 w1"),
+            "w1 did not receive its own follow-up"
+        );
+        // A delivered event names its sender and time: a worker cannot judge
+        // whether a message is its own from the text alone.
+        assert!(
+            rendered.contains("## 来源"),
+            "the follow-up carries no source block: {rendered}"
+        );
+        assert!(
+            rendered.contains("消息 #"),
+            "the follow-up does not say which message it is: {rendered}"
+        );
     }
     #[tokio::test]
     async fn two_chats_in_two_scopes_start_two_routers() {

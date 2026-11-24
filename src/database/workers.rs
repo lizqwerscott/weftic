@@ -680,6 +680,30 @@ impl Database {
         .await
     }
 
+    /// The last few events this worker settled, newest first, with how each
+    /// one ended. The breaker reads these to notice a person whose messages
+    /// this topic keeps handing back.
+    pub async fn recent_settled_worker_events(
+        &self,
+        worker_id: &str,
+        limit: usize,
+    ) -> Result<Vec<(EventId, String)>> {
+        let worker_id = worker_id.to_owned();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT event_id, status FROM worker_events
+                  WHERE worker_id = ?1 AND status <> 'owned'
+                  ORDER BY settled_at DESC, event_id DESC
+                  LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![worker_id, limit as i64], |row| {
+                Ok((as_event(row.get::<_, i64>(0)?), row.get::<_, String>(1)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
     /// Events this worker still owns, oldest first.
     pub async fn owned_worker_events(&self, worker_id: &str) -> Result<Vec<EventId>> {
         let worker_id = worker_id.to_owned();
