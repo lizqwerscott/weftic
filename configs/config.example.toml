@@ -223,13 +223,25 @@ idle_timeout_secs = 900
 # that worker's next turn, not an event it dropped: the events it still owns
 # are only handed back to the router once the thread stays quiet this long.
 settle_ms = 1000
+# A worker keeps collecting for this many milliseconds before starting a turn,
+# so a burst of group messages arrives as one turn instead of one turn each.
+# 0 starts every turn immediately.
+batch_window_ms = 300
+# The most messages one turn may merge.
+max_batch = 10
+# Turns one worker may start per turn_window_secs. A message over the limit is
+# not dropped: it waits for the window to roll and merges into the next turn.
+# 0 disables the limit.
+max_turns_per_min = 20
+turn_window_secs = 60
 
 [topic_judge]
 # A message that no structural rule claims (no reply chain, no clear sender)
 # but still reads like it is aimed at the bot may be placed into one of the
 # chat's live topics. One cheap model call answers "which topic is this",
 # picking only from the topics given; anything else goes to the router.
-# Off by default until you want the extra hop; needs super_agent.enabled.
+# Needs super_agent.enabled; set enabled = false to keep the hop off and let
+# every loose message fall straight through to the router.
 enabled = true
 # Hard deadline for that one call; a timeout counts as "no topic".
 timeout_ms = 4000

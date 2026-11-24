@@ -2176,6 +2176,10 @@ mod tests {
                 idle_timeout: std::time::Duration::from_secs(5),
                 settle: std::time::Duration::from_millis(50),
                 max_topics_per_chat: 10,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
             },
             Clock::utc(),
         );
@@ -2186,6 +2190,9 @@ mod tests {
                 workers.clone(),
                 false,
             ))
+            .unwrap();
+        tools
+            .register(crate::tools::attach::AttachTool::new(workers.clone()))
             .unwrap();
         tools
             .register(crate::tools::report::ReportTool::new(workers.clone()))
@@ -2345,6 +2352,10 @@ mod tests {
                 idle_timeout: std::time::Duration::from_secs(5),
                 settle: std::time::Duration::from_millis(50),
                 max_topics_per_chat: 10,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
             },
             Clock::utc(),
         );
@@ -2355,6 +2366,9 @@ mod tests {
                 workers.clone(),
                 false,
             ))
+            .unwrap();
+        tools
+            .register(crate::tools::attach::AttachTool::new(workers.clone()))
             .unwrap();
         tools
             .register(crate::tools::report::ReportTool::new(workers.clone()))
@@ -2611,6 +2625,10 @@ mod tests {
                 idle_timeout: std::time::Duration::from_secs(5),
                 settle: std::time::Duration::from_millis(50),
                 max_topics_per_chat: 10,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
             },
             Clock::utc(),
         );
@@ -2621,6 +2639,9 @@ mod tests {
                 workers.clone(),
                 false,
             ))
+            .unwrap();
+        tools
+            .register(crate::tools::attach::AttachTool::new(workers.clone()))
             .unwrap();
         tools
             .register(crate::tools::report::ReportTool::new(workers.clone()))
@@ -2796,6 +2817,10 @@ mod tests {
                 idle_timeout: std::time::Duration::from_secs(120),
                 settle: std::time::Duration::from_millis(50),
                 max_topics_per_chat: 10,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
             },
             Clock::utc(),
         );
@@ -2806,6 +2831,9 @@ mod tests {
                 workers.clone(),
                 false,
             ))
+            .unwrap();
+        tools
+            .register(crate::tools::attach::AttachTool::new(workers.clone()))
             .unwrap();
         tools
             .register(crate::tools::report::ReportTool::new(workers.clone()))
@@ -2991,6 +3019,10 @@ mod tests {
                 idle_timeout: std::time::Duration::from_secs(120),
                 settle: std::time::Duration::from_millis(50),
                 max_topics_per_chat: 10,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
             },
             Clock::utc(),
         );
@@ -3001,6 +3033,9 @@ mod tests {
                 workers.clone(),
                 false,
             ))
+            .unwrap();
+        tools
+            .register(crate::tools::attach::AttachTool::new(workers.clone()))
             .unwrap();
         tools
             .register(crate::tools::report::ReportTool::new(workers.clone()))
@@ -3206,6 +3241,7 @@ mod tests {
             std::time::Duration::from_secs(120),
             settle: std::time::Duration::from_millis(50),
             max_topics_per_chat: 10,
+            batch_window: std::time::Duration::ZERO, max_batch: 10, max_turns_per_min: 0, turn_window: std::time::Duration::from_secs(60),
         },
             Clock::utc(),
         );
@@ -3216,6 +3252,9 @@ mod tests {
                 workers.clone(),
                 false,
             ))
+            .unwrap();
+        tools
+            .register(crate::tools::attach::AttachTool::new(workers.clone()))
             .unwrap();
         tools
             .register(crate::tools::report::ReportTool::new(workers.clone()))
@@ -3455,6 +3494,10 @@ mod tests {
                 idle_timeout: std::time::Duration::from_secs(120),
                 settle: std::time::Duration::from_millis(50),
                 max_topics_per_chat: 10,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
             },
             Clock::utc(),
         );
@@ -3465,6 +3508,9 @@ mod tests {
                 workers.clone(),
                 false,
             ))
+            .unwrap();
+        tools
+            .register(crate::tools::attach::AttachTool::new(workers.clone()))
             .unwrap();
         tools
             .register(crate::tools::report::ReportTool::new(workers.clone()))

@@ -5,13 +5,13 @@
 //! character, and no access to the thread's history beyond its brief.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, anyhow, bail};
@@ -66,6 +66,15 @@ pub struct WorkerManager {
     /// How many topics one chat may run at once. Each topic is a worker of
     /// its own, so this is the per-chat share of the worker pool.
     max_topics_per_chat: usize,
+    /// How long a worker keeps collecting messages before starting a turn. A
+    /// burst of group messages becomes one turn instead of one turn each.
+    batch_window: Duration,
+    /// The most messages one turn may merge.
+    max_batch: usize,
+    /// Turns one worker may start per `turn_window`; 0 disables the limit.
+    max_turns_per_min: usize,
+    /// The window the turn limit is measured over.
+    turn_window: Duration,
 }
 
 /// What a worker's session may do. A worker is the session that actually does
@@ -101,6 +110,10 @@ pub struct WorkerSettings {
     pub idle_timeout: Duration,
     pub settle: Duration,
     pub max_topics_per_chat: usize,
+    pub batch_window: Duration,
+    pub max_batch: usize,
+    pub max_turns_per_min: usize,
+    pub turn_window: Duration,
 }
 
 impl From<&crate::config::worker::WorkerConfig> for WorkerSettings {
@@ -111,6 +124,10 @@ impl From<&crate::config::worker::WorkerConfig> for WorkerSettings {
             idle_timeout: Duration::from_secs(config.idle_timeout_secs),
             settle: Duration::from_millis(config.settle_ms),
             max_topics_per_chat: config.max_topics_per_chat,
+            batch_window: Duration::from_millis(config.batch_window_ms),
+            max_batch: config.max_batch,
+            max_turns_per_min: config.max_turns_per_min,
+            turn_window: Duration::from_secs(config.turn_window_secs),
         }
     }
 }
@@ -128,6 +145,10 @@ impl WorkerManager {
             idle_timeout,
             settle,
             max_topics_per_chat,
+            batch_window,
+            max_batch,
+            max_turns_per_min,
+            turn_window,
         } = settings;
         Arc::new(Self {
             database,
@@ -142,6 +163,10 @@ impl WorkerManager {
             idle_timeout,
             settle,
             max_topics_per_chat,
+            batch_window,
+            max_batch,
+            max_turns_per_min,
+            turn_window,
         })
     }
 
@@ -557,6 +582,76 @@ impl WorkerManager {
         }
     }
 
+    /// Merge everything that arrives inside the batch window into one turn.
+    /// The window is measured once, from the message that woke the worker: a
+    /// group that sends five lines in a second gets one answer, not five turns
+    /// that each re-read the same history.
+    async fn coalesce(
+        &self,
+        first: WorkerInput,
+        rx: &mut mpsc::Receiver<WorkerInput>,
+        jobs: &mut tokio::sync::broadcast::Receiver<crate::jobs::JobEvent>,
+        worker_session: &str,
+    ) -> WorkerInput {
+        let mut text = first.text;
+        if self.batch_window.is_zero() {
+            return WorkerInput { text };
+        }
+        let mut taken = 1;
+        while taken < self.max_batch {
+            let more = tokio::time::timeout(self.batch_window, async {
+                loop {
+                    tokio::select! {
+                        maybe = rx.recv() => return maybe.map(|input| input.text),
+                        event = jobs.recv() => match event {
+                            Ok(event) if event.session_key == worker_session => {
+                                return Some(event.text);
+                            }
+                            Ok(_) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(_) => return None,
+                        },
+                    }
+                }
+            })
+            .await;
+            match more {
+                Ok(Some(more)) => {
+                    if !more.trim().is_empty() {
+                        text.push_str("\n\n");
+                        text.push_str(more.trim());
+                        taken += 1;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        WorkerInput { text }
+    }
+
+    /// Keep one worker from starting turns faster than its share. The message
+    /// that would exceed the limit waits for the oldest turn to age out, and
+    /// everything that arrives meanwhile is merged into that later turn by
+    /// `coalesce` — a limit on turns, never on messages.
+    async fn pace(&self, spent: &mut VecDeque<Instant>) {
+        if self.max_turns_per_min == 0 {
+            return;
+        }
+        spent.retain(|at| at.elapsed() < self.turn_window);
+        while spent.len() >= self.max_turns_per_min {
+            let Some(oldest) = spent.front() else {
+                break;
+            };
+            let wait = self.turn_window.saturating_sub(oldest.elapsed());
+            if wait.is_zero() {
+                break;
+            }
+            tokio::time::sleep(wait).await;
+            spent.retain(|at| at.elapsed() < self.turn_window);
+        }
+        spent.push_back(Instant::now());
+    }
+
     /// The wait-point sweep. Whatever the worker still owns after its turn is
     /// handed back to the router: a worker that read a message and said
     /// nothing can no longer swallow it. `excerpt` is its last words, which
@@ -835,6 +930,122 @@ impl WorkerManager {
         })
     }
 
+    /// Give messages to a topic that already exists. This is the router saying
+    /// "these are not new work, they belong to `topic`" — so they enter that
+    /// worker's ownership ledger and it owes an answer, unlike `resume_task`,
+    /// which only hands it an instruction. No new worker and no new topic is
+    /// created, and a sleeping topic is woken into its old session.
+    pub async fn attach(
+        self: &Arc<Self>,
+        topic: &str,
+        events: &[EventId],
+        note: &str,
+    ) -> Result<String> {
+        if events.is_empty() {
+            bail!("attach needs at least one message");
+        }
+        let worker = self
+            .database
+            .worker(topic)
+            .await?
+            .ok_or_else(|| anyhow!("topic {topic} does not exist"))?;
+        let thread = ThreadId::from(worker.thread_id.clone());
+        let live = matches!(worker.status.as_str(), "running" | "idle");
+        if !live && worker.status != "dormant" {
+            bail!(
+                "topic {topic} is {}; dispatch a new task for this message instead",
+                worker.status
+            );
+        }
+
+        let mut blocks = Vec::with_capacity(events.len());
+        let mut attached = Vec::with_capacity(events.len());
+        for event in events {
+            let stored = self
+                .database
+                .get_event(*event)
+                .await?
+                .ok_or_else(|| anyhow!("no message #{}", event.0))?;
+            if crate::thread::thread_of(&stored.event).as_ref() != Some(&thread) {
+                bail!(
+                    "message #{} is on another chat, not on {thread}; a topic only follows its own chat",
+                    event.0
+                );
+            }
+            let EventOrigin::Platform(platform) = &stored.event.origin else {
+                bail!("message #{} is not a platform message", event.0);
+            };
+            let sender = platform.envelope.sender.clone();
+            let names = self
+                .database
+                .current_names(std::slice::from_ref(&sender))
+                .await?;
+            let who = names
+                .get(&sender)
+                .map(String::as_str)
+                .or(platform.envelope.sender_name.as_deref());
+            blocks.push(source_block(
+                event.0,
+                platform,
+                &crate::projection::event_body(&stored.event),
+                who,
+                &self.clock,
+            ));
+            attached.push(*event);
+        }
+
+        let note = note.trim();
+        let mut text = blocks
+            .iter()
+            .map(|block| block.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !note.is_empty() {
+            text.push_str(&format!("\n\n## 路由注记\n{note}"));
+        }
+        if live {
+            let sender = self
+                .inboxes
+                .lock()
+                .unwrap()
+                .get(topic)
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow!(
+                        "topic {topic} is live but has no inbox; send the message to thread {thread} instead"
+                    )
+                })?;
+            sender
+                .send(WorkerInput { text })
+                .await
+                .map_err(|_| anyhow!("topic {topic} stopped before the message could be queued"))?;
+        } else {
+            self.resume_task(topic, &text, "").await?;
+        }
+
+        // Only now does the ledger say these are the worker's to answer: a
+        // message that never reached it must not look delivered.
+        let now = self.now();
+        for event in &attached {
+            if let Err(error) = self
+                .database
+                .record_worker_event(topic, &thread, *event, now)
+                .await
+            {
+                warn!(target: "worker", "recording attached event m{} for {topic} failed: {error:#}", event.0);
+            }
+        }
+        if let Err(error) = self.database.set_worker_status(topic, "running").await {
+            warn!(target: "worker", "marking topic {topic} running failed: {error:#}");
+        }
+        let ids = attached
+            .iter()
+            .map(|event| format!("m{}", event.0))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(format!("attached {ids} to {topic}"))
+    }
+
     /// Close a task for good: status closed, inbox dropped, subscriptions gone,
     /// and its outcome written as an internal event so the memory ledger can
     /// keep what the task learned.
@@ -1006,6 +1217,8 @@ impl WorkerManager {
         let worker_session = key.as_str().to_owned();
         let mut status = "done";
         let mut last_said = String::new();
+        // When this worker last started a turn, for the turn limit.
+        let mut spent: VecDeque<Instant> = VecDeque::new();
         loop {
             let input = match next.take() {
                 Some(input) => input,
@@ -1056,6 +1269,16 @@ impl WorkerManager {
                     }
                 }
             };
+            // The turn limit merges rather than drops: a message that would
+            // exceed it waits for the window to roll, and everything that
+            // arrives during the wait is collected below into this turn.
+            self.pace(&mut spent).await;
+            // A burst of messages is one turn: collect for the batch window
+            // before starting, so five quick group messages do not become five
+            // turns that each re-read the same history.
+            let input = self
+                .coalesce(input, &mut rx, &mut jobs, &worker_session)
+                .await;
             if let Err(error) = self.database.set_worker_status(&id, "running").await {
                 warn!(target: "worker", "marking worker {id} running failed: {error:#}");
             }
@@ -1336,6 +1559,10 @@ mod tests {
                 idle_timeout: Duration::from_secs(5),
                 settle,
                 max_topics_per_chat: 10,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
             },
             Clock::utc(),
         )
@@ -1475,6 +1702,197 @@ mod tests {
         );
     }
 
+    /// A platform message as the ingest layer would store it, with a dedup key
+    /// so the row keeps its chat.
+    async fn store_text(database: &Arc<Database>, text: &str) -> EventId {
+        let mut event = Event::platform_text(
+            crate::channel::DeliveryTarget::group(
+                crate::channel::Channel::Telegram,
+                "default",
+                "-100",
+            ),
+            crate::event::ActorRef::new("member_a"),
+            text.to_string(),
+            text,
+        );
+        let EventOrigin::Platform(platform) = &mut event.origin else {
+            panic!("helper must build a platform event");
+        };
+        platform.envelope.sender_name = Some("群友".to_string());
+        platform.envelope.date = Timestamp::from_millis(0);
+        platform.dedup = Some(crate::event::DedupKey {
+            platform: crate::channel::Channel::Telegram,
+            platform_event_id: text.to_string(),
+        });
+        match database.append_event(&event).await.unwrap() {
+            crate::database::events::AppendOutcome::Appended(id) => id,
+            crate::database::events::AppendOutcome::Duplicate(_) => {
+                panic!("test messages must be new")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_hands_a_message_to_the_topic_and_makes_it_owed() {
+        let workers = settle_worker("attach-workers", Duration::ZERO).await;
+        let id = store_text(&workers.database, "我也想问一句").await;
+        let (sender, mut inbox) = mpsc::channel::<WorkerInput>(4);
+        workers
+            .inboxes
+            .lock()
+            .unwrap()
+            .insert("w1".to_string(), sender);
+
+        let said = workers.attach("w1", &[id], "接着说").await.unwrap();
+
+        assert_eq!(said, format!("attached m{} to w1", id.0));
+        let queued = inbox.try_recv().expect("the message should be queued");
+        assert_eq!(
+            queued.render(),
+            format!(
+                "## 来源\n消息 #{} · 群友 · 1970-01-01 00:00:00\n\n我也想问一句\n\n## 路由注记\n接着说",
+                id.0
+            )
+        );
+        assert_eq!(
+            workers.database.owned_worker_events("w1").await.unwrap(),
+            vec![id]
+        );
+        assert_eq!(
+            workers.database.worker("w1").await.unwrap().unwrap().status,
+            "running"
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_refuses_a_message_from_another_chat() {
+        let workers = settle_worker("attach-other-chat", Duration::ZERO).await;
+        let mut event = Event::platform_text(
+            crate::channel::DeliveryTarget::group(
+                crate::channel::Channel::Telegram,
+                "default",
+                "-200",
+            ),
+            crate::event::ActorRef::new("member_a"),
+            "别处的消息".to_string(),
+            "别处的消息",
+        );
+        let EventOrigin::Platform(platform) = &mut event.origin else {
+            panic!("helper must build a platform event");
+        };
+        platform.dedup = Some(crate::event::DedupKey {
+            platform: crate::channel::Channel::Telegram,
+            platform_event_id: "别处的消息".to_string(),
+        });
+        let crate::database::events::AppendOutcome::Appended(id) =
+            workers.database.append_event(&event).await.unwrap()
+        else {
+            panic!("test messages must be new");
+        };
+
+        let error = workers
+            .attach("w1", &[id], "")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(
+            error,
+            format!(
+                "message #{} is on another chat, not on telegram:group:default:-100:group; a topic only follows its own chat",
+                id.0
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_names_a_topic_that_is_not_there() {
+        let workers = settle_worker("attach-missing", Duration::ZERO).await;
+
+        let error = workers
+            .attach("w9", &[EventId(152)], "")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(error, "topic w9 does not exist");
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_messages_becomes_one_turn() {
+        let workers = WorkerManager::new(
+            Arc::new(Database::in_memory().await.unwrap()),
+            crate::workspace::temp_base("burst-workers"),
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                idle_timeout: Duration::from_secs(5),
+                settle: Duration::ZERO,
+                max_topics_per_chat: 10,
+                batch_window: Duration::from_millis(80),
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: Duration::from_secs(60),
+            },
+            Clock::utc(),
+        );
+        let (sender, mut rx) = mpsc::channel::<WorkerInput>(8);
+        let mut jobs = crate::jobs::global().subscribe();
+        for text in ["第二条", "第三条"] {
+            sender
+                .send(WorkerInput {
+                    text: text.to_string(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let merged = workers
+            .coalesce(
+                WorkerInput {
+                    text: "开场".to_string(),
+                },
+                &mut rx,
+                &mut jobs,
+                "agent:main:worker:w1",
+            )
+            .await;
+
+        assert_eq!(merged.text, "开场\n\n第二条\n\n第三条");
+    }
+
+    #[tokio::test]
+    async fn a_paced_worker_delays_its_next_turn_instead_of_dropping_it() {
+        let workers = WorkerManager::new(
+            Arc::new(Database::in_memory().await.unwrap()),
+            crate::workspace::temp_base("pace-workers"),
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                idle_timeout: Duration::from_secs(5),
+                settle: Duration::ZERO,
+                max_topics_per_chat: 10,
+                batch_window: Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 2,
+                turn_window: Duration::from_millis(150),
+            },
+            Clock::utc(),
+        );
+        let mut spent: VecDeque<Instant> = VecDeque::new();
+
+        workers.pace(&mut spent).await;
+        workers.pace(&mut spent).await;
+        let started = Instant::now();
+        workers.pace(&mut spent).await;
+
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "the third turn inside the window must wait, not run: {:?}",
+            started.elapsed()
+        );
+    }
+
     #[tokio::test]
     async fn a_live_worker_takes_a_correction_as_its_next_turn() {
         let database = Arc::new(Database::in_memory().await.unwrap());
@@ -1487,6 +1905,10 @@ mod tests {
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_topics_per_chat: 10,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
             },
             Clock::utc(),
         );
@@ -1553,6 +1975,10 @@ mod tests {
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_topics_per_chat: 10,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
             },
             Clock::utc(),
         );
@@ -1615,6 +2041,10 @@ mod tests {
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_topics_per_chat: 10,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
             },
             Clock::utc(),
         );
@@ -1702,6 +2132,10 @@ mod tests {
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_topics_per_chat: 10,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
             },
             Clock::utc(),
         );
@@ -1721,6 +2155,10 @@ mod tests {
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_topics_per_chat: 10,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
             },
             Clock::utc(),
         );
@@ -1808,6 +2246,10 @@ mod tests {
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_topics_per_chat: 10,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
             },
             Clock::utc(),
         );
@@ -1936,6 +2378,10 @@ mod tests {
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_topics_per_chat: 10,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
             },
             Clock::utc(),
         );
@@ -2016,6 +2462,10 @@ mod tests {
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_topics_per_chat: 1,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
             },
             Clock::utc(),
         );

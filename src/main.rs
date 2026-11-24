@@ -16,6 +16,7 @@ use weftic::session::manager::SessionManager;
 use weftic::session::resolver::SessionResolver;
 use weftic::system_prompt::SystemPromptManager;
 use weftic::tools::ToolRouter;
+use weftic::tools::attach::AttachTool;
 use weftic::tools::close::CloseTaskTool;
 use weftic::tools::decline::DeclineTool;
 use weftic::tools::dispatch::DispatchTool;
@@ -119,6 +120,7 @@ async fn main() -> Result<()> {
     tool_router.register_builtin_tools()?;
     if let Some(workers) = &workers {
         tool_router.register(DispatchTool::new(workers.clone(), config.web.enabled))?;
+        tool_router.register(AttachTool::new(workers.clone()))?;
         tool_router.register(ReportTool::new(workers.clone()))?;
         tool_router.register(HandbackTool::new(workers.clone()))?;
         tool_router.register(DeclineTool::new(workers.clone()))?;
