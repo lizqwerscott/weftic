@@ -32,16 +32,17 @@ impl Tool for HandbackTool {
     const GROUP: ToolGroup = ToolGroup::Report;
 
     fn description(&self) -> &str {
-        "Stop watching the thread and give it back to the router. Use this \
-         when an event is outside the task you were dispatched for; you will \
-         stop receiving this thread's events."
+        "Stop watching the whole thread and give it back to the router. Use \
+         this when the thread itself is unrelated to your task, not for one \
+         odd message; after it you stop receiving this thread's events."
     }
 
     fn system_description(&self) -> &str {
         "handback is the counterpart of report: report says \"the job is \
          done, keep me watching\"; handback says \"this thread is no longer \
-         mine\". After it, the thread falls back to the router. Do not \
-         hand back while the task is still yours."
+         mine\". After it the thread falls back to the router and every event \
+         you still held goes with it. For a single message that is not yours, \
+         use decline and stay subscribed."
     }
 
     fn parameters(&self) -> Value {

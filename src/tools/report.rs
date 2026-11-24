@@ -42,14 +42,16 @@ impl Tool for ReportTool {
     const GROUP: ToolGroup = ToolGroup::Report;
 
     fn description(&self) -> &str {
-        "Report the outcome to the router. This is the only way your work \
-         reaches the human; you cannot send messages yourself."
+        "Report the outcome to the router: the job is done or blocked. It \
+         releases the events you were given and keeps you watching the thread; \
+         the router decides what the user hears about it."
     }
 
     fn system_description(&self) -> &str {
-        "report is your hand-off. Call it once when the job is done or \
-         blocked, with a digest the router can relay without reading your \
-         transcript. Use refs for anything you produced so it can be recalled."
+        "report is your hand-off to the router. Call it once when the job is \
+         done or blocked, with a digest the router can act on without reading \
+         your transcript. Use refs for anything you produced so it can be \
+         recalled. Your own words reach the user with say, not here."
     }
 
     fn parameters(&self) -> Value {

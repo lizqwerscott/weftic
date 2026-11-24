@@ -348,7 +348,8 @@ async fn run(
     };
     // One outbound handle for the whole router: the message tool sends through
     // it, and so does the host when it has to relay a worker verbatim itself.
-    let outbound: Arc<dyn Outbound> = Arc::new(ChannelOutbound::new(registry.clone(), database.clone()));
+    let outbound: Arc<dyn Outbound> =
+        Arc::new(ChannelOutbound::new(registry.clone(), database.clone()));
     let spec = SessionSpec {
         key: key.clone(),
         workspace_policy: view.policy(),
@@ -638,9 +639,7 @@ fn unresolved_block(batches: &[UnresolvedBatch]) -> Option<String> {
         lines.push(format!(
             "- 分身 {} 看完了 {ids}{}，没有回复也没有交回{tail}",
             batch.worker_id,
-            first
-                .map(|text| format!("「{text}」"))
-                .unwrap_or_default()
+            first.map(|text| format!("「{text}」")).unwrap_or_default()
         ));
     }
     (lines.len() > 1).then(|| lines.join("\n"))
@@ -993,11 +992,8 @@ async fn enforce(
         if batch.events.is_empty() {
             continue;
         }
-        let covered = !delivered.is_empty()
-            || batch
-                .events
-                .iter()
-                .all(|event| ignored.contains(&event.id));
+        let covered =
+            !delivered.is_empty() || batch.events.iter().all(|event| ignored.contains(&event.id));
         if covered {
             continue;
         }

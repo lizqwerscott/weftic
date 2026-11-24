@@ -477,7 +477,12 @@ impl WorkerManager {
     async fn settle_turn(&self, id: &str, thread: &ThreadId, excerpt: &str) {
         let events = match self
             .database
-            .settle_owned_worker_events(id, "missed", Some("turn ended without an exit"), self.now())
+            .settle_owned_worker_events(
+                id,
+                "missed",
+                Some("turn ended without an exit"),
+                self.now(),
+            )
             .await
         {
             Ok(events) => events,
@@ -512,7 +517,9 @@ impl WorkerManager {
                     warn!(target: "worker", "handing worker {id} events back failed: {error:#}");
                 }
             }
-            None => warn!(target: "worker", "worker {id} left events unsettled and no router is attached"),
+            None => {
+                warn!(target: "worker", "worker {id} left events unsettled and no router is attached")
+            }
         }
     }
 

@@ -17,12 +17,15 @@ use weftic::session::resolver::SessionResolver;
 use weftic::system_prompt::SystemPromptManager;
 use weftic::tools::ToolRouter;
 use weftic::tools::close::CloseTaskTool;
+use weftic::tools::decline::DeclineTool;
 use weftic::tools::dispatch::DispatchTool;
 use weftic::tools::handback::HandbackTool;
+use weftic::tools::ignore::IgnoreTool;
 use weftic::tools::memory::MemoryRecallTool;
 use weftic::tools::read::{ReadThreadTool, ReadTriggerTool, ReadWorkerTool};
 use weftic::tools::report::ReportTool;
 use weftic::tools::resume::ResumeTaskTool;
+use weftic::tools::say::SayTool;
 use weftic::tools::watch::WatchTool;
 use weftic::tools::web::{WebClient, WebFetchTool, WebSearchTool};
 use weftic::worker::WorkerManager;
@@ -121,6 +124,8 @@ async fn main() -> Result<()> {
         tool_router.register(DispatchTool::new(workers.clone(), config.web.enabled))?;
         tool_router.register(ReportTool::new(workers.clone()))?;
         tool_router.register(HandbackTool::new(workers.clone()))?;
+        tool_router.register(SayTool::new(workers.clone()))?;
+        tool_router.register(DeclineTool::new(workers.clone()))?;
         tool_router.register(ResumeTaskTool::new(workers.clone()))?;
         tool_router.register(CloseTaskTool::new(workers.clone()))?;
     }
@@ -129,6 +134,7 @@ async fn main() -> Result<()> {
         tool_router.register(ReadThreadTool::new(database.clone()))?;
         tool_router.register(ReadWorkerTool::new(database.clone()))?;
         tool_router.register(MemoryRecallTool::new(database.clone()))?;
+        tool_router.register(IgnoreTool::new(database.clone()))?;
     }
     if config.reply_decision.enabled {
         tool_router.register(WatchTool::new(

@@ -1260,16 +1260,10 @@ mod tests {
         assert!(db.owned_worker_events("w1").await.unwrap().is_empty());
 
         assert!(
-            db.settle_worker_events(
-                "w1",
-                &[EventId(41)],
-                "declined",
-                Some("not mine"),
-                at(300)
-            )
-            .await
-            .unwrap()
-            .is_empty(),
+            db.settle_worker_events("w1", &[EventId(41)], "declined", Some("not mine"), at(300))
+                .await
+                .unwrap()
+                .is_empty(),
             "a settled event must not be settled again"
         );
         assert_eq!(
@@ -1307,7 +1301,10 @@ mod tests {
                 .as_deref(),
             Some("missed")
         );
-        assert_eq!(db.owned_worker_events("w2").await.unwrap(), vec![EventId(9)]);
+        assert_eq!(
+            db.owned_worker_events("w2").await.unwrap(),
+            vec![EventId(9)]
+        );
         assert!(
             db.settle_owned_worker_events("w1", "missed", None, at(30))
                 .await
