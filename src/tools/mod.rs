@@ -10,6 +10,7 @@ pub mod grep;
 pub mod handback;
 pub mod ignore;
 pub mod job;
+pub mod join_thread;
 pub mod media;
 pub mod memory;
 pub mod message;

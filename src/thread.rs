@@ -76,6 +76,18 @@ impl ThreadId {
         ChatId::from_thread(self)
     }
 
+    /// The event this thread was rooted on, when its anchor names one.
+    pub fn root(&self) -> Option<EventId> {
+        let anchor = percent_encoding::percent_decode_str(self.anchor())
+            .decode_utf8_lossy()
+            .into_owned();
+        anchor
+            .strip_prefix("msg:")?
+            .parse::<u64>()
+            .ok()
+            .map(EventId)
+    }
+
     /// A short, human-facing label for prompts and logs: `group`, `dm`,
     /// `topic:71`, `msg:180`.
     pub fn label(&self) -> String {

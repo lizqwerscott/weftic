@@ -22,6 +22,7 @@ use weftic::tools::decline::DeclineTool;
 use weftic::tools::dispatch::DispatchTool;
 use weftic::tools::handback::HandbackTool;
 use weftic::tools::ignore::IgnoreTool;
+use weftic::tools::join_thread::JoinThreadTool;
 use weftic::tools::memory::MemoryRecallTool;
 use weftic::tools::read::{ReadThreadTool, ReadTriggerTool, ReadWorkerTool};
 use weftic::tools::report::ReportTool;
@@ -121,6 +122,7 @@ async fn main() -> Result<()> {
     if let Some(workers) = &workers {
         tool_router.register(DispatchTool::new(workers.clone(), config.web.enabled))?;
         tool_router.register(AttachTool::new(workers.clone()))?;
+        tool_router.register(JoinThreadTool::new(workers.clone()))?;
         tool_router.register(ReportTool::new(workers.clone()))?;
         tool_router.register(HandbackTool::new(workers.clone()))?;
         tool_router.register(DeclineTool::new(workers.clone()))?;

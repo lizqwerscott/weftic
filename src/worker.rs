@@ -991,6 +991,57 @@ impl WorkerManager {
         })
     }
 
+    /// Put a second worker on a thread that is already running. Both workers
+    /// subscribe to the same thread, so every message there is owed by both.
+    pub async fn join_thread(
+        self: &Arc<Self>,
+        worker: &str,
+        brief: String,
+        name: String,
+    ) -> Result<String> {
+        let brief = brief.trim().to_string();
+        let record = self
+            .database
+            .worker(worker)
+            .await?
+            .ok_or_else(|| anyhow!("worker {worker} does not exist"))?;
+        if !matches!(record.status.as_str(), "running" | "idle") {
+            bail!(
+                "worker {worker} is {}; only a live thread takes a second worker",
+                record.status
+            );
+        }
+        let thread = ThreadId::from(record.thread_id.clone());
+        let root = thread
+            .root()
+            .ok_or_else(|| anyhow!("thread {thread} was not rooted by a message"))?;
+        let target = self
+            .database
+            .thread_target(&thread)
+            .await?
+            .ok_or_else(|| anyhow!("thread {thread} has no delivery target"))?;
+        let first_message = format!(
+            "## 你加入的 thread\n\n这个 thread 上已经有 {worker}（{name}）在做。你和它看同一条对话，各自独立作答；你只管下面这件事。\n\n## 你负责的\n{brief}\n",
+            name = record.name
+        );
+        let id = self
+            .spawn_task(TaskStart {
+                thread: thread.clone(),
+                target,
+                first_message,
+                brief,
+                name,
+                trigger: root,
+                owner_sender: record.owner_sender.clone(),
+                workspace: None,
+            })
+            .await?;
+        Ok(format!(
+            "{id} now works thread {} beside {worker}",
+            thread.label()
+        ))
+    }
+
     /// Give messages to a thread that already exists. This is the router saying
     /// "these are not new work, they belong to `worker`" — so they enter that
     /// worker's ownership ledger and it owes an answer, unlike `resume_task`,
@@ -2595,6 +2646,93 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("declined")
+        );
+    }
+
+    #[tokio::test]
+    async fn every_worker_on_a_thread_owes_its_messages() {
+        let workers = settle_worker("fanout", Duration::from_millis(10)).await;
+        let thread = ThreadId::from("telegram:group:default:-100:group");
+        workers
+            .database
+            .create_worker(&WorkerRecord {
+                id: "w2".to_string(),
+                kind: "task".to_string(),
+                thread_id: thread.to_string(),
+                session_key: "agent:main:worker:w2".to_string(),
+                role: "ops".to_string(),
+                status: "running".to_string(),
+                brief: "一起盯这波行情".to_string(),
+                name: "副手".to_string(),
+                trigger_event_id: Some(149),
+                scope: String::new(),
+                last_active_at: 0,
+                closed_at: None,
+                resume_count: 0,
+                close_reason: String::new(),
+                owner_sender: String::new(),
+                created_at: 0,
+                finished_at: None,
+            })
+            .await
+            .unwrap();
+        workers
+            .database
+            .subscribe(&thread, "w2", "task")
+            .await
+            .unwrap();
+        let (tx1, mut rx1) = mpsc::channel::<WorkerInput>(8);
+        let (tx2, mut rx2) = mpsc::channel::<WorkerInput>(8);
+        workers
+            .inboxes
+            .lock()
+            .unwrap()
+            .insert("w1".to_string(), tx1);
+        workers
+            .inboxes
+            .lock()
+            .unwrap()
+            .insert("w2".to_string(), tx2);
+
+        let delivered = workers
+            .deliver(&thread, "梭哈中国航天".to_string(), EventId(152), true)
+            .await;
+
+        assert_eq!(delivered, 2, "both subscribers got the message");
+        assert_eq!(rx1.recv().await.unwrap().text, "梭哈中国航天");
+        assert_eq!(rx2.recv().await.unwrap().text, "梭哈中国航天");
+        for worker in ["w1", "w2"] {
+            assert_eq!(
+                workers.database.owned_worker_events(worker).await.unwrap(),
+                vec![EventId(152)],
+                "{worker} owes the user an answer"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn joining_a_thread_needs_a_live_worker() {
+        let workers = settle_worker("join", Duration::from_millis(10)).await;
+        let error = workers
+            .join_thread("w9", "看下日志".to_string(), "帮手".to_string())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "worker w9 does not exist");
+
+        workers
+            .database
+            .set_worker_status("w1", "closed")
+            .await
+            .unwrap();
+        let error = workers
+            .join_thread("w1", "看下日志".to_string(), "帮手".to_string())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "worker w1 is closed; only a live thread takes a second worker"
         );
     }
 }
