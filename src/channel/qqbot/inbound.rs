@@ -116,6 +116,9 @@ async fn deliver(manager: &SessionManager, event: Event, sink: &Arc<dyn OutputSi
         Ok(IngestOutcome::Dispatched { .. }) => {
             debug!(target: "qq", "dispatch queued for the router");
         }
+        Ok(IngestOutcome::Command { .. }) => {
+            debug!(target: "qq", "command answered directly");
+        }
         Err(error) => error!(target: "qq", "ingest failed: {error:#}"),
     }
 }

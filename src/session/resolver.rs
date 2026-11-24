@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::access::{AccessPolicy, AccessStore, Admission, SoftTrigger};
 use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode};
 use crate::channel::registry::ChannelRegistry;
+use crate::channel::sender::ChannelSender;
 use crate::channel::{Channel, ChannelChatType, DeliveryTarget, SessionKey};
 use crate::config::channel::ChannelTemplates;
 use crate::event::Event;
@@ -164,7 +165,9 @@ impl SessionResolver {
         })
     }
 
-    fn role_for(&self, target: &DeliveryTarget) -> Role {
+    /// Whether this target speaks as an owner or a member. Commands use it to
+    /// decide visibility; sessions derive their mode from it.
+    pub fn role_for(&self, target: &DeliveryTarget) -> Role {
         match target.channel() {
             Channel::Webui => Role::Owner,
             _ => match target.chat_type() {
@@ -181,6 +184,12 @@ impl SessionResolver {
                 }
             },
         }
+    }
+
+    /// The sender of `target`'s channel, for answers that must not open a
+    /// session (stateless commands).
+    pub fn sender_for(&self, target: &DeliveryTarget) -> Option<Arc<dyn ChannelSender>> {
+        self.registry.runtime(*target.channel())?.sender(target)
     }
 }
 

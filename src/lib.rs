@@ -27,6 +27,7 @@ pub mod agent_engine;
 pub mod budget;
 pub mod channel;
 pub mod clock;
+pub mod command;
 pub mod config;
 pub mod context;
 pub mod database;

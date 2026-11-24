@@ -13,6 +13,7 @@ use crate::access::{Admission, SoftTrigger};
 use crate::agent_engine::AgentEngine;
 use crate::channel::SessionKey;
 use crate::clock::Clock;
+use crate::command::{self, Action};
 use crate::config::reply_decision::ReplyDecisionConfig;
 use crate::context;
 use crate::database::Database;
@@ -65,6 +66,11 @@ pub enum IngestOutcome {
     },
     /// Recorded (for audit/dedup) but the access gate refused to open a turn.
     Ignored {
+        event_id: EventId,
+    },
+    /// Answering a `/command` directly; no session, worker or model was
+    /// involved.
+    Command {
         event_id: EventId,
     },
 }
@@ -294,6 +300,14 @@ impl SessionManager {
                     .await?
                     .ok_or_else(|| anyhow!("event {event_id:?} vanished right after append"))?;
 
+                // A `/command` is answered right here: no media fetch, no
+                // worker, no router batch, no turn. It runs after the gate and
+                // the append so admission, dedup and the audit trail all stay
+                // the single authority for what reached this point.
+                if let Some(outcome) = self.dispatch_command(&stored, &key, &scope).await? {
+                    return Ok(outcome);
+                }
+
                 // Record and start fetching attachments before anyone routes
                 // the event: the router and a live worker both see the handle.
                 self.enqueue_media(&stored).await;
@@ -495,6 +509,66 @@ impl SessionManager {
                 Ok(IngestOutcome::Turn { event_id })
             }
         }
+    }
+
+    /// Answer a `/command` without the model. `Ok(None)` means the text is not
+    /// a command this sender may run, so it routes as usual.
+    async fn dispatch_command(
+        &self,
+        stored: &StoredEvent,
+        key: &SessionKey,
+        scope: &str,
+    ) -> Result<Option<IngestOutcome>> {
+        let EventOrigin::Platform(platform) = &stored.event.origin else {
+            return Ok(None);
+        };
+        // Only a typed message is a command; an edit, a service event or a
+        // bot's post rides the normal path.
+        if platform.kind != crate::event::PlatformKind::Message || platform.envelope.bot.is_some() {
+            return Ok(None);
+        }
+        // A channel with no sender (the local WebUI today) cannot answer, so
+        // the text becomes an ordinary turn instead of being swallowed.
+        let Some(sender) = self.resolver.sender_for(&platform.target) else {
+            return Ok(None);
+        };
+
+        let text = stored.event.plain_text();
+        let chat = ChatId::new(&platform.target);
+        let workspace = match self.database.chat_workspace(chat.as_str()).await {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                warn!(target: "command", "reading the chat workspace failed: {error:#}");
+                None
+            }
+        };
+        let request = command::Request {
+            text: &text,
+            key,
+            target: &platform.target,
+            role: self.resolver.role_for(&platform.target),
+            scope,
+            workspace: workspace.as_ref().map(|record| record.path.as_path()),
+            sender: platform.envelope.sender_name.as_deref(),
+        };
+        let Action::Reply(answer) = command::dispatch(&request) else {
+            return Ok(None);
+        };
+
+        let anchor = sender
+            .reply_key(platform)
+            .map(crate::channel::sender::ReplyAnchor::new);
+        if let Err(error) = sender.send_message(&answer, anchor.as_ref()).await {
+            // A failed answer must not eat the message: let it take the turn
+            // path and reach the model like any other text.
+            warn!(target: "command", "sending a command reply failed: {error:#}");
+            return Ok(None);
+        }
+        self.database.mark_event_route(stored.id, "command").await?;
+
+        Ok(Some(IngestOutcome::Command {
+            event_id: stored.id,
+        }))
     }
 
     /// Ask the topic judge which live topic owns this message, if any. Best
@@ -1489,6 +1563,34 @@ mod tests {
         max_iterations: usize,
         big_tool: bool,
     ) -> SessionManager {
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Webui, MockRuntime::live());
+
+        assembled(
+            model,
+            database,
+            max_iterations,
+            big_tool,
+            registry,
+            Permissions::default(),
+            AccessPolicy::default(),
+        )
+        .await
+    }
+
+    /// The same manager with the channel wiring under the test's control:
+    /// which runtimes exist (and whether they can send) decides whether a
+    /// command can be answered, and the policies decide what reaches this
+    /// point at all.
+    async fn assembled(
+        model: Arc<ScriptedModel>,
+        database: Arc<Database>,
+        max_iterations: usize,
+        big_tool: bool,
+        registry: ChannelRegistry,
+        permissions: Permissions,
+        access: AccessPolicy,
+    ) -> SessionManager {
         let config = SystemPromptConfig {
             character_path: PathBuf::from("./characters/default.md"),
         };
@@ -1516,16 +1618,17 @@ mod tests {
 
         let mut templates = HashMap::new();
         templates.insert(Channel::Webui, ChannelTemplates::uniform("telegram_direct"));
-
-        let mut registry = ChannelRegistry::new();
-        registry.register(Channel::Webui, MockRuntime::live());
+        templates.insert(
+            Channel::Telegram,
+            ChannelTemplates::uniform("telegram_direct"),
+        );
 
         let resolver = SessionResolver::new(
             crate::workspace::temp_base("session"),
             templates,
             Arc::new(registry),
-            Permissions::default(),
-            AccessPolicy::default(),
+            permissions,
+            access,
         );
 
         SessionManager::new(engine, resolver, "main", database, media, Clock::utc())
@@ -1568,6 +1671,131 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(total, 1, "a legacy turn marks its event as direct");
+    }
+
+    fn telegram_dm(target: &str, text: &str) -> Event {
+        Event::platform_text(
+            DeliveryTarget::direct(Channel::Telegram, "default", target),
+            ActorRef::new(LOCAL_SENDER),
+            "telegram".to_string(),
+            text,
+        )
+    }
+
+    #[tokio::test]
+    async fn an_owner_command_is_answered_directly_without_a_turn() {
+        let model = ScriptedModel::text_reply("the model must not run");
+        let sender = MockChannelSender::new();
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Webui, MockRuntime::live());
+        registry.register(Channel::Telegram, MockRuntime::outbound(sender.clone()));
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let manager = assembled(
+            model.clone(),
+            database.clone(),
+            100,
+            false,
+            registry,
+            Permissions {
+                owner: vec!["telegram:42".to_string()],
+            },
+            AccessPolicy {
+                dm_allow: vec!["telegram:42".to_string()],
+                groups: Vec::new(),
+            },
+        )
+        .await;
+
+        let (reply, reply_rx) = oneshot::channel();
+        let outcome = manager
+            .ingest(
+                telegram_dm("42", "/status"),
+                Arc::new(RecordingSink::default()),
+                reply,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(outcome, IngestOutcome::Command { .. }),
+            "a command must not open a turn: {outcome:?}"
+        );
+        // The driver does not wait on a command; the reply channel is dropped
+        // with the ingest and the receiver sees the closed end.
+        assert!(reply_rx.await.is_err());
+
+        let sent = sender.sent();
+        assert_eq!(sent.len(), 1, "one direct answer");
+        let text = &sent[0].text;
+        let lines = text.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 6, "reply: {text}");
+        assert_eq!(lines[0], "session: agent:main:telegram:default:direct:42");
+        assert_eq!(lines[1], "channel: telegram direct");
+        assert_eq!(lines[2], "sender: (unknown)");
+        assert_eq!(lines[3], "role: owner");
+        assert!(lines[4].starts_with("scope: "), "reply: {text}");
+        assert_eq!(lines[5], "workspace: (unbound)");
+
+        assert!(
+            model.requests().is_empty(),
+            "a command must not call the model"
+        );
+        let (total, _) = database
+            .list_events(EventQuery {
+                route: Some("command".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(total, 1, "the command event keeps its own route");
+    }
+
+    #[tokio::test]
+    async fn an_owner_command_from_a_member_is_ordinary_text() {
+        let model = ScriptedModel::text_reply("hello back");
+        let sender = MockChannelSender::new();
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Webui, MockRuntime::live());
+        registry.register(Channel::Telegram, MockRuntime::outbound(sender.clone()));
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let manager = assembled(
+            model.clone(),
+            database,
+            100,
+            false,
+            registry,
+            Permissions::default(),
+            AccessPolicy {
+                dm_allow: vec!["telegram:999".to_string()],
+                groups: Vec::new(),
+            },
+        )
+        .await;
+
+        let sink = Arc::new(RecordingSink::default());
+        let (reply, reply_rx) = oneshot::channel();
+        let outcome = manager
+            .ingest(telegram_dm("999", "/status"), sink.clone(), reply)
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(outcome, IngestOutcome::Turn { .. }),
+            "an owner-only command from a member is ordinary text: {outcome:?}"
+        );
+        let result = reply_rx.await.unwrap();
+        assert!(result.is_ok(), "turn failed: {:?}", result.err());
+        assert_eq!(sink.content(), "hello back");
+        // The channel's sender only carries the turn's own answer; the command
+        // dispatcher did not reply.
+        let sent = sender.sent();
+        assert_eq!(sent.len(), 1, "the turn answers once");
+        assert_eq!(sent[0].text, "hello back");
+        assert_eq!(
+            model.requests().len(),
+            1,
+            "the text reaches the model like any other message"
+        );
     }
 
     #[tokio::test]
