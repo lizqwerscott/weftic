@@ -575,6 +575,7 @@ mod tests {
                 closed_at: None,
                 resume_count: 0,
                 close_reason: String::new(),
+                owner_sender: String::new(),
                 created_at: 0,
                 finished_at: None,
             })

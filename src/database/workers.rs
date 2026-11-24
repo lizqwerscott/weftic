@@ -16,12 +16,12 @@ use crate::thread::ThreadId;
 /// Spelled once so a new column cannot drift between queries.
 const WORKER_COLUMNS: &str = "id, kind, thread_id, session_key, role, status, brief, name, \
      created_at, finished_at, trigger_event_id, scope, last_active_at, closed_at, \
-     resume_count, close_reason";
+     resume_count, close_reason, owner_sender";
 
 /// [`WORKER_COLUMNS`] qualified for a query that joins or aliases the table.
 const WORKER_COLUMNS_ALIASED: &str = "w.id, w.kind, w.thread_id, w.session_key, w.role, \
      w.status, w.brief, w.name, w.created_at, w.finished_at, w.trigger_event_id, w.scope, \
-     w.last_active_at, w.closed_at, w.resume_count, w.close_reason";
+     w.last_active_at, w.closed_at, w.resume_count, w.close_reason, w.owner_sender";
 
 /// SQLite integers are signed; event ids never are.
 fn as_i64(event: EventId) -> i64 {
@@ -50,6 +50,7 @@ fn worker_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkerRecord> {
         closed_at: row.get(13)?,
         resume_count: u32::try_from(row.get::<_, i64>(14)?).unwrap_or(0),
         close_reason: row.get(15)?,
+        owner_sender: row.get(16)?,
     })
 }
 
@@ -79,6 +80,10 @@ pub struct WorkerRecord {
     pub closed_at: Option<i64>,
     pub resume_count: u32,
     pub close_reason: String,
+    /// Who asked for this work: the platform actor of the trigger message.
+    /// Messages from this person, while the topic is live, are almost always
+    /// follow-ups to it, so they are candidates for the direct path.
+    pub owner_sender: String,
 }
 
 /// A worker plus the aggregate counters the webui shows.
@@ -179,6 +184,10 @@ impl Database {
                     "close_reason",
                     "ALTER TABLE worker_state ADD COLUMN close_reason TEXT NOT NULL DEFAULT '';",
                 ),
+                (
+                    "owner_sender",
+                    "ALTER TABLE worker_state ADD COLUMN owner_sender TEXT NOT NULL DEFAULT '';",
+                ),
             ] {
                 let present: Option<i64> = conn
                     .query_row(
@@ -194,7 +203,9 @@ impl Database {
             // After the column exists, so an old table upgrades cleanly.
             conn.execute_batch(
                 "CREATE INDEX IF NOT EXISTS worker_state_scope
-                     ON worker_state(scope, status, last_active_at);",
+                     ON worker_state(scope, status, last_active_at);
+                 CREATE INDEX IF NOT EXISTS worker_state_thread
+                     ON worker_state(thread_id, status);",
             )?;
             conn.execute(
                 "UPDATE worker_state SET last_active_at = created_at WHERE last_active_at = 0",
@@ -212,9 +223,9 @@ impl Database {
                 "INSERT INTO worker_state
                    (id, kind, thread_id, session_key, role, status, brief, name,
                     trigger_event_id, created_at, finished_at, scope, last_active_at,
-                    closed_at, resume_count, close_reason)
+                    closed_at, resume_count, close_reason, owner_sender)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                         ?15, ?16)",
+                         ?15, ?16, ?17)",
                 params![
                     worker.id,
                     worker.kind,
@@ -232,6 +243,7 @@ impl Database {
                     worker.closed_at,
                     i64::from(worker.resume_count),
                     worker.close_reason,
+                    worker.owner_sender,
                 ],
             )?;
             Ok(())
@@ -242,6 +254,19 @@ impl Database {
     /// Every live worker subscribed to this thread, oldest first. This is the
     /// fast path's lookup: a thread with live workers bypasses the router and
     /// broadcasts to all of them.
+    /// Workers that ever took this event into their ledger, live or not.
+    pub async fn workers_for_event(&self, event: EventId) -> Result<Vec<String>> {
+        let event_id = as_i64(event);
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT worker_id FROM worker_events WHERE event_id = ?1 ORDER BY worker_id",
+            )?;
+            let rows = stmt.query_map(params![event_id], |row| row.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
     pub async fn live_workers_for(&self, thread: &ThreadId) -> Result<Vec<WorkerRecord>> {
         let thread_id = thread.as_str().to_owned();
         let sql = format!(
@@ -889,9 +914,9 @@ impl Database {
             )?;
             let sql = format!(
                 "SELECT {WORKER_COLUMNS_ALIASED},
-                        (SELECT COUNT(*) FROM worker_reports r WHERE r.worker_id = w.id),
+                        (SELECT COUNT(*) FROM worker_reports r WHERE r.worker_id = w.id) AS reports_count,
                         (SELECT COUNT(DISTINCT m.turn_idx) FROM messages m
-                          WHERE m.session_key = w.session_key)
+                          WHERE m.session_key = w.session_key) AS turns
                    FROM worker_state w
                   WHERE (?1 IS NULL OR w.status = ?1) AND (?2 IS NULL OR w.thread_id = ?2)
                   ORDER BY w.created_at DESC, w.id DESC LIMIT ?3"
@@ -900,8 +925,10 @@ impl Database {
             let rows = stmt.query_map(params![status, thread, limit as i64], |row| {
                 Ok(WorkerListRow {
                     worker: worker_row(row)?,
-                    reports_count: row.get::<_, i64>(16)? as usize,
-                    turns: row.get::<_, i64>(17)? as usize,
+                    // Read the counts by name: worker_row owns the prefix
+                    // positions, so a new column must not shift these.
+                    reports_count: row.get::<_, i64>("reports_count")? as usize,
+                    turns: row.get::<_, i64>("turns")? as usize,
                 })
             })?;
             let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1008,6 +1035,7 @@ mod tests {
             closed_at: None,
             resume_count: 0,
             close_reason: String::new(),
+            owner_sender: String::new(),
         }
     }
 

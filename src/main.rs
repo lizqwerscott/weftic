@@ -27,7 +27,7 @@ use weftic::tools::report::ReportTool;
 use weftic::tools::resume::ResumeTaskTool;
 use weftic::tools::watch::WatchTool;
 use weftic::tools::web::{WebClient, WebFetchTool, WebSearchTool};
-use weftic::worker::WorkerManager;
+use weftic::worker::{WorkerManager, WorkerSettings};
 
 /// Log to stderr, defaulting to `info`; override with `RUST_LOG`.
 fn init_logging() {
@@ -110,11 +110,8 @@ async fn main() -> Result<()> {
         WorkerManager::new(
             database.clone(),
             config.workspace.base.clone(),
-            config.worker.template.clone(),
-            config.worker.max_task_workers,
+            WorkerSettings::from(&config.worker),
             config.clock,
-            std::time::Duration::from_secs(config.worker.idle_timeout_secs),
-            std::time::Duration::from_millis(config.worker.settle_ms),
         )
     });
 

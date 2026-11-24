@@ -264,6 +264,28 @@ impl Database {
         .await
     }
 
+    /// The stored event a platform message id names, if it is still here.
+    /// This is how a reply/quote chain is walked back to its ancestors.
+    pub async fn event_id_by_platform_message(
+        &self,
+        channel: crate::channel::Channel,
+        message_id: &str,
+    ) -> Result<Option<EventId>> {
+        let platform = channel.to_string();
+        let message_id = message_id.to_owned();
+        self.read(move |conn| {
+            let id: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM events WHERE platform = ?1 AND platform_event_id = ?2",
+                    params![platform, message_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(id.map(|id| EventId(id as u64)))
+        })
+        .await
+    }
+
     /// Record what the gateway did with an event: blocked, router, direct, queued.
     pub async fn mark_event_route(&self, id: EventId, route: &str) -> Result<()> {
         let route = route.to_owned();

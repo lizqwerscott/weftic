@@ -298,7 +298,21 @@ impl SessionManager {
                             if platform.kind == crate::event::PlatformKind::Message
                                 && platform.envelope.bot.is_none()
                     );
-                    if workers.deliver(&thread, text, event_id, classifiable).await {
+                    // A chat can run several topics; the message goes to the
+                    // one worker that owns it, and only when that is
+                    // unambiguous. Otherwise the router decides.
+                    let owner = crate::topic::owner(
+                        &self.database,
+                        &stored,
+                        &thread,
+                        crate::topic::now_ms(),
+                    )
+                    .await?;
+                    if let Some(owner) = owner
+                        && workers
+                            .deliver(&owner, &thread, text, event_id, classifiable)
+                            .await
+                    {
                         self.database.mark_event_route(event_id, "direct").await?;
                         // The fast path skips the router's tool call, not its
                         // view of the thread: keep a cheap observation so the
@@ -1127,6 +1141,7 @@ mod tests {
     use crate::permissions::{Permissions, ToolGroup};
     use crate::system_prompt::SystemPromptManager;
     use crate::tools::{BoxedFuture, Tool, ToolContext, ToolRouter};
+    use crate::worker::WorkerSettings;
 
     const LOCAL_SENDER: &str = "member_local";
 
@@ -1929,11 +1944,14 @@ mod tests {
         let workers = crate::worker::WorkerManager::new(
             database.clone(),
             crate::workspace::temp_base("p2-workers"),
-            "worker_task".to_string(),
-            4,
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                idle_timeout: std::time::Duration::from_secs(5),
+                settle: std::time::Duration::from_millis(50),
+                max_topics_per_chat: 10,
+            },
             Clock::utc(),
-            std::time::Duration::from_secs(5),
-            std::time::Duration::from_millis(50),
         );
         let mut tools = ToolRouter::new();
         tools.register_builtin_tools().unwrap();
@@ -2095,11 +2113,14 @@ mod tests {
         let workers = crate::worker::WorkerManager::new(
             database.clone(),
             crate::workspace::temp_base("fast-workers"),
-            "worker_task".to_string(),
-            4,
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                idle_timeout: std::time::Duration::from_secs(5),
+                settle: std::time::Duration::from_millis(50),
+                max_topics_per_chat: 10,
+            },
             Clock::utc(),
-            std::time::Duration::from_secs(5),
-            std::time::Duration::from_millis(50),
         );
         let mut tools = ToolRouter::new();
         tools.register_builtin_tools().unwrap();
@@ -2358,11 +2379,14 @@ mod tests {
         let workers = crate::worker::WorkerManager::new(
             database.clone(),
             crate::workspace::temp_base("hb-workers"),
-            "worker_task".to_string(),
-            4,
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                idle_timeout: std::time::Duration::from_secs(5),
+                settle: std::time::Duration::from_millis(50),
+                max_topics_per_chat: 10,
+            },
             Clock::utc(),
-            std::time::Duration::from_secs(5),
-            std::time::Duration::from_millis(50),
         );
         let mut tools = ToolRouter::new();
         tools.register_builtin_tools().unwrap();
@@ -2540,11 +2564,14 @@ mod tests {
         let workers = crate::worker::WorkerManager::new(
             database.clone(),
             crate::workspace::temp_base("talk-workers"),
-            "worker_task".to_string(),
-            4,
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                idle_timeout: std::time::Duration::from_secs(120),
+                settle: std::time::Duration::from_millis(50),
+                max_topics_per_chat: 10,
+            },
             Clock::utc(),
-            std::time::Duration::from_secs(120),
-            std::time::Duration::from_millis(50),
         );
         let mut tools = ToolRouter::new();
         tools.register_builtin_tools().unwrap();
@@ -2732,11 +2759,14 @@ mod tests {
         let workers = crate::worker::WorkerManager::new(
             database.clone(),
             crate::workspace::temp_base("miss-workers"),
-            "worker_task".to_string(),
-            4,
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                idle_timeout: std::time::Duration::from_secs(120),
+                settle: std::time::Duration::from_millis(50),
+                max_topics_per_chat: 10,
+            },
             Clock::utc(),
-            std::time::Duration::from_secs(120),
-            std::time::Duration::from_millis(50),
         );
         let mut tools = ToolRouter::new();
         tools.register_builtin_tools().unwrap();
@@ -2897,7 +2927,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_live_worker_on_a_thread_sees_the_event() {
+    async fn a_message_goes_only_to_the_topic_that_owns_it() {
         let sample = event("sample");
         let thread = crate::thread::thread_of(&sample).unwrap();
         let sender = MockChannelSender::new();
@@ -2942,13 +2972,16 @@ mod tests {
         let workers = crate::worker::WorkerManager::new(
             database.clone(),
             crate::workspace::temp_base("bc-workers"),
-            "worker_task".to_string(),
-            4,
-            Clock::utc(),
-            // Both workers must stay live until the broadcast; a short idle
+            WorkerSettings {
+            template: "worker_task".to_string(),
+            max_workers: 4,
+            idle_timeout: // Both workers must stay live until the broadcast; a short idle
             // timeout lets one of them exit while the test is still waiting.
             std::time::Duration::from_secs(120),
-            std::time::Duration::from_millis(50),
+            settle: std::time::Duration::from_millis(50),
+            max_topics_per_chat: 10,
+        },
+            Clock::utc(),
         );
         let mut tools = ToolRouter::new();
         tools.register_builtin_tools().unwrap();
@@ -3066,14 +3099,15 @@ mod tests {
                 closed_at: None,
                 resume_count: 0,
                 close_reason: String::new(),
+                owner_sender: String::new(),
                 created_at: crate::event::Timestamp::now().as_millis(),
                 finished_at: None,
             })
             .await
             .unwrap();
         database.subscribe(&thread, "w2", "task").await.unwrap();
-        // A passive worker: the test only checks that the fast path reaches
-        // both live workers, without racing two turns on one model script.
+        // w2 is a second topic on the same chat. It is passive here: the test
+        // only checks which topic the next message lands on.
         let mut probe = workers.probe_inbox("w2");
         let mut two_live = false;
         for _ in 0..250 {
@@ -3085,10 +3119,12 @@ mod tests {
         }
         assert!(two_live, "the second worker never subscribed");
 
+        // A follow-up from the person who rooted w1 is w1's: the chat runs two
+        // topics, and handing the text to both would answer it twice.
         let (reply, reply_rx) = oneshot::channel();
         let second = manager
             .ingest(
-                event_to("webui", "广播测试：这条两个人都该看到"),
+                event_to("webui", "补充：这条只该到 w1"),
                 Arc::new(RecordingSink::default()),
                 reply,
             )
@@ -3113,23 +3149,26 @@ mod tests {
         let routed = events.iter().find(|record| record.id == second_id).unwrap();
         assert_eq!(routed.route, "direct");
 
-        tokio::time::timeout(Duration::from_secs(2), probe.recv())
-            .await
-            .expect("w2 was never handed the broadcast")
-            .expect("the probe inbox closed");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), probe.recv())
+                .await
+                .is_err(),
+            "w2 must not see a message w1 owns"
+        );
+
         let mut seen = false;
         for _ in 0..250 {
             let history = database
                 .load_history(&SessionKey::from("agent:main:worker:w1"))
                 .await
                 .unwrap();
-            if format!("{:?}", history.to_chat_request()).contains("广播测试") {
+            if format!("{:?}", history.to_chat_request()).contains("这条只该到 w1") {
                 seen = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(seen, "w1 did not see the broadcast event");
+        assert!(seen, "w1 did not receive its own follow-up");
     }
     #[tokio::test]
     async fn two_chats_in_two_scopes_start_two_routers() {

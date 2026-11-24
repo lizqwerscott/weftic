@@ -63,6 +63,9 @@ pub struct WorkerManager {
     /// How long a thread has to stay quiet before the events a worker still
     /// owns count as unanswered.
     settle: Duration,
+    /// How many topics one chat may run at once. Each topic is a worker of
+    /// its own, so this is the per-chat share of the worker pool.
+    max_topics_per_chat: usize,
 }
 
 /// What a worker's session may do. A worker is the session that actually does
@@ -76,16 +79,56 @@ pub(crate) const WORKER_TOOL_GROUPS: &[ToolGroup] = &[
     ToolGroup::Web,
 ];
 
+/// Everything needed to start one topic worker: the thread it lives on, the
+/// first message the model sees, who rooted the topic, and what to call it.
+pub struct TaskStart {
+    pub thread: ThreadId,
+    pub first_message: String,
+    pub brief: String,
+    pub name: String,
+    pub trigger: EventId,
+    pub owner_sender: String,
+    pub workspace: Option<String>,
+}
+
+/// The knobs a worker pool is built with: where its prompt lives, how many
+/// workers it may run, and the two timeouts that decide when a worker sleeps
+/// and when the events it never answered go back to the router.
+#[derive(Debug, Clone)]
+pub struct WorkerSettings {
+    pub template: String,
+    pub max_workers: usize,
+    pub idle_timeout: Duration,
+    pub settle: Duration,
+    pub max_topics_per_chat: usize,
+}
+
+impl From<&crate::config::worker::WorkerConfig> for WorkerSettings {
+    fn from(config: &crate::config::worker::WorkerConfig) -> Self {
+        Self {
+            template: config.template.clone(),
+            max_workers: config.max_task_workers,
+            idle_timeout: Duration::from_secs(config.idle_timeout_secs),
+            settle: Duration::from_millis(config.settle_ms),
+            max_topics_per_chat: config.max_topics_per_chat,
+        }
+    }
+}
+
 impl WorkerManager {
     pub fn new(
         database: Arc<Database>,
         base: PathBuf,
-        template: String,
-        max_workers: usize,
+        settings: WorkerSettings,
         clock: Clock,
-        idle_timeout: Duration,
-        settle: Duration,
     ) -> Arc<Self> {
+        let WorkerSettings {
+            template,
+            max_workers,
+            idle_timeout,
+            settle,
+            max_topics_per_chat,
+        } = settings;
         Arc::new(Self {
             database,
             base,
@@ -98,6 +141,7 @@ impl WorkerManager {
             inboxes: Mutex::new(HashMap::new()),
             idle_timeout,
             settle,
+            max_topics_per_chat,
         })
     }
 
@@ -180,28 +224,26 @@ impl WorkerManager {
                 .for_workspace(&scope, workspace, Room::Worker("selection".to_owned()))
                 .await?;
         }
-        // One worker per thread. Two workers on one thread would both receive
-        // every direct event and both answer it, so the router would relay two
-        // versions of the same reply. A router that wants different hands has
-        // to close the worker it has first.
-        if let Some(existing) = self
-            .database
-            .live_workers_for(&thread)
-            .await?
-            .into_iter()
-            .next()
+        // A chat runs several topics at once (one worker each); what it may
+        // not do is spend two workers on the same message, or run more topics
+        // than its share of the pool.
+        let live = self.database.live_workers_for(&thread).await?;
+        if let Some(existing) = live
+            .iter()
+            .find(|worker| worker.trigger_event_id == Some(trigger.0 as i64))
         {
-            if existing.trigger_event_id == Some(trigger.0 as i64) {
-                return Ok((existing.id, true));
-            }
-            let name = if existing.name.trim().is_empty() {
-                existing.brief.as_str()
-            } else {
-                existing.name.as_str()
-            };
+            return Ok((existing.id.clone(), true));
+        }
+        if live.len() >= self.max_topics_per_chat {
+            let running = live
+                .iter()
+                .map(|worker| worker.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
             bail!(
-                "thread {thread} already has live worker {} ({name}); a second worker would answer the same events twice — answer or ignore the event yourself, or close that worker first",
-                existing.id
+                "thread {thread} already runs {} topics ({running}) and worker.max_topics_per_chat is {}; close or hand back one of them before dispatching another",
+                live.len(),
+                self.max_topics_per_chat
             );
         }
         let stored = self
@@ -239,7 +281,15 @@ impl WorkerManager {
             format!("{source}\n\n## 路由注记\n{note}")
         };
         let id = self
-            .spawn_task(thread, first, note, name, trigger, workspace)
+            .spawn_task(TaskStart {
+                thread,
+                first_message: first,
+                brief: note,
+                name,
+                trigger,
+                owner_sender: sender.as_str().to_owned(),
+                workspace,
+            })
             .await?;
         Ok((id, false))
     }
@@ -255,15 +305,16 @@ impl WorkerManager {
         Ok(format!("w{n}"))
     }
 
-    pub async fn spawn_task(
-        self: &Arc<Self>,
-        thread: ThreadId,
-        first_message: String,
-        brief: String,
-        name: String,
-        trigger: EventId,
-        workspace: Option<String>,
-    ) -> Result<String> {
+    pub async fn spawn_task(self: &Arc<Self>, start: TaskStart) -> Result<String> {
+        let TaskStart {
+            thread,
+            first_message,
+            brief,
+            name,
+            trigger,
+            owner_sender,
+            workspace,
+        } = start;
         if first_message.trim().is_empty() {
             bail!("a task worker needs a message");
         }
@@ -310,6 +361,7 @@ impl WorkerManager {
                 closed_at: None,
                 resume_count: 0,
                 close_reason: String::new(),
+                owner_sender,
                 created_at: now.as_millis(),
             })
             .await
@@ -353,9 +405,13 @@ impl WorkerManager {
         Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000)
     }
 
-    /// The fast path: a thread with live workers skips the router and every
-    /// live worker sees the event. Returns false when nothing could be
-    /// enqueued, so the caller falls back to the router queue.
+    /// The fast path: deliver one event to the one worker that owns it.
+    /// Returns false when nothing could be enqueued, so the caller falls back
+    /// to the router queue.
+    ///
+    /// Delivery is addressed: a chat can run several topics, and a message
+    /// belongs to exactly one of them (`crate::topic::owner` decides). Handing
+    /// the same text to every live worker would make two topics answer it.
     ///
     /// `classifiable` is true for a message a person typed: it enters the
     /// ownership ledger, so the event cannot be silently dropped even if the
@@ -363,50 +419,41 @@ impl WorkerManager {
     /// delivered for context but never become something a worker owes an exit.
     pub async fn deliver(
         &self,
+        worker_id: &str,
         thread: &ThreadId,
         text: String,
         event_id: EventId,
         classifiable: bool,
     ) -> bool {
-        let workers = match self.database.live_workers_for(thread).await {
-            Ok(workers) => workers,
-            Err(error) => {
-                warn!(target: "worker", "looking up live workers for {thread} failed: {error:#}");
-                return false;
-            }
+        let Some(inbox) = self.inboxes.lock().unwrap().get(worker_id).cloned() else {
+            return false;
         };
-        let now = self.now();
-        let mut delivered = 0;
-        for worker in workers {
-            let sender = self.inboxes.lock().unwrap().get(&worker.id).cloned();
-            let Some(sender) = sender else { continue };
-            if sender
-                .try_send(WorkerInput {
-                    text: text.clone(),
-                    event_id: Some(event_id),
-                })
-                .is_ok()
-            {
-                delivered += 1;
-                if classifiable
-                    && let Err(error) = self
-                        .database
-                        .record_worker_event(&worker.id, thread, event_id, now)
-                        .await
-                {
-                    warn!(
-                        target: "worker",
-                        "recording event m{} for worker {} failed: {error:#}",
-                        event_id.0,
-                        worker.id
-                    );
-                }
-                if let Err(error) = self.database.set_worker_status(&worker.id, "running").await {
-                    warn!(target: "worker", "marking worker {} running failed: {error:#}", worker.id);
-                }
-            }
+        if inbox
+            .try_send(WorkerInput {
+                text,
+                event_id: Some(event_id),
+            })
+            .is_err()
+        {
+            return false;
         }
-        delivered > 0
+        let now = self.now();
+        if classifiable
+            && let Err(error) = self
+                .database
+                .record_worker_event(worker_id, thread, event_id, now)
+                .await
+        {
+            warn!(
+                target: "worker",
+                "recording event m{} for worker {worker_id} failed: {error:#}",
+                event_id.0
+            );
+        }
+        if let Err(error) = self.database.set_worker_status(worker_id, "running").await {
+            warn!(target: "worker", "marking worker {worker_id} running failed: {error:#}");
+        }
+        true
     }
 
     /// A worker rules that these events are not its own. The subscription
@@ -1285,6 +1332,7 @@ mod tests {
                 closed_at: None,
                 resume_count: 0,
                 close_reason: String::new(),
+                owner_sender: String::new(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -1293,11 +1341,14 @@ mod tests {
         WorkerManager::new(
             database,
             crate::workspace::temp_base(name),
-            "worker_task".to_string(),
-            4,
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                idle_timeout: Duration::from_secs(5),
+                settle,
+                max_topics_per_chat: 10,
+            },
             Clock::utc(),
-            Duration::from_secs(5),
-            settle,
         )
     }
 
@@ -1317,7 +1368,13 @@ mod tests {
         // it is the worker's next turn, not proof that it dropped m152.
         assert!(
             workers
-                .deliver(&thread, "梭哈中国航天".to_string(), EventId(153), true)
+                .deliver(
+                    "w1",
+                    &thread,
+                    "梭哈中国航天".to_string(),
+                    EventId(153),
+                    true
+                )
                 .await
         );
         let next = workers
@@ -1435,11 +1492,14 @@ mod tests {
         let workers = WorkerManager::new(
             database.clone(),
             crate::workspace::temp_base("redirect-workers"),
-            "worker_task".to_string(),
-            4,
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                idle_timeout: Duration::from_secs(5),
+                settle: Duration::from_millis(10),
+                max_topics_per_chat: 10,
+            },
             Clock::utc(),
-            Duration::from_secs(5),
-            Duration::from_millis(10),
         );
         let thread = ThreadId::from("telegram:group:default:-100:topic:71");
         database
@@ -1458,6 +1518,7 @@ mod tests {
                 closed_at: None,
                 resume_count: 0,
                 close_reason: String::new(),
+                owner_sender: String::new(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -1497,11 +1558,14 @@ mod tests {
         let workers = WorkerManager::new(
             database.clone(),
             crate::workspace::temp_base("no-inbox-workers"),
-            "worker_task".to_string(),
-            4,
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                idle_timeout: Duration::from_secs(5),
+                settle: Duration::from_millis(10),
+                max_topics_per_chat: 10,
+            },
             Clock::utc(),
-            Duration::from_secs(5),
-            Duration::from_millis(10),
         );
         let thread = ThreadId::from("telegram:group:default:-100:topic:71");
         database
@@ -1520,6 +1584,7 @@ mod tests {
                 closed_at: None,
                 resume_count: 0,
                 close_reason: String::new(),
+                owner_sender: String::new(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -1555,11 +1620,14 @@ mod tests {
         let workers = WorkerManager::new(
             database.clone(),
             crate::workspace::temp_base("dedupe-workers"),
-            "worker_task".to_string(),
-            4,
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                idle_timeout: Duration::from_secs(5),
+                settle: Duration::from_millis(10),
+                max_topics_per_chat: 10,
+            },
             Clock::utc(),
-            Duration::from_secs(5),
-            Duration::from_millis(10),
         );
         let thread = ThreadId::from("telegram:direct:default:1:dm");
         database
@@ -1578,6 +1646,7 @@ mod tests {
                 closed_at: None,
                 resume_count: 0,
                 close_reason: String::new(),
+                owner_sender: String::new(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -1627,6 +1696,7 @@ mod tests {
                     closed_at: None,
                     resume_count: 0,
                     close_reason: String::new(),
+                    owner_sender: String::new(),
                     created_at: 0,
                 })
                 .await
@@ -1637,11 +1707,14 @@ mod tests {
         let workers = WorkerManager::new(
             database.clone(),
             crate::workspace::temp_base("restart-workers"),
-            "worker_task".to_string(),
-            4,
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                idle_timeout: Duration::from_secs(5),
+                settle: Duration::from_millis(10),
+                max_topics_per_chat: 10,
+            },
             Clock::utc(),
-            Duration::from_secs(5),
-            Duration::from_millis(10),
         );
         assert_eq!(workers.next_worker_id().await.unwrap(), "w3");
         assert_eq!(workers.next_worker_id().await.unwrap(), "w4");
@@ -1653,11 +1726,14 @@ mod tests {
         let workers = WorkerManager::new(
             database.clone(),
             crate::workspace::temp_base("scope-workers"),
-            "worker_task".to_string(),
-            4,
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                idle_timeout: Duration::from_secs(5),
+                settle: Duration::from_millis(10),
+                max_topics_per_chat: 10,
+            },
             Clock::utc(),
-            Duration::from_secs(5),
-            Duration::from_millis(10),
         );
         let home = ThreadId::from("telegram:group:default:-100:group");
         let other = ThreadId::from("telegram:group:default:-200:group");
@@ -1685,6 +1761,7 @@ mod tests {
                 closed_at: None,
                 resume_count: 0,
                 close_reason: String::new(),
+                owner_sender: String::new(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -1736,11 +1813,14 @@ mod tests {
         let workers = WorkerManager::new(
             database.clone(),
             crate::workspace::temp_base("resume-workers"),
-            "worker_task".to_string(),
-            4,
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                idle_timeout: Duration::from_secs(5),
+                settle: Duration::from_millis(10),
+                max_topics_per_chat: 10,
+            },
             Clock::utc(),
-            Duration::from_secs(5),
-            Duration::from_millis(10),
         );
         workers.attach_engine(engine).unwrap();
 
@@ -1761,6 +1841,7 @@ mod tests {
                 closed_at: None,
                 resume_count: 0,
                 close_reason: String::new(),
+                owner_sender: String::new(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -1832,32 +1913,136 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_thread_with_a_live_worker_refuses_a_second_dispatch() {
-        let workers = settle_worker("one-worker-per-thread", Duration::from_millis(10)).await;
+    async fn a_chat_runs_a_second_topic_beside_the_first() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
         let thread = ThreadId::from("telegram:group:default:-100:group");
+        database
+            .create_worker(&WorkerRecord {
+                id: "w1".to_string(),
+                kind: "task".to_string(),
+                thread_id: thread.to_string(),
+                session_key: "agent:main:worker:w1".to_string(),
+                role: "owner".to_string(),
+                status: "running".to_string(),
+                brief: "盯住这波行情".to_string(),
+                name: "盯盘".to_string(),
+                trigger_event_id: Some(149),
+                scope: String::new(),
+                last_active_at: 0,
+                closed_at: None,
+                resume_count: 0,
+                close_reason: String::new(),
+                owner_sender: "member_a".to_string(),
+                created_at: 0,
+                finished_at: None,
+            })
+            .await
+            .unwrap();
+        let workers = WorkerManager::new(
+            database.clone(),
+            crate::workspace::temp_base("two-topics"),
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                idle_timeout: Duration::from_secs(5),
+                settle: Duration::from_millis(10),
+                max_topics_per_chat: 10,
+            },
+            Clock::utc(),
+        );
+        let event = crate::event::Event::platform_text(
+            crate::channel::DeliveryTarget::group(
+                crate::channel::Channel::Telegram,
+                "default",
+                "-100",
+            ),
+            crate::event::ActorRef::new("member_b"),
+            "900".to_string(),
+            "@bot 帮我看下发行版升级",
+        );
+        let crate::database::events::AppendOutcome::Appended(trigger) =
+            database.append_event(&event).await.unwrap()
+        else {
+            panic!("the trigger event must be appended");
+        };
+        database.ensure_thread(&event).await.unwrap();
 
-        let error = workers
+        {
+            use crate::config::budget::BudgetConfig;
+            use crate::config::model_provider::testing::{ScriptedModel, text_events};
+            use crate::config::system_prompt::SystemPromptConfig;
+            use crate::media::MediaStore;
+            use crate::system_prompt::SystemPromptManager;
+            use crate::tools::ToolRouter;
+
+            let mut tools = ToolRouter::new();
+            tools.register_builtin_tools().unwrap();
+            let engine = Arc::new(AgentEngine::new(
+                ScriptedModel::new(vec![text_events("好")]),
+                Arc::new(MediaStore::new(crate::workspace::temp_base("two-topics-media")).unwrap()),
+                tools,
+                SystemPromptManager::new(
+                    &SystemPromptConfig {
+                        character_path: std::path::PathBuf::from("./characters/default.md"),
+                    },
+                    ["worker_task".to_string()],
+                )
+                .unwrap(),
+                100,
+                BudgetConfig::default(),
+            ));
+            workers.attach_engine(engine).unwrap();
+        }
+
+        let (id, reused) = workers
+            .dispatch_task(
+                thread.clone(),
+                trigger,
+                String::new(),
+                "查发行版升级".to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!reused);
+        assert_ne!(id, "w1");
+
+        let live = database.live_workers_for(&thread).await.unwrap();
+        assert_eq!(live.len(), 2, "both topics stay live: {live:?}");
+    }
+
+    #[tokio::test]
+    async fn a_chat_refuses_more_topics_than_its_cap() {
+        let workers = settle_worker("topic-cap", Duration::from_millis(10)).await;
+        let thread = ThreadId::from("telegram:group:default:-100:group");
+        // The settle helper builds a pool capped at ten topics; this test only
+        // needs to see the refusal, so it fills the chat with the one worker
+        // it already has and lowers the cap through a second pool.
+        let capped = WorkerManager::new(
+            workers.database.clone(),
+            crate::workspace::temp_base("topic-cap-2"),
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                idle_timeout: Duration::from_secs(5),
+                settle: Duration::from_millis(10),
+                max_topics_per_chat: 1,
+            },
+            Clock::utc(),
+        );
+        let error = capped
             .dispatch_task(
                 thread.clone(),
                 EventId(150),
                 String::new(),
-                "抄底".to_string(),
+                "再来一件".to_string(),
                 None,
             )
             .await
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "thread telegram:group:default:-100:group already has live worker w1 (盯盘); a second worker would answer the same events twice — answer or ignore the event yourself, or close that worker first"
-        );
-        assert_eq!(
-            workers
-                .database
-                .live_workers_for(&thread)
-                .await
-                .unwrap()
-                .len(),
-            1
+            "thread telegram:group:default:-100:group already runs 1 topics (w1) and worker.max_topics_per_chat is 1; close or hand back one of them before dispatching another"
         );
     }
 
@@ -1882,6 +2067,7 @@ mod tests {
                 closed_at: None,
                 resume_count: 0,
                 close_reason: String::new(),
+                owner_sender: String::new(),
                 created_at: 0,
                 finished_at: None,
             })

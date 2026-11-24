@@ -903,6 +903,7 @@ mod tests {
             closed_at: None,
             resume_count: 0,
             close_reason: String::new(),
+            owner_sender: String::new(),
             created_at: Timestamp::now().as_millis(),
             finished_at: None,
         })
@@ -1046,8 +1047,9 @@ mod tests {
             .oneshot(get(&format!("/api/threads/{thread_id}?token=t")))
             .await
             .expect("response");
-        assert_eq!(response.status(), StatusCode::OK);
+        let status = response.status();
         let body = body_json(response).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
         assert_eq!(body["events"].as_array().expect("events").len(), 1);
         assert_eq!(body["workers"][0]["id"], "w1");
         assert_eq!(body["workers"][0]["status"], "done");

@@ -212,6 +212,10 @@ cleanup_days = 7
 template = "worker_task"
 # Concurrent task workers; dispatch fails beyond this.
 max_task_workers = 4
+# Live topics one chat may run at once (a topic is one worker plus the events
+# it owns). Dispatch fails once a chat holds this many, so the router has to
+# close or hand back one first.
+max_topics_per_chat = 10
 # A live worker keeps taking its thread's events (the fast path) and stops after
 # this many seconds without a follow-up.
 idle_timeout_secs = 900
