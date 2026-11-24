@@ -52,6 +52,7 @@ pub struct WorkerManager {
     base: PathBuf,
     template: String,
     max_workers: usize,
+    max_workers_per_scope: usize,
     clock: Clock,
     seq: AtomicU64,
     engine: std::sync::OnceLock<Arc<AgentEngine>>,
@@ -110,6 +111,7 @@ pub struct TaskStart {
 pub struct WorkerSettings {
     pub template: String,
     pub max_workers: usize,
+    pub max_workers_per_scope: usize,
     pub idle_timeout: Duration,
     pub settle: Duration,
     pub max_threads_per_chat: usize,
@@ -124,6 +126,7 @@ impl From<&crate::config::worker::WorkerConfig> for WorkerSettings {
         Self {
             template: config.template.clone(),
             max_workers: config.max_task_workers,
+            max_workers_per_scope: config.max_task_workers_per_scope,
             idle_timeout: Duration::from_secs(config.idle_timeout_secs),
             settle: Duration::from_millis(config.settle_ms),
             max_threads_per_chat: config.max_threads_per_chat,
@@ -145,6 +148,7 @@ impl WorkerManager {
         let WorkerSettings {
             template,
             max_workers,
+            max_workers_per_scope,
             idle_timeout,
             settle,
             max_threads_per_chat,
@@ -158,6 +162,7 @@ impl WorkerManager {
             base,
             template,
             max_workers,
+            max_workers_per_scope,
             clock,
             seq: AtomicU64::new(0),
             engine: std::sync::OnceLock::new(),
@@ -340,6 +345,26 @@ impl WorkerManager {
         Ok(format!("w{n}"))
     }
 
+    /// Both worker caps in one place: the scope's own budget first (the
+    /// actionable one), then the global ceiling.
+    async fn check_capacity(&self, scope: &str) -> Result<()> {
+        let in_scope = self.database.running_task_count_in_scope(scope).await?;
+        if in_scope >= self.max_workers_per_scope {
+            bail!(
+                "this scope already runs {in_scope} task workers (worker.max_task_workers_per_scope is {}); close or hand back one, or raise the cap",
+                self.max_workers_per_scope
+            );
+        }
+        let running = self.database.running_task_count().await?;
+        if running >= self.max_workers {
+            bail!(
+                "too many running task workers ({running} of {})",
+                self.max_workers
+            );
+        }
+        Ok(())
+    }
+
     pub async fn spawn_task(self: &Arc<Self>, start: TaskStart) -> Result<String> {
         let TaskStart {
             thread,
@@ -354,13 +379,8 @@ impl WorkerManager {
         if first_message.trim().is_empty() {
             bail!("a task worker needs a message");
         }
-        let running = self.database.running_task_count().await?;
-        if running >= self.max_workers {
-            bail!(
-                "too many running task workers ({running} of {})",
-                self.max_workers
-            );
-        }
+        let scope = self.scope_of(&thread).await?;
+        self.check_capacity(&scope).await?;
         // A task thread is derived from its root message, so no event ever
         // recorded it: write the row the delivery path looks up.
         self.database.ensure_thread_for(&thread, &target).await?;
@@ -373,7 +393,6 @@ impl WorkerManager {
         let id = self.next_worker_id().await?;
         let session_key = format!("agent:main:worker:{id}");
         let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
-        let scope = self.scope_of(&thread).await?;
         // Register the inbox before the row becomes visible: `deliver` looks the
         // worker up in the database, and a row without an inbox would silently
         // drop the event for that worker.
@@ -931,13 +950,7 @@ impl WorkerManager {
             .get()
             .cloned()
             .ok_or_else(|| anyhow!("worker engine is not attached"))?;
-        let running = self.database.running_task_count().await?;
-        if running >= self.max_workers {
-            bail!(
-                "too many running task workers ({running} of {})",
-                self.max_workers
-            );
-        }
+        self.check_capacity(&home_scope).await?;
 
         let latest = self
             .database
@@ -1671,6 +1684,7 @@ mod tests {
             WorkerSettings {
                 template: "worker_task".to_string(),
                 max_workers: 4,
+                max_workers_per_scope: 10,
                 idle_timeout: Duration::from_secs(5),
                 settle,
                 max_threads_per_chat: 10,
@@ -1936,6 +1950,7 @@ mod tests {
             WorkerSettings {
                 template: "worker_task".to_string(),
                 max_workers: 4,
+                max_workers_per_scope: 10,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::ZERO,
                 max_threads_per_chat: 10,
@@ -1979,6 +1994,7 @@ mod tests {
             WorkerSettings {
                 template: "worker_task".to_string(),
                 max_workers: 4,
+                max_workers_per_scope: 10,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::ZERO,
                 max_threads_per_chat: 10,
@@ -2012,6 +2028,7 @@ mod tests {
             WorkerSettings {
                 template: "worker_task".to_string(),
                 max_workers: 4,
+                max_workers_per_scope: 10,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_threads_per_chat: 10,
@@ -2082,6 +2099,7 @@ mod tests {
             WorkerSettings {
                 template: "worker_task".to_string(),
                 max_workers: 4,
+                max_workers_per_scope: 10,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_threads_per_chat: 10,
@@ -2148,6 +2166,7 @@ mod tests {
             WorkerSettings {
                 template: "worker_task".to_string(),
                 max_workers: 4,
+                max_workers_per_scope: 10,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_threads_per_chat: 10,
@@ -2239,6 +2258,7 @@ mod tests {
             WorkerSettings {
                 template: "worker_task".to_string(),
                 max_workers: 4,
+                max_workers_per_scope: 10,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_threads_per_chat: 10,
@@ -2262,6 +2282,7 @@ mod tests {
             WorkerSettings {
                 template: "worker_task".to_string(),
                 max_workers: 4,
+                max_workers_per_scope: 10,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_threads_per_chat: 10,
@@ -2353,6 +2374,7 @@ mod tests {
             WorkerSettings {
                 template: "worker_task".to_string(),
                 max_workers: 4,
+                max_workers_per_scope: 10,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_threads_per_chat: 10,
@@ -2485,6 +2507,7 @@ mod tests {
             WorkerSettings {
                 template: "worker_task".to_string(),
                 max_workers: 4,
+                max_workers_per_scope: 10,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_threads_per_chat: 10,
@@ -2569,6 +2592,7 @@ mod tests {
             WorkerSettings {
                 template: "worker_task".to_string(),
                 max_workers: 4,
+                max_workers_per_scope: 10,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_threads_per_chat: 1,
@@ -2592,6 +2616,72 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "chat telegram:group:default:-100 already runs 1 threads (w1) and worker.max_threads_per_chat is 1; close or hand back one of them before dispatching another"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scope_refuses_more_workers_than_its_cap() {
+        // One scope, one budget: a busy chat must not eat the whole process.
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        database
+            .create_worker(&WorkerRecord {
+                id: "w1".to_string(),
+                kind: "task".to_string(),
+                thread_id: "telegram:group:default:-100:group".to_string(),
+                session_key: "agent:main:worker:w1".to_string(),
+                role: "ops".to_string(),
+                status: "running".to_string(),
+                brief: "盯住这波行情".to_string(),
+                name: "盯盘".to_string(),
+                trigger_event_id: Some(149),
+                scope: crate::scope::OWNER_SCOPE.to_string(),
+                last_active_at: 0,
+                closed_at: None,
+                resume_count: 0,
+                close_reason: String::new(),
+                owner_sender: String::new(),
+                created_at: 0,
+                finished_at: None,
+            })
+            .await
+            .unwrap();
+        let workers = WorkerManager::new(
+            database,
+            crate::workspace::temp_base("scope-cap"),
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 12,
+                max_workers_per_scope: 1,
+                idle_timeout: Duration::from_secs(5),
+                settle: Duration::from_millis(10),
+                max_threads_per_chat: 10,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
+            },
+            utc_clock(),
+        );
+        let error = workers
+            .spawn_task(TaskStart {
+                thread: ThreadId::from("telegram:group:default:-100:msg%3A150"),
+                target: crate::channel::DeliveryTarget::group(
+                    crate::channel::Channel::Telegram,
+                    "default",
+                    "-100",
+                ),
+                first_message: "## 来源\n消息 #150".to_string(),
+                brief: "再看看另一个市场".to_string(),
+                name: "看盘".to_string(),
+                trigger: EventId(150),
+                owner_sender: String::new(),
+                workspace: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "this scope already runs 1 task workers (worker.max_task_workers_per_scope is 1); close or hand back one, or raise the cap"
         );
     }
 

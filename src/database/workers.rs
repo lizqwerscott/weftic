@@ -1066,6 +1066,20 @@ impl Database {
         .await
     }
 
+    /// Running task workers inside one scope: what the per-scope cap counts.
+    pub async fn running_task_count_in_scope(&self, scope: &str) -> Result<usize> {
+        let scope = scope.to_owned();
+        self.read(move |conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM worker_state WHERE kind = 'task' AND status = 'running' AND scope = ?1",
+                [&scope],
+                |row| row.get(0),
+            )?;
+            Ok(count as usize)
+        })
+        .await
+    }
+
     pub async fn running_task_count(&self) -> Result<usize> {
         self.read(|conn| {
             let count: i64 = conn.query_row(

@@ -7,9 +7,16 @@ pub struct WorkerConfig {
     /// Prompt template name under prompts/ for task workers.
     #[serde(default = "default_template")]
     pub template: String,
-    /// Concurrent task workers; dispatch fails beyond this.
+    /// Concurrent task workers across every scope: the global ceiling. A busy
+    /// group cannot use more than this on its own either (see the per-scope
+    /// cap below), and nothing may exceed it.
     #[serde(default = "default_max_task_workers")]
     pub max_task_workers: usize,
+    /// Concurrent task workers inside one scope. Scopes are the fairness
+    /// boundary: one busy group cannot starve the owner's direct chats, because
+    /// each scope gets its own budget.
+    #[serde(default = "default_max_task_workers_per_scope")]
+    pub max_task_workers_per_scope: usize,
     /// Live topics one chat may run at once. A topic is one worker plus the
     /// events it owns, so this is a per-chat cap on concurrent work.
     #[serde(default = "default_max_threads_per_chat")]
@@ -43,6 +50,10 @@ fn default_template() -> String {
 }
 
 fn default_max_task_workers() -> usize {
+    12
+}
+
+fn default_max_task_workers_per_scope() -> usize {
     4
 }
 
@@ -79,6 +90,7 @@ impl Default for WorkerConfig {
         Self {
             template: default_template(),
             max_task_workers: default_max_task_workers(),
+            max_task_workers_per_scope: default_max_task_workers_per_scope(),
             max_threads_per_chat: default_max_threads_per_chat(),
             idle_timeout_secs: default_idle_timeout(),
             settle_ms: default_settle_ms(),
@@ -97,6 +109,9 @@ impl WorkerConfig {
         }
         if self.max_task_workers == 0 {
             bail!("worker.max_task_workers must be greater than zero");
+        }
+        if self.max_task_workers_per_scope == 0 {
+            bail!("worker.max_task_workers_per_scope must be greater than zero");
         }
         if self.max_threads_per_chat == 0 {
             bail!("worker.max_threads_per_chat must be greater than zero");

@@ -2173,6 +2173,7 @@ mod tests {
             WorkerSettings {
                 template: "worker_task".to_string(),
                 max_workers: 4,
+                max_workers_per_scope: 10,
                 idle_timeout: std::time::Duration::from_secs(5),
                 settle: std::time::Duration::from_millis(50),
                 max_threads_per_chat: 10,
@@ -2359,6 +2360,7 @@ mod tests {
             WorkerSettings {
                 template: "worker_task".to_string(),
                 max_workers: 4,
+                max_workers_per_scope: 10,
                 idle_timeout: std::time::Duration::from_secs(5),
                 settle: std::time::Duration::from_millis(50),
                 max_threads_per_chat: 10,
@@ -2641,6 +2643,7 @@ mod tests {
             WorkerSettings {
                 template: "worker_task".to_string(),
                 max_workers: 4,
+                max_workers_per_scope: 10,
                 idle_timeout: std::time::Duration::from_secs(5),
                 settle: std::time::Duration::from_millis(50),
                 max_threads_per_chat: 10,
@@ -2840,6 +2843,7 @@ mod tests {
             WorkerSettings {
                 template: "worker_task".to_string(),
                 max_workers: 4,
+                max_workers_per_scope: 10,
                 idle_timeout: std::time::Duration::from_secs(120),
                 settle: std::time::Duration::from_millis(50),
                 max_threads_per_chat: 10,
@@ -3043,6 +3047,7 @@ mod tests {
             WorkerSettings {
                 template: "worker_task".to_string(),
                 max_workers: 4,
+                max_workers_per_scope: 10,
                 idle_timeout: std::time::Duration::from_secs(120),
                 settle: std::time::Duration::from_millis(50),
                 max_threads_per_chat: 10,
@@ -3264,6 +3269,7 @@ mod tests {
             WorkerSettings {
             template: "worker_task".to_string(),
             max_workers: 4,
+            max_workers_per_scope: 10,
             idle_timeout: // Both workers must stay live until the broadcast; a short idle
             // timeout lets one of them exit while the test is still waiting.
             std::time::Duration::from_secs(120),
@@ -3526,6 +3532,7 @@ mod tests {
             WorkerSettings {
                 template: "worker_task".to_string(),
                 max_workers: 4,
+                max_workers_per_scope: 10,
                 idle_timeout: std::time::Duration::from_secs(120),
                 settle: std::time::Duration::from_millis(50),
                 max_threads_per_chat: 10,

@@ -210,10 +210,15 @@ cleanup_days = 7
 [worker]
 # Prompt template under prompts/ for task workers (no character, no message).
 template = "worker_task"
-# Concurrent task workers; dispatch fails beyond this.
-max_task_workers = 4
-# Live topics one chat may run at once (a topic is one worker plus the events
-# it owns). Dispatch fails once a chat holds this many, so the router has to
+# Concurrent task workers across the whole process: the global ceiling.
+max_task_workers = 12
+# Concurrent task workers inside one scope. Scopes are the fairness boundary
+# (a scope is an audience: the owner's DMs, one person's DMs, or one chat on
+# its own), so a busy group cannot use up the whole budget; dispatch fails
+# once a scope holds this many.
+max_task_workers_per_scope = 4
+# Threads one chat may run at once (a thread is one worker plus the events it
+# owns). Dispatch fails once a chat holds this many, so the router has to
 # close or hand back one first.
 max_threads_per_chat = 10
 # A live worker keeps taking its thread's events (the fast path) and stops after
