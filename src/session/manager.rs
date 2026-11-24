@@ -13,7 +13,7 @@ use crate::access::{Admission, SoftTrigger};
 use crate::agent_engine::AgentEngine;
 use crate::channel::{ChannelChatType, DeliveryTarget, SessionKey};
 use crate::clock::Clock;
-use crate::command::{self, Action};
+use crate::command;
 use crate::config::reply_decision::ReplyDecisionConfig;
 use crate::context;
 use crate::database::Database;
@@ -523,48 +523,44 @@ impl SessionManager {
             return Ok(None);
         };
         // Only a typed message is a command; an edit, a service event or a
-        // bot's post rides the normal path.
-        if platform.kind != crate::event::PlatformKind::Message || platform.envelope.bot.is_some() {
+        // callback is not a fresh slash line and rides the normal path.
+        if platform.kind != crate::event::PlatformKind::Message {
             return Ok(None);
         }
+        // Classify before any read: a message that is not a command costs one
+        // parse and nothing else.
+        let text = stored.event.plain_text();
+        // Ownership is per sender here: a group session is a member chat, but
+        // its owner may still run owner-only commands from inside it.
+        let role = self
+            .resolver
+            .role_for_sender(&platform.target, &platform.envelope.sender_platform_id);
+        let Some(command) = command::identify(&text, role) else {
+            return Ok(None);
+        };
         // A channel with no sender (the local WebUI today) cannot answer, so
         // the text becomes an ordinary turn instead of being swallowed.
         let Some(sender) = self.resolver.sender_for(&platform.target) else {
             return Ok(None);
         };
 
-        let text = stored.event.plain_text();
-        let chat = ChatId::new(&platform.target);
-        let workspace = match self.database.chat_workspace(chat.as_str()).await {
-            Ok(workspace) => workspace,
-            Err(error) => {
-                warn!(target: "command", "reading the chat workspace failed: {error:#}");
-                None
-            }
-        };
-        let role = self.resolver.role_for(&platform.target);
         // Only an answer that declares `needs_facts` pays for the reads; every
-        // other inbound message (and every other command) stays query-free.
-        let facts = match command::identify(&text, role) {
-            Some(command) if command.needs_facts => {
-                self.status_facts(key, &platform.target, scope, stored.id)
-                    .await
-            }
-            _ => command::Facts::default(),
+        // other command stays query-free.
+        let facts = if command.needs_facts {
+            self.status_facts(key, &platform.target, scope, stored.id)
+                .await
+        } else {
+            command::StatusFacts::default()
         };
         let request = command::Request {
-            text: &text,
             key,
             target: &platform.target,
             role,
             scope,
-            workspace: workspace.as_ref().map(|record| record.path.as_path()),
             sender: platform.envelope.sender_name.as_deref(),
             facts,
         };
-        let Action::Reply(answer) = command::dispatch(&request) else {
-            return Ok(None);
-        };
+        let answer = command.answer(&request);
 
         let anchor = sender
             .reply_key(platform)
@@ -575,7 +571,11 @@ impl SessionManager {
             warn!(target: "command", "sending a command reply failed: {error:#}");
             return Ok(None);
         }
-        self.database.mark_event_route(stored.id, "command").await?;
+        // The answer is already delivered, so a failed route write must not
+        // report the command as failed; it only costs the audit label.
+        if let Err(error) = self.database.mark_event_route(stored.id, "command").await {
+            warn!(target: "command", "recording the command route failed: {error:#}");
+        }
 
         Ok(Some(IngestOutcome::Command {
             event_id: stored.id,
@@ -590,7 +590,20 @@ impl SessionManager {
         target: &DeliveryTarget,
         scope: &str,
         event: EventId,
-    ) -> command::Facts {
+    ) -> command::StatusFacts {
+        // The chat's bound directory, when it has one. Read-only: commands
+        // never create a workspace.
+        let workspace = match self
+            .database
+            .chat_workspace(ChatId::new(target).as_str())
+            .await
+        {
+            Ok(workspace) => workspace.map(|record| record.path),
+            Err(error) => {
+                warn!(target: "command", "reading the chat workspace failed: {error:#}");
+                None
+            }
+        };
         // A topic is a thread only in groups; a direct chat's thread is
         // plumbing the owner does not need.
         let thread = if target.chat_type() == ChannelChatType::Group {
@@ -626,15 +639,20 @@ impl SessionManager {
             }
         };
 
-        command::Facts {
+        command::StatusFacts {
+            workspace,
             thread,
-            turns: stats.as_ref().map(|stats| stats.turn_count),
-            last_active: stats.as_ref().and_then(|stats| stats.last_active),
-            calls: usage.as_ref().map(|usage| usage.calls),
-            prompt_tokens: usage.as_ref().map(|usage| usage.prompt_tokens),
-            completion_tokens: usage.as_ref().map(|usage| usage.completion_tokens),
+            history: stats.map(|stats| command::History {
+                turns: stats.turn_count,
+                last_active: stats.last_active.map(Timestamp::from_millis),
+            }),
+            usage: usage.map(|usage| command::Usage {
+                calls: usage.calls,
+                prompt_tokens: usage.prompt_tokens,
+                completion_tokens: usage.completion_tokens,
+            }),
             workers,
-            now: Some(Timestamp::now().as_millis()),
+            now: Some(Timestamp::now()),
         }
     }
 
@@ -1744,7 +1762,16 @@ mod tests {
         Event::platform_text(
             DeliveryTarget::direct(Channel::Telegram, "default", target),
             ActorRef::new(LOCAL_SENDER),
-            "telegram".to_string(),
+            target.to_string(),
+            text,
+        )
+    }
+
+    fn telegram_group(target: &str, sender: &str, text: &str) -> Event {
+        Event::platform_text(
+            DeliveryTarget::group(Channel::Telegram, "default", target),
+            ActorRef::new(LOCAL_SENDER),
+            sender.to_string(),
             text,
         )
     }
@@ -1789,7 +1816,10 @@ mod tests {
         );
         // The driver does not wait on a command; the reply channel is dropped
         // with the ingest and the receiver sees the closed end.
-        assert!(reply_rx.await.is_err());
+        assert!(
+            reply_rx.await.is_err(),
+            "a command must not hold the turn's reply channel"
+        );
 
         let sent = sender.sent();
         assert_eq!(sent.len(), 1, "one direct answer");
@@ -1865,6 +1895,63 @@ mod tests {
             model.requests().len(),
             1,
             "the text reaches the model like any other message"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_group_owner_is_answered_even_though_the_session_is_a_member_chat() {
+        let model = ScriptedModel::text_reply("the model must not run");
+        let sender = MockChannelSender::new();
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Webui, MockRuntime::live());
+        registry.register(Channel::Telegram, MockRuntime::outbound(sender.clone()));
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let manager = assembled(
+            model.clone(),
+            database,
+            100,
+            false,
+            registry,
+            Permissions {
+                owner: vec!["telegram:42".to_string()],
+            },
+            AccessPolicy {
+                dm_allow: Vec::new(),
+                groups: vec![GroupAccess {
+                    id: "telegram:-100".to_string(),
+                    deny: Vec::new(),
+                }],
+            },
+        )
+        .await;
+
+        let (reply, reply_rx) = oneshot::channel();
+        let outcome = manager
+            .ingest(
+                telegram_group("-100", "42", "/help"),
+                Arc::new(RecordingSink::default()),
+                reply,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(outcome, IngestOutcome::Command { .. }),
+            "the group is a member chat but this sender is an owner: {outcome:?}"
+        );
+        assert!(
+            reply_rx.await.is_err(),
+            "a command must not hold the turn's reply channel"
+        );
+        let sent = sender.sent();
+        assert_eq!(sent.len(), 1, "one direct answer");
+        assert_eq!(
+            sent[0].text,
+            "Commands:\n  /help    list the commands this chat can run\n  /status  this session: identity, workspace, history, usage and workers (owner only)"
+        );
+        assert!(
+            model.requests().is_empty(),
+            "the command must not reach the model"
         );
     }
 

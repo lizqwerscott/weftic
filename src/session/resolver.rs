@@ -165,8 +165,9 @@ impl SessionResolver {
         })
     }
 
-    /// Whether this target speaks as an owner or a member. Commands use it to
-    /// decide visibility; sessions derive their mode from it.
+    /// Whether this target's *session* speaks as an owner or a member;
+    /// sessions derive their mode from it. Command visibility is per sender
+    /// instead: use [`Self::role_for_sender`].
     pub fn role_for(&self, target: &DeliveryTarget) -> Role {
         match target.channel() {
             Channel::Webui => Role::Owner,
@@ -183,6 +184,27 @@ impl SessionResolver {
                     }
                 }
             },
+        }
+    }
+
+    /// Whether `sender_platform_id` may run owner-only commands in `target`.
+    ///
+    /// A group's session speaks as [Role::Member] because one shared session
+    /// has one mode, but command visibility is per sender: the bot owner may
+    /// still inspect a group session they are in. A direct chat's target is
+    /// the sender, so its session role already answers this.
+    pub fn role_for_sender(&self, target: &DeliveryTarget, sender_platform_id: &str) -> Role {
+        match target.channel() {
+            Channel::Webui => Role::Owner,
+            _ => {
+                let owner = self
+                    .permissions
+                    .is_owner(target.channel(), target.target_id())
+                    || self
+                        .permissions
+                        .is_owner(target.channel(), sender_platform_id);
+                if owner { Role::Owner } else { Role::Member }
+            }
         }
     }
 
@@ -280,6 +302,26 @@ mod tests {
 
         assert_eq!(spec.role, Role::Member);
         assert_eq!(spec.mode, Mode::Chat);
+    }
+
+    #[test]
+    fn a_group_owner_is_recognised_per_sender_for_commands() {
+        let resolver = resolver();
+        let group = DeliveryTarget::group(Channel::Telegram, "default", "-100");
+
+        assert_eq!(resolver.role_for_sender(&group, "123456"), Role::Owner);
+        assert_eq!(resolver.role_for_sender(&group, "999"), Role::Member);
+        // The group's own session stays a member chat; only commands lift the
+        // owner above it.
+        assert_eq!(resolver.role_for(&group), Role::Member);
+    }
+
+    #[test]
+    fn a_direct_chat_owner_is_also_an_owner_for_commands() {
+        let resolver = resolver();
+        let direct = DeliveryTarget::direct(Channel::Telegram, "default", "123456");
+
+        assert_eq!(resolver.role_for_sender(&direct, "123456"), Role::Owner);
     }
 
     #[test]

@@ -1,15 +1,16 @@
 //! Commands: a `/name` message answered without the model (§10).
 //!
-//! The dispatcher is a classifier, not an executor: it parses the command name,
-//! decides whether this sender may run it, and returns either the reply text or
-//! `Ordinary` so the message takes the normal turn path. `/help` and `/status`
-//! are stateless — their answer is built here and sent by the caller, never
-//! entering the transcript. Session-control commands (`/new`, `/reset`) would
-//! run inside the session task instead; none exist yet.
+//! The command table is a classifier, not an executor: it parses the name,
+//! decides whether this sender may run it, and formats the reply. A message
+//! that names no runnable command stays ordinary text and takes the normal turn
+//! path. `/help` and `/status` are stateless — their answer is built here and
+//! sent by the caller, never entering the transcript. Session-control commands
+//! (`/new`, `/reset`) would run inside the session task instead; none exist yet.
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use crate::channel::{DeliveryTarget, SessionKey};
+use crate::event::Timestamp;
 use crate::permissions::Role;
 
 /// Who may run a command.
@@ -26,11 +27,13 @@ pub struct Command {
     pub visibility: Visibility,
     /// One line for `/help`.
     pub summary: &'static str,
-    /// Whether the answer reads [`Facts`] from the database. Static answers
-    /// must not cost a query for every inbound message, so only `/status` sets
-    /// this and the caller reads facts just before running it.
+    /// Whether the answer reads [`StatusFacts`] from the database. Static
+    /// answers must not cost a query for every inbound message, so only
+    /// `/status` sets this and the caller reads facts just before running it.
     pub needs_facts: bool,
-    pub run: fn(&Request<'_>) -> String,
+    /// Private so every answer goes through [`Command::answer`] with a request
+    /// the caller built for this command.
+    run: fn(&Request<'_>) -> String,
 }
 
 pub const COMMANDS: &[Command] = &[
@@ -50,49 +53,67 @@ pub const COMMANDS: &[Command] = &[
     },
 ];
 
-/// Read-only facts a command may report, all best effort: a failed read drops
-/// its line instead of failing the command.
-#[derive(Debug, Clone, Default)]
-pub struct Facts {
-    /// The topic (thread) the event landed in, for group chats.
-    pub thread: Option<String>,
+/// How much transcript the session carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct History {
     /// Turns recorded in the transcript.
-    pub turns: Option<usize>,
-    /// Last recorded activity, epoch milliseconds.
-    pub last_active: Option<i64>,
-    /// Model calls and the tokens they spent on this session.
-    pub calls: Option<u64>,
-    pub prompt_tokens: Option<u64>,
-    pub completion_tokens: Option<u64>,
-    /// Workers running in this event's scope.
-    pub workers: Option<usize>,
-    /// "Now" for relative times, epoch milliseconds; tests pin it.
-    pub now: Option<i64>,
+    pub turns: usize,
+    /// Last recorded activity.
+    pub last_active: Option<Timestamp>,
 }
 
-/// Everything a stateless command may read. `workspace` is the chat's bound
-/// directory when one has been materialised; commands never create it.
+/// What the session's model calls have cost so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    pub calls: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+/// Read-only facts `/status` reports, all best effort: a failed read drops its
+/// line instead of failing the command.
+#[derive(Debug, Clone, Default)]
+pub struct StatusFacts {
+    /// The chat's bound directory, when one has been materialised; commands
+    /// never create it.
+    pub workspace: Option<PathBuf>,
+    /// The topic (thread) the event landed in, for group chats.
+    pub thread: Option<String>,
+    pub history: Option<History>,
+    pub usage: Option<Usage>,
+    /// Workers running in this event's scope.
+    pub workers: Option<usize>,
+    /// "Now" for relative times; tests pin it.
+    pub now: Option<Timestamp>,
+}
+
+/// Everything a stateless command may read.
 pub struct Request<'a> {
-    pub text: &'a str,
     pub key: &'a SessionKey,
     pub target: &'a DeliveryTarget,
     pub role: Role,
     pub scope: &'a str,
-    pub workspace: Option<&'a Path>,
     pub sender: Option<&'a str>,
-    pub facts: Facts,
+    pub facts: StatusFacts,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Action {
-    /// Answer `text` directly; the event is not turned into a model turn.
-    Reply(String),
-    /// Not a command, or not one this sender may run: the message is ordinary.
-    Ordinary,
+impl Command {
+    /// Whether `role` may run this command. Visibility is the command's own
+    /// declaration, not something inferred from the channel.
+    pub fn visible_to(&self, role: Role) -> bool {
+        self.visibility == Visibility::Public || role == Role::Owner
+    }
+
+    /// The reply for this command. The caller has already matched `identify`,
+    /// so this only formats.
+    pub fn answer(&self, request: &Request<'_>) -> String {
+        (self.run)(request)
+    }
 }
 
 /// The command `text` names, if this role may run it. The caller asks this
-/// first so it can skip the [`Facts`] queries unless the answer needs them.
+/// first so it can skip the [`StatusFacts`] queries unless the answer needs
+/// them.
 pub fn identify(text: &str, role: Role) -> Option<&'static Command> {
     let name = name_of(text)?;
     let command = COMMANDS
@@ -100,14 +121,7 @@ pub fn identify(text: &str, role: Role) -> Option<&'static Command> {
         .find(|command| command.name.eq_ignore_ascii_case(name))?;
     // An unauthorized command is not an error to report; it is text that was
     // never a command, so the model sees it like any other message.
-    (command.visibility == Visibility::Public || role == Role::Owner).then_some(command)
-}
-
-pub fn dispatch(request: &Request<'_>) -> Action {
-    match identify(request.text, request.role) {
-        Some(command) => Action::Reply((command.run)(request)),
-        None => Action::Ordinary,
-    }
+    command.visible_to(role).then_some(command)
 }
 
 /// The command name in `text`, if the line starts with one.
@@ -125,7 +139,7 @@ fn name_of(text: &str) -> Option<&str> {
 fn help(request: &Request<'_>) -> String {
     let visible = COMMANDS
         .iter()
-        .filter(|command| command.visibility == Visibility::Public || request.role == Role::Owner)
+        .filter(|command| command.visible_to(request.role))
         .collect::<Vec<_>>();
     let width = visible
         .iter()
@@ -145,7 +159,8 @@ fn help(request: &Request<'_>) -> String {
 }
 
 fn status(request: &Request<'_>) -> String {
-    let workspace = match request.workspace {
+    let facts = &request.facts;
+    let workspace = match &facts.workspace {
         Some(path) => path.display().to_string(),
         None => "(unbound)".to_string(),
     };
@@ -162,28 +177,31 @@ fn status(request: &Request<'_>) -> String {
         format!("workspace: {workspace}"),
     ];
 
-    let facts = &request.facts;
     if let Some(thread) = &facts.thread {
         lines.push(format!("thread: {thread}"));
     }
-    if let Some(turns) = facts.turns {
-        let last = match (facts.last_active, facts.now) {
-            (Some(at), Some(now)) => format!("last active {}", relative(now - at)),
+    if let Some(history) = &facts.history {
+        let last = match (history.last_active, facts.now) {
+            (Some(at), Some(now)) => {
+                format!("last active {}", relative(now.as_millis() - at.as_millis()))
+            }
             _ => "no activity yet".to_string(),
         };
         lines.push(format!(
-            "history: {turns} turn{} · {last}",
-            if turns == 1 { "" } else { "s" }
+            "history: {} turn{} · {last}",
+            history.turns,
+            if history.turns == 1 { "" } else { "s" }
         ));
     }
-    if let Some(calls) = facts.calls {
-        if calls == 0 {
+    if let Some(usage) = &facts.usage {
+        if usage.calls == 0 {
             lines.push("usage: no calls yet".to_string());
         } else {
             lines.push(format!(
-                "usage: {calls} calls · {} in / {} out",
-                grouped(facts.prompt_tokens.unwrap_or(0)),
-                grouped(facts.completion_tokens.unwrap_or(0)),
+                "usage: {} calls · {} in / {} out",
+                usage.calls,
+                grouped(usage.prompt_tokens),
+                grouped(usage.completion_tokens),
             ));
         }
     }
@@ -234,10 +252,12 @@ fn role_name(role: Role) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::PathBuf;
 
     use super::*;
     use crate::channel::{Channel, DeliveryTarget};
+
+    const OWNER_HELP: &str = "Commands:\n  /help    list the commands this chat can run\n  /status  this session: identity, workspace, history, usage and workers (owner only)";
 
     struct Fixture {
         target: DeliveryTarget,
@@ -251,139 +271,133 @@ mod tests {
             Self { target, key }
         }
 
-        fn request<'a>(
-            &'a self,
-            text: &'a str,
-            role: Role,
-            workspace: Option<&'a Path>,
-        ) -> Request<'a> {
+        fn request(&self, role: Role, facts: StatusFacts) -> Request<'_> {
             Request {
-                text,
                 key: &self.key,
                 target: &self.target,
                 role,
                 scope: "chat:telegram:group:default:-100",
-                workspace,
                 sender: Some("Alice"),
-                facts: Facts::default(),
+                facts,
             }
+        }
+
+        /// The answer `text` commands; fails the test by name if it does not.
+        fn answer(&self, text: &str, role: Role, facts: StatusFacts) -> String {
+            let command = identify(text, role)
+                .unwrap_or_else(|| panic!("`{text}` is not a command for {role:?}"));
+            command.answer(&self.request(role, facts))
+        }
+    }
+
+    fn workspace() -> StatusFacts {
+        StatusFacts {
+            workspace: Some(PathBuf::from("/srv/weftic/work/group")),
+            ..StatusFacts::default()
         }
     }
 
     #[test]
     fn help_is_public_and_lists_only_public_commands_for_a_member() {
         let fixture = Fixture::new();
-        let request = fixture.request("/help", Role::Member, None);
 
         assert_eq!(
-            dispatch(&request),
-            Action::Reply("Commands:\n  /help  list the commands this chat can run".to_string())
+            fixture.answer("/help", Role::Member, StatusFacts::default()),
+            "Commands:\n  /help  list the commands this chat can run"
         );
     }
 
     #[test]
     fn help_lists_owner_commands_to_an_owner() {
         let fixture = Fixture::new();
-        let request = fixture.request("/help", Role::Owner, None);
 
         assert_eq!(
-            dispatch(&request),
-            Action::Reply(
-                "Commands:\n  /help    list the commands this chat can run\n  /status  this session: identity, workspace, history, usage and workers (owner only)"
-                    .to_string()
-            )
+            fixture.answer("/help", Role::Owner, StatusFacts::default()),
+            OWNER_HELP
         );
     }
 
     #[test]
     fn a_group_addressed_command_is_still_that_command() {
         let fixture = Fixture::new();
-        let request = fixture.request("  /HELP@weftic_bot please", Role::Owner, None);
 
         assert_eq!(
-            dispatch(&request),
-            Action::Reply(
-                "Commands:\n  /help    list the commands this chat can run\n  /status  this session: identity, workspace, history, usage and workers (owner only)"
-                    .to_string()
-            )
+            fixture.answer(
+                "  /HELP@weftic_bot please",
+                Role::Owner,
+                StatusFacts::default()
+            ),
+            OWNER_HELP
         );
     }
 
     #[test]
     fn status_reports_the_session_to_an_owner() {
         let fixture = Fixture::new();
-        let workspace = Path::new("/srv/weftic/work/group");
-        let request = fixture.request("/status", Role::Owner, Some(workspace));
 
         assert_eq!(
-            dispatch(&request),
-            Action::Reply(
-                "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: /srv/weftic/work/group"
-                    .to_string()
-            )
+            fixture.answer("/status", Role::Owner, workspace()),
+            "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: /srv/weftic/work/group"
         );
     }
 
     #[test]
     fn status_says_unbound_when_the_chat_has_no_workspace() {
         let fixture = Fixture::new();
-        let request = fixture.request("/status", Role::Owner, None);
 
         assert_eq!(
-            dispatch(&request),
-            Action::Reply(
-                "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: (unbound)"
-                    .to_string()
-            )
+            fixture.answer("/status", Role::Owner, StatusFacts::default()),
+            "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: (unbound)"
         );
     }
 
     #[test]
     fn status_reports_history_usage_and_workers() {
         let fixture = Fixture::new();
-        let workspace = Path::new("/srv/weftic/work/group");
         let now = 1_700_000_000_000;
-        let mut request = fixture.request("/status", Role::Owner, Some(workspace));
-        request.facts = Facts {
+        let facts = StatusFacts {
+            workspace: Some(PathBuf::from("/srv/weftic/work/group")),
             thread: Some("telegram:group:default:-100:topic%3A42".to_string()),
-            turns: Some(12),
-            last_active: Some(now - 3 * 60_000),
-            calls: Some(48),
-            prompt_tokens: Some(1_203_411),
-            completion_tokens: Some(34_522),
+            history: Some(History {
+                turns: 12,
+                last_active: Some(Timestamp::from_millis(now - 3 * 60_000)),
+            }),
+            usage: Some(Usage {
+                calls: 48,
+                prompt_tokens: 1_203_411,
+                completion_tokens: 34_522,
+            }),
             workers: Some(2),
-            now: Some(now),
+            now: Some(Timestamp::from_millis(now)),
         };
 
         assert_eq!(
-            dispatch(&request),
-            Action::Reply(
-                "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: /srv/weftic/work/group\nthread: telegram:group:default:-100:topic%3A42\nhistory: 12 turns · last active 3m ago\nusage: 48 calls · 1,203,411 in / 34,522 out\nworkers: 2 running"
-                    .to_string()
-            )
+            fixture.answer("/status", Role::Owner, facts),
+            "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: /srv/weftic/work/group\nthread: telegram:group:default:-100:topic%3A42\nhistory: 12 turns · last active 3m ago\nusage: 48 calls · 1,203,411 in / 34,522 out\nworkers: 2 running"
         );
     }
 
     #[test]
     fn status_of_a_fresh_session_has_no_history_or_calls() {
         let fixture = Fixture::new();
-        let mut request = fixture.request("/status", Role::Owner, None);
-        request.facts = Facts {
-            turns: Some(0),
-            calls: Some(0),
-            prompt_tokens: Some(0),
-            completion_tokens: Some(0),
+        let facts = StatusFacts {
+            history: Some(History {
+                turns: 0,
+                last_active: None,
+            }),
+            usage: Some(Usage {
+                calls: 0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+            }),
             workers: Some(0),
-            now: Some(1_700_000_000_000),
-            ..Facts::default()
+            now: Some(Timestamp::from_millis(1_700_000_000_000)),
+            ..StatusFacts::default()
         };
 
         assert_eq!(
-            dispatch(&request),
-            Action::Reply(
-                "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: (unbound)\nhistory: 0 turns · no activity yet\nusage: no calls yet\nworkers: none running"
-                    .to_string()
-            )
+            fixture.answer("/status", Role::Owner, facts),
+            "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: (unbound)\nhistory: 0 turns · no activity yet\nusage: no calls yet\nworkers: none running"
         );
     }
 
@@ -405,40 +419,34 @@ mod tests {
     fn a_singular_turn_says_turn_not_turns() {
         let fixture = Fixture::new();
         let now = 1_700_000_000_000;
-        let mut request = fixture.request("/status", Role::Owner, None);
-        request.facts = Facts {
-            turns: Some(1),
-            last_active: Some(now - 10_000),
-            now: Some(now),
-            ..Facts::default()
+        let facts = StatusFacts {
+            history: Some(History {
+                turns: 1,
+                last_active: Some(Timestamp::from_millis(now - 10_000)),
+            }),
+            now: Some(Timestamp::from_millis(now)),
+            ..StatusFacts::default()
         };
 
         assert_eq!(
-            dispatch(&request),
-            Action::Reply(
-                "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: (unbound)\nhistory: 1 turn · last active just now"
-                    .to_string()
-            )
+            fixture.answer("/status", Role::Owner, facts),
+            "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: (unbound)\nhistory: 1 turn · last active just now"
         );
     }
 
     #[test]
     fn an_owner_command_is_ordinary_text_for_a_member() {
-        let fixture = Fixture::new();
-        let request = fixture.request("/status", Role::Member, None);
-
-        assert_eq!(dispatch(&request), Action::Ordinary);
+        assert!(
+            identify("/status", Role::Member).is_none(),
+            "an owner-only command must be ordinary text for a member"
+        );
     }
 
     #[test]
     fn an_unknown_or_path_like_slash_is_ordinary_text() {
-        let fixture = Fixture::new();
-
         for text in ["/nope", "/", "/tmp/notes", "hello", ""] {
-            let request = fixture.request(text, Role::Owner, None);
-            assert_eq!(
-                dispatch(&request),
-                Action::Ordinary,
+            assert!(
+                identify(text, Role::Owner).is_none(),
                 "`{text}` should be ordinary"
             );
         }
