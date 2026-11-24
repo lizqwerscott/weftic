@@ -21,6 +21,7 @@ use crate::config::{
     storage::StorageConfig,
     super_agent::SuperAgentConfig,
     system_prompt::SystemPromptConfig,
+    topic_judge::TopicJudgeConfig,
     web::WebConfig,
     webui::WebuiConfig,
     worker::WorkerConfig,
@@ -40,6 +41,7 @@ pub mod spill;
 pub mod storage;
 pub mod super_agent;
 pub mod system_prompt;
+pub mod topic_judge;
 pub mod web;
 pub mod webui;
 pub mod worker;
@@ -59,6 +61,7 @@ pub struct Config {
     pub clock: Clock,
     pub super_agent: SuperAgentConfig,
     pub reply_decision: ReplyDecisionConfig,
+    pub topic_judge: TopicJudgeConfig,
     pub memory: MemoryConfig,
     pub worker: WorkerConfig,
     pub web: WebConfig,
@@ -113,6 +116,18 @@ impl Config {
         if reply_decision.enabled && !super_agent.enabled {
             return Err(anyhow!(
                 "reply_decision.enabled requires super_agent.enabled (the judge wakes the router)"
+            ));
+        }
+
+        let topic_judge = if app_config.contains("topic_judge") {
+            app_config.extract_inner("topic_judge")?
+        } else {
+            TopicJudgeConfig::default()
+        };
+        topic_judge.validate()?;
+        if topic_judge.enabled && !super_agent.enabled {
+            return Err(anyhow!(
+                "topic_judge.enabled requires super_agent.enabled (topics are workers)"
             ));
         }
 
@@ -212,6 +227,7 @@ impl Config {
             clock,
             super_agent,
             reply_decision,
+            topic_judge,
             memory,
             worker,
             web,

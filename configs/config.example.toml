@@ -223,3 +223,20 @@ idle_timeout_secs = 900
 # that worker's next turn, not an event it dropped: the events it still owns
 # are only handed back to the router once the thread stays quiet this long.
 settle_ms = 1000
+
+[topic_judge]
+# A message that no structural rule claims (no reply chain, no clear sender)
+# but still reads like it is aimed at the bot may be placed into one of the
+# chat's live topics. One cheap model call answers "which topic is this",
+# picking only from the topics given; anything else goes to the router.
+# Off by default until you want the extra hop; needs super_agent.enabled.
+enabled = true
+# Hard deadline for that one call; a timeout counts as "no topic".
+timeout_ms = 4000
+# A pick below this confidence is discarded and the router keeps the message.
+min_confidence = 0.6
+# One call per (chat, sender) at most this often; another sender in the same
+# chat is not blocked by this person's cooldown.
+cooldown_secs = 30
+# Hard cap for one chat regardless of senders; spam cannot spend more.
+max_per_10min = 20

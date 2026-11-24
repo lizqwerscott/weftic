@@ -31,6 +31,7 @@ use crate::session::Session;
 use crate::session::history::{SessionTurn, TurnStatus};
 use crate::session::resolver::SessionResolver;
 use crate::thread::{ChatDescriptor, ChatId};
+use crate::topic_judge::{LiveTopic, TopicGate, TopicJudge, TopicOutcome, TopicRequest};
 use crate::workspace::{Room, WorkspaceResolver};
 
 const SESSION_QUEUE: usize = 16;
@@ -119,6 +120,8 @@ pub struct SessionManager {
     /// Soft reply decision; `None` keeps the hard-trigger-only gate.
     reply_decision: Option<ReplyDecisionConfig>,
     judge: Option<ReplyJudge>,
+    /// Chooses which live topic owns a message nothing structural claimed.
+    topic_judge: Option<Arc<TopicJudge>>,
     review_state: Arc<Mutex<ReviewState>>,
 }
 
@@ -158,6 +161,7 @@ impl SessionManager {
             downloads: None,
             reply_decision: None,
             judge: None,
+            topic_judge: None,
             review_state: Arc::new(Mutex::new(ReviewState::default())),
         }
     }
@@ -189,6 +193,15 @@ impl SessionManager {
     pub fn with_reply_decision(mut self, config: ReplyDecisionConfig) -> Self {
         self.judge = Some(ReplyJudge::new(self.engine.model(), config.clone()));
         self.reply_decision = Some(config);
+        self
+    }
+
+    /// Let the topic judge place a message that no structural rule claimed.
+    pub fn with_topic_judge(
+        mut self,
+        config: crate::config::topic_judge::TopicJudgeConfig,
+    ) -> Self {
+        self.topic_judge = Some(Arc::new(TopicJudge::new(self.engine.model(), config)));
         self
     }
 
@@ -316,13 +329,20 @@ impl SessionManager {
                     // A chat can run several topics; the message goes to the
                     // one worker that owns it, and only when that is
                     // unambiguous. Otherwise the router decides.
-                    let owner = crate::topic::owner(
+                    let mut owner = crate::topic::owner(
                         &self.database,
                         &stored,
                         &thread,
                         crate::topic::now_ms(),
                     )
                     .await?;
+                    // A message nobody structurally owns may still continue
+                    // one of the topics this chat is running.
+                    if owner.is_none()
+                        && let crate::event::EventOrigin::Platform(platform) = &stored.event.origin
+                    {
+                        owner = self.judge_topic(&stored, &thread, platform).await;
+                    }
                     if let Some(owner) = owner
                         && workers
                             .deliver(&owner, &thread, text, event_id, classifiable)
@@ -477,6 +497,182 @@ impl SessionManager {
                 Ok(IngestOutcome::Turn { event_id })
             }
         }
+    }
+
+    /// Ask the topic judge which live topic owns this message, if any. Best
+    /// effort: every failure leaves the message to the router.
+    async fn judge_topic(
+        &self,
+        stored: &crate::database::events::StoredEvent,
+        thread: &crate::thread::ThreadId,
+        platform: &crate::event::PlatformEvent,
+    ) -> Option<String> {
+        let judge = self.topic_judge.as_ref()?;
+        let live = match self.database.live_workers_for(thread).await {
+            Ok(live) => live,
+            Err(error) => {
+                warn!(target: "topic_judge", "reading the live topics failed: {error:#}");
+                return None;
+            }
+        };
+        if live.is_empty() {
+            return None;
+        }
+        let now = crate::event::Timestamp::now();
+        let body = crate::projection::event_body(&stored.event);
+        if !self.topic_candidate(platform, &body, &live, now) {
+            return None;
+        }
+        let sender = platform
+            .envelope
+            .sender_name
+            .clone()
+            .unwrap_or_else(|| platform.envelope.sender_platform_id.clone());
+        match judge.permit(thread.as_str(), &sender) {
+            TopicGate::Allowed => {}
+            gate => {
+                let cause = match gate {
+                    TopicGate::Cooldown => "cooldown",
+                    _ => "budget",
+                };
+                self.record_decision(
+                    stored.id,
+                    thread.as_str(),
+                    "topic",
+                    cause,
+                    false,
+                    None,
+                    "the topic judge is not spending a call right now",
+                )
+                .await;
+                return None;
+            }
+        }
+        let mut roots = Vec::with_capacity(live.len());
+        for worker in &live {
+            let root = match worker.trigger_event_id {
+                Some(id) => self
+                    .database
+                    .get_event(crate::event::EventId(id as u64))
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|record| record.event.plain_text())
+                    .unwrap_or_default(),
+                None => String::new(),
+            };
+            roots.push(root);
+        }
+        let topics: Vec<LiveTopic> = live
+            .iter()
+            .zip(roots.iter())
+            .map(|(worker, root)| LiveTopic {
+                id: worker.id.clone(),
+                brief: worker.brief.clone(),
+                owner: worker.owner_sender.clone(),
+                last_active: crate::event::Timestamp::from_millis(worker.last_active_at),
+                root: root.clone(),
+            })
+            .collect();
+        let request = TopicRequest {
+            chat: thread.as_str(),
+            sender: &sender,
+            when: platform.envelope.date,
+            now,
+            text: &body,
+            topics: &topics,
+        };
+        match judge.choose(&request).await {
+            TopicOutcome::Picked {
+                topic,
+                confidence,
+                reason,
+            } => {
+                self.record_decision(
+                    stored.id,
+                    thread.as_str(),
+                    "topic",
+                    "picked",
+                    true,
+                    Some(confidence),
+                    &reason,
+                )
+                .await;
+                tracing::info!(target: "topic_judge", "{topic} takes `{}`: {reason}", thread);
+                Some(topic)
+            }
+            TopicOutcome::NoTopic { confidence, reason } => {
+                self.record_decision(
+                    stored.id,
+                    thread.as_str(),
+                    "topic",
+                    "no_topic",
+                    false,
+                    Some(confidence),
+                    &reason,
+                )
+                .await;
+                None
+            }
+            TopicOutcome::Failed { failure, detail } => {
+                self.record_decision(
+                    stored.id,
+                    thread.as_str(),
+                    "topic",
+                    failure.as_str(),
+                    false,
+                    None,
+                    &detail,
+                )
+                .await;
+                None
+            }
+        }
+    }
+
+    /// Cheap rules that decide whether a message is worth a judge call: it
+    /// has to be aimed at the bot, or arrive while a topic is hot *and* read
+    /// like a request. Anything else goes to the router unjudged.
+    fn topic_candidate(
+        &self,
+        platform: &crate::event::PlatformEvent,
+        body: &str,
+        live: &[crate::database::workers::WorkerRecord],
+        now: crate::event::Timestamp,
+    ) -> bool {
+        let envelope = &platform.envelope;
+        if envelope.mentions.iter().any(|mention| mention.is_self) {
+            return true;
+        }
+        if envelope
+            .bot
+            .as_ref()
+            .is_some_and(|bot| envelope.replies_to(&bot.platform_id))
+        {
+            return true;
+        }
+        let config = self.reply_decision.as_ref();
+        let named = config.is_some_and(|config| {
+            let text = body.to_lowercase();
+            config
+                .names
+                .iter()
+                .any(|name| !name.is_empty() && text.contains(&name.to_lowercase()))
+        });
+        if named {
+            return true;
+        }
+        let hot_ms = config
+            .map(|config| (config.followup_secs as i64) * 1_000)
+            .unwrap_or(120_000)
+            .max(1_000);
+        let hot = live
+            .iter()
+            .any(|worker| now.as_millis() - worker.last_active_at <= hot_ms);
+        hot && config.is_some_and(|config| {
+            config.heuristic_enabled
+                && crate::access::heuristic_score(body) >= config.heuristic_threshold
+        })
     }
 
     /// Whether this thread may spend a judge call now: per-thread cooldown,
@@ -3211,6 +3407,236 @@ mod tests {
         assert!(
             rendered.contains("消息 #"),
             "the follow-up does not say which message it is: {rendered}"
+        );
+    }
+    #[tokio::test]
+    async fn the_judge_hands_an_addressed_message_to_its_topic() {
+        let sample = event("sample");
+        let thread = crate::thread::thread_of(&sample).unwrap();
+
+        let router_model = ScriptedModel::new(vec![
+            tool_call_events(
+                "d1",
+                "dispatch",
+                serde_json::json!({"thread": thread.to_string(), "trigger": "m1", "note": "修 CI", "name": "修 CI"}),
+            ),
+            text_events("已派单"),
+            // The topic judge answers on the router's model; its verdict names
+            // the topic it believes this message belongs to.
+            text_events(r#"{"target": "w1", "confidence": 0.9, "reason": "还是 CI 这件事"}"#),
+            text_events("收到报告"),
+        ]);
+        let worker_model = ScriptedModel::new(vec![
+            tool_call_events(
+                "r1",
+                "report",
+                serde_json::json!({"digest": "日志在 artifacts 里", "intent": "done"}),
+            ),
+            text_events("w1 reported"),
+        ]);
+
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let media = Arc::new(MediaStore::new(crate::workspace::temp_base("judge-media")).unwrap());
+        let prompts = || {
+            SystemPromptManager::new(
+                &SystemPromptConfig {
+                    character_path: PathBuf::from("./characters/default.md"),
+                },
+                ["router".to_string(), "worker_task".to_string()],
+            )
+            .unwrap()
+        };
+        let workers = crate::worker::WorkerManager::new(
+            database.clone(),
+            crate::workspace::temp_base("judge-workers"),
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                idle_timeout: std::time::Duration::from_secs(120),
+                settle: std::time::Duration::from_millis(50),
+                max_topics_per_chat: 10,
+            },
+            Clock::utc(),
+        );
+        let mut tools = ToolRouter::new();
+        tools.register_builtin_tools().unwrap();
+        tools
+            .register(crate::tools::dispatch::DispatchTool::new(
+                workers.clone(),
+                false,
+            ))
+            .unwrap();
+        tools
+            .register(crate::tools::report::ReportTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::handback::HandbackTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::resume::ResumeTaskTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::close::CloseTaskTool::new(workers.clone()))
+            .unwrap();
+        let router_engine = Arc::new(AgentEngine::new(
+            router_model.clone(),
+            media.clone(),
+            tools.clone(),
+            prompts(),
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+        let worker_engine = Arc::new(AgentEngine::new(
+            worker_model.clone(),
+            media,
+            tools,
+            prompts(),
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+        workers.attach_engine(worker_engine).unwrap();
+
+        let sender = MockChannelSender::new();
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Webui, MockRuntime::outbound(sender.clone()));
+        let registry = Arc::new(registry);
+        let mut templates = HashMap::new();
+        templates.insert(Channel::Webui, ChannelTemplates::uniform("telegram_direct"));
+        let resolver = SessionResolver::new(
+            crate::workspace::temp_base("judge-session"),
+            templates,
+            registry.clone(),
+            Permissions::default(),
+            AccessPolicy::default(),
+        );
+        let config = crate::config::super_agent::SuperAgentConfig {
+            batch_window_ms: 50,
+            ..Default::default()
+        };
+        let router = crate::router::registry(
+            router_engine.clone(),
+            database.clone(),
+            registry,
+            &config,
+            crate::workspace::temp_base("judge-router"),
+            Clock::utc(),
+        );
+        workers.attach_router(router.clone()).unwrap();
+        let manager = SessionManager::new(
+            router_engine,
+            resolver,
+            "main",
+            database.clone(),
+            Arc::new(MediaStore::new(crate::workspace::temp_base("judge-media-2")).unwrap()),
+            Clock::utc(),
+        )
+        .with_router(router)
+        .with_workers(workers.clone())
+        .with_topic_judge(crate::config::topic_judge::TopicJudgeConfig::default());
+
+        let (reply, reply_rx) = oneshot::channel();
+        manager
+            .ingest(
+                event_to("webui", "@bot 修 CI"),
+                Arc::new(RecordingSink::default()),
+                reply,
+            )
+            .await
+            .unwrap();
+        assert!(reply_rx.await.unwrap().is_ok());
+
+        let mut rooted = false;
+        for _ in 0..250 {
+            if !database.live_workers_for(&thread).await.unwrap().is_empty() {
+                rooted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(rooted, "the dispatch never rooted a topic");
+
+        // Someone else — not the person who rooted the topic — asks a follow-up
+        // aimed at the bot. No reply chain points at w1, so only the judge can
+        // tell that this belongs to the CI topic.
+        let mut second = Event::platform_text(
+            DeliveryTarget::direct(Channel::Webui, "default", "webui"),
+            ActorRef::new("member_c"),
+            "webui".to_string(),
+            "@bot 帮我看看 CI 日志在哪",
+        );
+        let crate::event::EventOrigin::Platform(platform) = &mut second.origin else {
+            panic!("helper must build a platform event");
+        };
+        platform.envelope.mentions.push(crate::event::Mention {
+            actor: Some(ActorRef::new("member_bot")),
+            platform_id: Some("bot".to_string()),
+            username: Some("weftic_bot".to_string()),
+            name: "weftic_bot".to_string(),
+            is_bot: true,
+            is_self: true,
+        });
+
+        let (reply, reply_rx) = oneshot::channel();
+        let outcome = manager
+            .ingest(second, Arc::new(RecordingSink::default()), reply)
+            .await
+            .unwrap();
+        let second_id = match outcome {
+            IngestOutcome::Dispatched { event_id } => event_id,
+            other => panic!("expected Dispatched, got {other:?}"),
+        };
+        assert!(reply_rx.await.unwrap().is_ok());
+
+        let (_, events) = database
+            .list_events(EventQuery {
+                route: None,
+                thread: Some(thread.as_str().to_string()),
+                channel: None,
+                limit: 10,
+                offset: 0,
+            })
+            .await
+            .unwrap();
+        let routed = events.iter().find(|record| record.id == second_id).unwrap();
+        assert_eq!(
+            routed.route, "direct",
+            "the judge did not hand it to a topic"
+        );
+
+        let decisions = database
+            .reply_decisions(Some(thread.as_str()), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(decisions.len(), 1, "one decision for the judged message");
+        assert_eq!(decisions[0].cause, "topic");
+        assert_eq!(decisions[0].outcome, "picked");
+        assert_eq!(decisions[0].confidence, Some(0.9));
+
+        let judge = request_json(&router_model, 2);
+        assert!(
+            judge.contains("[topics]") && judge.contains("w1"),
+            "the judge saw no topic to pick: {judge}"
+        );
+        assert!(
+            judge.contains("帮我看看 CI 日志在哪"),
+            "the judge missed the text: {judge}"
+        );
+
+        let mut rendered = String::new();
+        for _ in 0..250 {
+            let history = database
+                .load_history(&SessionKey::from("agent:main:worker:w1"))
+                .await
+                .unwrap();
+            rendered = format!("{:?}", history.to_chat_request());
+            if rendered.contains("帮我看看 CI 日志在哪") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            rendered.contains("帮我看看 CI 日志在哪"),
+            "the judged message never reached w1: {rendered}"
         );
     }
     #[tokio::test]

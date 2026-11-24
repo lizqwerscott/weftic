@@ -262,6 +262,9 @@ async fn main() -> Result<()> {
     if config.reply_decision.enabled {
         manager = manager.with_reply_decision(config.reply_decision.clone());
     }
+    if config.topic_judge.enabled {
+        manager = manager.with_topic_judge(config.topic_judge.clone());
+    }
     let manager = Arc::new(manager);
 
     // Each channel's inbound loop gets its own task, so one slow channel can't

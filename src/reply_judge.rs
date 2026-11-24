@@ -58,6 +58,8 @@ pub enum JudgeFailure {
     LowConfidence,
     Unavailable,
     EmptyText,
+    /// The judge named a topic that is not on the list it was given.
+    UnknownTarget,
 }
 
 impl JudgeFailure {
@@ -69,6 +71,7 @@ impl JudgeFailure {
             Self::LowConfidence => "low_confidence",
             Self::Unavailable => "unavailable",
             Self::EmptyText => "empty_text",
+            Self::UnknownTarget => "unknown_target",
         }
     }
 }
