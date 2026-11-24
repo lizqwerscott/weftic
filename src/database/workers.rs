@@ -674,6 +674,33 @@ impl Database {
         .await
     }
 
+    /// Other workers that still own this event and are still live, i.e. who
+    /// else the user is still waiting on for it. Empty when this worker is the
+    /// only one holding it.
+    pub async fn event_owners_elsewhere(
+        &self,
+        event_id: EventId,
+        worker_id: &str,
+    ) -> Result<Vec<String>> {
+        let worker_id = worker_id.to_owned();
+        let event = as_i64(event_id);
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT owned.worker_id
+                   FROM worker_events owned
+                   JOIN worker_state worker ON worker.id = owned.worker_id
+                  WHERE owned.event_id = ?1
+                    AND owned.worker_id <> ?2
+                    AND owned.status = 'owned'
+                    AND worker.status IN ('running', 'idle')
+                  ORDER BY owned.worker_id",
+            )?;
+            let rows = stmt.query_map(params![event, worker_id], |row| row.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
     pub async fn worker_event_status(
         &self,
         worker_id: &str,

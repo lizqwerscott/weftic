@@ -180,12 +180,29 @@ impl WorkerManager {
                 .for_workspace(&scope, workspace, Room::Worker("selection".to_owned()))
                 .await?;
         }
-        if let Some(id) = self
+        // One worker per thread. Two workers on one thread would both receive
+        // every direct event and both answer it, so the router would relay two
+        // versions of the same reply. A router that wants different hands has
+        // to close the worker it has first.
+        if let Some(existing) = self
             .database
-            .live_worker_for_trigger(&thread, trigger.0 as i64)
+            .live_workers_for(&thread)
             .await?
+            .into_iter()
+            .next()
         {
-            return Ok((id, true));
+            if existing.trigger_event_id == Some(trigger.0 as i64) {
+                return Ok((existing.id, true));
+            }
+            let name = if existing.name.trim().is_empty() {
+                existing.brief.as_str()
+            } else {
+                existing.name.as_str()
+            };
+            bail!(
+                "thread {thread} already has live worker {} ({name}); a second worker would answer the same events twice — answer or ignore the event yourself, or close that worker first",
+                existing.id
+            );
         }
         let stored = self
             .database
@@ -406,20 +423,24 @@ impl WorkerManager {
             .await?
             .ok_or_else(|| anyhow!("session `{session_key}` is not a worker"))?;
         let thread = ThreadId::from(worker.thread_id.clone());
-        let answered = self
-            .database
-            .settle_owned_worker_events(&worker.id, "answered", None, self.now())
-            .await?;
+        // A ledger that says `answered` for words nobody received is the bug
+        // the ledger exists to prevent, so the events are settled only after
+        // the router has taken the words.
+        let answered = self.database.owned_worker_events(&worker.id).await?;
         let say = WorkerSay {
             worker_id: worker.id.clone(),
             thread: worker.thread_id.clone(),
             text: text.to_owned(),
-            event_ids: answered,
+            event_ids: answered.clone(),
         };
-        match self.router_for(&thread).await {
-            Some(router) => router.submit_say(say).await?,
-            None => bail!("no router is attached to relay this"),
-        }
+        let router = self
+            .router_for(&thread)
+            .await
+            .ok_or_else(|| anyhow!("no router is attached to relay this"))?;
+        router.submit_say(say).await?;
+        self.database
+            .settle_worker_events(&worker.id, &answered, "answered", None, self.now())
+            .await?;
         Ok(worker.id)
     }
 
@@ -453,26 +474,41 @@ impl WorkerManager {
         } else {
             format!("分身 {} 说这些事件不属于它的任务：{reason}", worker.id)
         };
+        let mut handed = Vec::new();
         for id in &declined {
-            let stored = match self.database.get_event(*id).await {
-                Ok(Some(stored)) => stored,
-                Ok(None) => continue,
+            let holders = self
+                .database
+                .event_owners_elsewhere(*id, &worker.id)
+                .await
+                .unwrap_or_default();
+            if !holders.is_empty() {
+                // The event stays off the router's plate: another live worker
+                // still owes the user an answer for it, and two answers to one
+                // message is exactly what the ledger is here to stop.
+                handed.push(format!(
+                    "m{} (left to {}, which still owns it)",
+                    id.0,
+                    holders.join(", ")
+                ));
+                continue;
+            }
+            match self.database.get_event(*id).await {
+                Ok(Some(stored)) => {
+                    if let Some(router) = &router
+                        && let Err(error) =
+                            router.submit_with_note(stored, Some(note.clone())).await
+                    {
+                        warn!(target: "worker", "handing declined event m{} back failed: {error:#}", id.0);
+                    }
+                }
+                Ok(None) => {}
                 Err(error) => {
                     warn!(target: "worker", "loading declined event m{} failed: {error:#}", id.0);
-                    continue;
                 }
-            };
-            if let Some(router) = &router
-                && let Err(error) = router.submit_with_note(stored, Some(note.clone())).await
-            {
-                warn!(target: "worker", "handing declined event m{} back failed: {error:#}", id.0);
             }
+            handed.push(format!("m{}", id.0));
         }
-        Ok(declined
-            .iter()
-            .map(|id| format!("m{}", id.0))
-            .collect::<Vec<_>>()
-            .join(", "))
+        Ok(handed.join(", "))
     }
 
     /// The settle window: a worker's leftover ownership only becomes a miss
@@ -520,19 +556,10 @@ impl WorkerManager {
     /// nothing can no longer swallow it. `excerpt` is its last words, which
     /// tell the router whether the silence was an answer or an oversight.
     async fn settle_turn(&self, id: &str, thread: &ThreadId, excerpt: &str) {
-        let events = match self
-            .database
-            .settle_owned_worker_events(
-                id,
-                "missed",
-                Some("turn ended without an exit"),
-                self.now(),
-            )
-            .await
-        {
+        let events = match self.database.owned_worker_events(id).await {
             Ok(events) => events,
             Err(error) => {
-                warn!(target: "worker", "settling worker {id} events failed: {error:#}");
+                warn!(target: "worker", "reading worker {id} owned events failed: {error:#}");
                 return;
             }
         };
@@ -540,8 +567,8 @@ impl WorkerManager {
             return;
         }
         let mut stored = Vec::new();
-        for event in events {
-            match self.database.get_event(event).await {
+        for event in &events {
+            match self.database.get_event(*event).await {
                 Ok(Some(stored_event)) => stored.push(stored_event),
                 Ok(None) => {}
                 Err(error) => {
@@ -556,15 +583,29 @@ impl WorkerManager {
             excerpt: excerpt.trim().chars().take(400).collect(),
             retried: false,
         };
-        match self.router_for(thread).await {
-            Some(router) => {
-                if let Err(error) = router.submit_unresolved(unresolved).await {
-                    warn!(target: "worker", "handing worker {id} events back failed: {error:#}");
-                }
-            }
-            None => {
-                warn!(target: "worker", "worker {id} left events unsettled and no router is attached")
-            }
+        let Some(router) = self.router_for(thread).await else {
+            warn!(target: "worker", "worker {id} left events unsettled and no router is attached");
+            return;
+        };
+        if let Err(error) = router.submit_unresolved(unresolved).await {
+            warn!(target: "worker", "handing worker {id} events back failed: {error:#}");
+            return;
+        }
+        // The ledger moves only after the router has the batch: settling first
+        // would let a dying channel leave events looking handled while nobody
+        // ever saw them. Left owned, the next wait point hands them over again.
+        if let Err(error) = self
+            .database
+            .settle_worker_events(
+                id,
+                &events,
+                "missed",
+                Some("turn ended without an exit"),
+                self.now(),
+            )
+            .await
+        {
+            warn!(target: "worker", "settling worker {id} events failed: {error:#}");
         }
     }
 
@@ -584,11 +625,6 @@ impl WorkerManager {
             reason
         };
         let now = self.now();
-        // Handing the whole thread back releases every event this worker still
-        // owned, so nothing stays stuck in its ledger.
-        self.database
-            .settle_owned_worker_events(&worker.id, "declined", Some(digest), now)
-            .await?;
         let report = self
             .database
             .append_worker_report(&worker.id, &thread, "handback", digest, &[], now)
@@ -596,6 +632,12 @@ impl WorkerManager {
         if let Some(router) = self.router_for(&thread).await {
             router.submit_report(report).await?;
         }
+        // Handing the whole thread back releases every event this worker still
+        // owned, so nothing stays stuck in its ledger; the release is recorded
+        // only once the router has the report.
+        self.database
+            .settle_owned_worker_events(&worker.id, "declined", Some(digest), now)
+            .await?;
         // A worker may follow several threads; hand back all of them.
         self.database.unsubscribe_all(&worker.id).await?;
         self.finish(&worker.id, "handed_back").await;
@@ -622,10 +664,6 @@ impl WorkerManager {
 
         let thread = ThreadId::from(worker.thread_id.clone());
         let now = self.now();
-        // A report is the worker taking responsibility for what it read.
-        self.database
-            .settle_owned_worker_events(&worker.id, "reported", None, now)
-            .await?;
         let report = self
             .database
             .append_worker_report(&worker.id, &thread, intent, digest, refs, now)
@@ -635,6 +673,11 @@ impl WorkerManager {
             Some(router) => router.submit_report(report).await?,
             None => warn!(target: "worker", "report persisted but no router is attached"),
         }
+        // A report is the worker taking responsibility for what it read, and
+        // the ledger says so only once the router has the report.
+        self.database
+            .settle_owned_worker_events(&worker.id, "reported", None, now)
+            .await?;
 
         Ok(worker.id)
     }
@@ -1581,6 +1624,127 @@ mod tests {
         assert!(
             prompt.contains("查黄仁勋回归英伟达了吗"),
             "the old transcript should be reloaded: {prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_say_the_router_never_took_leaves_its_events_owned() {
+        let workers = settle_worker("say-no-router", Duration::from_millis(10)).await;
+        let thread = ThreadId::from("telegram:group:default:-100:group");
+        workers
+            .database
+            .record_worker_event("w1", &thread, EventId(152), Timestamp::from_millis(0))
+            .await
+            .unwrap();
+
+        let key = crate::channel::SessionKey::from("agent:main:worker:w1");
+        let error = workers.say(&key, "没钱就别梭哈").await.unwrap_err();
+        assert_eq!(error.to_string(), "no router is attached to relay this");
+        assert_eq!(
+            workers.database.owned_worker_events("w1").await.unwrap(),
+            vec![EventId(152)],
+            "words nobody received must not settle the ledger"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missed_event_stays_owned_when_the_router_is_gone() {
+        let workers = settle_worker("miss-no-router", Duration::from_millis(10)).await;
+        let thread = ThreadId::from("telegram:group:default:-100:group");
+        workers
+            .database
+            .record_worker_event("w1", &thread, EventId(152), Timestamp::from_millis(0))
+            .await
+            .unwrap();
+
+        workers.settle_turn("w1", &thread, "……").await;
+        assert_eq!(
+            workers.database.owned_worker_events("w1").await.unwrap(),
+            vec![EventId(152)],
+            "an undelivered batch must leave the event owned so the next wait point retries"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_thread_with_a_live_worker_refuses_a_second_dispatch() {
+        let workers = settle_worker("one-worker-per-thread", Duration::from_millis(10)).await;
+        let thread = ThreadId::from("telegram:group:default:-100:group");
+
+        let error = workers
+            .dispatch_task(
+                thread.clone(),
+                EventId(150),
+                String::new(),
+                "抄底".to_string(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "thread telegram:group:default:-100:group already has live worker w1 (盯盘); a second worker would answer the same events twice — answer or ignore the event yourself, or close that worker first"
+        );
+        assert_eq!(
+            workers
+                .database
+                .live_workers_for(&thread)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_declined_event_stays_with_the_other_worker_that_owns_it() {
+        let workers = settle_worker("decline-shared", Duration::from_millis(10)).await;
+        let thread = ThreadId::from("telegram:group:default:-100:group");
+        workers
+            .database
+            .create_worker(&WorkerRecord {
+                id: "w2".to_string(),
+                kind: "task".to_string(),
+                thread_id: thread.to_string(),
+                session_key: "agent:main:worker:w2".to_string(),
+                role: "ops".to_string(),
+                status: "idle".to_string(),
+                brief: "抄底".to_string(),
+                name: "抄底".to_string(),
+                trigger_event_id: Some(150),
+                scope: String::new(),
+                last_active_at: 0,
+                closed_at: None,
+                resume_count: 0,
+                close_reason: String::new(),
+                created_at: 0,
+                finished_at: None,
+            })
+            .await
+            .unwrap();
+        for worker in ["w1", "w2"] {
+            workers
+                .database
+                .record_worker_event(worker, &thread, EventId(152), Timestamp::from_millis(0))
+                .await
+                .unwrap();
+        }
+
+        let key = crate::channel::SessionKey::from("agent:main:worker:w1");
+        let left = workers.decline(&key, &[152], "这不是我的活").await.unwrap();
+        assert_eq!(left, "m152 (left to w2, which still owns it)");
+        assert_eq!(
+            workers.database.owned_worker_events("w2").await.unwrap(),
+            vec![EventId(152)],
+            "the second worker still owes the user an answer"
+        );
+        assert_eq!(
+            workers
+                .database
+                .worker_event_status("w1", EventId(152))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("declined")
         );
     }
 }
