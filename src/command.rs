@@ -26,6 +26,10 @@ pub struct Command {
     pub visibility: Visibility,
     /// One line for `/help`.
     pub summary: &'static str,
+    /// Whether the answer reads [`Facts`] from the database. Static answers
+    /// must not cost a query for every inbound message, so only `/status` sets
+    /// this and the caller reads facts just before running it.
+    pub needs_facts: bool,
     pub run: fn(&Request<'_>) -> String,
 }
 
@@ -34,15 +38,37 @@ pub const COMMANDS: &[Command] = &[
         name: "help",
         visibility: Visibility::Public,
         summary: "list the commands this chat can run",
+        needs_facts: false,
         run: help,
     },
     Command {
         name: "status",
         visibility: Visibility::Owner,
-        summary: "this session's key, role, scope and workspace (owner only)",
+        summary: "this session: identity, workspace, history, usage and workers (owner only)",
+        needs_facts: true,
         run: status,
     },
 ];
+
+/// Read-only facts a command may report, all best effort: a failed read drops
+/// its line instead of failing the command.
+#[derive(Debug, Clone, Default)]
+pub struct Facts {
+    /// The topic (thread) the event landed in, for group chats.
+    pub thread: Option<String>,
+    /// Turns recorded in the transcript.
+    pub turns: Option<usize>,
+    /// Last recorded activity, epoch milliseconds.
+    pub last_active: Option<i64>,
+    /// Model calls and the tokens they spent on this session.
+    pub calls: Option<u64>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    /// Workers running in this event's scope.
+    pub workers: Option<usize>,
+    /// "Now" for relative times, epoch milliseconds; tests pin it.
+    pub now: Option<i64>,
+}
 
 /// Everything a stateless command may read. `workspace` is the chat's bound
 /// directory when one has been materialised; commands never create it.
@@ -54,6 +80,7 @@ pub struct Request<'a> {
     pub scope: &'a str,
     pub workspace: Option<&'a Path>,
     pub sender: Option<&'a str>,
+    pub facts: Facts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,23 +91,23 @@ pub enum Action {
     Ordinary,
 }
 
-pub fn dispatch(request: &Request<'_>) -> Action {
-    let Some(name) = name_of(request.text) else {
-        return Action::Ordinary;
-    };
-    let Some(command) = COMMANDS
+/// The command `text` names, if this role may run it. The caller asks this
+/// first so it can skip the [`Facts`] queries unless the answer needs them.
+pub fn identify(text: &str, role: Role) -> Option<&'static Command> {
+    let name = name_of(text)?;
+    let command = COMMANDS
         .iter()
-        .find(|command| command.name.eq_ignore_ascii_case(name))
-    else {
-        return Action::Ordinary;
-    };
-    if command.visibility == Visibility::Owner && request.role != Role::Owner {
-        // An unauthorized command is not an error to report; it is text that
-        // was never a command, so the model sees it like any other message.
-        return Action::Ordinary;
-    }
+        .find(|command| command.name.eq_ignore_ascii_case(name))?;
+    // An unauthorized command is not an error to report; it is text that was
+    // never a command, so the model sees it like any other message.
+    (command.visibility == Visibility::Public || role == Role::Owner).then_some(command)
+}
 
-    Action::Reply((command.run)(request))
+pub fn dispatch(request: &Request<'_>) -> Action {
+    match identify(request.text, request.role) {
+        Some(command) => Action::Reply((command.run)(request)),
+        None => Action::Ordinary,
+    }
 }
 
 /// The command name in `text`, if the line starts with one.
@@ -122,15 +149,80 @@ fn status(request: &Request<'_>) -> String {
         Some(path) => path.display().to_string(),
         None => "(unbound)".to_string(),
     };
-    format!(
-        "session: {}\nchannel: {} {}\nsender: {}\nrole: {}\nscope: {}\nworkspace: {workspace}",
-        request.key,
-        request.target.channel(),
-        request.target.chat_type(),
-        request.sender.unwrap_or("(unknown)"),
-        role_name(request.role),
-        request.scope,
-    )
+    let mut lines = vec![
+        format!("session: {}", request.key),
+        format!(
+            "channel: {} {}",
+            request.target.channel(),
+            request.target.chat_type()
+        ),
+        format!("sender: {}", request.sender.unwrap_or("(unknown)")),
+        format!("role: {}", role_name(request.role)),
+        format!("scope: {}", request.scope),
+        format!("workspace: {workspace}"),
+    ];
+
+    let facts = &request.facts;
+    if let Some(thread) = &facts.thread {
+        lines.push(format!("thread: {thread}"));
+    }
+    if let Some(turns) = facts.turns {
+        let last = match (facts.last_active, facts.now) {
+            (Some(at), Some(now)) => format!("last active {}", relative(now - at)),
+            _ => "no activity yet".to_string(),
+        };
+        lines.push(format!(
+            "history: {turns} turn{} · {last}",
+            if turns == 1 { "" } else { "s" }
+        ));
+    }
+    if let Some(calls) = facts.calls {
+        if calls == 0 {
+            lines.push("usage: no calls yet".to_string());
+        } else {
+            lines.push(format!(
+                "usage: {calls} calls · {} in / {} out",
+                grouped(facts.prompt_tokens.unwrap_or(0)),
+                grouped(facts.completion_tokens.unwrap_or(0)),
+            ));
+        }
+    }
+    if let Some(workers) = facts.workers {
+        lines.push(if workers == 0 {
+            "workers: none running".to_string()
+        } else {
+            format!("workers: {workers} running")
+        });
+    }
+
+    lines.join("\n")
+}
+
+/// A past instant as an owner would say it: `just now`, `3m ago`, `2h ago`.
+fn relative(millis: i64) -> String {
+    let minutes = millis.max(0) / 60_000;
+    if minutes < 1 {
+        "just now".to_string()
+    } else if minutes < 60 {
+        format!("{minutes}m ago")
+    } else if minutes < 60 * 24 {
+        format!("{}h ago", minutes / 60)
+    } else {
+        format!("{}d ago", minutes / (60 * 24))
+    }
+}
+
+/// Token counts with thousands separators, so a large bill stays readable.
+fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 fn role_name(role: Role) -> &'static str {
@@ -173,6 +265,7 @@ mod tests {
                 scope: "chat:telegram:group:default:-100",
                 workspace,
                 sender: Some("Alice"),
+                facts: Facts::default(),
             }
         }
     }
@@ -196,7 +289,7 @@ mod tests {
         assert_eq!(
             dispatch(&request),
             Action::Reply(
-                "Commands:\n  /help    list the commands this chat can run\n  /status  this session's key, role, scope and workspace (owner only)"
+                "Commands:\n  /help    list the commands this chat can run\n  /status  this session: identity, workspace, history, usage and workers (owner only)"
                     .to_string()
             )
         );
@@ -210,7 +303,7 @@ mod tests {
         assert_eq!(
             dispatch(&request),
             Action::Reply(
-                "Commands:\n  /help    list the commands this chat can run\n  /status  this session's key, role, scope and workspace (owner only)"
+                "Commands:\n  /help    list the commands this chat can run\n  /status  this session: identity, workspace, history, usage and workers (owner only)"
                     .to_string()
             )
         );
@@ -240,6 +333,90 @@ mod tests {
             dispatch(&request),
             Action::Reply(
                 "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: (unbound)"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn status_reports_history_usage_and_workers() {
+        let fixture = Fixture::new();
+        let workspace = Path::new("/srv/weftic/work/group");
+        let now = 1_700_000_000_000;
+        let mut request = fixture.request("/status", Role::Owner, Some(workspace));
+        request.facts = Facts {
+            thread: Some("telegram:group:default:-100:topic%3A42".to_string()),
+            turns: Some(12),
+            last_active: Some(now - 3 * 60_000),
+            calls: Some(48),
+            prompt_tokens: Some(1_203_411),
+            completion_tokens: Some(34_522),
+            workers: Some(2),
+            now: Some(now),
+        };
+
+        assert_eq!(
+            dispatch(&request),
+            Action::Reply(
+                "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: /srv/weftic/work/group\nthread: telegram:group:default:-100:topic%3A42\nhistory: 12 turns · last active 3m ago\nusage: 48 calls · 1,203,411 in / 34,522 out\nworkers: 2 running"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn status_of_a_fresh_session_has_no_history_or_calls() {
+        let fixture = Fixture::new();
+        let mut request = fixture.request("/status", Role::Owner, None);
+        request.facts = Facts {
+            turns: Some(0),
+            calls: Some(0),
+            prompt_tokens: Some(0),
+            completion_tokens: Some(0),
+            workers: Some(0),
+            now: Some(1_700_000_000_000),
+            ..Facts::default()
+        };
+
+        assert_eq!(
+            dispatch(&request),
+            Action::Reply(
+                "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: (unbound)\nhistory: 0 turns · no activity yet\nusage: no calls yet\nworkers: none running"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn relative_times_and_token_groups_read_like_an_owner_says_them() {
+        assert_eq!(relative(-5), "just now");
+        assert_eq!(relative(0), "just now");
+        assert_eq!(relative(59_000), "just now");
+        assert_eq!(relative(90_000), "1m ago");
+        assert_eq!(relative(3_600_000), "1h ago");
+        assert_eq!(relative(2 * 86_400_000), "2d ago");
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1_000), "1,000");
+        assert_eq!(grouped(1_203_411), "1,203,411");
+    }
+
+    #[test]
+    fn a_singular_turn_says_turn_not_turns() {
+        let fixture = Fixture::new();
+        let now = 1_700_000_000_000;
+        let mut request = fixture.request("/status", Role::Owner, None);
+        request.facts = Facts {
+            turns: Some(1),
+            last_active: Some(now - 10_000),
+            now: Some(now),
+            ..Facts::default()
+        };
+
+        assert_eq!(
+            dispatch(&request),
+            Action::Reply(
+                "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: (unbound)\nhistory: 1 turn · last active just now"
                     .to_string()
             )
         );

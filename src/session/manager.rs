@@ -11,7 +11,7 @@ use tracing::warn;
 
 use crate::access::{Admission, SoftTrigger};
 use crate::agent_engine::AgentEngine;
-use crate::channel::SessionKey;
+use crate::channel::{ChannelChatType, DeliveryTarget, SessionKey};
 use crate::clock::Clock;
 use crate::command::{self, Action};
 use crate::config::reply_decision::ReplyDecisionConfig;
@@ -542,14 +542,25 @@ impl SessionManager {
                 None
             }
         };
+        let role = self.resolver.role_for(&platform.target);
+        // Only an answer that declares `needs_facts` pays for the reads; every
+        // other inbound message (and every other command) stays query-free.
+        let facts = match command::identify(&text, role) {
+            Some(command) if command.needs_facts => {
+                self.status_facts(key, &platform.target, scope, stored.id)
+                    .await
+            }
+            _ => command::Facts::default(),
+        };
         let request = command::Request {
             text: &text,
             key,
             target: &platform.target,
-            role: self.resolver.role_for(&platform.target),
+            role,
             scope,
             workspace: workspace.as_ref().map(|record| record.path.as_path()),
             sender: platform.envelope.sender_name.as_deref(),
+            facts,
         };
         let Action::Reply(answer) = command::dispatch(&request) else {
             return Ok(None);
@@ -569,6 +580,62 @@ impl SessionManager {
         Ok(Some(IngestOutcome::Command {
             event_id: stored.id,
         }))
+    }
+
+    /// The read-only facts `/status` reports. Best effort: a failed read drops
+    /// its line instead of failing the answer.
+    async fn status_facts(
+        &self,
+        key: &SessionKey,
+        target: &DeliveryTarget,
+        scope: &str,
+        event: EventId,
+    ) -> command::Facts {
+        // A topic is a thread only in groups; a direct chat's thread is
+        // plumbing the owner does not need.
+        let thread = if target.chat_type() == ChannelChatType::Group {
+            match self.database.event_thread(event).await {
+                Ok(thread) => thread,
+                Err(error) => {
+                    warn!(target: "command", "reading the event thread failed: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let stats = match self.database.session_stats(key).await {
+            Ok(stats) => Some(stats),
+            Err(error) => {
+                warn!(target: "command", "reading the session stats failed: {error:#}");
+                None
+            }
+        };
+        let usage = match self.database.session_usage(key).await {
+            Ok(usage) => Some(usage),
+            Err(error) => {
+                warn!(target: "command", "reading the session usage failed: {error:#}");
+                None
+            }
+        };
+        let workers = match self.database.running_task_count_in_scope(scope).await {
+            Ok(workers) => Some(workers),
+            Err(error) => {
+                warn!(target: "command", "counting the running workers failed: {error:#}");
+                None
+            }
+        };
+
+        command::Facts {
+            thread,
+            turns: stats.as_ref().map(|stats| stats.turn_count),
+            last_active: stats.as_ref().and_then(|stats| stats.last_active),
+            calls: usage.as_ref().map(|usage| usage.calls),
+            prompt_tokens: usage.as_ref().map(|usage| usage.prompt_tokens),
+            completion_tokens: usage.as_ref().map(|usage| usage.completion_tokens),
+            workers,
+            now: Some(Timestamp::now().as_millis()),
+        }
     }
 
     /// Ask the topic judge which live topic owns this message, if any. Best
@@ -1728,13 +1795,16 @@ mod tests {
         assert_eq!(sent.len(), 1, "one direct answer");
         let text = &sent[0].text;
         let lines = text.lines().collect::<Vec<_>>();
-        assert_eq!(lines.len(), 6, "reply: {text}");
+        assert_eq!(lines.len(), 9, "reply: {text}");
         assert_eq!(lines[0], "session: agent:main:telegram:default:direct:42");
         assert_eq!(lines[1], "channel: telegram direct");
         assert_eq!(lines[2], "sender: (unknown)");
         assert_eq!(lines[3], "role: owner");
         assert!(lines[4].starts_with("scope: "), "reply: {text}");
         assert_eq!(lines[5], "workspace: (unbound)");
+        assert_eq!(lines[6], "history: 0 turns · no activity yet");
+        assert_eq!(lines[7], "usage: no calls yet");
+        assert_eq!(lines[8], "workers: none running");
 
         assert!(
             model.requests().is_empty(),
