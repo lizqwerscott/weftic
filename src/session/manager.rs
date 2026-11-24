@@ -289,7 +289,16 @@ impl SessionManager {
                     (&self.workers, crate::thread::thread_of(&stored.event))
                 {
                     let text = crate::projection::event_text(&stored.event);
-                    if workers.deliver(&thread, text, event_id).await {
+                    // Only a message a person typed is something a worker can
+                    // owe an answer to; stickers, bot posts and service events
+                    // ride along as context and never enter its ledger.
+                    let classifiable = matches!(
+                        &stored.event.origin,
+                        crate::event::EventOrigin::Platform(platform)
+                            if platform.kind == crate::event::PlatformKind::Message
+                                && platform.envelope.bot.is_none()
+                    );
+                    if workers.deliver(&thread, text, event_id, classifiable).await {
                         self.database.mark_event_route(event_id, "direct").await?;
                         // The fast path skips the router's tool call, not its
                         // view of the thread: keep a cheap observation so the

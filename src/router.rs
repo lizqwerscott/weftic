@@ -39,16 +39,47 @@ use crate::projection::{self, Projected, Roster};
 use crate::reply_eval::ReplyEvaluator;
 use crate::session::history::SessionTurn;
 use crate::session::{ChannelBinding, Session, SessionSpec};
+use crate::thread::ThreadId;
 use crate::tools::message::MessageTool;
-use crate::tools::outbound::ChannelOutbound;
+use crate::tools::outbound::{ChannelOutbound, Outbound};
 use crate::workspace::{Room, WorkspaceResolver};
 
-/// What the router is woken for: a platform event, or a worker report.
+/// What the router is woken for: a platform event, a worker report, a
+/// worker's words for the user, or events a worker left unanswered.
 enum RouterInput {
     /// The event, plus an optional note from the reply-decision judge so the
     /// router sees why an un-mentioned message woke it.
     Event(StoredEvent, Option<String>),
     Report(WorkerReport),
+    Say(WorkerSay),
+    Unresolved(UnresolvedBatch),
+}
+
+/// One utterance a worker wants the user to hear. The router chooses when and
+/// among what it goes out; it may not rewrite the words.
+pub struct WorkerSay {
+    pub worker_id: String,
+    pub thread: String,
+    pub text: String,
+    /// Events this say answered, for the reply ledger. Empty when the worker
+    /// spoke on a turn that was not about a direct event.
+    pub event_ids: Vec<EventId>,
+}
+
+/// Events a worker read and left without an exit (no say, report, decline or
+/// handback). They are back with the router, which owes each one an answer or
+/// an explicit ignore: silence on both layers is the bug this exists to stop.
+#[derive(Clone)]
+pub struct UnresolvedBatch {
+    pub worker_id: String,
+    pub thread: String,
+    pub events: Vec<StoredEvent>,
+    /// The worker's last words, so the router can tell an answer it forgot to
+    /// hand over from an oversight.
+    pub excerpt: String,
+    /// True once this batch has already been re-enqueued; a second miss is
+    /// logged rather than retried forever.
+    pub retried: bool,
 }
 
 /// How many observations the router may carry between turns. Older ones are
@@ -94,6 +125,24 @@ impl RouterHandle {
     pub async fn submit_report(&self, report: WorkerReport) -> Result<()> {
         self.tx
             .send(RouterInput::Report(report))
+            .await
+            .map_err(|_| anyhow!("the router task has stopped"))
+    }
+
+    /// A worker spoke: its words join the next batch for relay. The router
+    /// still decides how they reach the user, never what they say.
+    pub async fn submit_say(&self, say: WorkerSay) -> Result<()> {
+        self.tx
+            .send(RouterInput::Say(say))
+            .await
+            .map_err(|_| anyhow!("the router task has stopped"))
+    }
+
+    /// Events a worker never answered come back here. Each one must be covered
+    /// by a message or an ignore in the turn this batch triggers.
+    pub async fn submit_unresolved(&self, batch: UnresolvedBatch) -> Result<()> {
+        self.tx
+            .send(RouterInput::Unresolved(batch))
             .await
             .map_err(|_| anyhow!("the router task has stopped"))
     }
@@ -231,6 +280,9 @@ fn spawn(
     options: RouterOptions,
 ) -> RouterHandle {
     let (tx, rx) = mpsc::channel(256);
+    // The task keeps its own sender so a dropped unresolved batch can be
+    // re-enqueued after the batch that was supposed to answer it.
+    let task_tx = tx.clone();
     let observed = Arc::new(Mutex::new(VecDeque::new()));
     let window = Duration::from_millis(config.batch_window_ms);
     let max_batch = config.max_batch;
@@ -249,6 +301,7 @@ fn spawn(
             max_batch,
             scope,
             task_observed,
+            task_tx,
             rx,
             options,
         )
@@ -270,6 +323,7 @@ async fn run(
     max_batch: usize,
     scope: String,
     observed: Arc<Mutex<VecDeque<StoredEvent>>>,
+    tx: mpsc::Sender<RouterInput>,
     mut rx: mpsc::Receiver<RouterInput>,
     options: RouterOptions,
 ) {
@@ -292,6 +346,9 @@ async fn run(
             return;
         }
     };
+    // One outbound handle for the whole router: the message tool sends through
+    // it, and so does the host when it has to relay a worker verbatim itself.
+    let outbound: Arc<dyn Outbound> = Arc::new(ChannelOutbound::new(registry.clone(), database.clone()));
     let spec = SessionSpec {
         key: key.clone(),
         workspace_policy: view.policy(),
@@ -310,7 +367,7 @@ async fn run(
             ToolGroup::Media,
         ],
         speaker: true,
-        outbound: Some(Arc::new(ChannelOutbound::new(registry, database.clone()))),
+        outbound: Some(outbound.clone()),
     };
 
     let mut session = match Session::new_with_history(spec, history) {
@@ -343,6 +400,8 @@ async fn run(
 
         let mut events = Vec::new();
         let mut reports = Vec::new();
+        let mut says = Vec::new();
+        let mut unresolved = Vec::new();
         let mut notes = Vec::new();
         for input in batch {
             match input {
@@ -353,6 +412,8 @@ async fn run(
                     events.push(event);
                 }
                 RouterInput::Report(report) => reports.push(report),
+                RouterInput::Say(say) => says.push(say),
+                RouterInput::Unresolved(batch) => unresolved.push(batch),
             }
         }
 
@@ -383,7 +444,11 @@ async fn run(
             notes,
             observed_events,
             reports,
+            says,
+            unresolved,
             &sink,
+            &outbound,
+            &tx,
             options.reply_decision.as_ref(),
             &options.memory,
         )
@@ -511,6 +576,76 @@ fn report_block(reports: &[WorkerReport]) -> Option<String> {
     Some(lines.join("\n"))
 }
 
+/// What the workers want the user to hear. This is their own wording: the
+/// router's only job is to get it out, not to rewrite or summarize it.
+fn say_block(says: &[WorkerSay]) -> Option<String> {
+    if says.is_empty() {
+        return None;
+    }
+    let mut lines = vec!["[你的分身想对用户说的话 · 原样发出]".to_string()];
+    for say in says {
+        let head = if say.event_ids.is_empty() {
+            format!("- {}", say.worker_id)
+        } else {
+            format!(
+                "- {} 回应 {}",
+                say.worker_id,
+                say.event_ids
+                    .iter()
+                    .map(|id| format!("m{}", id.0))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        lines.push(format!("{head}：{}", say.text.trim()));
+    }
+    Some(lines.join("\n"))
+}
+
+/// Events a worker read and never brought to an exit. The router owes each of
+/// them an answer or an ignore this turn; the host checks that it does.
+fn unresolved_block(batches: &[UnresolvedBatch]) -> Option<String> {
+    if batches.is_empty() {
+        return None;
+    }
+    let mut lines = vec!["[没被接住的事件 · 本轮必须处理]".to_string()];
+    for batch in batches {
+        let ids = batch
+            .events
+            .iter()
+            .map(|event| format!("m{}", event.id.0))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if ids.is_empty() {
+            continue;
+        }
+        let first = batch.events.first().map(|event| {
+            let mut text = event.event.plain_text().replace('\n', " ");
+            if text.chars().count() > 120 {
+                text = text.chars().take(120).collect::<String>() + "…";
+            }
+            text
+        });
+        let tail = if batch.excerpt.trim().is_empty() {
+            String::new()
+        } else {
+            let mut excerpt = batch.excerpt.trim().replace('\n', " ");
+            if excerpt.chars().count() > 200 {
+                excerpt = excerpt.chars().take(200).collect::<String>() + "…";
+            }
+            format!("；它最后说：{excerpt}")
+        };
+        lines.push(format!(
+            "- 分身 {} 看完了 {ids}{}，没有回复也没有交回{tail}",
+            batch.worker_id,
+            first
+                .map(|text| format!("「{text}」"))
+                .unwrap_or_default()
+        ));
+    }
+    (lines.len() > 1).then(|| lines.join("\n"))
+}
+
 /// Up to three sleeping tasks in this scope that this batch might be
 /// continuing: the ones on the batch's own threads first, then the most
 /// recently active. The router decides whether to wake one, ask, or ignore.
@@ -601,27 +736,40 @@ async fn flush(
     notes: Vec<(EventId, String)>,
     observed: Vec<StoredEvent>,
     reports: Vec<WorkerReport>,
+    says: Vec<WorkerSay>,
+    unresolved: Vec<UnresolvedBatch>,
     sink: &Arc<dyn OutputSink>,
+    outbound: &Arc<dyn Outbound>,
+    tx: &mpsc::Sender<RouterInput>,
     reply_decision: Option<&ReplyDecisionConfig>,
     memory: &MemoryConfig,
 ) -> Result<()> {
     // Observations never wake the router on their own; they only ride along
-    // with a batch that an event or a report already triggered.
-    if events.is_empty() && reports.is_empty() {
+    // with a batch that an event, a report, a say or an unresolved batch
+    // already triggered.
+    if events.is_empty() && reports.is_empty() && says.is_empty() && unresolved.is_empty() {
         return Ok(());
     }
 
     let event_count = events.len();
     let report_count = reports.len();
     let reports_block = report_block(&reports);
+    let says_block = say_block(&says);
+    let unresolved_block = unresolved_block(&unresolved);
     let observations = observed_block(database, &observed).await;
     let (message, carrier, source_event_id, now) = if events.is_empty() {
         let mut parts = Vec::new();
-        if let Some(observations) = &observations {
-            parts.push(observations.clone());
+        if let Some(unresolved_block) = &unresolved_block {
+            parts.push(unresolved_block.clone());
+        }
+        if let Some(says) = &says_block {
+            parts.push(says.clone());
         }
         if let Some(reports) = &reports_block {
             parts.push(reports.clone());
+        }
+        if let Some(observations) = &observations {
+            parts.push(observations.clone());
         }
         let text = parts.join("\n\n");
         let now = Timestamp::from_millis(clock.now().unix_timestamp() * 1000);
@@ -711,6 +859,14 @@ async fn flush(
             text.push_str("\n\n");
             text.push_str(reports);
         }
+        if let Some(unresolved_block) = &unresolved_block {
+            text.push_str("\n\n");
+            text.push_str(unresolved_block);
+        }
+        if let Some(says) = &says_block {
+            text.push_str("\n\n");
+            text.push_str(says);
+        }
         if let Some(sleeping) = dormant_block(database, &session.scope(), &threads, clock, 3).await
         {
             text.push_str("\n\n");
@@ -723,6 +879,11 @@ async fn flush(
         .run_turn(session, message, carrier, source_event_id, sink, now)
         .await
         .map_err(|error| anyhow!("router turn failed: {error}"))?;
+
+    // The host checks the turn rather than trusting it: a worker's words go
+    // out unless the router actually sent them, and no unresolved event is
+    // allowed to fall through unanswered.
+    enforce(says, &unresolved, &turn, database, outbound, tx).await;
 
     if let Some(config) = reply_decision
         && config.self_eval
@@ -776,6 +937,182 @@ async fn flush(
     Ok(())
 }
 
+/// The host's own check on a router turn, so a mistake in the prompt cannot
+/// swallow a message again. A worker's words go out unless the router really
+/// sent them; every unresolved event is accounted for by a message or an
+/// explicit ignore, and comes back once when it is not.
+async fn enforce(
+    says: Vec<WorkerSay>,
+    unresolved: &[UnresolvedBatch],
+    turn: &SessionTurn,
+    database: &Arc<Database>,
+    outbound: &Arc<dyn Outbound>,
+    tx: &mpsc::Sender<RouterInput>,
+) {
+    let delivered = delivered_texts(turn);
+    for say in says {
+        let text = say.text.trim();
+        if text.is_empty() || delivered.iter().any(|sent| sent.contains(text)) {
+            continue;
+        }
+        let thread = ThreadId::from(say.thread.clone());
+        match outbound.send(&thread, text, None).await {
+            Ok(sent) => {
+                info!(
+                    target: "router",
+                    "relayed worker {} word for word as {}",
+                    say.worker_id,
+                    sent.id
+                );
+                if let Some(first) = say.event_ids.first()
+                    && let Err(error) = database
+                        .append_reply_decision(
+                            first.0 as i64,
+                            &say.thread,
+                            "worker_say",
+                            "say_forced",
+                            true,
+                            None,
+                            "the router did not relay the worker's words, so the host sent them",
+                        )
+                        .await
+                {
+                    warn!(target: "reply", "recording a forced relay failed: {error:#}");
+                }
+            }
+            Err(error) => warn!(
+                target: "router",
+                "relaying worker {} failed: {error:#}",
+                say.worker_id
+            ),
+        }
+    }
+
+    let ignored = ignored_events(turn);
+    for batch in unresolved {
+        if batch.events.is_empty() {
+            continue;
+        }
+        let covered = !delivered.is_empty()
+            || batch
+                .events
+                .iter()
+                .all(|event| ignored.contains(&event.id));
+        if covered {
+            continue;
+        }
+        if !batch.retried {
+            let again = UnresolvedBatch {
+                retried: true,
+                ..batch.clone()
+            };
+            if tx.send(RouterInput::Unresolved(again)).await.is_err() {
+                warn!(target: "router", "re-queueing unresolved events failed: the router stopped");
+            }
+            continue;
+        }
+        warn!(
+            target: "router",
+            "unresolved events from worker {} were dropped twice",
+            batch.worker_id
+        );
+        for event in &batch.events {
+            if let Err(error) = database
+                .append_reply_decision(
+                    event.id.0 as i64,
+                    &batch.thread,
+                    "worker_unresolved",
+                    "unresolved_dropped",
+                    false,
+                    None,
+                    "the router neither answered nor ignored this event",
+                )
+                .await
+            {
+                warn!(target: "reply", "recording a dropped event failed: {error:#}");
+            }
+        }
+    }
+}
+
+/// The texts the router really delivered this turn: a message tool call whose
+/// response carries the success prefix. Claiming to have sent is not sending.
+fn delivered_texts(turn: &SessionTurn) -> Vec<String> {
+    let sent: HashSet<&str> = turn
+        .steps()
+        .iter()
+        .flat_map(|step| step.data().content.iter())
+        .filter_map(|part| match part {
+            ContentPart::ToolResponse(response)
+                if response.content.starts_with(MessageTool::SENT_PREFIX) =>
+            {
+                Some(response.call_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut texts = Vec::new();
+    for step in turn.steps() {
+        for part in step.data().content.iter() {
+            let ContentPart::ToolCall(call) = part else {
+                continue;
+            };
+            if call.fn_name != "message" || !sent.contains(call.call_id.as_str()) {
+                continue;
+            }
+            let Some(object) = call.fn_arguments.as_object() else {
+                continue;
+            };
+            if object.get("action").and_then(|value| value.as_str()) != Some("send") {
+                continue;
+            }
+            if let Some(text) = object.get("text").and_then(|value| value.as_str()) {
+                texts.push(text.to_string());
+            }
+        }
+    }
+    texts
+}
+
+/// The events the router explicitly triaged with a successful `ignore`.
+fn ignored_events(turn: &SessionTurn) -> HashSet<EventId> {
+    let succeeded: HashSet<&str> = turn
+        .steps()
+        .iter()
+        .flat_map(|step| step.data().content.iter())
+        .filter_map(|part| match part {
+            ContentPart::ToolResponse(response) if response.content.starts_with("ignored") => {
+                Some(response.call_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut ignored = HashSet::new();
+    for step in turn.steps() {
+        for part in step.data().content.iter() {
+            let ContentPart::ToolCall(call) = part else {
+                continue;
+            };
+            if call.fn_name != "ignore" || !succeeded.contains(call.call_id.as_str()) {
+                continue;
+            }
+            let Some(object) = call.fn_arguments.as_object() else {
+                continue;
+            };
+            let Some(ids) = object.get("event_ids").and_then(|value| value.as_array()) else {
+                continue;
+            };
+            for id in ids {
+                if let Some(id) = id.as_u64() {
+                    ignored.insert(EventId(id));
+                }
+            }
+        }
+    }
+    ignored
+}
 /// Score each reply the router actually delivered on a judge-admitted turn.
 /// Best effort: one detached task per thread, failures only logged.
 fn self_evaluate(

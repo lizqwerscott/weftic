@@ -15,7 +15,7 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, bail};
-use genai::chat::ChatMessage;
+use genai::chat::{ChatMessage, ContentPart};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
@@ -31,7 +31,8 @@ use crate::event::{
 };
 use crate::output::{NullSink, OutputSink};
 use crate::permissions::{Mode, Role, ToolGroup};
-use crate::router::{RouterHandle, RouterRegistry};
+use crate::router::{RouterHandle, RouterRegistry, UnresolvedBatch, WorkerSay};
+use crate::session::history::SessionTurn;
 use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::thread::ThreadId;
 use crate::workspace::{Room, WorkspaceResolver};
@@ -326,10 +327,25 @@ impl WorkerManager {
         rx
     }
 
+    fn now(&self) -> Timestamp {
+        Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000)
+    }
+
     /// The fast path: a thread with live workers skips the router and every
     /// live worker sees the event. Returns false when nothing could be
     /// enqueued, so the caller falls back to the router queue.
-    pub async fn deliver(&self, thread: &ThreadId, text: String, event_id: EventId) -> bool {
+    ///
+    /// `classifiable` is true for a message a person typed: it enters the
+    /// ownership ledger, so the event cannot be silently dropped even if the
+    /// worker never answers it. Stickers, bot posts and service events are
+    /// delivered for context but never become something a worker owes an exit.
+    pub async fn deliver(
+        &self,
+        thread: &ThreadId,
+        text: String,
+        event_id: EventId,
+        classifiable: bool,
+    ) -> bool {
         let workers = match self.database.live_workers_for(thread).await {
             Ok(workers) => workers,
             Err(error) => {
@@ -337,6 +353,7 @@ impl WorkerManager {
                 return false;
             }
         };
+        let now = self.now();
         let mut delivered = 0;
         for worker in workers {
             let sender = self.inboxes.lock().unwrap().get(&worker.id).cloned();
@@ -349,12 +366,154 @@ impl WorkerManager {
                 .is_ok()
             {
                 delivered += 1;
+                if classifiable
+                    && let Err(error) = self
+                        .database
+                        .record_worker_event(&worker.id, thread, event_id, now)
+                        .await
+                {
+                    warn!(
+                        target: "worker",
+                        "recording event m{} for worker {} failed: {error:#}",
+                        event_id.0,
+                        worker.id
+                    );
+                }
                 if let Err(error) = self.database.set_worker_status(&worker.id, "running").await {
                     warn!(target: "worker", "marking worker {} running failed: {error:#}", worker.id);
                 }
             }
         }
         delivered > 0
+    }
+
+    /// A worker speaks. Its words are not rewritten: the router relays them
+    /// verbatim through the one outbound path. The events this turn answered
+    /// leave the ledger as `answered`.
+    pub async fn say(&self, session_key: &SessionKey, text: &str) -> Result<String> {
+        let text = text.trim();
+        if text.is_empty() {
+            bail!("say needs something to send");
+        }
+        let worker = self
+            .database
+            .worker_by_session(session_key)
+            .await?
+            .ok_or_else(|| anyhow!("session `{session_key}` is not a worker"))?;
+        let thread = ThreadId::from(worker.thread_id.clone());
+        let answered = self
+            .database
+            .settle_owned_worker_events(&worker.id, "answered", None, self.now())
+            .await?;
+        let say = WorkerSay {
+            worker_id: worker.id.clone(),
+            thread: worker.thread_id.clone(),
+            text: text.to_owned(),
+            event_ids: answered,
+        };
+        match self.router_for(&thread).await {
+            Some(router) => router.submit_say(say).await?,
+            None => bail!("no router is attached to relay this"),
+        }
+        Ok(worker.id)
+    }
+
+    /// A worker rules that these events are not its own. The subscription
+    /// stays; each event goes back to the router as a normal event, with the
+    /// worker's reason attached, so the router can answer or dispatch it.
+    pub async fn decline(
+        &self,
+        session_key: &SessionKey,
+        event_ids: &[u64],
+        reason: &str,
+    ) -> Result<String> {
+        let worker = self
+            .database
+            .worker_by_session(session_key)
+            .await?
+            .ok_or_else(|| anyhow!("session `{session_key}` is not a worker"))?;
+        let reason = reason.trim();
+        let ids = event_ids.iter().map(|id| EventId(*id)).collect::<Vec<_>>();
+        let declined = self
+            .database
+            .settle_worker_events(&worker.id, &ids, "declined", Some(reason), self.now())
+            .await?;
+        if declined.is_empty() {
+            bail!("none of those events are yours to decline");
+        }
+        let thread = ThreadId::from(worker.thread_id.clone());
+        let router = self.router_for(&thread).await;
+        let note = if reason.is_empty() {
+            format!("分身 {} 说这些事件不属于它的任务", worker.id)
+        } else {
+            format!("分身 {} 说这些事件不属于它的任务：{reason}", worker.id)
+        };
+        for id in &declined {
+            let stored = match self.database.get_event(*id).await {
+                Ok(Some(stored)) => stored,
+                Ok(None) => continue,
+                Err(error) => {
+                    warn!(target: "worker", "loading declined event m{} failed: {error:#}", id.0);
+                    continue;
+                }
+            };
+            if let Some(router) = &router
+                && let Err(error) = router.submit_with_note(stored, Some(note.clone())).await
+            {
+                warn!(target: "worker", "handing declined event m{} back failed: {error:#}", id.0);
+            }
+        }
+        Ok(declined
+            .iter()
+            .map(|id| format!("m{}", id.0))
+            .collect::<Vec<_>>()
+            .join(", "))
+    }
+
+    /// The wait-point sweep. Whatever the worker still owns after its turn is
+    /// handed back to the router: a worker that read a message and said
+    /// nothing can no longer swallow it. `excerpt` is its last words, which
+    /// tell the router whether the silence was an answer or an oversight.
+    async fn settle_turn(&self, id: &str, thread: &ThreadId, excerpt: &str) {
+        let events = match self
+            .database
+            .settle_owned_worker_events(id, "missed", Some("turn ended without an exit"), self.now())
+            .await
+        {
+            Ok(events) => events,
+            Err(error) => {
+                warn!(target: "worker", "settling worker {id} events failed: {error:#}");
+                return;
+            }
+        };
+        if events.is_empty() {
+            return;
+        }
+        let mut stored = Vec::new();
+        for event in events {
+            match self.database.get_event(event).await {
+                Ok(Some(stored_event)) => stored.push(stored_event),
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(target: "worker", "loading event m{} for settle failed: {error:#}", event.0);
+                }
+            }
+        }
+        let unresolved = UnresolvedBatch {
+            worker_id: id.to_owned(),
+            thread: thread.as_str().to_owned(),
+            events: stored,
+            excerpt: excerpt.trim().chars().take(400).collect(),
+            retried: false,
+        };
+        match self.router_for(thread).await {
+            Some(router) => {
+                if let Err(error) = router.submit_unresolved(unresolved).await {
+                    warn!(target: "worker", "handing worker {id} events back failed: {error:#}");
+                }
+            }
+            None => warn!(target: "worker", "worker {id} left events unsettled and no router is attached"),
+        }
     }
 
     /// A worker decides a thread event is outside its scope: it stops
@@ -372,7 +531,12 @@ impl WorkerManager {
         } else {
             reason
         };
-        let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
+        let now = self.now();
+        // Handing the whole thread back releases every event this worker still
+        // owned, so nothing stays stuck in its ledger.
+        self.database
+            .settle_owned_worker_events(&worker.id, "declined", Some(digest), now)
+            .await?;
         let report = self
             .database
             .append_worker_report(&worker.id, &thread, "handback", digest, &[], now)
@@ -405,7 +569,11 @@ impl WorkerManager {
         }
 
         let thread = ThreadId::from(worker.thread_id.clone());
-        let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
+        let now = self.now();
+        // A report is the worker taking responsibility for what it read.
+        self.database
+            .settle_owned_worker_events(&worker.id, "reported", None, now)
+            .await?;
         let report = self
             .database
             .append_worker_report(&worker.id, &thread, intent, digest, refs, now)
@@ -708,10 +876,18 @@ impl WorkerManager {
         let mut jobs = crate::jobs::global().subscribe();
         let worker_session = key.as_str().to_owned();
         let mut status = "done";
+        let mut last_said = String::new();
         loop {
             let input = match next.take() {
                 Some(input) => input,
                 None => {
+                    // The wait point: this worker is done for now, so whatever
+                    // it still owns after its last turn goes back to the
+                    // router. A worker with a live background job is not
+                    // waiting yet and may still answer on its own turn.
+                    if !crate::jobs::global().has_live(&worker_session) {
+                        self.settle_turn(&id, &thread, &last_said).await;
+                    }
                     let wait = async {
                         loop {
                             tokio::select! {
@@ -745,6 +921,7 @@ impl WorkerManager {
                 warn!(target: "worker", "marking worker {id} running failed: {error:#}");
             }
             let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
+            let direct = input.event_id;
             let result = engine
                 .run_turn(
                     &session,
@@ -772,9 +949,22 @@ impl WorkerManager {
                     {
                         warn!(target: "worker", "persisting worker {id} usage failed: {error:#}");
                     }
+                    let exited = exiting_tool(&turn).is_some();
+                    last_said = last_assistant_text(&turn);
                     session.append_turn(turn);
                     if let Err(error) = self.database.touch_worker(&id, now).await {
                         warn!(target: "worker", "marking worker {id} active failed: {error:#}");
+                    }
+                    // A turn that read a direct event owes it an exit. When the
+                    // model just talked instead, that talk is the answer: it
+                    // becomes a say, so the router can relay it word for word
+                    // instead of the user never hearing it.
+                    if direct.is_some()
+                        && !exited
+                        && !last_said.trim().is_empty()
+                        && let Err(error) = self.say(&key, &last_said).await
+                    {
+                        warn!(target: "worker", "worker {id} could not say its answer: {error:#}");
                     }
                 }
                 Err(error) => {
@@ -802,6 +992,10 @@ impl WorkerManager {
             }
         }
 
+        // The last wait point: a worker that ends with events it never
+        // answered hands them back rather than taking them to its grave.
+        self.settle_turn(&id, &thread, &last_said).await;
+
         // Flip the status before dropping the inbox: a delivery that races us
         // must see `done` and fall back to the router, not into a dead channel.
         // A closed task was already ended by `close_task`; do not overwrite it.
@@ -825,6 +1019,35 @@ fn short_name(name: &str, brief: &str) -> String {
     let one = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     one.chars().take(40).collect()
 }
+/// Whether the turn ended by choosing what happens to the events it read.
+/// Any of these tools is an explicit decision; silence is not.
+fn exiting_tool(turn: &SessionTurn) -> Option<&str> {
+    turn.steps()
+        .iter()
+        .flat_map(|step| step.data().content.iter())
+        .find_map(|part| match part {
+            ContentPart::ToolCall(call)
+                if matches!(
+                    call.fn_name.as_str(),
+                    "say" | "report" | "decline" | "handback"
+                ) =>
+            {
+                Some(call.fn_name.as_str())
+            }
+            _ => None,
+        })
+}
+
+/// The words the worker ended its turn with, which are what it meant to say.
+fn last_assistant_text(turn: &SessionTurn) -> String {
+    turn.steps()
+        .iter()
+        .rev()
+        .find(|step| step.data().role.to_string() == "Assistant")
+        .map(|step| step.data().content.texts().join(""))
+        .unwrap_or_default()
+}
+
 /// The worker's first message: the original trigger, not a rewritten brief.
 fn source_block(
     id: u64,
