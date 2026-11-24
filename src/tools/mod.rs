@@ -17,7 +17,6 @@ pub mod read;
 pub mod read_media;
 pub mod report;
 pub mod resume;
-pub mod say;
 pub mod scope_access;
 pub mod send_file;
 pub mod watch;
@@ -501,8 +500,8 @@ mod tests {
     }
 
     #[test]
-    fn the_worker_voice_rides_with_report_and_ignore_stays_with_the_router() {
-        assert_eq!(crate::tools::say::SayTool::GROUP, ToolGroup::Report);
+    fn the_worker_exits_ride_with_report_and_ignore_stays_with_the_router() {
+        assert_eq!(crate::tools::report::ReportTool::GROUP, ToolGroup::Report);
         assert_eq!(crate::tools::decline::DeclineTool::GROUP, ToolGroup::Report);
         assert_eq!(
             crate::tools::ignore::IgnoreTool::GROUP,

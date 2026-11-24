@@ -2502,7 +2502,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_worker_that_only_talks_still_reaches_the_user() {
+    async fn a_worker_that_only_talks_gets_its_words_to_the_router() {
         let sender = MockChannelSender::new();
         let sample = event("sample");
         let thread = crate::thread::thread_of(&sample).unwrap();
@@ -2514,14 +2514,20 @@ mod tests {
                 serde_json::json!({"thread": thread.to_string(), "trigger": "m1", "note": "陪聊", "name": "陪聊"}),
             ),
             text_events("已派单"),
-            // The router says nothing about the worker's words: the host has to.
-            text_events("（不说话）"),
+            // The worker answered in prose without an exit: the router is told
+            // about the event it owes and speaks for the worker.
+            tool_call_events(
+                "r1",
+                "message",
+                serde_json::json!({"action": "send", "text": "这个表情包好可爱，我记下了", "thread": thread.to_string()}),
+            ),
+            text_events("好了"),
         ]);
         let worker_model =
             ScriptedModel::new(vec![text_events("收到"), text_events("这个表情包好可爱")]);
 
         let database = Arc::new(Database::in_memory().await.unwrap());
-        let media = Arc::new(MediaStore::new(crate::workspace::temp_base("say-media")).unwrap());
+        let media = Arc::new(MediaStore::new(crate::workspace::temp_base("talk-media")).unwrap());
         let prompts = || {
             SystemPromptManager::new(
                 &SystemPromptConfig {
@@ -2533,7 +2539,7 @@ mod tests {
         };
         let workers = crate::worker::WorkerManager::new(
             database.clone(),
-            crate::workspace::temp_base("say-workers"),
+            crate::workspace::temp_base("talk-workers"),
             "worker_task".to_string(),
             4,
             Clock::utc(),
@@ -2550,9 +2556,6 @@ mod tests {
             .unwrap();
         tools
             .register(crate::tools::report::ReportTool::new(workers.clone()))
-            .unwrap();
-        tools
-            .register(crate::tools::say::SayTool::new(workers.clone()))
             .unwrap();
         tools
             .register(crate::tools::decline::DeclineTool::new(workers.clone()))
@@ -2584,7 +2587,7 @@ mod tests {
         let mut templates = HashMap::new();
         templates.insert(Channel::Webui, ChannelTemplates::uniform("telegram_direct"));
         let resolver = SessionResolver::new(
-            crate::workspace::temp_base("say-session"),
+            crate::workspace::temp_base("talk-session"),
             templates,
             registry.clone(),
             Permissions::default(),
@@ -2599,7 +2602,7 @@ mod tests {
             database.clone(),
             registry,
             &config,
-            crate::workspace::temp_base("say-router"),
+            crate::workspace::temp_base("talk-router"),
             Clock::utc(),
         );
         workers.attach_router(router.clone()).unwrap();
@@ -2608,7 +2611,7 @@ mod tests {
             resolver,
             "main",
             database.clone(),
-            Arc::new(MediaStore::new(crate::workspace::temp_base("say-media-2")).unwrap()),
+            Arc::new(MediaStore::new(crate::workspace::temp_base("talk-media-2")).unwrap()),
             Clock::utc(),
         )
         .with_router(router)
@@ -2664,8 +2667,27 @@ mod tests {
         }
         assert_eq!(
             said.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
-            vec!["这个表情包好可爱"],
-            "the worker's words never reached the user"
+            vec!["这个表情包好可爱，我记下了"],
+            "the router never took over the words the worker left unanswered"
+        );
+
+        // The router was told what it owes, and what the worker said about it.
+        let batch = router_model
+            .requests()
+            .iter()
+            .map(|request| {
+                request
+                    .messages
+                    .iter()
+                    .map(|message| message.content.texts().join(""))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .find(|text| text.contains("[没被接住的事件"))
+            .expect("the router never saw the unresolved event");
+        assert!(
+            batch.contains("这个表情包好可爱"),
+            "the router should read the worker's last words: {batch}"
         );
     }
 
@@ -2726,9 +2748,6 @@ mod tests {
             .unwrap();
         tools
             .register(crate::tools::report::ReportTool::new(workers.clone()))
-            .unwrap();
-        tools
-            .register(crate::tools::say::SayTool::new(workers.clone()))
             .unwrap();
         tools
             .register(crate::tools::decline::DeclineTool::new(workers.clone()))

@@ -44,14 +44,15 @@ impl Tool for ReportTool {
     fn description(&self) -> &str {
         "Report the outcome to the router: the job is done or blocked. It \
          releases the events you were given and keeps you watching the thread; \
-         the router decides what the user hears about it."
+         the router tells the user about it in its own words."
     }
 
     fn system_description(&self) -> &str {
-        "report is your hand-off to the router. Call it once when the job is \
-         done or blocked, with a digest the router can act on without reading \
-         your transcript. Use refs for anything you produced so it can be \
-         recalled. Your own words reach the user with say, not here."
+        "report is your hand-off to the router, and the only way your work \
+         reaches the user: the router writes the message from your digest, so \
+         say what the person should know, not what you did. Call it once when \
+         the job is done or blocked. Use refs for anything you produced so it \
+         can be recalled."
     }
 
     fn parameters(&self) -> Value {

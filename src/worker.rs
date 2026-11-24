@@ -15,7 +15,7 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, bail};
-use genai::chat::{ChatMessage, ContentPart};
+use genai::chat::ChatMessage;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
@@ -31,7 +31,7 @@ use crate::event::{
 };
 use crate::output::{NullSink, OutputSink};
 use crate::permissions::{Mode, Role, ToolGroup};
-use crate::router::{RouterHandle, RouterRegistry, UnresolvedBatch, WorkerSay};
+use crate::router::{RouterHandle, RouterRegistry, UnresolvedBatch};
 use crate::session::history::SessionTurn;
 use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::thread::ThreadId;
@@ -407,41 +407,6 @@ impl WorkerManager {
             }
         }
         delivered > 0
-    }
-
-    /// A worker speaks. Its words are not rewritten: the router relays them
-    /// verbatim through the one outbound path. The events this turn answered
-    /// leave the ledger as `answered`.
-    pub async fn say(&self, session_key: &SessionKey, text: &str) -> Result<String> {
-        let text = text.trim();
-        if text.is_empty() {
-            bail!("say needs something to send");
-        }
-        let worker = self
-            .database
-            .worker_by_session(session_key)
-            .await?
-            .ok_or_else(|| anyhow!("session `{session_key}` is not a worker"))?;
-        let thread = ThreadId::from(worker.thread_id.clone());
-        // A ledger that says `answered` for words nobody received is the bug
-        // the ledger exists to prevent, so the events are settled only after
-        // the router has taken the words.
-        let answered = self.database.owned_worker_events(&worker.id).await?;
-        let say = WorkerSay {
-            worker_id: worker.id.clone(),
-            thread: worker.thread_id.clone(),
-            text: text.to_owned(),
-            event_ids: answered.clone(),
-        };
-        let router = self
-            .router_for(&thread)
-            .await
-            .ok_or_else(|| anyhow!("no router is attached to relay this"))?;
-        router.submit_say(say).await?;
-        self.database
-            .settle_worker_events(&worker.id, &answered, "answered", None, self.now())
-            .await?;
-        Ok(worker.id)
     }
 
     /// A worker rules that these events are not its own. The subscription
@@ -1026,7 +991,6 @@ impl WorkerManager {
                 warn!(target: "worker", "marking worker {id} running failed: {error:#}");
             }
             let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
-            let direct = input.event_id;
             let result = engine
                 .run_turn(
                     &session,
@@ -1054,22 +1018,10 @@ impl WorkerManager {
                     {
                         warn!(target: "worker", "persisting worker {id} usage failed: {error:#}");
                     }
-                    let exited = exiting_tool(&turn).is_some();
                     last_said = last_assistant_text(&turn);
                     session.append_turn(turn);
                     if let Err(error) = self.database.touch_worker(&id, now).await {
                         warn!(target: "worker", "marking worker {id} active failed: {error:#}");
-                    }
-                    // A turn that read a direct event owes it an exit. When the
-                    // model just talked instead, that talk is the answer: it
-                    // becomes a say, so the router can relay it word for word
-                    // instead of the user never hearing it.
-                    if direct.is_some()
-                        && !exited
-                        && !last_said.trim().is_empty()
-                        && let Err(error) = self.say(&key, &last_said).await
-                    {
-                        warn!(target: "worker", "worker {id} could not say its answer: {error:#}");
                     }
                 }
                 Err(error) => {
@@ -1124,25 +1076,6 @@ fn short_name(name: &str, brief: &str) -> String {
     let one = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     one.chars().take(40).collect()
 }
-/// Whether the turn ended by choosing what happens to the events it read.
-/// Any of these tools is an explicit decision; silence is not.
-fn exiting_tool(turn: &SessionTurn) -> Option<&str> {
-    turn.steps()
-        .iter()
-        .flat_map(|step| step.data().content.iter())
-        .find_map(|part| match part {
-            ContentPart::ToolCall(call)
-                if matches!(
-                    call.fn_name.as_str(),
-                    "say" | "report" | "decline" | "handback"
-                ) =>
-            {
-                Some(call.fn_name.as_str())
-            }
-            _ => None,
-        })
-}
-
 /// The words the worker ended its turn with, which are what it meant to say.
 fn last_assistant_text(turn: &SessionTurn) -> String {
     turn.steps()
@@ -1238,24 +1171,6 @@ mod tests {
             TurnStatus::Complete,
             Vec::new(),
         )
-    }
-
-    #[test]
-    fn a_turn_is_exited_by_say_report_decline_or_handback() {
-        assert_eq!(exiting_tool(&turn_with(&["say"], Some("好"))), Some("say"));
-        assert_eq!(exiting_tool(&turn_with(&["report"], None)), Some("report"));
-        assert_eq!(
-            exiting_tool(&turn_with(&["decline"], None)),
-            Some("decline")
-        );
-        assert_eq!(
-            exiting_tool(&turn_with(&["handback"], None)),
-            Some("handback")
-        );
-        assert_eq!(
-            exiting_tool(&turn_with(&["bash", "read"], Some("草稿"))),
-            None
-        );
     }
 
     async fn settle_worker(name: &str, settle: Duration) -> Arc<WorkerManager> {
@@ -1624,26 +1539,6 @@ mod tests {
         assert!(
             prompt.contains("查黄仁勋回归英伟达了吗"),
             "the old transcript should be reloaded: {prompt}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_say_the_router_never_took_leaves_its_events_owned() {
-        let workers = settle_worker("say-no-router", Duration::from_millis(10)).await;
-        let thread = ThreadId::from("telegram:group:default:-100:group");
-        workers
-            .database
-            .record_worker_event("w1", &thread, EventId(152), Timestamp::from_millis(0))
-            .await
-            .unwrap();
-
-        let key = crate::channel::SessionKey::from("agent:main:worker:w1");
-        let error = workers.say(&key, "没钱就别梭哈").await.unwrap_err();
-        assert_eq!(error.to_string(), "no router is attached to relay this");
-        assert_eq!(
-            workers.database.owned_worker_events("w1").await.unwrap(),
-            vec![EventId(152)],
-            "words nobody received must not settle the ledger"
         );
     }
 

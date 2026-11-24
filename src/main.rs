@@ -25,7 +25,6 @@ use weftic::tools::memory::MemoryRecallTool;
 use weftic::tools::read::{ReadThreadTool, ReadTriggerTool, ReadWorkerTool};
 use weftic::tools::report::ReportTool;
 use weftic::tools::resume::ResumeTaskTool;
-use weftic::tools::say::SayTool;
 use weftic::tools::watch::WatchTool;
 use weftic::tools::web::{WebClient, WebFetchTool, WebSearchTool};
 use weftic::worker::WorkerManager;
@@ -125,7 +124,6 @@ async fn main() -> Result<()> {
         tool_router.register(DispatchTool::new(workers.clone(), config.web.enabled))?;
         tool_router.register(ReportTool::new(workers.clone()))?;
         tool_router.register(HandbackTool::new(workers.clone()))?;
-        tool_router.register(SayTool::new(workers.clone()))?;
         tool_router.register(DeclineTool::new(workers.clone()))?;
         tool_router.register(ResumeTaskTool::new(workers.clone()))?;
         tool_router.register(CloseTaskTool::new(workers.clone()))?;
