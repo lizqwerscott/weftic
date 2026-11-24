@@ -2499,6 +2499,380 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_worker_that_only_talks_still_reaches_the_user() {
+        let sender = MockChannelSender::new();
+        let sample = event("sample");
+        let thread = crate::thread::thread_of(&sample).unwrap();
+
+        let router_model = ScriptedModel::new(vec![
+            tool_call_events(
+                "d1",
+                "dispatch",
+                serde_json::json!({"thread": thread.to_string(), "trigger": "m1", "note": "陪聊", "name": "陪聊"}),
+            ),
+            text_events("已派单"),
+            // The router says nothing about the worker's words: the host has to.
+            text_events("（不说话）"),
+        ]);
+        let worker_model =
+            ScriptedModel::new(vec![text_events("收到"), text_events("这个表情包好可爱")]);
+
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let media = Arc::new(MediaStore::new(crate::workspace::temp_base("say-media")).unwrap());
+        let prompts = || {
+            SystemPromptManager::new(
+                &SystemPromptConfig {
+                    character_path: PathBuf::from("./characters/default.md"),
+                },
+                ["router".to_string(), "worker_task".to_string()],
+            )
+            .unwrap()
+        };
+        let workers = crate::worker::WorkerManager::new(
+            database.clone(),
+            crate::workspace::temp_base("say-workers"),
+            "worker_task".to_string(),
+            4,
+            Clock::utc(),
+            std::time::Duration::from_secs(120),
+        );
+        let mut tools = ToolRouter::new();
+        tools.register_builtin_tools().unwrap();
+        tools
+            .register(crate::tools::dispatch::DispatchTool::new(
+                workers.clone(),
+                false,
+            ))
+            .unwrap();
+        tools
+            .register(crate::tools::report::ReportTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::say::SayTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::decline::DeclineTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::handback::HandbackTool::new(workers.clone()))
+            .unwrap();
+        let router_engine = Arc::new(AgentEngine::new(
+            router_model.clone(),
+            media.clone(),
+            tools.clone(),
+            prompts(),
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+        let worker_engine = Arc::new(AgentEngine::new(
+            worker_model.clone(),
+            media,
+            tools,
+            prompts(),
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+        workers.attach_engine(worker_engine).unwrap();
+
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Webui, MockRuntime::outbound(sender.clone()));
+        let registry = Arc::new(registry);
+        let mut templates = HashMap::new();
+        templates.insert(Channel::Webui, ChannelTemplates::uniform("telegram_direct"));
+        let resolver = SessionResolver::new(
+            crate::workspace::temp_base("say-session"),
+            templates,
+            registry.clone(),
+            Permissions::default(),
+            AccessPolicy::default(),
+        );
+        let config = crate::config::super_agent::SuperAgentConfig {
+            batch_window_ms: 50,
+            ..Default::default()
+        };
+        let router = crate::router::registry(
+            router_engine.clone(),
+            database.clone(),
+            registry,
+            &config,
+            crate::workspace::temp_base("say-router"),
+            Clock::utc(),
+        );
+        workers.attach_router(router.clone()).unwrap();
+        let manager = SessionManager::new(
+            router_engine,
+            resolver,
+            "main",
+            database.clone(),
+            Arc::new(MediaStore::new(crate::workspace::temp_base("say-media-2")).unwrap()),
+            Clock::utc(),
+        )
+        .with_router(router)
+        .with_workers(workers.clone());
+
+        let (reply, reply_rx) = oneshot::channel();
+        manager
+            .ingest(
+                event_to("webui", "@bot 陪我聊会儿"),
+                Arc::new(RecordingSink::default()),
+                reply,
+            )
+            .await
+            .unwrap();
+        assert!(reply_rx.await.unwrap().is_ok());
+
+        let mut subscribed = false;
+        for _ in 0..250 {
+            if database
+                .subscribers(&thread)
+                .await
+                .unwrap()
+                .iter()
+                .any(|id| id == "w1")
+            {
+                subscribed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(subscribed, "the dispatched worker never subscribed");
+
+        // A follow-up on the subscribed thread takes the fast path; the worker
+        // answers with plain text and never calls a tool.
+        let (reply, reply_rx) = oneshot::channel();
+        manager
+            .ingest(
+                event_to("webui", "给你看个表情包"),
+                Arc::new(RecordingSink::default()),
+                reply,
+            )
+            .await
+            .unwrap();
+        assert!(reply_rx.await.unwrap().is_ok());
+
+        let mut said = Vec::new();
+        for _ in 0..250 {
+            said = sender.sent();
+            if !said.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            said.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            vec!["这个表情包好可爱"],
+            "the worker's words never reached the user"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_event_the_worker_never_answers_comes_back_to_the_router() {
+        let sender = MockChannelSender::new();
+        let sample = event("sample");
+        let thread = crate::thread::thread_of(&sample).unwrap();
+
+        let router_model = ScriptedModel::new(vec![
+            tool_call_events(
+                "d1",
+                "dispatch",
+                serde_json::json!({"thread": thread.to_string(), "trigger": "m1", "note": "查一下", "name": "查一下"}),
+            ),
+            text_events("已派单"),
+            // The worker dropped the event; the router is told and answers.
+            tool_call_events(
+                "s1",
+                "message",
+                serde_json::json!({"action": "send", "text": "嗯，我在", "thread": thread.to_string()}),
+            ),
+            text_events("好了"),
+        ]);
+        let worker_model = ScriptedModel::new(vec![
+            text_events("收到"),
+            tool_call_events("b1", "bash", serde_json::json!({"command": "true"})),
+            text_events(""),
+        ]);
+
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let media = Arc::new(MediaStore::new(crate::workspace::temp_base("miss-media")).unwrap());
+        let prompts = || {
+            SystemPromptManager::new(
+                &SystemPromptConfig {
+                    character_path: PathBuf::from("./characters/default.md"),
+                },
+                ["router".to_string(), "worker_task".to_string()],
+            )
+            .unwrap()
+        };
+        let workers = crate::worker::WorkerManager::new(
+            database.clone(),
+            crate::workspace::temp_base("miss-workers"),
+            "worker_task".to_string(),
+            4,
+            Clock::utc(),
+            std::time::Duration::from_secs(120),
+        );
+        let mut tools = ToolRouter::new();
+        tools.register_builtin_tools().unwrap();
+        tools
+            .register(crate::tools::dispatch::DispatchTool::new(
+                workers.clone(),
+                false,
+            ))
+            .unwrap();
+        tools
+            .register(crate::tools::report::ReportTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::say::SayTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::decline::DeclineTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::ignore::IgnoreTool::new(database.clone()))
+            .unwrap();
+        let router_engine = Arc::new(AgentEngine::new(
+            router_model.clone(),
+            media.clone(),
+            tools.clone(),
+            prompts(),
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+        let worker_engine = Arc::new(AgentEngine::new(
+            worker_model.clone(),
+            media,
+            tools,
+            prompts(),
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+        workers.attach_engine(worker_engine).unwrap();
+
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Webui, MockRuntime::outbound(sender.clone()));
+        let registry = Arc::new(registry);
+        let mut templates = HashMap::new();
+        templates.insert(Channel::Webui, ChannelTemplates::uniform("telegram_direct"));
+        let resolver = SessionResolver::new(
+            crate::workspace::temp_base("miss-session"),
+            templates,
+            registry.clone(),
+            Permissions::default(),
+            AccessPolicy::default(),
+        );
+        let config = crate::config::super_agent::SuperAgentConfig {
+            batch_window_ms: 50,
+            ..Default::default()
+        };
+        let router = crate::router::registry(
+            router_engine.clone(),
+            database.clone(),
+            registry,
+            &config,
+            crate::workspace::temp_base("miss-router"),
+            Clock::utc(),
+        );
+        workers.attach_router(router.clone()).unwrap();
+        let manager = SessionManager::new(
+            router_engine,
+            resolver,
+            "main",
+            database.clone(),
+            Arc::new(MediaStore::new(crate::workspace::temp_base("miss-media-2")).unwrap()),
+            Clock::utc(),
+        )
+        .with_router(router)
+        .with_workers(workers.clone());
+
+        let (reply, reply_rx) = oneshot::channel();
+        manager
+            .ingest(
+                event_to("webui", "@bot 查一下那个 PR"),
+                Arc::new(RecordingSink::default()),
+                reply,
+            )
+            .await
+            .unwrap();
+        assert!(reply_rx.await.unwrap().is_ok());
+
+        let mut subscribed = false;
+        for _ in 0..250 {
+            if database
+                .subscribers(&thread)
+                .await
+                .unwrap()
+                .iter()
+                .any(|id| id == "w1")
+            {
+                subscribed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(subscribed, "the dispatched worker never subscribed");
+
+        let (reply, reply_rx) = oneshot::channel();
+        manager
+            .ingest(
+                event_to("webui", "给你看个表情包"),
+                Arc::new(RecordingSink::default()),
+                reply,
+            )
+            .await
+            .unwrap();
+        assert!(reply_rx.await.unwrap().is_ok());
+
+        let mut said = Vec::new();
+        for _ in 0..250 {
+            said = sender.sent();
+            if !said.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            said.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            vec!["嗯，我在"],
+            "the router never answered the dropped event"
+        );
+
+        let prompts: Vec<String> = router_model
+            .requests()
+            .iter()
+            .map(|request| {
+                request
+                    .messages
+                    .iter()
+                    .map(|message| message.content.texts().join(""))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect();
+        assert!(
+            prompts
+                .iter()
+                .any(|prompt| prompt.contains("[没被接住的事件")),
+            "the router was never told an event went unanswered: {prompts:?}"
+        );
+        assert!(
+            prompts
+                .iter()
+                .any(|prompt| prompt.contains("给你看个表情包")),
+            "the dropped event's text never reached the router: {prompts:?}"
+        );
+        assert!(workers_own_nothing(&database, "w1").await);
+    }
+
+    async fn workers_own_nothing(database: &Database, worker: &str) -> bool {
+        database
+            .owned_worker_events(worker)
+            .await
+            .unwrap()
+            .is_empty()
+    }
+
+    #[tokio::test]
     async fn every_live_worker_on_a_thread_sees_the_event() {
         let sample = event("sample");
         let thread = crate::thread::thread_of(&sample).unwrap();

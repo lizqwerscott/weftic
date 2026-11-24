@@ -1110,6 +1110,65 @@ mod tests {
         assert!(!names.contains(&"message"), "worker tools: {names:?}");
     }
 
+    fn turn_with(calls: &[&str], said: Option<&str>) -> SessionTurn {
+        use crate::session::history::TurnStatus;
+        use genai::chat::{ChatMessage, ChatRequest, MessageContent, ToolCall, ToolResponse};
+
+        let mut chat =
+            ChatRequest::default().append_message(ChatMessage::user("[thread event #152] 没钱捏"));
+        for (index, fn_name) in calls.iter().enumerate() {
+            let call_id = format!("call_{index}");
+            chat = chat
+                .append_message(ChatMessage::assistant(MessageContent::from_tool_calls(
+                    vec![ToolCall {
+                        call_id: call_id.clone(),
+                        fn_name: (*fn_name).to_string(),
+                        fn_arguments: serde_json::json!({}),
+                        thought_signatures: None,
+                    }],
+                )))
+                .append_message(ChatMessage::from(
+                    ToolResponse::new(call_id, "ok").with_fn_name(*fn_name),
+                ));
+        }
+        if let Some(text) = said {
+            chat = chat.append_message(ChatMessage::assistant(MessageContent::from_text(text)));
+        }
+        SessionTurn::new(
+            &chat,
+            Some(crate::event::EventId(152)),
+            TurnStatus::Complete,
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn a_turn_is_exited_by_say_report_decline_or_handback() {
+        assert_eq!(exiting_tool(&turn_with(&["say"], Some("好"))), Some("say"));
+        assert_eq!(exiting_tool(&turn_with(&["report"], None)), Some("report"));
+        assert_eq!(
+            exiting_tool(&turn_with(&["decline"], None)),
+            Some("decline")
+        );
+        assert_eq!(
+            exiting_tool(&turn_with(&["handback"], None)),
+            Some("handback")
+        );
+        assert_eq!(
+            exiting_tool(&turn_with(&["bash", "read"], Some("草稿"))),
+            None
+        );
+    }
+
+    #[test]
+    fn a_turn_keeps_only_its_last_assistant_words() {
+        assert_eq!(
+            last_assistant_text(&turn_with(&["read"], Some("这个表情包好可爱"))),
+            "这个表情包好可爱"
+        );
+        assert_eq!(last_assistant_text(&turn_with(&["read"], None)), "");
+    }
+
     #[tokio::test]
     async fn a_second_dispatch_of_the_same_trigger_reuses_the_live_worker() {
         let database = Arc::new(Database::in_memory().await.unwrap());
