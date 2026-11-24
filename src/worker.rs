@@ -229,7 +229,7 @@ impl WorkerManager {
         let source = source_block(
             trigger.0,
             platform,
-            &crate::projection::event_text(&stored.event),
+            &crate::projection::event_body(&stored.event),
             who,
             &self.clock,
         );
@@ -690,14 +690,48 @@ impl WorkerManager {
         if worker.kind != "task" {
             bail!("worker {id} is a {} worker, not a task", worker.kind);
         }
-        if worker.status != "dormant" {
-            bail!("worker {id} is {}, not dormant", worker.status);
-        }
         let thread = ThreadId::from(worker.thread_id.clone());
         let home_scope = self.scope_of(&thread).await?;
         if !scope.is_empty() && home_scope != scope {
             bail!("worker {id} belongs to scope {home_scope}, not {scope}");
         }
+        let key = SessionKey::from(worker.session_key.clone());
+        let (turns, chars) = self.database.history_size(&key).await?;
+
+        // A live worker already watches this thread, so the note is just its next
+        // turn. Waking a second copy instead would answer the same events twice.
+        if matches!(worker.status.as_str(), "running" | "idle") {
+            let sender = self
+                .inboxes
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow!(
+                        "worker {id} is live but has no inbox; send the event to thread {thread} instead"
+                    )
+                })?;
+            let text = format!("## 路由改派\n{note}");
+            sender
+                .send(WorkerInput {
+                    text,
+                    event_id: None,
+                })
+                .await
+                .map_err(|_| anyhow!("worker {id} stopped before the note could be queued"))?;
+
+            return Ok(ResumedTask {
+                id: id.to_string(),
+                thread: thread.as_str().to_string(),
+                turns,
+            });
+        }
+
+        if worker.status != "dormant" {
+            bail!("worker {id} is {}, not dormant", worker.status);
+        }
+
         let engine = self
             .engine
             .get()
@@ -711,8 +745,6 @@ impl WorkerManager {
             );
         }
 
-        let key = SessionKey::from(worker.session_key.clone());
-        let (turns, chars) = self.database.history_size(&key).await?;
         let latest = self
             .database
             .reports_by_worker(id, 1)
@@ -1096,7 +1128,68 @@ fn source_block(
 ) -> String {
     let who = sender.unwrap_or("unknown");
     let when = clock.format_stamp(platform.envelope.date.as_millis());
-    format!("## 来源\n消息 #{id} · {who} · {when}\n\n{}\n", text.trim())
+    let mut block = format!("## 来源\n消息 #{id} · {who} · {when}\n\n{}\n", text.trim());
+
+    // The batch only carries a one-line `↩` pointer; the worker gets the quoted
+    // message itself. Without it a worker asked "what is this tool" about a
+    // quoted repo post answered about its own name instead.
+    if let Some(quote) = quoted_block(platform) {
+        block.push_str(&format!("\n## 引用\n{quote}\n"));
+    }
+
+    block
+}
+
+/// How much of a quoted message the brief carries. Enough for a forwarded post
+/// or a paragraph of context, short enough that the first turn stays small.
+const QUOTED_BLOCK_MAX_CHARS: usize = 2000;
+
+/// The message this event replies to, in full, with its author named.
+fn quoted_block(platform: &PlatformEvent) -> Option<String> {
+    let envelope = &platform.envelope;
+    let reply = envelope.reply_to.as_ref()?;
+
+    let who = if envelope
+        .bot
+        .as_ref()
+        .is_some_and(|bot| bot.actor == reply.sender)
+    {
+        "你自己".to_string()
+    } else if reply.sender_name.trim().is_empty() {
+        reply.sender.as_str().to_string()
+    } else {
+        reply.sender_name.clone()
+    };
+
+    let head = if reply.is_anonymous() {
+        format!("回复的是 #{}", reply.message_id)
+    } else {
+        format!("回复的是 #{} · {who}", reply.message_id)
+    };
+
+    let body = envelope
+        .quote
+        .as_ref()
+        .map(|quote| quote.text.clone())
+        .or_else(|| reply.snippet.clone())
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "（内容不可得）".to_string());
+
+    Some(format!(
+        "{head}\n\n{}",
+        clip_to(body, QUOTED_BLOCK_MAX_CHARS)
+    ))
+}
+
+fn clip_to(text: String, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text;
+    }
+
+    let mut head: String = text.chars().take(max).collect();
+    head.push('…');
+    head
 }
 
 /// One unit of work for a live worker: the brief first, then direct events.
@@ -1269,6 +1362,184 @@ mod tests {
         );
     }
 
+    fn utc_clock() -> Clock {
+        Clock::parse("UTC").unwrap()
+    }
+
+    fn platform_event(text: &str) -> PlatformEvent {
+        let event = Event::platform_text(
+            crate::channel::DeliveryTarget::group(
+                crate::channel::Channel::Telegram,
+                "default",
+                "-100",
+            ),
+            crate::event::ActorRef::new("member_a"),
+            "188".to_string(),
+            text,
+        );
+        let EventOrigin::Platform(mut platform) = event.origin else {
+            panic!("helper must build a platform event");
+        };
+        platform.envelope.date = Timestamp::from_millis(0);
+
+        *platform
+    }
+
+    #[test]
+    fn the_brief_carries_the_whole_quoted_message() {
+        let mut platform = platform_event("@weftic_bot 这个工具是干什么用的");
+        let bot = crate::event::BotRef {
+            actor: crate::event::ActorRef::new("bot_1"),
+            platform_id: "9".to_string(),
+            username: Some("weftic_bot".to_string()),
+        };
+        platform.envelope.bot = Some(bot.clone());
+        platform.envelope.reply_to = Some(crate::event::ReplyRef {
+            message_id: "71".to_string(),
+            sender: bot.actor.clone(),
+            sender_name: "weftic_bot".to_string(),
+            sender_platform_id: "9".to_string(),
+            snippet: Some("CmdPalm · 用手机指挥服务器的工具".to_string()),
+        });
+
+        let block = source_block(
+            188,
+            &platform,
+            "@weftic_bot 这个工具是干什么用的",
+            Some("lizqwer scott"),
+            &utc_clock(),
+        );
+
+        assert_eq!(
+            block,
+            "## 来源\n消息 #188 · lizqwer scott · 1970-01-01 00:00:00\n\n@weftic_bot 这个工具是干什么用的\n\n\
+             ## 引用\n回复的是 #71 · 你自己\n\nCmdPalm · 用手机指挥服务器的工具\n"
+        );
+    }
+
+    #[test]
+    fn a_brief_without_a_reply_has_no_quoted_block() {
+        let platform = platform_event("随便说说");
+
+        let block = source_block(189, &platform, "随便说说", None, &utc_clock());
+
+        assert_eq!(
+            block,
+            "## 来源\n消息 #189 · unknown · 1970-01-01 00:00:00\n\n随便说说\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_worker_takes_a_correction_as_its_next_turn() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let workers = WorkerManager::new(
+            database.clone(),
+            crate::workspace::temp_base("redirect-workers"),
+            "worker_task".to_string(),
+            4,
+            Clock::utc(),
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+        );
+        let thread = ThreadId::from("telegram:group:default:-100:topic:71");
+        database
+            .create_worker(&WorkerRecord {
+                id: "w1".to_string(),
+                kind: "task".to_string(),
+                thread_id: thread.to_string(),
+                session_key: "agent:main:worker:w1".to_string(),
+                role: "ops".to_string(),
+                status: "idle".to_string(),
+                brief: "这个工具是干什么用的".to_string(),
+                name: "看工具".to_string(),
+                trigger_event_id: Some(188),
+                scope: String::new(),
+                last_active_at: 0,
+                closed_at: None,
+                resume_count: 0,
+                close_reason: String::new(),
+                created_at: 0,
+                finished_at: None,
+            })
+            .await
+            .unwrap();
+        let (sender, mut inbox) = mpsc::channel::<WorkerInput>(4);
+        workers
+            .inboxes
+            .lock()
+            .unwrap()
+            .insert("w1".to_string(), sender);
+
+        let resumed = workers
+            .resume_task(
+                "w1",
+                "查错对象了：主人问的是引用的那个仓库",
+                crate::scope::OWNER_SCOPE,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resumed.thread, thread.as_str());
+        assert_eq!(resumed.turns, 0);
+        let queued = inbox
+            .try_recv()
+            .expect("the correction should be queued as the next turn");
+        assert_eq!(
+            queued.render(),
+            "## 路由改派\n查错对象了：主人问的是引用的那个仓库"
+        );
+        assert_eq!(database.worker("w1").await.unwrap().unwrap().status, "idle");
+    }
+
+    #[tokio::test]
+    async fn a_live_worker_without_an_inbox_says_where_the_event_belongs() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let workers = WorkerManager::new(
+            database.clone(),
+            crate::workspace::temp_base("no-inbox-workers"),
+            "worker_task".to_string(),
+            4,
+            Clock::utc(),
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+        );
+        let thread = ThreadId::from("telegram:group:default:-100:topic:71");
+        database
+            .create_worker(&WorkerRecord {
+                id: "w1".to_string(),
+                kind: "task".to_string(),
+                thread_id: thread.to_string(),
+                session_key: "agent:main:worker:w1".to_string(),
+                role: "ops".to_string(),
+                status: "running".to_string(),
+                brief: "这个工具是干什么用的".to_string(),
+                name: "看工具".to_string(),
+                trigger_event_id: Some(188),
+                scope: String::new(),
+                last_active_at: 0,
+                closed_at: None,
+                resume_count: 0,
+                close_reason: String::new(),
+                created_at: 0,
+                finished_at: None,
+            })
+            .await
+            .unwrap();
+
+        let error = match workers
+            .resume_task("w1", "换个方向", crate::scope::OWNER_SCOPE)
+            .await
+        {
+            Ok(_) => panic!("a live worker without an inbox must refuse the note"),
+            Err(error) => error,
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "worker w1 is live but has no inbox; send the event to thread \
+             telegram:group:default:-100:topic:71 instead"
+        );
+    }
     #[test]
     fn a_turn_keeps_only_its_last_assistant_words() {
         assert_eq!(

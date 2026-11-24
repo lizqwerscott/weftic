@@ -10,7 +10,7 @@ use crate::clock::Clock;
 use crate::database::events::StoredEvent;
 use crate::event::{
     ActorRef, Envelope, Event, EventId, EventOrigin, ExternalReply, Media, Part, PlatformEvent,
-    PlatformKind, ReplyOrigin,
+    PlatformKind, ReplyOrigin, ReplyRef,
 };
 
 /// Same-sender plain-text messages this close merge into one block.
@@ -276,6 +276,10 @@ struct Block {
     /// its id is a handle the model can pass back as `reply_to`.
     quoted: Option<EventId>,
     reply: Option<String>,
+    /// Who this message @-mentioned, with the bot marked: the platform text
+    /// carries an `@` but never says whether it means us, another bot or a
+    /// person.
+    mentions: Option<String>,
     body: Vec<BodyLine>,
     /// Only plain text with no reply may merge with neighbours.
     mergeable: bool,
@@ -319,6 +323,7 @@ fn block(
     let spill = bounds.map(|bounds| (bounds.chars, stored.id));
     let (body, has_media) = body_lines(&platform.parts, spill);
     let reply = reply_line(envelope);
+    let mentions = mention_line(envelope);
     let millis = envelope.date.as_millis();
 
     Block {
@@ -339,6 +344,7 @@ fn block(
                 .copied()
         }),
         reply,
+        mentions,
         body,
         thread: bounds
             .and_then(|_| crate::thread::thread_of(&stored.event))
@@ -488,6 +494,30 @@ pub fn event_text(event: &Event) -> String {
     lines.join("\n")
 }
 
+/// How long the `↩` line may get before it is clipped for display. The full
+/// quoted text still reaches the worker through its brief.
+const REPLY_LINE_MAX_CHARS: usize = 160;
+
+/// Who wrote the message being replied to, in words the model can use: the name
+/// it has seen in the roster, or `你自己` when the bot is quoting itself — a
+/// worker asked "what is this tool" about its own earlier message has to notice
+/// it is looking at its own words.
+fn reply_author(envelope: &Envelope, reply: &ReplyRef) -> String {
+    if envelope
+        .bot
+        .as_ref()
+        .is_some_and(|bot| bot.actor == reply.sender)
+    {
+        return "你自己".to_string();
+    }
+
+    if reply.sender_name.trim().is_empty() {
+        reply.sender.as_str().to_string()
+    } else {
+        reply.sender_name.clone()
+    }
+}
+
 /// Fold one message's reply into a single `↩` body line. A short quote overrides
 /// the reply snippet; an external reply never has either, so it degrades.
 fn reply_line(envelope: &Envelope) -> Option<String> {
@@ -496,21 +526,101 @@ fn reply_line(envelope: &Envelope) -> Option<String> {
             .quote
             .as_ref()
             .map(|quote| quote.text.as_str())
-            .or(reply.snippet.as_deref());
+            .or(reply.snippet.as_deref())
+            .map(|text| clip(single_line(text), REPLY_LINE_MAX_CHARS));
+
+        let who = reply_author(envelope, reply);
 
         // A platform may inline what is quoted without naming who wrote it
         // (QQ does); the line then carries the content alone.
         let anonymous = reply.is_anonymous();
 
         return Some(match (snippet, anonymous) {
-            (Some(text), false) => format!("↩ {}: {}", reply.sender.as_str(), escape_text(text)),
-            (Some(text), true) => format!("↩ {}", escape_text(text)),
-            (None, false) => format!("↩ {}: （内容不可得）", reply.sender.as_str()),
+            (Some(text), false) => format!("↩ {who}: {}", escape_text(&text)),
+            (Some(text), true) => format!("↩ {}", escape_text(&text)),
+            (None, false) => format!("↩ {who}: （内容不可得）"),
             (None, true) => "↩ （内容不可得）".to_string(),
         });
     }
 
     envelope.external_reply.as_ref().map(external_reply_line)
+}
+
+/// One line of plain text: a quoted message may be long or multi-paragraph, but
+/// the `↩` line is a pointer, not the content.
+fn single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clip(text: String, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text;
+    }
+
+    let mut head: String = text.chars().take(max).collect();
+    head.push('…');
+    head
+}
+
+/// Who a message @-mentioned. The body already contains the platform's literal
+/// `@name`, but nothing there says whether that name is the bot itself, another
+/// bot or a person, and the bot's own display name rarely matches the handle.
+pub fn mention_line(envelope: &Envelope) -> Option<String> {
+    if envelope.mentions.is_empty() {
+        return None;
+    }
+
+    let names: Vec<String> = envelope
+        .mentions
+        .iter()
+        .map(|mention| {
+            let name = if mention.name.trim().is_empty() {
+                mention
+                    .username
+                    .clone()
+                    .or_else(|| mention.platform_id.clone())
+                    .unwrap_or_else(|| "unknown".to_string())
+            } else {
+                mention.name.clone()
+            };
+
+            if mention.is_self {
+                format!("{name}（你自己）")
+            } else if mention.is_bot {
+                format!("{name}（bot）")
+            } else {
+                name
+            }
+        })
+        .collect();
+
+    Some(format!("@ 提及：{}", names.join("、")))
+}
+
+/// The whole body a reader gets for one event: its text, the `↩` reply line and
+/// the mention line, exactly as a batch renders them. The worker's brief and its
+/// direct events use this, so a live worker never sees less than the router did.
+pub fn event_body(event: &Event) -> String {
+    let EventOrigin::Platform(platform) = &event.origin else {
+        return String::new();
+    };
+
+    let mut lines = Vec::new();
+    let text = event_text(event);
+    if !text.trim().is_empty() {
+        lines.push(text);
+    }
+    if let Some(reply) = reply_line(&platform.envelope) {
+        lines.push(reply);
+    }
+    if let Some(mentions) = mention_line(&platform.envelope) {
+        lines.push(mentions);
+    }
+
+    lines.join(
+        "
+",
+    )
 }
 
 fn external_reply_line(external: &ExternalReply) -> String {
@@ -548,6 +658,10 @@ fn render_parts(
 
         if let Some(reply) = &block.reply {
             push_line(&mut text, reply);
+        }
+
+        if let Some(mentions) = &block.mentions {
+            push_line(&mut text, mentions);
         }
 
         for line in &block.body {
@@ -636,7 +750,8 @@ mod tests {
     use super::*;
     use crate::channel::{Channel, DeliveryTarget};
     use crate::event::{
-        ActorRef, BotRef, Event, MediaHandle, Quote, ReplyPeer, ReplyRef, ServiceKind, Timestamp,
+        ActorRef, BotRef, Event, MediaHandle, Mention, Quote, ReplyPeer, ReplyRef, ServiceKind,
+        Timestamp,
     };
 
     fn stored(id: u64, event: Event) -> StoredEvent {
@@ -803,7 +918,7 @@ mod tests {
 
         assert_eq!(
             content(&projected),
-            "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\n↩ member_b: question\nanswering"
+            "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\n↩ Bo: question\nanswering"
         );
     }
 
@@ -833,7 +948,7 @@ mod tests {
         assert_eq!(
             content(&projected),
             "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\nquestion\n\
-             <msg id=\"m2\" q=\"m1\" from=\"member_a\" t=\"00:00:01\" self=\"false\">\n↩ member_b: question\nanswering"
+             <msg id=\"m2\" q=\"m1\" from=\"member_a\" t=\"00:00:01\" self=\"false\">\n↩ Bo: question\nanswering"
         );
     }
 
@@ -852,7 +967,7 @@ mod tests {
 
         assert_eq!(
             content(&projected),
-            "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\n↩ member_b: question\nanswering"
+            "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\n↩ Bo: question\nanswering"
         );
     }
 
@@ -875,7 +990,7 @@ mod tests {
 
         assert_eq!(
             content(&projected),
-            "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\n↩ member_b: question\nanswering"
+            "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\n↩ Bo: question\nanswering"
         );
     }
 
@@ -894,10 +1009,127 @@ mod tests {
 
         assert_eq!(
             content(&projected),
-            "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\n↩ member_b: （内容不可得）\nanswering"
+            "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\n↩ Bo: （内容不可得）\nanswering"
         );
     }
 
+    #[test]
+    fn a_reply_to_the_bot_reads_as_its_own_words() {
+        let mut event = text_event("@weftic_bot 这个工具是干什么用的", 0);
+        let envelope = envelope_mut(&mut event);
+        let bot = BotRef {
+            actor: ActorRef::new("bot_1"),
+            platform_id: "9".to_string(),
+            username: Some("weftic_bot".to_string()),
+        };
+        envelope.bot = Some(bot.clone());
+        envelope.reply_to = Some(ReplyRef {
+            message_id: "71".to_string(),
+            sender: bot.actor.clone(),
+            sender_name: "weftic_bot".to_string(),
+            sender_platform_id: "9".to_string(),
+            snippet: Some("CmdPalm · https://github.com/rahatsagor/CmdPalm".to_string()),
+        });
+
+        let projected = project(&[stored(1, event)], &Roster::default(), &Clock::utc());
+
+        assert_eq!(
+            content(&projected),
+            "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\n↩ 你自己: \
+             CmdPalm · https://github.com/rahatsagor/CmdPalm\n@weftic_bot 这个工具是干什么用的"
+        );
+    }
+
+    #[test]
+    fn a_reply_line_names_a_person_it_does_not_identify() {
+        let mut event = text_event("answering", 0);
+        envelope_mut(&mut event).reply_to = Some(ReplyRef {
+            message_id: "7".to_string(),
+            sender: ActorRef::new("member_b"),
+            sender_name: String::new(),
+            sender_platform_id: "2".to_string(),
+            snippet: Some("question".to_string()),
+        });
+
+        let projected = project(&[stored(1, event)], &Roster::default(), &Clock::utc());
+
+        assert_eq!(
+            content(&projected),
+            "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\n↩ member_b: question\nanswering"
+        );
+    }
+
+    #[test]
+    fn a_mention_line_says_who_was_named() {
+        let mut event = text_event("@weftic_bot @ops 你们看", 0);
+        envelope_mut(&mut event).mentions = vec![
+            Mention {
+                actor: None,
+                platform_id: None,
+                username: Some("weftic_bot".to_string()),
+                name: "weftic_bot".to_string(),
+                is_bot: true,
+                is_self: true,
+            },
+            Mention {
+                actor: Some(ActorRef::new("member_b")),
+                platform_id: Some("2".to_string()),
+                username: None,
+                name: "小王".to_string(),
+                is_bot: false,
+                is_self: false,
+            },
+            Mention {
+                actor: None,
+                platform_id: None,
+                username: Some("other_bot".to_string()),
+                name: String::new(),
+                is_bot: true,
+                is_self: false,
+            },
+        ];
+
+        let projected = project(&[stored(1, event)], &Roster::default(), &Clock::utc());
+
+        assert_eq!(
+            content(&projected),
+            "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\n\
+             @ 提及：weftic_bot（你自己）、小王、other_bot（bot）\n@weftic_bot @ops 你们看"
+        );
+    }
+
+    #[test]
+    fn the_event_body_gathers_text_reply_and_mentions() {
+        let mut event = text_event("@weftic_bot 这个工具是干什么用的", 0);
+        let envelope = envelope_mut(&mut event);
+        envelope.reply_to = Some(ReplyRef {
+            message_id: "71".to_string(),
+            sender: ActorRef::new("member_b"),
+            sender_name: "Bo".to_string(),
+            sender_platform_id: "2".to_string(),
+            snippet: Some("CmdPalm 仓库".to_string()),
+        });
+        envelope.mentions = vec![Mention {
+            actor: None,
+            platform_id: None,
+            username: Some("weftic_bot".to_string()),
+            name: "weftic_bot".to_string(),
+            is_bot: true,
+            is_self: true,
+        }];
+
+        assert_eq!(
+            event_body(&event),
+            "@weftic_bot 这个工具是干什么用的\n↩ Bo: CmdPalm 仓库\n@ 提及：weftic_bot（你自己）"
+        );
+    }
+
+    #[test]
+    fn an_event_without_a_reply_or_mentions_bodies_to_its_text() {
+        let event = text_event("just words", 0);
+
+        assert_eq!(event_body(&event), "just words");
+    }
     #[test]
     fn an_anonymous_reply_carries_only_what_was_quoted() {
         let mut event = text_event("answering", 0);

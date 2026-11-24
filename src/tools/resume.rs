@@ -28,10 +28,10 @@ pub struct ResumeTaskArgs {
     pub note: String,
 }
 
-const DESCRIPTION: &str = "Wake one of your own sleeping tasks: it resumes in the same session \
-     and workspace, with everything it already did and read, so it remembers its own work. Use it \
-     when the human clearly continues an old task instead of starting a new one. The note is only \
-     what happened since it slept, not a restatement of the task.";
+const DESCRIPTION: &str = "Give one of your own tasks a new instruction in its own session. A \
+     sleeping task wakes with everything it already did and read; a live one takes the note as its \
+     next turn, which is how you correct a task that went the wrong way without dispatching a \
+     second worker on the same thread. The note is only what is new, not a restatement of the task.";
 
 impl Tool for ResumeTaskTool {
     type Args = ResumeTaskArgs;
@@ -43,18 +43,20 @@ impl Tool for ResumeTaskTool {
     }
 
     fn system_description(&self) -> &str {
-        "resume_task wakes a task that went to sleep (see the sleeping-task list in the batch) \
-         back into its original session: its transcript, workspace and reports are all there. The \
-         note carries only the new message and what it is asking for now; do not rewrite the old \
-         task. If you are not sure whether the human means the old task, ask first. When the task \
-         is genuinely over, close_task retires it."
+        "resume_task reaches a task you already own. A sleeping task (see the sleeping-task list in \
+         the batch) wakes into its original session: its transcript, workspace and reports are all \
+         there. A live task gets the note as its next turn — use that when its last report missed \
+         the point; dispatching again would put two workers on one thread and they would answer the \
+         same events twice. The note carries only what is new; do not rewrite the old task. If you \
+         are not sure whether the human means the old task, ask first. When the task is genuinely \
+         over, close_task retires it."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "id": {"type": "string", "description": "sleeping task id from the batch, e.g. w7"},
+                "id": {"type": "string", "description": "task id from the batch, e.g. w7"},
                 "note": {"type": "string", "description": "what happened since it slept and what it should do now"}
             },
             "required": ["id", "note"],

@@ -288,7 +288,7 @@ impl SessionManager {
                 if let (Some(workers), Some(thread)) =
                     (&self.workers, crate::thread::thread_of(&stored.event))
                 {
-                    let text = crate::projection::event_text(&stored.event);
+                    let text = crate::projection::event_body(&stored.event);
                     // Only a message a person typed is something a worker can
                     // owe an answer to; stickers, bot posts and service events
                     // ride along as context and never enter its ledger.
