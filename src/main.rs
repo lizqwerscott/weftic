@@ -115,6 +115,7 @@ async fn main() -> Result<()> {
             config.worker.max_task_workers,
             config.clock,
             std::time::Duration::from_secs(config.worker.idle_timeout_secs),
+            std::time::Duration::from_millis(config.worker.settle_ms),
         )
     });
 

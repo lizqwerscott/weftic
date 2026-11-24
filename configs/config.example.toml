@@ -215,3 +215,7 @@ max_task_workers = 4
 # A live worker keeps taking its thread's events (the fast path) and stops after
 # this many seconds without a follow-up.
 idle_timeout_secs = 900
+# An event that arrives within this many milliseconds after a worker's turn is
+# that worker's next turn, not an event it dropped: the events it still owns
+# are only handed back to the router once the thread stays quiet this long.
+settle_ms = 1000

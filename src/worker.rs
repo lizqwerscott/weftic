@@ -60,6 +60,9 @@ pub struct WorkerManager {
     inboxes: Mutex<HashMap<String, mpsc::Sender<WorkerInput>>>,
     /// How long a worker waits for a follow-up before it stops.
     idle_timeout: Duration,
+    /// How long a thread has to stay quiet before the events a worker still
+    /// owns count as unanswered.
+    settle: Duration,
 }
 
 /// What a worker's session may do. A worker is the session that actually does
@@ -81,6 +84,7 @@ impl WorkerManager {
         max_workers: usize,
         clock: Clock,
         idle_timeout: Duration,
+        settle: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
             database,
@@ -93,6 +97,7 @@ impl WorkerManager {
             router: std::sync::OnceLock::new(),
             inboxes: Mutex::new(HashMap::new()),
             idle_timeout,
+            settle,
         })
     }
 
@@ -468,6 +473,46 @@ impl WorkerManager {
             .map(|id| format!("m{}", id.0))
             .collect::<Vec<_>>()
             .join(", "))
+    }
+
+    /// The settle window: a worker's leftover ownership only becomes a miss
+    /// once its thread stays quiet for \`settle\`. An event that arrives inside
+    /// the window is the worker's next turn, so nothing is settled and that
+    /// event is returned instead.
+    async fn wait_for_quiet(
+        &self,
+        id: &str,
+        rx: &mut mpsc::Receiver<WorkerInput>,
+        jobs: &mut tokio::sync::broadcast::Receiver<crate::jobs::JobEvent>,
+        worker_session: &str,
+    ) -> Option<WorkerInput> {
+        let owned = match self.database.owned_worker_events(id).await {
+            Ok(owned) => owned,
+            Err(error) => {
+                warn!(target: "worker", "reading what worker {id} owns failed: {error:#}");
+                return None;
+            }
+        };
+        if owned.is_empty() {
+            return None;
+        }
+
+        let window = tokio::time::sleep(self.settle);
+        tokio::pin!(window);
+        loop {
+            tokio::select! {
+                maybe = rx.recv() => return maybe,
+                event = jobs.recv() => match event {
+                    Ok(event) if event.session_key == worker_session => {
+                        return Some(WorkerInput { text: event.text, event_id: None });
+                    }
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return None,
+                },
+                _ = &mut window => return None,
+            }
+        }
     }
 
     /// The wait-point sweep. Whatever the worker still owns after its turn is
@@ -888,38 +933,48 @@ impl WorkerManager {
             let input = match next.take() {
                 Some(input) => input,
                 None => {
-                    // The wait point: this worker is done for now, so whatever
-                    // it still owns after its last turn goes back to the
-                    // router. A worker with a live background job is not
-                    // waiting yet and may still answer on its own turn.
-                    if !crate::jobs::global().has_live(&worker_session) {
-                        self.settle_turn(&id, &thread, &last_said).await;
-                    }
-                    let wait = async {
-                        loop {
-                            tokio::select! {
-                                maybe = rx.recv() => return maybe,
-                                event = jobs.recv() => match event {
-                                    Ok(event) if event.session_key == worker_session => {
-                                        return Some(WorkerInput { text: event.text, event_id: None });
-                                    }
-                                    Ok(_) => continue,
-                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                                    Err(_) => return None,
-                                },
-                            }
+                    // The settle window comes first: an event that arrives
+                    // while the thread is still warm is this worker's next
+                    // turn, not an event it dropped.
+                    if let Some(input) = self
+                        .wait_for_quiet(&id, &mut rx, &mut jobs, &worker_session)
+                        .await
+                    {
+                        input
+                    } else {
+                        // The wait point: this worker is done for now, so
+                        // whatever it still owns after its last turn goes back
+                        // to the router. A worker with a live background job is
+                        // not waiting yet and may still answer on its own turn.
+                        if !crate::jobs::global().has_live(&worker_session) {
+                            self.settle_turn(&id, &thread, &last_said).await;
                         }
-                    };
-                    match tokio::time::timeout(self.idle_timeout, wait).await {
-                        Ok(Some(input)) => input,
-                        Ok(None) => break,
-                        Err(_) => {
-                            if crate::jobs::global().has_live(&worker_session) {
-                                continue;
+                        let wait = async {
+                            loop {
+                                tokio::select! {
+                                    maybe = rx.recv() => return maybe,
+                                    event = jobs.recv() => match event {
+                                        Ok(event) if event.session_key == worker_session => {
+                                            return Some(WorkerInput { text: event.text, event_id: None });
+                                        }
+                                        Ok(_) => continue,
+                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                        Err(_) => return None,
+                                    },
+                                }
                             }
-                            info!(target: "worker", "worker {id} idle for {:?}, sleeping", self.idle_timeout);
-                            self.sleep(&id, &thread).await;
-                            return;
+                        };
+                        match tokio::time::timeout(self.idle_timeout, wait).await {
+                            Ok(Some(input)) => input,
+                            Ok(None) => break,
+                            Err(_) => {
+                                if crate::jobs::global().has_live(&worker_session) {
+                                    continue;
+                                }
+                                info!(target: "worker", "worker {id} idle for {:?}, sleeping", self.idle_timeout);
+                                self.sleep(&id, &thread).await;
+                                return;
+                            }
                         }
                     }
                 }
@@ -1160,6 +1215,102 @@ mod tests {
         );
     }
 
+    async fn settle_worker(name: &str, settle: Duration) -> Arc<WorkerManager> {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let thread = ThreadId::from("telegram:group:default:-100:group");
+        database
+            .create_worker(&WorkerRecord {
+                id: "w1".to_string(),
+                kind: "task".to_string(),
+                thread_id: thread.to_string(),
+                session_key: "agent:main:worker:w1".to_string(),
+                role: "ops".to_string(),
+                status: "running".to_string(),
+                brief: "盯住这波行情".to_string(),
+                name: "盯盘".to_string(),
+                trigger_event_id: Some(149),
+                scope: String::new(),
+                last_active_at: 0,
+                closed_at: None,
+                resume_count: 0,
+                close_reason: String::new(),
+                created_at: 0,
+                finished_at: None,
+            })
+            .await
+            .unwrap();
+        WorkerManager::new(
+            database,
+            crate::workspace::temp_base(name),
+            "worker_task".to_string(),
+            4,
+            Clock::utc(),
+            Duration::from_secs(5),
+            settle,
+        )
+    }
+
+    #[tokio::test]
+    async fn an_event_inside_the_settle_window_joins_the_next_turn() {
+        let workers = settle_worker("settle-window", Duration::from_millis(50)).await;
+        let thread = ThreadId::from("telegram:group:default:-100:group");
+        let mut rx = workers.probe_inbox("w1");
+        let mut jobs = crate::jobs::global().subscribe();
+        workers
+            .database
+            .record_worker_event("w1", &thread, EventId(152), Timestamp::from_millis(0))
+            .await
+            .unwrap();
+
+        // A follow-up arrives while the last turn's event is still unsettled:
+        // it is the worker's next turn, not proof that it dropped m152.
+        assert!(
+            workers
+                .deliver(&thread, "梭哈中国航天".to_string(), EventId(153), true)
+                .await
+        );
+        let next = workers
+            .wait_for_quiet("w1", &mut rx, &mut jobs, "agent:main:worker:w1")
+            .await;
+        assert_eq!(
+            next.map(|input| (input.text, input.event_id)),
+            Some(("梭哈中国航天".to_string(), Some(EventId(153))))
+        );
+        assert_eq!(
+            workers.database.owned_worker_events("w1").await.unwrap(),
+            vec![EventId(152), EventId(153)],
+            "nothing is settled while the thread is still talking"
+        );
+
+        // Now the thread is quiet: the window ends and both events stay owed.
+        let quiet = workers
+            .wait_for_quiet("w1", &mut rx, &mut jobs, "agent:main:worker:w1")
+            .await;
+        assert!(quiet.is_none());
+        assert_eq!(
+            workers.database.owned_worker_events("w1").await.unwrap(),
+            vec![EventId(152), EventId(153)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_owns_nothing_does_not_wait_out_the_window() {
+        let workers = settle_worker("settle-empty", Duration::from_secs(30)).await;
+        let mut rx = workers.probe_inbox("w1");
+        let mut jobs = crate::jobs::global().subscribe();
+
+        let started = std::time::Instant::now();
+        let next = workers
+            .wait_for_quiet("w1", &mut rx, &mut jobs, "agent:main:worker:w1")
+            .await;
+        assert!(next.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a worker with a clean ledger must not sit out the settle window: {:?}",
+            started.elapsed()
+        );
+    }
+
     #[test]
     fn a_turn_keeps_only_its_last_assistant_words() {
         assert_eq!(
@@ -1179,6 +1330,7 @@ mod tests {
             4,
             Clock::utc(),
             Duration::from_secs(5),
+            Duration::from_millis(10),
         );
         let thread = ThreadId::from("telegram:direct:default:1:dm");
         database
@@ -1260,6 +1412,7 @@ mod tests {
             4,
             Clock::utc(),
             Duration::from_secs(5),
+            Duration::from_millis(10),
         );
         assert_eq!(workers.next_worker_id().await.unwrap(), "w3");
         assert_eq!(workers.next_worker_id().await.unwrap(), "w4");
@@ -1275,6 +1428,7 @@ mod tests {
             4,
             Clock::utc(),
             Duration::from_secs(5),
+            Duration::from_millis(10),
         );
         let home = ThreadId::from("telegram:group:default:-100:group");
         let other = ThreadId::from("telegram:group:default:-200:group");
@@ -1357,6 +1511,7 @@ mod tests {
             4,
             Clock::utc(),
             Duration::from_secs(5),
+            Duration::from_millis(10),
         );
         workers.attach_engine(engine).unwrap();
 

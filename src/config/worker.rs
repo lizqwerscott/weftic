@@ -13,6 +13,11 @@ pub struct WorkerConfig {
     /// How long a live worker waits for a follow-up event before it stops.
     #[serde(default = "default_idle_timeout")]
     pub idle_timeout_secs: u64,
+    /// How long a worker waits for its thread to go quiet after a turn before
+    /// it treats the events it still owns as unanswered. An event that arrives
+    /// inside this window is the worker's next turn, not a dropped one.
+    #[serde(default = "default_settle_ms")]
+    pub settle_ms: u64,
 }
 
 fn default_template() -> String {
@@ -27,12 +32,17 @@ fn default_idle_timeout() -> u64 {
     900
 }
 
+fn default_settle_ms() -> u64 {
+    1000
+}
+
 impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
             template: default_template(),
             max_task_workers: default_max_task_workers(),
             idle_timeout_secs: default_idle_timeout(),
+            settle_ms: default_settle_ms(),
         }
     }
 }
@@ -47,6 +57,9 @@ impl WorkerConfig {
         }
         if self.idle_timeout_secs == 0 {
             bail!("worker.idle_timeout_secs must be greater than zero");
+        }
+        if self.settle_ms == 0 {
+            bail!("worker.settle_ms must be greater than zero");
         }
         Ok(())
     }

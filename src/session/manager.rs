@@ -1933,6 +1933,7 @@ mod tests {
             4,
             Clock::utc(),
             std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(50),
         );
         let mut tools = ToolRouter::new();
         tools.register_builtin_tools().unwrap();
@@ -2098,6 +2099,7 @@ mod tests {
             4,
             Clock::utc(),
             std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(50),
         );
         let mut tools = ToolRouter::new();
         tools.register_builtin_tools().unwrap();
@@ -2360,6 +2362,7 @@ mod tests {
             4,
             Clock::utc(),
             std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(50),
         );
         let mut tools = ToolRouter::new();
         tools.register_builtin_tools().unwrap();
@@ -2535,6 +2538,7 @@ mod tests {
             4,
             Clock::utc(),
             std::time::Duration::from_secs(120),
+            std::time::Duration::from_millis(50),
         );
         let mut tools = ToolRouter::new();
         tools.register_builtin_tools().unwrap();
@@ -2710,6 +2714,7 @@ mod tests {
             4,
             Clock::utc(),
             std::time::Duration::from_secs(120),
+            std::time::Duration::from_millis(50),
         );
         let mut tools = ToolRouter::new();
         tools.register_builtin_tools().unwrap();
@@ -2924,6 +2929,7 @@ mod tests {
             // Both workers must stay live until the broadcast; a short idle
             // timeout lets one of them exit while the test is still waiting.
             std::time::Duration::from_secs(120),
+            std::time::Duration::from_millis(50),
         );
         let mut tools = ToolRouter::new();
         tools.register_builtin_tools().unwrap();
