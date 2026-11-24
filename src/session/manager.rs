@@ -31,7 +31,7 @@ use crate::session::Session;
 use crate::session::history::{SessionTurn, TurnStatus};
 use crate::session::resolver::SessionResolver;
 use crate::thread::{ChatDescriptor, ChatId};
-use crate::topic_judge::{LiveTopic, TopicGate, TopicJudge, TopicOutcome, TopicRequest};
+use crate::thread_judge::{LiveThread, ThreadGate, ThreadJudge, ThreadOutcome, ThreadRequest};
 use crate::workspace::{Room, WorkspaceResolver};
 
 const SESSION_QUEUE: usize = 16;
@@ -121,7 +121,7 @@ pub struct SessionManager {
     reply_decision: Option<ReplyDecisionConfig>,
     judge: Option<ReplyJudge>,
     /// Chooses which live topic owns a message nothing structural claimed.
-    topic_judge: Option<Arc<TopicJudge>>,
+    thread_judge: Option<Arc<ThreadJudge>>,
     review_state: Arc<Mutex<ReviewState>>,
 }
 
@@ -161,7 +161,7 @@ impl SessionManager {
             downloads: None,
             reply_decision: None,
             judge: None,
-            topic_judge: None,
+            thread_judge: None,
             review_state: Arc::new(Mutex::new(ReviewState::default())),
         }
     }
@@ -197,11 +197,11 @@ impl SessionManager {
     }
 
     /// Let the topic judge place a message that no structural rule claimed.
-    pub fn with_topic_judge(
+    pub fn with_thread_judge(
         mut self,
-        config: crate::config::topic_judge::TopicJudgeConfig,
+        config: crate::config::thread_judge::ThreadJudgeConfig,
     ) -> Self {
-        self.topic_judge = Some(Arc::new(TopicJudge::new(self.engine.model(), config)));
+        self.thread_judge = Some(Arc::new(ThreadJudge::new(self.engine.model(), config)));
         self
     }
 
@@ -329,11 +329,11 @@ impl SessionManager {
                     // A chat can run several topics; the message goes to the
                     // one worker that owns it, and only when that is
                     // unambiguous. Otherwise the router decides.
-                    let mut owner = crate::topic::owner(
+                    let mut owner = crate::thread_owner::owner(
                         &self.database,
                         &stored,
                         &thread,
-                        crate::topic::now_ms(),
+                        crate::thread_owner::now_ms(),
                     )
                     .await?;
                     // A message nobody structurally owns may still continue
@@ -341,12 +341,10 @@ impl SessionManager {
                     if owner.is_none()
                         && let crate::event::EventOrigin::Platform(platform) = &stored.event.origin
                     {
-                        owner = self.judge_topic(&stored, &thread, platform).await;
+                        owner = self.judge_thread(&stored, &thread, platform).await;
                     }
                     if let Some(owner) = owner
-                        && workers
-                            .deliver(&owner, &thread, text, event_id, classifiable)
-                            .await
+                        && workers.deliver(&owner, text, event_id, classifiable).await > 0
                     {
                         self.database.mark_event_route(event_id, "direct").await?;
                         // The fast path skips the router's tool call, not its
@@ -501,17 +499,17 @@ impl SessionManager {
 
     /// Ask the topic judge which live topic owns this message, if any. Best
     /// effort: every failure leaves the message to the router.
-    async fn judge_topic(
+    async fn judge_thread(
         &self,
         stored: &crate::database::events::StoredEvent,
         thread: &crate::thread::ThreadId,
         platform: &crate::event::PlatformEvent,
-    ) -> Option<String> {
-        let judge = self.topic_judge.as_ref()?;
-        let live = match self.database.live_workers_for(thread).await {
+    ) -> Option<crate::thread::ThreadId> {
+        let judge = self.thread_judge.as_ref()?;
+        let live = match self.database.live_workers_in_chat(&thread.chat()).await {
             Ok(live) => live,
             Err(error) => {
-                warn!(target: "topic_judge", "reading the live topics failed: {error:#}");
+                warn!(target: "thread_judge", "reading the live topics failed: {error:#}");
                 return None;
             }
         };
@@ -520,7 +518,7 @@ impl SessionManager {
         }
         let now = crate::event::Timestamp::now();
         let body = crate::projection::event_body(&stored.event);
-        if !self.topic_candidate(platform, &body, &live, now) {
+        if !self.thread_candidate(platform, &body, &live, now) {
             return None;
         }
         let sender = platform
@@ -529,10 +527,10 @@ impl SessionManager {
             .clone()
             .unwrap_or_else(|| platform.envelope.sender_platform_id.clone());
         match judge.permit(thread.as_str(), &sender) {
-            TopicGate::Allowed => {}
+            ThreadGate::Allowed => {}
             gate => {
                 let cause = match gate {
-                    TopicGate::Cooldown => "cooldown",
+                    ThreadGate::Cooldown => "cooldown",
                     _ => "budget",
                 };
                 self.record_decision(
@@ -563,10 +561,10 @@ impl SessionManager {
             };
             roots.push(root);
         }
-        let topics: Vec<LiveTopic> = live
+        let topics: Vec<LiveThread> = live
             .iter()
             .zip(roots.iter())
-            .map(|(worker, root)| LiveTopic {
+            .map(|(worker, root)| LiveThread {
                 id: worker.id.clone(),
                 brief: worker.brief.clone(),
                 owner: worker.owner_sender.clone(),
@@ -574,7 +572,7 @@ impl SessionManager {
                 root: root.clone(),
             })
             .collect();
-        let request = TopicRequest {
+        let request = ThreadRequest {
             chat: thread.as_str(),
             sender: &sender,
             when: platform.envelope.date,
@@ -583,7 +581,7 @@ impl SessionManager {
             topics: &topics,
         };
         match judge.choose(&request).await {
-            TopicOutcome::Picked {
+            ThreadOutcome::Picked {
                 topic,
                 confidence,
                 reason,
@@ -598,10 +596,12 @@ impl SessionManager {
                     &reason,
                 )
                 .await;
-                tracing::info!(target: "topic_judge", "{topic} takes `{}`: {reason}", thread);
-                Some(topic)
+                tracing::info!(target: "thread_judge", "{topic} takes `{}`: {reason}", thread);
+                live.iter()
+                    .find(|worker| worker.id == topic)
+                    .map(|worker| crate::thread::ThreadId::from(worker.thread_id.clone()))
             }
-            TopicOutcome::NoTopic { confidence, reason } => {
+            ThreadOutcome::NoThread { confidence, reason } => {
                 self.record_decision(
                     stored.id,
                     thread.as_str(),
@@ -614,7 +614,7 @@ impl SessionManager {
                 .await;
                 None
             }
-            TopicOutcome::Failed { failure, detail } => {
+            ThreadOutcome::Failed { failure, detail } => {
                 self.record_decision(
                     stored.id,
                     thread.as_str(),
@@ -633,7 +633,7 @@ impl SessionManager {
     /// Cheap rules that decide whether a message is worth a judge call: it
     /// has to be aimed at the bot, or arrive while a topic is hot *and* read
     /// like a request. Anything else goes to the router unjudged.
-    fn topic_candidate(
+    fn thread_candidate(
         &self,
         platform: &crate::event::PlatformEvent,
         body: &str,
@@ -2175,7 +2175,7 @@ mod tests {
                 max_workers: 4,
                 idle_timeout: std::time::Duration::from_secs(5),
                 settle: std::time::Duration::from_millis(50),
-                max_topics_per_chat: 10,
+                max_threads_per_chat: 10,
                 batch_window: std::time::Duration::ZERO,
                 max_batch: 10,
                 max_turns_per_min: 0,
@@ -2284,7 +2284,10 @@ mod tests {
         assert_eq!(sent.len(), 1, "router sends exactly one message");
         assert_eq!(sent[0].text, "CI 已修好");
 
-        let reports = database.reports_for_thread(&thread).await.unwrap();
+        let reports = database
+            .reports_for_thread(&worker_thread(&database, "w1").await)
+            .await
+            .unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].intent, "done");
         assert_eq!(reports[0].digest, "CI is green");
@@ -2314,6 +2317,13 @@ mod tests {
             "the relay turn did not include the report"
         );
     }
+    /// The thread a worker actually runs in: a task anchors its own thread on
+    /// the message that rooted it, not on the chat it arrived in.
+    async fn worker_thread(database: &Database, id: &str) -> crate::thread::ThreadId {
+        let worker = database.worker(id).await.unwrap().expect("worker exists");
+        crate::thread::ThreadId::from(worker.thread_id)
+    }
+
     #[tokio::test]
     async fn a_live_worker_takes_the_thread_s_fast_path() {
         use crate::database::events::EventQuery;
@@ -2351,7 +2361,7 @@ mod tests {
                 max_workers: 4,
                 idle_timeout: std::time::Duration::from_secs(5),
                 settle: std::time::Duration::from_millis(50),
-                max_topics_per_chat: 10,
+                max_threads_per_chat: 10,
                 batch_window: std::time::Duration::ZERO,
                 max_batch: 10,
                 max_turns_per_min: 0,
@@ -2461,7 +2471,12 @@ mod tests {
 
         let mut live = false;
         for _ in 0..250 {
-            if !database.live_workers_for(&thread).await.unwrap().is_empty() {
+            if !database
+                .live_workers_in_chat(&thread.chat())
+                .await
+                .unwrap()
+                .is_empty()
+            {
                 live = true;
                 break;
             }
@@ -2506,11 +2521,12 @@ mod tests {
 
         let mut reported = false;
         for _ in 0..250 {
-            if !database
-                .reports_for_thread(&thread)
-                .await
-                .unwrap()
-                .is_empty()
+            if database.worker_status("w1").await.unwrap().is_some()
+                && !database
+                    .reports_for_thread(&worker_thread(&database, "w1").await)
+                    .await
+                    .unwrap()
+                    .is_empty()
             {
                 reported = true;
                 break;
@@ -2518,7 +2534,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(reported, "the worker never reported");
-        let reports = database.reports_for_thread(&thread).await.unwrap();
+        let reports = database
+            .reports_for_thread(&worker_thread(&database, "w1").await)
+            .await
+            .unwrap();
         assert_eq!(reports[0].digest, "fixed");
 
         // The fast path skipped the router's tool call, but not its view of the
@@ -2572,7 +2591,7 @@ mod tests {
         assert!(idle, "the reporting worker did not stay subscribed as idle");
         assert!(
             database
-                .subscribers(&thread)
+                .subscribers(&worker_thread(&database, "w1").await)
                 .await
                 .unwrap()
                 .iter()
@@ -2624,7 +2643,7 @@ mod tests {
                 max_workers: 4,
                 idle_timeout: std::time::Duration::from_secs(5),
                 settle: std::time::Duration::from_millis(50),
-                max_topics_per_chat: 10,
+                max_threads_per_chat: 10,
                 batch_window: std::time::Duration::ZERO,
                 max_batch: 10,
                 max_turns_per_min: 0,
@@ -2730,10 +2749,17 @@ mod tests {
         }
         assert!(handed_back, "the worker never handed the thread back");
         assert!(
-            database.subscribers(&thread).await.unwrap().is_empty(),
+            database
+                .subscribers(&worker_thread(&database, "w1").await)
+                .await
+                .unwrap()
+                .is_empty(),
             "handback left the subscription behind"
         );
-        let reports = database.reports_for_thread(&thread).await.unwrap();
+        let reports = database
+            .reports_for_thread(&worker_thread(&database, "w1").await)
+            .await
+            .unwrap();
         assert_eq!(reports[0].intent, "handback");
         assert!(reports[0].digest.contains("别的事"));
 
@@ -2816,7 +2842,7 @@ mod tests {
                 max_workers: 4,
                 idle_timeout: std::time::Duration::from_secs(120),
                 settle: std::time::Duration::from_millis(50),
-                max_topics_per_chat: 10,
+                max_threads_per_chat: 10,
                 batch_window: std::time::Duration::ZERO,
                 max_batch: 10,
                 max_turns_per_min: 0,
@@ -2911,12 +2937,13 @@ mod tests {
 
         let mut subscribed = false;
         for _ in 0..250 {
-            if database
-                .subscribers(&thread)
-                .await
-                .unwrap()
-                .iter()
-                .any(|id| id == "w1")
+            if database.worker_status("w1").await.unwrap().is_some()
+                && database
+                    .subscribers(&worker_thread(&database, "w1").await)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|id| id == "w1")
             {
                 subscribed = true;
                 break;
@@ -3018,7 +3045,7 @@ mod tests {
                 max_workers: 4,
                 idle_timeout: std::time::Duration::from_secs(120),
                 settle: std::time::Duration::from_millis(50),
-                max_topics_per_chat: 10,
+                max_threads_per_chat: 10,
                 batch_window: std::time::Duration::ZERO,
                 max_batch: 10,
                 max_turns_per_min: 0,
@@ -3113,12 +3140,13 @@ mod tests {
 
         let mut subscribed = false;
         for _ in 0..250 {
-            if database
-                .subscribers(&thread)
-                .await
-                .unwrap()
-                .iter()
-                .any(|id| id == "w1")
+            if database.worker_status("w1").await.unwrap().is_some()
+                && database
+                    .subscribers(&worker_thread(&database, "w1").await)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|id| id == "w1")
             {
                 subscribed = true;
                 break;
@@ -3240,7 +3268,7 @@ mod tests {
             // timeout lets one of them exit while the test is still waiting.
             std::time::Duration::from_secs(120),
             settle: std::time::Duration::from_millis(50),
-            max_topics_per_chat: 10,
+            max_threads_per_chat: 10,
             batch_window: std::time::Duration::ZERO, max_batch: 10, max_turns_per_min: 0, turn_window: std::time::Duration::from_secs(60),
         },
             Clock::utc(),
@@ -3335,11 +3363,12 @@ mod tests {
 
         let mut first_done = false;
         for _ in 0..250 {
-            if !database
-                .reports_for_thread(&thread)
-                .await
-                .unwrap()
-                .is_empty()
+            if database.worker_status("w1").await.unwrap().is_some()
+                && !database
+                    .reports_for_thread(&worker_thread(&database, "w1").await)
+                    .await
+                    .unwrap()
+                    .is_empty()
             {
                 first_done = true;
                 break;
@@ -3376,7 +3405,13 @@ mod tests {
         let mut probe = workers.probe_inbox("w2");
         let mut two_live = false;
         for _ in 0..250 {
-            if database.live_workers_for(&thread).await.unwrap().len() == 2 {
+            if database
+                .live_workers_in_chat(&thread.chat())
+                .await
+                .unwrap()
+                .len()
+                == 2
+            {
                 two_live = true;
                 break;
             }
@@ -3493,7 +3528,7 @@ mod tests {
                 max_workers: 4,
                 idle_timeout: std::time::Duration::from_secs(120),
                 settle: std::time::Duration::from_millis(50),
-                max_topics_per_chat: 10,
+                max_threads_per_chat: 10,
                 batch_window: std::time::Duration::ZERO,
                 max_batch: 10,
                 max_turns_per_min: 0,
@@ -3578,7 +3613,7 @@ mod tests {
         )
         .with_router(router)
         .with_workers(workers.clone())
-        .with_topic_judge(crate::config::topic_judge::TopicJudgeConfig::default());
+        .with_thread_judge(crate::config::thread_judge::ThreadJudgeConfig::default());
 
         let (reply, reply_rx) = oneshot::channel();
         manager
@@ -3593,7 +3628,12 @@ mod tests {
 
         let mut rooted = false;
         for _ in 0..250 {
-            if !database.live_workers_for(&thread).await.unwrap().is_empty() {
+            if !database
+                .live_workers_in_chat(&thread.chat())
+                .await
+                .unwrap()
+                .is_empty()
+            {
                 rooted = true;
                 break;
             }

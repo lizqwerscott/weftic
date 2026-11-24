@@ -41,8 +41,8 @@ pub async fn owner(
     stored: &StoredEvent,
     thread: &ThreadId,
     now_ms: i64,
-) -> Result<Option<String>> {
-    let live = db.live_workers_for(thread).await?;
+) -> Result<Option<ThreadId>> {
+    let live = db.live_workers_in_chat(&thread.chat()).await?;
     if live.is_empty() {
         return Ok(None);
     }
@@ -63,7 +63,14 @@ pub async fn owner(
     if breaker_tripped(db, &id, platform).await? {
         return Ok(None);
     }
-    Ok(Some(id))
+
+    // The owner's own thread is where the message goes: a task anchors its
+    // thread on the message that rooted it, so the chat-level thread says
+    // nothing about which conversation this is.
+    Ok(live
+        .iter()
+        .find(|worker| worker.id == id)
+        .map(|worker| ThreadId::from(worker.thread_id.clone())))
 }
 
 /// How many settled events the breaker looks at.
@@ -218,9 +225,14 @@ mod tests {
         Database::in_memory().await.unwrap()
     }
 
-    async fn running_topic(db: &Database, thread: &str, trigger: EventId) -> WorkerRecord {
+    /// The thread a task rooted at `root` runs in, the way dispatch builds it.
+    fn task(root: EventId) -> ThreadId {
+        ThreadId::from(format!("telegram:group:default:-100:msg%3A{}", root.0))
+    }
+
+    async fn running_thread(db: &Database, trigger: EventId) -> WorkerRecord {
         let mut record = worker("w1", "member_a", 0);
-        record.thread_id = thread.to_string();
+        record.thread_id = task(trigger).to_string();
         record.trigger_event_id = Some(trigger.0 as i64);
         db.create_worker(&record).await.unwrap();
         record
@@ -271,13 +283,13 @@ mod tests {
     async fn a_reply_into_a_topic_is_that_topics() {
         let db = database().await;
         let root = store(&db, &message("100", "member_a", None)).await;
-        running_topic(&db, thread().as_str(), root.id).await;
+        running_thread(&db, root.id).await;
 
         // Somebody else answers inside the topic: it is still the topic's.
         let follow = store(&db, &message("101", "member_c", Some("100"))).await;
         assert_eq!(
             owner(&db, &follow, &thread(), 1_000).await.unwrap(),
-            Some("w1".to_string())
+            Some(task(root.id))
         );
     }
 
@@ -285,13 +297,13 @@ mod tests {
     async fn a_reply_chain_is_walked_back_to_the_topic_root() {
         let db = database().await;
         let root = store(&db, &message("100", "member_a", None)).await;
-        running_topic(&db, thread().as_str(), root.id).await;
+        running_thread(&db, root.id).await;
         store(&db, &message("101", "member_c", Some("100"))).await;
         let deep = store(&db, &message("102", "member_d", Some("101"))).await;
 
         assert_eq!(
             owner(&db, &deep, &thread(), 1_000).await.unwrap(),
-            Some("w1".to_string())
+            Some(task(root.id))
         );
     }
 
@@ -299,14 +311,14 @@ mod tests {
     async fn a_reply_to_an_unstored_message_falls_back_to_the_sender() {
         let db = database().await;
         let root = store(&db, &message("100", "member_a", None)).await;
-        running_topic(&db, thread().as_str(), root.id).await;
+        running_thread(&db, root.id).await;
 
         // The quoted message was a bot reply: nothing to anchor on, but the
         // person who rooted the topic is still talking to it.
         let follow = store(&db, &message("101", "member_a", Some("999"))).await;
         assert_eq!(
             owner(&db, &follow, &thread(), 1_000).await.unwrap(),
-            Some("w1".to_string())
+            Some(task(root.id))
         );
     }
 
@@ -326,7 +338,7 @@ mod tests {
     async fn a_topic_that_declined_twice_stops_taking_that_persons_messages() {
         let db = database().await;
         let root = store(&db, &message("100", "member_a", None)).await;
-        running_topic(&db, thread().as_str(), root.id).await;
+        running_thread(&db, root.id).await;
 
         decline(
             &db,
@@ -355,7 +367,7 @@ mod tests {
     async fn one_decline_does_not_trip_the_breaker() {
         let db = database().await;
         let root = store(&db, &message("100", "member_a", None)).await;
-        running_topic(&db, thread().as_str(), root.id).await;
+        running_thread(&db, root.id).await;
 
         decline(
             &db,
@@ -368,7 +380,7 @@ mod tests {
         let second = store(&db, &message("102", "member_a", None)).await;
         assert_eq!(
             owner(&db, &second, &thread(), 1_000).await.unwrap(),
-            Some("w1".to_string()),
+            Some(task(root.id)),
             "a single decline is not a pattern"
         );
     }
@@ -377,7 +389,7 @@ mod tests {
     async fn a_decline_of_someone_else_does_not_block_this_person() {
         let db = database().await;
         let root = store(&db, &message("100", "member_a", None)).await;
-        running_topic(&db, thread().as_str(), root.id).await;
+        running_thread(&db, root.id).await;
 
         decline(
             &db,
@@ -397,7 +409,7 @@ mod tests {
         let mine = store(&db, &message("103", "member_a", None)).await;
         assert_eq!(
             owner(&db, &mine, &thread(), 1_000).await.unwrap(),
-            Some("w1".to_string()),
+            Some(task(root.id)),
             "the breaker is per person, not per topic"
         );
     }
@@ -406,7 +418,7 @@ mod tests {
     async fn a_stranger_quoting_nothing_stays_with_the_router() {
         let db = database().await;
         let root = store(&db, &message("100", "member_a", None)).await;
-        running_topic(&db, thread().as_str(), root.id).await;
+        running_thread(&db, root.id).await;
         let stray = store(&db, &message("101", "member_z", None)).await;
 
         assert_eq!(owner(&db, &stray, &thread(), 1_000).await.unwrap(), None);

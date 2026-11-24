@@ -16,7 +16,7 @@ use serde::Deserialize;
 use tracing::debug;
 
 use crate::config::model_provider::ChatModel;
-use crate::config::topic_judge::TopicJudgeConfig;
+use crate::config::thread_judge::ThreadJudgeConfig;
 use crate::event::Timestamp;
 use crate::reply_judge::JudgeFailure;
 
@@ -34,7 +34,7 @@ const SYSTEM_PROMPT: &str = "\
 {\"target\": \"w9 或 none\", \"confidence\": 0.0, \"reason\": \"一句话\"}";
 
 /// One topic the chat is currently running, as the judge sees it.
-pub struct LiveTopic {
+pub struct LiveThread {
     pub id: String,
     pub brief: String,
     pub owner: String,
@@ -42,24 +42,24 @@ pub struct LiveTopic {
     pub root: String,
 }
 
-pub struct TopicRequest<'a> {
+pub struct ThreadRequest<'a> {
     pub chat: &'a str,
     pub sender: &'a str,
     pub when: Timestamp,
     pub now: Timestamp,
     /// The message body, already carrying its reply/mention lines.
     pub text: &'a str,
-    pub topics: &'a [LiveTopic],
+    pub topics: &'a [LiveThread],
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum TopicOutcome {
+pub enum ThreadOutcome {
     Picked {
         topic: String,
         confidence: f64,
         reason: String,
     },
-    NoTopic {
+    NoThread {
         confidence: f64,
         reason: String,
     },
@@ -71,7 +71,7 @@ pub enum TopicOutcome {
 
 /// Whether this chat may spend a judge call for this sender right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TopicGate {
+pub enum ThreadGate {
     Allowed,
     Cooldown,
     Budget,
@@ -83,14 +83,14 @@ struct Spend {
     last_by_sender: HashMap<(String, String), Instant>,
 }
 
-pub struct TopicJudge {
+pub struct ThreadJudge {
     model: Arc<dyn ChatModel>,
-    config: TopicJudgeConfig,
+    config: ThreadJudgeConfig,
     spend: Mutex<Spend>,
 }
 
-impl TopicJudge {
-    pub fn new(model: Arc<dyn ChatModel>, config: TopicJudgeConfig) -> Self {
+impl ThreadJudge {
+    pub fn new(model: Arc<dyn ChatModel>, config: ThreadJudgeConfig) -> Self {
         Self {
             model,
             config,
@@ -98,13 +98,13 @@ impl TopicJudge {
         }
     }
 
-    pub fn config(&self) -> &TopicJudgeConfig {
+    pub fn config(&self) -> &ThreadJudgeConfig {
         &self.config
     }
 
     /// Reserve a call slot. Records the call when it returns `Allowed`, so a
     /// caller that goes on to ask the model is already accounted for.
-    pub fn permit(&self, chat: &str, sender: &str) -> TopicGate {
+    pub fn permit(&self, chat: &str, sender: &str) -> ThreadGate {
         let now = Instant::now();
         let mut spend = self
             .spend
@@ -114,22 +114,22 @@ impl TopicJudge {
             .calls
             .retain(|call| now.duration_since(*call) < Duration::from_secs(600));
         if spend.calls.len() >= self.config.max_per_10min {
-            return TopicGate::Budget;
+            return ThreadGate::Budget;
         }
         let key = (chat.to_owned(), sender.to_owned());
         if let Some(last) = spend.last_by_sender.get(&key)
             && now.duration_since(*last) < Duration::from_secs(self.config.cooldown_secs)
         {
-            return TopicGate::Cooldown;
+            return ThreadGate::Cooldown;
         }
         spend.calls.push_back(now);
         spend.last_by_sender.insert(key, now);
-        TopicGate::Allowed
+        ThreadGate::Allowed
     }
 
-    /// Ask which topic owns the message. `Failed` and `NoTopic` both mean the
+    /// Ask which topic owns the message. `Failed` and `NoThread` both mean the
     /// router keeps it.
-    pub async fn choose(&self, request: &TopicRequest<'_>) -> TopicOutcome {
+    pub async fn choose(&self, request: &ThreadRequest<'_>) -> ThreadOutcome {
         let messages = vec![
             ChatMessage::system(SYSTEM_PROMPT),
             ChatMessage::user(self.prompt(request)),
@@ -160,19 +160,19 @@ impl TopicJudge {
             match tokio::time::timeout(Duration::from_millis(self.config.timeout_ms), call).await {
                 Ok(Ok(text)) => text,
                 Ok(Err(error)) => {
-                    debug!(target: "topic_judge", "judge call failed: {error:#}");
-                    return TopicOutcome::Failed {
+                    debug!(target: "thread_judge", "judge call failed: {error:#}");
+                    return ThreadOutcome::Failed {
                         failure: JudgeFailure::CallFailed,
                         detail: clamp(&format!("{error:#}"), 300),
                     };
                 }
                 Err(_) => {
                     debug!(
-                        target: "topic_judge",
+                        target: "thread_judge",
                         "judge timed out after {}ms",
                         self.config.timeout_ms
                     );
-                    return TopicOutcome::Failed {
+                    return ThreadOutcome::Failed {
                         failure: JudgeFailure::Timeout,
                         detail: format!("timed out after {}ms", self.config.timeout_ms),
                     };
@@ -180,26 +180,26 @@ impl TopicJudge {
             };
 
         let Some(choice) = parse_choice(&text) else {
-            debug!(target: "topic_judge", "judge returned unparseable text: {text:?}");
-            return TopicOutcome::Failed {
+            debug!(target: "thread_judge", "judge returned unparseable text: {text:?}");
+            return ThreadOutcome::Failed {
                 failure: JudgeFailure::ParseFailed,
                 detail: clamp(&format!("unparseable: {text}"), 300),
             };
         };
         if choice.target.eq_ignore_ascii_case("none") || choice.target.is_empty() {
-            return TopicOutcome::NoTopic {
+            return ThreadOutcome::NoThread {
                 confidence: choice.confidence,
                 reason: choice.reason,
             };
         }
         if !request.topics.iter().any(|topic| topic.id == choice.target) {
-            return TopicOutcome::Failed {
+            return ThreadOutcome::Failed {
                 failure: JudgeFailure::UnknownTarget,
                 detail: format!("unknown topic `{}`: {}", choice.target, choice.reason),
             };
         }
         if choice.confidence < self.config.min_confidence {
-            return TopicOutcome::Failed {
+            return ThreadOutcome::Failed {
                 failure: JudgeFailure::LowConfidence,
                 detail: format!(
                     "confidence {:.2} below {}: {}",
@@ -207,14 +207,14 @@ impl TopicJudge {
                 ),
             };
         }
-        TopicOutcome::Picked {
+        ThreadOutcome::Picked {
             topic: choice.target,
             confidence: choice.confidence,
             reason: choice.reason,
         }
     }
 
-    fn prompt(&self, request: &TopicRequest<'_>) -> String {
+    fn prompt(&self, request: &ThreadRequest<'_>) -> String {
         let mut out = String::new();
         out.push_str("[chat]\n");
         out.push_str(request.chat);
@@ -244,7 +244,7 @@ impl TopicJudge {
     }
 }
 
-fn brief_of(topic: &LiveTopic) -> String {
+fn brief_of(topic: &LiveThread) -> String {
     if topic.brief.trim().is_empty() {
         "(未写)".to_string()
     } else {
@@ -294,8 +294,8 @@ mod tests {
     use super::*;
     use crate::config::model_provider::testing::ScriptedModel;
 
-    fn topic(id: &str) -> LiveTopic {
-        LiveTopic {
+    fn topic(id: &str) -> LiveThread {
+        LiveThread {
             id: id.to_string(),
             brief: format!("查 {id} 的进展"),
             owner: "member_a".to_string(),
@@ -304,8 +304,8 @@ mod tests {
         }
     }
 
-    fn request<'a>(topics: &'a [LiveTopic], text: &'a str) -> TopicRequest<'a> {
-        TopicRequest {
+    fn request<'a>(topics: &'a [LiveThread], text: &'a str) -> ThreadRequest<'a> {
+        ThreadRequest {
             chat: "telegram:group:default:-100:group",
             sender: "member_c",
             when: Timestamp::from_millis(1_000),
@@ -315,10 +315,10 @@ mod tests {
         }
     }
 
-    fn judge(answer: &str) -> TopicJudge {
-        TopicJudge::new(
+    fn judge(answer: &str) -> ThreadJudge {
+        ThreadJudge::new(
             ScriptedModel::text_reply(answer),
-            TopicJudgeConfig::default(),
+            ThreadJudgeConfig::default(),
         )
     }
 
@@ -330,7 +330,7 @@ mod tests {
             .await;
         assert_eq!(
             outcome,
-            TopicOutcome::Picked {
+            ThreadOutcome::Picked {
                 topic: "w9".to_string(),
                 confidence: 0.9,
                 reason: "续问仓库".to_string(),
@@ -346,7 +346,7 @@ mod tests {
             .await;
         assert_eq!(
             outcome,
-            TopicOutcome::Failed {
+            ThreadOutcome::Failed {
                 failure: JudgeFailure::UnknownTarget,
                 detail: "unknown topic `w99`: 猜的".to_string(),
             }
@@ -361,7 +361,7 @@ mod tests {
             .await;
         assert_eq!(
             outcome,
-            TopicOutcome::NoTopic {
+            ThreadOutcome::NoThread {
                 confidence: 0.8,
                 reason: "闲聊".to_string(),
             }
@@ -376,7 +376,7 @@ mod tests {
             .await;
         assert_eq!(
             outcome,
-            TopicOutcome::Failed {
+            ThreadOutcome::Failed {
                 failure: JudgeFailure::LowConfidence,
                 detail: "confidence 0.20 below 0.6: 也许".to_string(),
             }
@@ -400,24 +400,27 @@ mod tests {
     #[test]
     fn one_person_waits_out_the_cooldown_but_another_does_not() {
         let judge = judge("{}");
-        assert_eq!(judge.permit("chat", "member_c"), TopicGate::Allowed);
-        assert_eq!(judge.permit("chat", "member_c"), TopicGate::Cooldown);
-        assert_eq!(judge.permit("chat", "member_d"), TopicGate::Allowed);
-        assert_eq!(judge.permit("another-chat", "member_c"), TopicGate::Allowed);
+        assert_eq!(judge.permit("chat", "member_c"), ThreadGate::Allowed);
+        assert_eq!(judge.permit("chat", "member_c"), ThreadGate::Cooldown);
+        assert_eq!(judge.permit("chat", "member_d"), ThreadGate::Allowed);
+        assert_eq!(
+            judge.permit("another-chat", "member_c"),
+            ThreadGate::Allowed
+        );
     }
 
     #[test]
     fn the_budget_caps_calls_for_the_whole_chat() {
-        let judge = TopicJudge::new(
+        let judge = ThreadJudge::new(
             ScriptedModel::text_reply("{}"),
-            TopicJudgeConfig {
+            ThreadJudgeConfig {
                 cooldown_secs: 0,
                 max_per_10min: 2,
                 ..Default::default()
             },
         );
-        assert_eq!(judge.permit("chat", "member_c"), TopicGate::Allowed);
-        assert_eq!(judge.permit("chat", "member_d"), TopicGate::Allowed);
-        assert_eq!(judge.permit("chat", "member_e"), TopicGate::Budget);
+        assert_eq!(judge.permit("chat", "member_c"), ThreadGate::Allowed);
+        assert_eq!(judge.permit("chat", "member_d"), ThreadGate::Allowed);
+        assert_eq!(judge.permit("chat", "member_e"), ThreadGate::Budget);
     }
 }

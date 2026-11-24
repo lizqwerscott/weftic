@@ -21,7 +21,7 @@ use crate::config::{
     storage::StorageConfig,
     super_agent::SuperAgentConfig,
     system_prompt::SystemPromptConfig,
-    topic_judge::TopicJudgeConfig,
+    thread_judge::ThreadJudgeConfig,
     web::WebConfig,
     webui::WebuiConfig,
     worker::WorkerConfig,
@@ -41,7 +41,7 @@ pub mod spill;
 pub mod storage;
 pub mod super_agent;
 pub mod system_prompt;
-pub mod topic_judge;
+pub mod thread_judge;
 pub mod web;
 pub mod webui;
 pub mod worker;
@@ -61,7 +61,7 @@ pub struct Config {
     pub clock: Clock,
     pub super_agent: SuperAgentConfig,
     pub reply_decision: ReplyDecisionConfig,
-    pub topic_judge: TopicJudgeConfig,
+    pub thread_judge: ThreadJudgeConfig,
     pub memory: MemoryConfig,
     pub worker: WorkerConfig,
     pub web: WebConfig,
@@ -119,15 +119,15 @@ impl Config {
             ));
         }
 
-        let topic_judge = if app_config.contains("topic_judge") {
-            app_config.extract_inner("topic_judge")?
+        let thread_judge = if app_config.contains("thread_judge") {
+            app_config.extract_inner("thread_judge")?
         } else {
-            TopicJudgeConfig::default()
+            ThreadJudgeConfig::default()
         };
-        topic_judge.validate()?;
-        if topic_judge.enabled && !super_agent.enabled {
+        thread_judge.validate()?;
+        if thread_judge.enabled && !super_agent.enabled {
             return Err(anyhow!(
-                "topic_judge.enabled requires super_agent.enabled (topics are workers)"
+                "thread_judge.enabled requires super_agent.enabled (threads are workers)"
             ));
         }
 
@@ -227,7 +227,7 @@ impl Config {
             clock,
             super_agent,
             reply_decision,
-            topic_judge,
+            thread_judge,
             memory,
             worker,
             web,

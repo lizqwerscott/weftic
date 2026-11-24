@@ -10,7 +10,7 @@ use rusqlite::{OptionalExtension, params};
 use crate::channel::SessionKey;
 use crate::database::Database;
 use crate::event::{EventId, Timestamp};
-use crate::thread::ThreadId;
+use crate::thread::{ChatId, ThreadId};
 
 /// Every column of `worker_state`, in the order [`worker_row`] reads them.
 /// Spelled once so a new column cannot drift between queries.
@@ -320,6 +320,64 @@ impl Database {
                     |row| row.get::<_, String>(0),
                 )
                 .optional()?)
+        })
+        .await
+    }
+
+    /// The live worker started for this trigger message anywhere in the chat.
+    pub async fn live_worker_for_trigger_in_chat(
+        &self,
+        chat: &ChatId,
+        trigger: i64,
+    ) -> Result<Option<String>> {
+        let prefix = chat.as_str().to_owned();
+        let len = prefix.len() as i64;
+        self.read(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id FROM worker_state
+                      WHERE status IN ('running', 'idle') AND trigger_event_id = ?2
+                        AND substr(thread_id, 1, ?3) = ?1
+                      ORDER BY created_at, id LIMIT 1",
+                    params![prefix, trigger, len],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    /// Everery live worker whose thread lives in this chat.
+    pub async fn live_workers_in_chat(&self, chat: &ChatId) -> Result<Vec<WorkerRecord>> {
+        let prefix = chat.as_str().to_owned();
+        let len = prefix.len() as i64;
+        let sql = format!(
+            "SELECT {WORKER_COLUMNS}
+               FROM worker_state
+              WHERE status IN ('running', 'idle')
+                AND substr(thread_id, 1, ?2) = ?1
+              ORDER BY created_at, id"
+        );
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![prefix, len], worker_row)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// The live subscribers of a thread: who should see its events.
+    pub async fn live_subscribers(&self, thread: &ThreadId) -> Result<Vec<String>> {
+        let thread_id = thread.as_str().to_owned();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT s.subscriber_key FROM subscriptions s
+                   JOIN worker_state w ON w.id = s.subscriber_key
+                  WHERE s.thread_id = ?1 AND w.status IN ('running', 'idle')
+                  ORDER BY s.created_at, s.subscriber_key",
+            )?;
+            let rows = stmt.query_map(params![thread_id], |row| row.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await
     }

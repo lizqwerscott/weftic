@@ -1,8 +1,9 @@
-//! Threads: the deterministic event stream a message belongs to (§v4 §3.1).
+//! Threads: the conversation a message belongs to (§v4 §3.1).
 //!
-//! A thread is keyed by platform, chat container, and anchor: a forum topic or
-//! the chat itself. Threads are what subscriptions attach to and what the
-//! router's `message` tool addresses.
+//! Two levels: a chat (the container — one group, one DM) and a thread (one
+//! conversation inside it). A thread is keyed by platform, chat, and anchor:
+//! a forum topic, a task root message, or the chat itself. Threads are what
+//! subscriptions attach to and what the router's `message` tool addresses.
 
 use std::fmt;
 
@@ -10,7 +11,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 
 use crate::channel::{Channel, ChannelChatType, DeliveryTarget};
-use crate::event::{Event, EventOrigin};
+use crate::event::{Event, EventId, EventOrigin};
 
 /// The fields of a message that decide its thread anchor.
 ///
@@ -51,13 +52,36 @@ impl ThreadId {
         ))
     }
 
+    /// The thread a task runs in: the chat plus the message that rooted it.
+    ///
+    /// A task is a conversation of its own inside the chat, so every task gets a
+    /// thread of its own and everything that follows from its root lands there.
+    /// Without this every task in a plain group shared the chat's single thread,
+    /// and a second worker could only be told apart by watching the whole chat.
+    pub fn for_root(target: &DeliveryTarget, root: EventId) -> Self {
+        Self::new(target, &format!("msg:{}", root.0))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// A short, human-facing label for prompts and logs: `研发群（整群）`.
-    pub fn label(&self) -> &str {
+    /// The anchor segment of the key: `dm`, `group`, `topic:71`, `msg:180`.
+    pub fn anchor(&self) -> &str {
         self.0.rsplit(':').next().unwrap_or(&self.0)
+    }
+
+    /// The chat this thread lives in.
+    pub fn chat(&self) -> ChatId {
+        ChatId::from_thread(self)
+    }
+
+    /// A short, human-facing label for prompts and logs: `group`, `dm`,
+    /// `topic:71`, `msg:180`.
+    pub fn label(&self) -> String {
+        percent_encoding::percent_decode_str(self.anchor())
+            .decode_utf8_lossy()
+            .into_owned()
     }
 }
 

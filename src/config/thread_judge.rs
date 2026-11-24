@@ -29,7 +29,7 @@ fn default_max_per_10min() -> usize {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct TopicJudgeConfig {
+pub struct ThreadJudgeConfig {
     /// Off means an unowned message always goes to the router.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -47,7 +47,7 @@ pub struct TopicJudgeConfig {
     pub max_per_10min: usize,
 }
 
-impl Default for TopicJudgeConfig {
+impl Default for ThreadJudgeConfig {
     fn default() -> Self {
         Self {
             enabled: default_enabled(),
@@ -59,26 +59,26 @@ impl Default for TopicJudgeConfig {
     }
 }
 
-impl TopicJudgeConfig {
+impl ThreadJudgeConfig {
     pub fn validate(&self) -> Result<()> {
         if !(500..=30_000).contains(&self.timeout_ms) {
             bail!(
-                "topic_judge.timeout_ms must be between 500 and 30000, got {}",
+                "thread_judge.timeout_ms must be between 500 and 30000, got {}",
                 self.timeout_ms
             );
         }
         if !(0.0..=1.0).contains(&self.min_confidence) {
             bail!(
-                "topic_judge.min_confidence must be between 0 and 1, got {}",
+                "thread_judge.min_confidence must be between 0 and 1, got {}",
                 self.min_confidence
             );
         }
         if self.max_per_10min == 0 {
-            bail!("topic_judge.max_per_10min must be at least 1");
+            bail!("thread_judge.max_per_10min must be at least 1");
         }
         if self.cooldown_secs > 3_600 {
             bail!(
-                "topic_judge.cooldown_secs must be between 0 and 3600, got {}",
+                "thread_judge.cooldown_secs must be between 0 and 3600, got {}",
                 self.cooldown_secs
             );
         }
@@ -92,18 +92,18 @@ mod tests {
 
     #[test]
     fn defaults_validate() {
-        assert!(TopicJudgeConfig::default().validate().is_ok());
+        assert!(ThreadJudgeConfig::default().validate().is_ok());
     }
 
     #[test]
     fn a_zero_budget_is_rejected() {
-        let config = TopicJudgeConfig {
+        let config = ThreadJudgeConfig {
             max_per_10min: 0,
             ..Default::default()
         };
         assert_eq!(
             config.validate().unwrap_err().to_string(),
-            "topic_judge.max_per_10min must be at least 1"
+            "thread_judge.max_per_10min must be at least 1"
         );
     }
 }

@@ -264,8 +264,8 @@ async fn main() -> Result<()> {
     if config.reply_decision.enabled {
         manager = manager.with_reply_decision(config.reply_decision.clone());
     }
-    if config.topic_judge.enabled {
-        manager = manager.with_topic_judge(config.topic_judge.clone());
+    if config.thread_judge.enabled {
+        manager = manager.with_thread_judge(config.thread_judge.clone());
     }
     let manager = Arc::new(manager);
 

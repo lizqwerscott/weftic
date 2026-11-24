@@ -12,8 +12,8 @@ pub struct WorkerConfig {
     pub max_task_workers: usize,
     /// Live topics one chat may run at once. A topic is one worker plus the
     /// events it owns, so this is a per-chat cap on concurrent work.
-    #[serde(default = "default_max_topics_per_chat")]
-    pub max_topics_per_chat: usize,
+    #[serde(default = "default_max_threads_per_chat")]
+    pub max_threads_per_chat: usize,
     /// How long a live worker waits for a follow-up event before it stops.
     #[serde(default = "default_idle_timeout")]
     pub idle_timeout_secs: u64,
@@ -46,7 +46,7 @@ fn default_max_task_workers() -> usize {
     4
 }
 
-fn default_max_topics_per_chat() -> usize {
+fn default_max_threads_per_chat() -> usize {
     10
 }
 
@@ -79,7 +79,7 @@ impl Default for WorkerConfig {
         Self {
             template: default_template(),
             max_task_workers: default_max_task_workers(),
-            max_topics_per_chat: default_max_topics_per_chat(),
+            max_threads_per_chat: default_max_threads_per_chat(),
             idle_timeout_secs: default_idle_timeout(),
             settle_ms: default_settle_ms(),
             batch_window_ms: default_batch_window_ms(),
@@ -98,8 +98,8 @@ impl WorkerConfig {
         if self.max_task_workers == 0 {
             bail!("worker.max_task_workers must be greater than zero");
         }
-        if self.max_topics_per_chat == 0 {
-            bail!("worker.max_topics_per_chat must be greater than zero");
+        if self.max_threads_per_chat == 0 {
+            bail!("worker.max_threads_per_chat must be greater than zero");
         }
         if self.idle_timeout_secs == 0 {
             bail!("worker.idle_timeout_secs must be greater than zero");

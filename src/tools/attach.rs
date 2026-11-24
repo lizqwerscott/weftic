@@ -1,4 +1,4 @@
-//! `attach`: hand messages to a topic that already exists.
+//! `attach`: hand messages to a thread that already exists.
 
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ pub struct AttachTool {
     workers: Arc<WorkerManager>,
 }
 
-const DESCRIPTION: &str = "Give one or more messages to a topic that already exists. Use it when \
+const DESCRIPTION: &str = "Give one or more messages to a thread that already exists. Use it when \
      a message belongs to work a worker is already doing — not when it asks for new work. The \
      worker sees those messages with their sender and time, and it owes the thread an answer for \
      them; no new worker is started.";
@@ -29,13 +29,13 @@ impl AttachTool {
 
 #[derive(Deserialize)]
 pub struct AttachArgs {
-    /// The topic to hand the messages to: the worker id shown in the batch
-    /// (`w1`) or in `read_worker`.
-    pub topic: String,
+    /// The worker that owns the thread these messages belong to: the id shown
+    /// in the batch (`w1`) or in `read_worker`.
+    pub worker: String,
     /// The messages that belong to it, as shown in the batch: `m150` or
     /// `150`. Several ids may be given at once.
     pub events: Vec<String>,
-    /// At most 30 characters saying why these belong to that topic.
+    /// At most 30 characters saying why these belong to that thread.
     #[serde(default)]
     pub note: String,
 }
@@ -50,13 +50,13 @@ impl Tool for AttachTool {
     }
 
     fn system_description(&self) -> &str {
-        "attach hands messages to an existing topic: pass the topic (worker id \
-         w1) and the message ids that belong to it (m150, m151). Use it when \
-         the message continues work that topic already owns — a follow-up, a \
+        "attach hands messages to an existing thread: pass the worker that owns \
+         it (w1) and the message ids that belong to it (m150, m151). Use it when \
+         the message continues work that thread already owns — a follow-up, a \
          correction, an answer to something the worker asked. The worker then \
          owes that message an answer, exactly as if the message had arrived on \
-         its own topic; a sleeping topic wakes up. Do not use it for new work \
-         (dispatch starts a topic) and do not use it to tell a worker what to do \
+         its own thread; a sleeping thread wakes up. Do not use it for new work \
+         (dispatch starts a thread) and do not use it to tell a worker what to do \
          (resume_task sends an instruction without making it answer anything)."
     }
 
@@ -64,11 +64,11 @@ impl Tool for AttachTool {
         json!({
             "type": "object",
             "properties": {
-                "topic": {"type": "string", "description": "the topic to give the messages to, e.g. w1"},
+                "worker": {"type": "string", "description": "the worker that owns the thread, e.g. w1"},
                 "events": {"type": "array", "items": {"type": "string"}, "description": "the messages that belong to it, e.g. [\"m150\", \"m151\"]"},
                 "note": {"type": "string", "maxLength": 30, "description": "at most 30 characters saying why they belong there"}
             },
-            "required": ["topic", "events"],
+            "required": ["worker", "events"],
             "additionalProperties": false
         })
     }
@@ -85,11 +85,11 @@ impl Tool for AttachTool {
             for raw in &args.events {
                 events.push(trigger_id(raw)?);
             }
-            let topic = args.topic.trim();
-            if topic.is_empty() {
-                bail!("attach needs a topic");
+            let worker = args.worker.trim();
+            if worker.is_empty() {
+                bail!("attach needs a worker");
             }
-            self.workers.attach(topic, &events, &args.note).await
+            self.workers.attach(worker, &events, &args.note).await
         })
     }
 }

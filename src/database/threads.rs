@@ -88,6 +88,42 @@ impl Database {
         Ok(Some(thread))
     }
 
+    /// Record a thread that no event derives on its own (a task thread): the
+    /// chat comes from the target, the anchor from the thread key.
+    pub async fn ensure_thread_for(
+        &self,
+        thread: &ThreadId,
+        target: &DeliveryTarget,
+    ) -> Result<()> {
+        let anchor = percent_encoding::percent_decode_str(thread.anchor())
+            .decode_utf8_lossy()
+            .into_owned();
+        let platform_name = target.channel().to_string();
+        let container = format!("{}:{}", target.chat_type(), target.target_id());
+        let target_json =
+            serde_json::to_string(target).context("serializing the thread's delivery target")?;
+        let thread_id = thread.as_str().to_string();
+        let created_at = now_millis();
+
+        self.write(move |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO threads
+                     (thread_id, platform, container, anchor, target_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    thread_id,
+                    platform_name,
+                    container,
+                    anchor,
+                    target_json,
+                    created_at
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn thread_target(&self, thread: &ThreadId) -> Result<Option<DeliveryTarget>> {
         let thread_id = thread.as_str().to_string();
 
