@@ -89,6 +89,11 @@ pub(crate) const WORKER_TOOL_GROUPS: &[ToolGroup] = &[
     ToolGroup::Web,
 ];
 
+/// How often one worker may tell the router it is still making progress.
+/// Progress is a convenience, not a right: without a host-side cap a model that
+/// likes narrating would wake the router every step.
+pub(crate) const PROGRESS_INTERVAL_MS: i64 = 120_000;
+
 /// Everything needed to start one thread worker: the thread it lives on, the
 /// first message the model sees, who rooted the thread, and what to call it.
 pub struct TaskStart {
@@ -842,9 +847,24 @@ impl WorkerManager {
         if digest.trim().is_empty() {
             bail!("a report needs a digest");
         }
+        if !matches!(intent, "done" | "blocked" | "progress") {
+            bail!("intent must be \"done\", \"blocked\" or \"progress\"");
+        }
 
         let thread = ThreadId::from(worker.thread_id.clone());
         let now = self.now();
+        let progress = intent == "progress";
+        if progress
+            && self
+                .database
+                .has_progress_report_since(&worker.id, now.as_millis() - PROGRESS_INTERVAL_MS)
+                .await?
+        {
+            bail!(
+                "a progress report was already sent within {}s; report again at the next milestone",
+                PROGRESS_INTERVAL_MS / 1000
+            );
+        }
         let report = self
             .database
             .append_worker_report(&worker.id, &thread, intent, digest, refs, now)
@@ -853,6 +873,12 @@ impl WorkerManager {
         match self.router_for(&thread).await {
             Some(router) => router.submit_report(report).await?,
             None => warn!(target: "worker", "report persisted but no router is attached"),
+        }
+        // Progress settles nothing: the user's question is still owed an
+        // answer, and only a result may clear the ledger. A worker that reports
+        // progress and then goes quiet still hands its events back as missed.
+        if progress {
+            return Ok(worker.id);
         }
         // A report is the worker taking responsibility for what it read, and
         // the ledger says so only once the router has the report.
@@ -2472,6 +2498,49 @@ mod tests {
             workers.database.owned_worker_events("w1").await.unwrap(),
             vec![EventId(152)],
             "an undelivered batch must leave the event owned so the next wait point retries"
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_is_not_a_result() {
+        let workers = settle_worker("progress-settles-nothing", Duration::from_millis(10)).await;
+        let thread = ThreadId::from("telegram:group:default:-100:group");
+        workers
+            .database
+            .record_worker_event("w1", &thread, EventId(152), Timestamp::from_millis(0))
+            .await
+            .unwrap();
+        let key = crate::channel::SessionKey::from("agent:main:worker:w1");
+
+        workers
+            .report(&key, "progress", "仓库翻到了，还在找截图", &[])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            workers.database.owned_worker_events("w1").await.unwrap(),
+            vec![EventId(152)],
+            "progress must leave the ledger untouched: the answer is still owed"
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_is_capped_per_worker() {
+        let workers = settle_worker("progress-pace", Duration::from_millis(10)).await;
+        let key = crate::channel::SessionKey::from("agent:main:worker:w1");
+
+        workers
+            .report(&key, "progress", "先看仓库结构", &[])
+            .await
+            .unwrap();
+        let error = workers
+            .report(&key, "progress", "再看截图", &[])
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "a progress report was already sent within 120s; report again at the next milestone"
         );
     }
 

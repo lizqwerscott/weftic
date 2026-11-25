@@ -534,6 +534,10 @@ async fn observed_block(database: &Arc<Database>, observed: &[StoredEvent]) -> O
 }
 
 fn report_block(reports: &[WorkerReport]) -> Option<String> {
+    let reports: Vec<&WorkerReport> = reports
+        .iter()
+        .filter(|report| report.intent != "progress")
+        .collect();
     if reports.is_empty() {
         return None;
     }
@@ -547,6 +551,31 @@ fn report_block(reports: &[WorkerReport]) -> Option<String> {
             line.push_str(&format!(" refs={}", report.refs.join(",")));
         }
         lines.push(line);
+    }
+    Some(lines.join("\n"))
+}
+
+/// A worker's mid-task word. Nothing is settled by it, so the events it talks
+/// about are still owed an answer: the router may speak about the progress, but
+/// it must not treat it as the result.
+fn progress_block(reports: &[WorkerReport]) -> Option<String> {
+    let reports: Vec<&WorkerReport> = reports
+        .iter()
+        .filter(|report| report.intent == "progress")
+        .collect();
+    if reports.is_empty() {
+        return None;
+    }
+    let mut lines = vec![
+        "[分身的进度 · 还没结账]".to_string(),
+        "这些只是过程，不是结果：用户问了什么仍然由你来答，除非进度本身就是用户要的答案。"
+            .to_string(),
+    ];
+    for report in reports {
+        lines.push(format!(
+            "- {} (thread {}) {}",
+            report.worker_id, report.thread_id, report.digest
+        ));
     }
     Some(lines.join("\n"))
 }
@@ -699,6 +728,7 @@ async fn flush(
     let event_count = events.len();
     let report_count = reports.len();
     let reports_block = report_block(&reports);
+    let progress = progress_block(&reports);
     let unresolved_block = unresolved_block(&unresolved);
     let observations = observed_block(database, &observed).await;
     let (message, carrier, source_event_id, now) = if events.is_empty() {
@@ -708,6 +738,9 @@ async fn flush(
         }
         if let Some(reports) = &reports_block {
             parts.push(reports.clone());
+        }
+        if let Some(progress) = &progress {
+            parts.push(progress.clone());
         }
         if let Some(observations) = &observations {
             parts.push(observations.clone());
@@ -799,6 +832,10 @@ async fn flush(
         if let Some(reports) = &reports_block {
             text.push_str("\n\n");
             text.push_str(reports);
+        }
+        if let Some(progress) = &progress {
+            text.push_str("\n\n");
+            text.push_str(progress);
         }
         if let Some(unresolved_block) = &unresolved_block {
             text.push_str("\n\n");
@@ -1123,6 +1160,44 @@ mod tests {
         assert_ne!(
             router_session_key("dm:person_a"),
             router_session_key("dm:person_b")
+        );
+    }
+
+    #[test]
+    fn progress_gets_its_own_block_and_never_a_result_block() {
+        let progress = WorkerReport {
+            id: 1,
+            worker_id: "w1".to_string(),
+            thread_id: "t".to_string(),
+            intent: "progress".to_string(),
+            digest: "仓库翻到了，还在找截图".to_string(),
+            refs: Vec::new(),
+            created_at: 0,
+        };
+        let done = WorkerReport {
+            intent: "done".to_string(),
+            digest: "截图在 png，动效见 README".to_string(),
+            ..progress.clone()
+        };
+
+        assert_eq!(
+            report_block(std::slice::from_ref(&progress)),
+            None,
+            "a progress report must not read as a result"
+        );
+        let block = progress_block(std::slice::from_ref(&progress)).expect("progress block");
+        assert_eq!(
+            block,
+            "[分身的进度 · 还没结账]\n这些只是过程，不是结果：用户问了什么仍然由你来答，除非进度本身就是用户要的答案。\n- w1 (thread t) 仓库翻到了，还在找截图"
+        );
+        assert_eq!(
+            progress_block(std::slice::from_ref(&done)),
+            None,
+            "a result is not progress"
+        );
+        assert_eq!(
+            report_block(&[done]).unwrap(),
+            "[你的分身交回的结果]\n- w1 (thread t) intent=done digest=截图在 png，动效见 README"
         );
     }
 

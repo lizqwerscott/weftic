@@ -710,6 +710,26 @@ impl Database {
         Ok(report)
     }
 
+    /// Whether this worker already sent a progress report at or after
+    /// `since_ms`. Progress is cheap for the model to reach for, so the host
+    /// caps it per worker instead of trusting the prompt.
+    pub async fn has_progress_report_since(&self, worker_id: &str, since_ms: i64) -> Result<bool> {
+        let worker_id = worker_id.to_string();
+        self.read(move |conn| {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM worker_reports
+                     WHERE worker_id = ?1 AND intent = 'progress' AND created_at >= ?2
+                     LIMIT 1",
+                    params![worker_id, since_ms],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(found.is_some())
+        })
+        .await
+    }
+
     /// Which human messages a worker is responsible for, and what it did with
     /// them. The fast path records every event it hands a live worker, so a
     /// message cannot disappear just because the worker stayed silent: whatever

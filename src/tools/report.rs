@@ -22,7 +22,7 @@ impl ReportTool {
 
 #[derive(Deserialize)]
 pub struct ReportArgs {
-    /// done | blocked
+    /// done | blocked | progress
     #[serde(default = "default_intent")]
     pub intent: String,
     /// What happened, in one or two sentences. The router quotes this.
@@ -42,16 +42,20 @@ impl Tool for ReportTool {
     const GROUP: ToolGroup = ToolGroup::Report;
 
     fn description(&self) -> &str {
-        "Report the outcome to the router: the job is done or blocked. It \
-         releases the events you were given and keeps you watching the thread; \
-         the router tells the user about it in its own words."
+        "Report to the router: intent done or blocked ends this piece of work \
+         and releases the events you were given; intent progress says you are \
+         still on it and releases nothing. Either way the router tells the user \
+         in its own words, and you keep watching the thread."
     }
 
     fn system_description(&self) -> &str {
         "report is your hand-off to the router, and the only way your work \
          reaches the user: the router writes the message from your digest, so \
-         say what the person should know, not what you did. Call it once when \
-         the job is done or blocked. Use refs for anything you produced so it \
+         say what the person should hear, not what you did. Use intent done or \
+         blocked once when the job finishes or gets stuck; use intent progress \
+         when the work is long and the person would otherwise believe nothing \
+         is happening, but remember progress releases nothing and the person is \
+         still waiting for a result. Use refs for anything you produced so it \
          can be recalled."
     }
 
@@ -59,8 +63,8 @@ impl Tool for ReportTool {
         json!({
             "type": "object",
             "properties": {
-                "intent": {"type": "string", "enum": ["done", "blocked"], "default": "done"},
-                "digest": {"type": "string", "description": "one or two sentences: outcome, not narration"},
+                "intent": {"type": "string", "enum": ["done", "blocked", "progress"], "default": "done"},
+                "digest": {"type": "string", "description": "one or two sentences: the outcome for done/blocked, what you are doing and what is left for progress"},
                 "refs": {"type": "array", "items": {"type": "string"}, "description": "stable ids of produced artifacts"}
             },
             "required": ["digest"],
@@ -70,8 +74,8 @@ impl Tool for ReportTool {
 
     fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
-            if args.intent != "done" && args.intent != "blocked" {
-                bail!("intent must be \"done\" or \"blocked\"");
+            if !matches!(args.intent.as_str(), "done" | "blocked" | "progress") {
+                bail!("intent must be \"done\", \"blocked\" or \"progress\"");
             }
             let id = self
                 .workers
