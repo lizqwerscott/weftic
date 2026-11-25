@@ -109,16 +109,59 @@ impl AccessPolicy {
         }
     }
 
+    /// Whether the chat itself is admitted, ignoring the group trigger rules.
+    ///
+    /// A listed group's un-addressed message opens no turn, but it still
+    /// belongs to a conversation the bot is allowed to watch: it is stored and
+    /// shown to the model through `read_thread` / `read_trigger`, so its
+    /// attachments must be readable rather than dangling `media://` handles.
+    /// An unlisted chat, or a sender on the group's deny list, admits nothing —
+    /// not even the bytes of a message nobody will answer.
+    pub fn chat_admitted(&self, event: &Event) -> bool {
+        let EventOrigin::Platform(platform) = &event.origin else {
+            return true;
+        };
+
+        let target = &platform.target;
+
+        match target.channel() {
+            Channel::Webui => true,
+            _ => match target.chat_type() {
+                ChannelChatType::Direct => self.direct_admitted(target),
+                ChannelChatType::Group => self.group_admitted(target, &platform.envelope),
+            },
+        }
+    }
+
     fn decide_direct(&self, target: &DeliveryTarget) -> Admission {
-        if self
-            .dm_allow
-            .iter()
-            .any(|entry| entry == &principal(target))
-        {
+        if self.direct_admitted(target) {
             Admission::Granted
         } else {
             Admission::Denied
         }
+    }
+
+    /// The DM half of [`Self::chat_admitted`]: this principal may talk to the bot.
+    fn direct_admitted(&self, target: &DeliveryTarget) -> bool {
+        self.dm_allow
+            .iter()
+            .any(|entry| entry == &principal(target))
+    }
+
+    /// The group half of [`Self::chat_admitted`]: the group is listed and this
+    /// sender is not muted in it. Both gates apply to every message of the
+    /// chat, whether or not it names the bot.
+    fn group_admitted(&self, target: &DeliveryTarget, envelope: &Envelope) -> bool {
+        let Some(group) = self
+            .groups
+            .iter()
+            .find(|group| group.id == principal(target))
+        else {
+            return false;
+        };
+
+        let sender = format!("{}:{}", target.channel(), envelope.sender_platform_id);
+        !group.deny.iter().any(|entry| entry == &sender)
     }
 
     fn decide_group(
@@ -128,16 +171,7 @@ impl AccessPolicy {
         parts: &[Part],
         soft: Option<SoftTrigger<'_>>,
     ) -> Admission {
-        let Some(group) = self
-            .groups
-            .iter()
-            .find(|group| group.id == principal(target))
-        else {
-            return Admission::Denied;
-        };
-
-        let sender = format!("{}:{}", target.channel(), envelope.sender_platform_id);
-        if group.deny.iter().any(|entry| entry == &sender) {
+        if !self.group_admitted(target, envelope) {
             return Admission::Denied;
         }
 
@@ -331,6 +365,57 @@ mod tests {
         let event = platform_event(group("-100"), "just chatting");
 
         assert_eq!(policy.decide(&event), Admission::Denied);
+    }
+
+    #[test]
+    fn a_listed_group_admits_its_chat_even_without_a_trigger() {
+        let policy = policy(&[], &[("telegram:-100", &[])]);
+        let event = platform_event(group("-100"), "just chatting");
+
+        // No turn opens, but the chat is allowed: its record keeps its bytes.
+        assert_eq!(policy.decide(&event), Admission::Denied);
+        assert!(policy.chat_admitted(&event));
+    }
+
+    #[test]
+    fn an_unlisted_group_admits_no_chat() {
+        let event = platform_event(group("-100"), "just chatting");
+
+        assert_eq!(AccessPolicy::default().decide(&event), Admission::Denied);
+        assert!(!AccessPolicy::default().chat_admitted(&event));
+    }
+
+    #[test]
+    fn a_denied_member_admits_no_chat() {
+        let policy = policy(&[], &[("telegram:-100", &["telegram:0"])]);
+        let event = platform_event(group("-100"), "just chatting");
+
+        assert!(!policy.chat_admitted(&event));
+    }
+
+    #[test]
+    fn a_listed_dm_admits_its_chat() {
+        let policy = policy(&["telegram:123456"], &[]);
+        let event = platform_event(direct("123456"), "hi");
+
+        assert!(policy.chat_admitted(&event));
+    }
+
+    #[test]
+    fn an_unlisted_dm_admits_no_chat() {
+        let event = platform_event(direct("999"), "hi");
+
+        assert!(!AccessPolicy::default().chat_admitted(&event));
+    }
+
+    #[test]
+    fn the_webui_admits_its_chat() {
+        let event = platform_event(
+            DeliveryTarget::direct(Channel::Webui, "default", "webui"),
+            "hi",
+        );
+
+        assert!(AccessPolicy::default().chat_admitted(&event));
     }
 
     #[test]

@@ -108,6 +108,13 @@ impl SessionResolver {
         self.access.policy().decide_with(event, soft)
     }
 
+    /// Whether the chat is admitted at all, trigger ignored. A dropped message
+    /// still belongs to an admitted chat's record, so its attachments are worth
+    /// fetching even though the message itself opens no turn.
+    pub fn chat_admitted(&self, event: &Event) -> bool {
+        self.access.policy().chat_admitted(event)
+    }
+
     /// The media downloader for `channel`, if the channel has one.
     pub fn media_fetcher(&self, channel: Channel) -> Option<Arc<dyn MediaFetcher>> {
         self.registry.runtime(channel)?.media_fetcher()

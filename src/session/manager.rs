@@ -288,17 +288,34 @@ impl SessionManager {
                 self.record_presence(&event).await;
                 let scope = self.record_scope(&event, event_id).await;
 
-                if admission == Admission::Denied {
-                    self.database.mark_event_route(event_id, "blocked").await?;
-                    tracing::info!(target: "access", "dropped event for `{key}` (not admitted)");
-                    return Ok(IngestOutcome::Ignored { event_id });
-                }
-
                 let stored = self
                     .database
                     .get_event(event_id)
                     .await?
                     .ok_or_else(|| anyhow!("event {event_id:?} vanished right after append"))?;
+
+                if admission == Admission::Denied {
+                    self.database.mark_event_route(event_id, "blocked").await?;
+                    // A dropped message opens no turn, but its attachments can
+                    // still belong to the record: read_thread and read_trigger
+                    // show the message to the model, and a `media://` handle
+                    // with no bytes behind it is a dead end it cannot recover
+                    // from (a picture posted to a group without @bot, answered
+                    // by the next message, used to answer "the gateway kept no
+                    // bytes"). Fetch them when the chat itself is admitted; a
+                    // chat the gate does not admit keeps nothing.
+                    let admitted_chat = self.resolver.chat_admitted(&stored.event);
+                    if admitted_chat {
+                        self.enqueue_media(&stored).await;
+                    }
+                    let why = if admitted_chat {
+                        "no trigger"
+                    } else {
+                        "chat not admitted"
+                    };
+                    tracing::info!(target: "access", "dropped event for `{key}` ({why})");
+                    return Ok(IngestOutcome::Ignored { event_id });
+                }
 
                 // A `/command` is answered right here: no media fetch, no
                 // worker, no router batch, no turn. It runs after the gate and
@@ -4995,6 +5012,18 @@ mod tests {
         model: Arc<ScriptedModel>,
         database: Arc<Database>,
     ) -> (SessionManager, Arc<MediaDownloads>, Arc<MediaStore>) {
+        manager_with_media_in(Channel::Webui, AccessPolicy::default(), model, database).await
+    }
+
+    /// The same wiring for any channel and access policy: a test about a
+    /// dropped group message needs a channel that has a media fetcher and a
+    /// policy that lists the group.
+    async fn manager_with_media_in(
+        channel: Channel,
+        access: AccessPolicy,
+        model: Arc<ScriptedModel>,
+        database: Arc<Database>,
+    ) -> (SessionManager, Arc<MediaDownloads>, Arc<MediaStore>) {
         let config = SystemPromptConfig {
             character_path: PathBuf::from("./characters/default.md"),
         };
@@ -5020,20 +5049,17 @@ mod tests {
         );
 
         let mut templates = HashMap::new();
-        templates.insert(Channel::Webui, ChannelTemplates::uniform("telegram_direct"));
+        templates.insert(channel, ChannelTemplates::uniform("telegram_direct"));
 
         let mut registry = ChannelRegistry::new();
-        registry.register(
-            Channel::Webui,
-            MockRuntime::live_with_media(Arc::new(DocFetcher)),
-        );
+        registry.register(channel, MockRuntime::live_with_media(Arc::new(DocFetcher)));
 
         let resolver = SessionResolver::new(
             crate::workspace::temp_base("media-ledger-session"),
             templates,
             Arc::new(registry),
             Permissions::default(),
-            AccessPolicy::default(),
+            access,
         );
 
         let manager = SessionManager::new(
@@ -5083,6 +5109,62 @@ mod tests {
             .clone()
             .expect("a ready transfer records its path");
         assert_eq!(std::fs::read(&path).unwrap(), b"%PDF-1.4 test");
+        assert!(media.contains(&id));
+    }
+
+    /// A picture posted to a listed group without @bot opens no turn, but its
+    /// bytes still have to land: read_thread / read_trigger show the message to
+    /// the model, and a `media://` handle with nothing behind it is exactly the
+    /// "the gateway keeps no bytes for it" the QQ channel used to answer with.
+    #[tokio::test]
+    async fn a_message_dropped_for_want_of_a_trigger_still_fetches_its_attachment() {
+        let model = ScriptedModel::new(vec![text_events("should not run")]);
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let access = AccessPolicy {
+            dm_allow: Vec::new(),
+            groups: vec![crate::access::GroupAccess {
+                id: "telegram:-100".to_string(),
+                deny: Vec::new(),
+            }],
+        };
+        let (manager, downloads, media) =
+            manager_with_media_in(Channel::Telegram, access, model.clone(), database.clone()).await;
+
+        let mut event = Event::platform_text(
+            DeliveryTarget::group(Channel::Telegram, "default", "-100"),
+            ActorRef::new("member_x"),
+            "0".to_string(),
+            "",
+        );
+        let EventOrigin::Platform(platform) = &mut event.origin else {
+            panic!("helper must build a platform event");
+        };
+        platform.parts = vec![Part::Photo {
+            media: Media::new(
+                MediaHandle("group-photo".to_string()),
+                MediaHandle("group-photo".to_string()),
+                Some("image/jpeg".to_string()),
+            ),
+            caption: None,
+        }];
+
+        let (reply, _reply_rx) = oneshot::channel();
+        let outcome = manager
+            .ingest(event, Arc::new(RecordingSink::default()), reply)
+            .await
+            .unwrap();
+
+        // No trigger, so no turn...
+        assert!(matches!(outcome, IngestOutcome::Ignored { .. }));
+        assert_eq!(model.requests().len(), 0);
+
+        // ...but the chat is admitted, so the bytes are fetched anyway.
+        let id = MediaStore::id_for(&MediaHandle("group-photo".to_string()), Some("image/jpeg"));
+        let records = downloads
+            .wait_ready(std::slice::from_ref(&id), Duration::from_secs(5))
+            .await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, STATUS_READY);
         assert!(media.contains(&id));
     }
 }
