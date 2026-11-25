@@ -14,7 +14,7 @@ use crate::clock::Clock;
 use crate::database::Database;
 use crate::database::crons::CronJob;
 use crate::permissions::ToolGroup;
-use crate::schedule::Schedule;
+use crate::schedule::Recurrence;
 use crate::thread::ThreadId;
 use crate::tools::{BoxedFuture, Tool, ToolContext};
 
@@ -69,6 +69,15 @@ pub struct CronArgs {
     /// Five-field cron expression: minute hour day month weekday.
     #[serde(default)]
     pub schedule: Option<String>,
+    /// A one-off time: `+2m`, `+1h`, or `2026-11-26 09:00`.
+    #[serde(default)]
+    pub at: Option<String>,
+    /// A fixed interval cron cannot express: `90s`, `5m`, `2h`.
+    #[serde(default)]
+    pub every: Option<String>,
+    /// Stop after this many firings.
+    #[serde(default)]
+    pub times: Option<i64>,
     /// shell, remind or task.
     #[serde(default)]
     pub kind: Option<String>,
@@ -127,6 +136,30 @@ fn notify_for(kind: &str, raw: Option<&str>) -> Result<String> {
     Ok(notify)
 }
 
+/// Exactly one of `schedule`, `at` and `every` decides when the job fires.
+fn recurrence_for(args: &CronArgs, now: i64, clock: &Clock) -> Result<Recurrence> {
+    let schedule = trimmed(&args.schedule);
+    let at = trimmed(&args.at);
+    let every = trimmed(&args.every);
+    let given = [schedule.is_some(), at.is_some(), every.is_some()]
+        .iter()
+        .filter(|given| **given)
+        .count();
+    match given {
+        0 => bail!("cron add needs a schedule like 0 9 * * 1-5, or at=+2m, or every=5m"),
+        1 => {}
+        _ => bail!("cron add takes one of schedule, at, every - not several"),
+    }
+    if let Some(spec) = schedule {
+        return Recurrence::cron(&spec);
+    }
+    if let Some(at) = at {
+        return Recurrence::once(&at, now, clock);
+    }
+    let every = every.expect("one of the three was given");
+    Recurrence::every(&every)
+}
+
 fn job_line(job: &CronJob) -> String {
     let state = if job.enabled { "on" } else { "off" };
     let notify = if job.notify.is_empty() {
@@ -150,11 +183,11 @@ impl Tool for CronTool {
     const GROUP: ToolGroup = ToolGroup::Supervisor;
 
     fn description(&self) -> &str {
-        "Schedule repeating work for this scope: run a shell command, say a line at a fixed time, or start a worker on a schedule. Jobs are yours alone and survive restarts; every firing comes back to you as an event you can answer or ignore."
+        "Schedule work for this scope: run a shell command, say a line, or start a worker, either on a cron expression, once at a given time, or at a fixed interval. Jobs are yours alone and survive restarts; every firing comes back to you as an event you can answer or ignore."
     }
 
     fn system_description(&self) -> &str {
-        "cron stores a decision you already made so the host can repeat it: kind=shell runs a command in this scope's workspace and tells you its exit code and output, kind=remind hands you a line to say, and kind=task starts a worker with brief and gives it a new thread rooted at the scheduled event. Schedule is a standard five-field cron expression (minute hour day month weekday) evaluated in the configured time zone: 0 9 * * 1-5 is weekdays at 09:00, */30 * * * * every half hour. notify decides when a run reaches you: every run, only failures, only when the output changed, or never (the run is still recorded). A job that fails three times in a row is disabled and you are told. Nothing fires while the process is down; on restart a missed schedule runs once, never the backlog."
+        "cron stores a decision you already made so the host can repeat it: kind=shell runs a command in this scope's workspace and tells you its exit code and output, kind=remind hands you a line to say, and kind=task starts a worker with brief and gives it a new thread rooted at the scheduled event. When it fires is one of three: `schedule` is a standard five-field cron expression (minute hour day month weekday) in the configured time zone, 0 9 * * 1-5 is weekdays at 09:00; `at` is a single time, +2m or 2026-11-26 09:00, and the job disables itself after that one firing; `every` is a fixed interval cron cannot express, 90m or 45s, minimum one minute. `times=3` stops a job after three firings. notify decides when a run reaches you: every run, only failures, only when the output changed, or never (the run is still recorded). A job that fails three times in a row is disabled and you are told. Nothing fires while the process is down; on restart a missed schedule runs once, never the backlog."
     }
 
     fn parameters(&self) -> Value {
@@ -163,7 +196,10 @@ impl Tool for CronTool {
             "properties": {
                 "action": {"type": "string", "enum": ["add", "list", "enable", "disable", "remove"], "description": "what to do"},
                 "id": {"type": "string", "description": "job id, for enable / disable / remove"},
-                "schedule": {"type": "string", "description": "five-field cron expression, like 0 9 * * 1-5"},
+                "schedule": {"type": "string", "description": "repeating: five-field cron expression, like 0 9 * * 1-5"},
+                "at": {"type": "string", "description": "one-off: +2m, +1h, or 2026-11-26 09:00"},
+                "every": {"type": "string", "description": "fixed interval cron cannot express: 90s, 5m, 2h"},
+                "times": {"type": "integer", "description": "stop after this many firings"},
                 "kind": {"type": "string", "enum": ["shell", "remind", "task"], "description": "what to run when it fires"},
                 "command": {"type": "string", "description": "kind=shell: the command"},
                 "script": {"type": "string", "description": "kind=shell: a script path inside the workspace"},
@@ -222,9 +258,9 @@ impl Tool for CronTool {
                 }
             }
 
-            let schedule_text = trimmed(&args.schedule)
-                .ok_or_else(|| anyhow::anyhow!("cron add needs a schedule, like 0 9 * * 1-5"))?;
-            let schedule = Schedule::parse(&schedule_text)?;
+            let now = (self.clock.now().unix_timestamp_nanos() / 1_000_000) as i64;
+            let recurrence = recurrence_for(&args, now, &self.clock)?;
+            let schedule_text = recurrence.spec();
             let kind = trimmed(&args.kind)
                 .ok_or_else(|| anyhow::anyhow!("cron add needs a kind: shell, remind or task"))?;
             let thread_text = trimmed(&args.thread).ok_or_else(|| {
@@ -267,8 +303,18 @@ impl Tool for CronTool {
                 bail!("this scope already has {MAX_JOBS_PER_SCOPE} cron jobs; remove one first");
             }
 
-            let now = (self.clock.now().unix_timestamp_nanos() / 1_000_000) as i64;
-            let next_run_at = schedule.next_after(now, &self.clock)?;
+            let max_runs = match args.times {
+                Some(times) if times < 1 => bail!("cron times must be at least 1, got {times}"),
+                times => times,
+            };
+            let next_run_at = recurrence
+                .next_after(now, &self.clock)?
+                .ok_or_else(|| anyhow::anyhow!("that schedule has no future firing"))?;
+            let (run_at, every_secs) = match &recurrence {
+                Recurrence::Once { at } => (Some(*at), None),
+                Recurrence::Every { secs } => (None, Some(*secs as i64)),
+                Recurrence::Cron(_) => (None, None),
+            };
             let id = format!("c{now}");
             let notify = notify_for(&kind, args.notify.as_deref())?;
             let job = CronJob {
@@ -285,6 +331,15 @@ impl Tool for CronTool {
                 origin_thread: Some(thread_text.clone()),
                 created_by: ctx.session_key.as_str().to_owned(),
                 schedule: schedule_text.clone(),
+                recurrence: match &recurrence {
+                    Recurrence::Cron(_) => "cron".to_owned(),
+                    Recurrence::Once { .. } => "once".to_owned(),
+                    Recurrence::Every { .. } => "every".to_owned(),
+                },
+                run_at,
+                every_secs,
+                max_runs,
+                runs: 0,
                 timezone: self.clock.label().to_owned(),
                 notify,
                 next_run_at,
@@ -334,6 +389,9 @@ mod tests {
             action: action.to_owned(),
             id: None,
             schedule: None,
+            at: None,
+            every: None,
+            times: None,
             kind: None,
             command: None,
             script: None,
@@ -361,7 +419,22 @@ mod tests {
         let tool = tool().await;
         assert_eq!(
             call(&tool, args("add")).await,
-            "cron add needs a schedule, like 0 9 * * 1-5"
+            "cron add needs a schedule like 0 9 * * 1-5, or at=+2m, or every=5m"
+        );
+
+        let mut both = args("add");
+        both.schedule = Some("0 9 * * 1-5".to_owned());
+        both.at = Some("+2m".to_owned());
+        assert_eq!(
+            call(&tool, both).await,
+            "cron add takes one of schedule, at, every - not several"
+        );
+
+        let mut once = args("add");
+        once.at = Some("+2m".to_owned());
+        assert_eq!(
+            call(&tool, once).await,
+            "cron add needs a kind: shell, remind or task"
         );
 
         let mut with_schedule = args("add");

@@ -148,8 +148,8 @@ pub fn router(
         )
         .route("/api/workers", get(handlers::workers))
         .route("/api/jobs", get(handlers::jobs))
-    .route("/api/crons", get(handlers::crons))
-    .route("/api/crons/{id}/runs", get(handlers::cron_runs))
+        .route("/api/crons", get(handlers::crons))
+        .route("/api/crons/{id}/runs", get(handlers::cron_runs))
         .route("/api/reports", get(handlers::reports))
         .route("/api/media", get(media::list))
         .route("/api/media/prune", axum::routing::post(media::prune))
@@ -343,6 +343,11 @@ mod tests {
             fail_count: 0,
             enabled: true,
             created_at: 1,
+            recurrence: "cron".to_string(),
+            run_at: None,
+            every_secs: None,
+            max_runs: None,
+            runs: 0,
         })
         .await
         .expect("create cron");

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use tokio::process::Command;
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
@@ -23,7 +23,7 @@ use crate::event::{
 };
 use crate::router::RouterRegistry;
 use crate::sandbox::Sandbox;
-use crate::schedule::Schedule;
+use crate::schedule::{MIN_EVERY_SECS, Recurrence, Schedule};
 use crate::thread::ThreadId;
 use crate::worker::{TaskStart, WorkerManager};
 use crate::workspace::{Room, Workspace, WorkspaceResolver};
@@ -564,15 +564,46 @@ impl CronRuntime {
         }
         Ok(())
     }
-    fn next_run(&self, job: &CronJob, scheduled: i64) -> Result<i64> {
-        let schedule = Schedule::parse(&job.schedule)?;
-        let next = schedule.next_after(scheduled, &self.clock)?;
-        if next > self.now() {
-            return Ok(next);
+    /// The recurrence a row describes.
+    fn recurrence(&self, job: &CronJob) -> Result<Recurrence> {
+        match job.recurrence.as_str() {
+            "once" => {
+                let at = job
+                    .run_at
+                    .ok_or_else(|| anyhow!("cron job {} is a one-off without a time", job.id))?;
+                Ok(Recurrence::Once { at })
+            }
+            "every" => {
+                let secs = job.every_secs.ok_or_else(|| {
+                    anyhow!(
+                        "cron job {} repeats at an interval without a length",
+                        job.id
+                    )
+                })?;
+                Ok(Recurrence::Every {
+                    secs: secs.max(MIN_EVERY_SECS as i64) as u64,
+                })
+            }
+            _ => Ok(Recurrence::Cron(Schedule::parse(&job.schedule)?)),
         }
-        // A long outage must not replay every missed occurrence: catch up once,
-        // then jump to the first run that is still ahead.
-        schedule.next_after(self.now(), &self.clock)
+    }
+
+    /// When this job fires next, or `None` when it is done for good.
+    fn next_run(&self, job: &CronJob, scheduled: i64) -> Result<Option<i64>> {
+        if let (Some(max), runs) = (job.max_runs, job.runs)
+            && runs + 1 >= max
+        {
+            // This run was the last one.
+            return Ok(None);
+        }
+        let recurrence = self.recurrence(job)?;
+        let next = recurrence.next_after(scheduled, &self.clock)?;
+        match next {
+            Some(next) if next > self.now() => Ok(Some(next)),
+            // A long outage must not replay every missed occurrence: catch up
+            // once, then jump to the first run that is still ahead.
+            _ => recurrence.next_after(self.now(), &self.clock),
+        }
     }
 
     async fn fire(&self, job: &CronJob, scheduled: i64) -> Result<FireReport> {
@@ -885,6 +916,11 @@ mod tests {
             fail_count: 0,
             enabled: true,
             created_at: due,
+            recurrence: "cron".to_owned(),
+            run_at: None,
+            every_secs: None,
+            max_runs: None,
+            runs: 0,
         }
     }
 
@@ -1004,6 +1040,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_one_off_job_fires_once_and_stops() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let due = (now_ms() / 60_000) * 60_000;
+        let mut job = reminder("c1", due);
+        job.recurrence = "once".to_owned();
+        job.run_at = Some(due);
+        database.create_cron(&job).await.unwrap();
+        let runtime = runtime(database.clone(), base("once")).await;
+
+        assert_eq!(runtime.tick(due).await.unwrap(), 1);
+
+        let stored = database.cron_job("c1").await.unwrap().unwrap();
+        assert_eq!(stored.runs, 1);
+        assert!(
+            !stored.enabled,
+            "a one-off must not come back tomorrow, next_run_at is {}",
+            stored.next_run_at
+        );
+        // Nothing fires a second time.
+        assert_eq!(runtime.tick(due + 60_000).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_job_stops_after_the_times_it_was_given() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let due = (now_ms() / 60_000) * 60_000;
+        let mut job = reminder("c1", due);
+        job.max_runs = Some(2);
+        database.create_cron(&job).await.unwrap();
+        let runtime = runtime(database.clone(), base("times")).await;
+
+        assert_eq!(runtime.tick(due).await.unwrap(), 1);
+        let stored = database.cron_job("c1").await.unwrap().unwrap();
+        assert_eq!(stored.runs, 1);
+        assert!(stored.enabled, "one of two runs is left");
+
+        assert_eq!(runtime.tick(due + 60_000).await.unwrap(), 1);
+        let stored = database.cron_job("c1").await.unwrap().unwrap();
+        assert_eq!(stored.runs, 2);
+        assert!(!stored.enabled, "the second run was the last one");
+    }
+
+    #[tokio::test]
+    async fn a_fixed_interval_moves_by_its_step() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let due = (now_ms() / 60_000) * 60_000;
+        let mut job = reminder("c1", due);
+        job.recurrence = "every".to_owned();
+        job.every_secs = Some(120);
+        job.schedule = "every 120s".to_owned();
+        database.create_cron(&job).await.unwrap();
+        let runtime = runtime(database.clone(), base("every")).await;
+
+        assert_eq!(runtime.tick(due).await.unwrap(), 1);
+        let stored = database.cron_job("c1").await.unwrap().unwrap();
+        assert_eq!(stored.next_run_at, due + 120_000);
+        assert!(stored.enabled);
+    }
+
+    #[tokio::test]
     async fn a_due_reminder_is_recorded_and_rescheduled() {
         let database = Arc::new(Database::in_memory().await.unwrap());
         let due = (now_ms() / 60_000) * 60_000;
@@ -1098,7 +1194,7 @@ mod tests {
         job.schedule = "0 9 * * *".to_owned();
         let missed = (now_ms() / 60_000) * 60_000 - 3 * 86_400_000;
 
-        let next = runtime.next_run(&job, missed).unwrap();
+        let next = runtime.next_run(&job, missed).unwrap().expect("still due");
         assert!(next > now_ms(), "next run {next} must be in the future");
         assert!(next - now_ms() <= 86_400_000, "and within one day");
     }

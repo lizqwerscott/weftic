@@ -296,6 +296,12 @@ pub struct CronView {
     pub created_by: String,
     pub created_at: String,
     pub origin_thread: Option<String>,
+    /// `cron`, `once` or `every`.
+    pub recurrence: String,
+    /// How many times it has fired.
+    pub runs: i64,
+    /// Stop after this many firings, if the job has a limit.
+    pub max_runs: Option<i64>,
 }
 
 pub fn cron_view(job: &crate::database::crons::CronJob) -> CronView {
@@ -331,6 +337,9 @@ pub fn cron_view(job: &crate::database::crons::CronJob) -> CronView {
         created_by: job.created_by.clone(),
         created_at: iso(job.created_at),
         origin_thread: job.origin_thread.clone(),
+        recurrence: job.recurrence.clone(),
+        runs: job.runs,
+        max_runs: job.max_runs,
     }
 }
 

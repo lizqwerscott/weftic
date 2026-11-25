@@ -42,6 +42,16 @@ pub struct CronJob {
     pub fail_count: i64,
     pub enabled: bool,
     pub created_at: i64,
+    /// `cron`, `once` or `every`: how `schedule` is read.
+    pub recurrence: String,
+    /// The instant a `once` job fires, epoch ms.
+    pub run_at: Option<i64>,
+    /// The interval of an `every` job, in seconds.
+    pub every_secs: Option<i64>,
+    /// Stop after this many firings; `None` keeps going.
+    pub max_runs: Option<i64>,
+    /// How many times the job has fired.
+    pub runs: i64,
 }
 
 impl CronJob {
@@ -58,8 +68,27 @@ impl CronJob {
             other => format!("({other})"),
         };
         let name = self.name.clone().unwrap_or_else(|| self.id.clone());
-        format!("{name}（{}）· {what}", self.schedule)
+        let repeat = match (self.max_runs, self.runs) {
+            (Some(max), _) => format!("{} · {}/{} 次", self.schedule, self.runs, max),
+            (None, 0) => self.schedule.clone(),
+            (None, runs) => format!("{} · 已跑 {runs} 次", self.schedule),
+        };
+        format!("{name}（{repeat}）· {what}")
     }
+}
+
+fn ensure_column(conn: &rusqlite::Connection, name: &str, ddl: &str) -> rusqlite::Result<()> {
+    let exists: Option<String> = conn
+        .query_row(
+            "SELECT name FROM pragma_table_info('cron_job') WHERE name = ?1",
+            rusqlite::params![name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        conn.execute(&format!("ALTER TABLE cron_job ADD COLUMN {name} {ddl}"), [])?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -116,7 +145,12 @@ impl Database {
                      last_result   TEXT,
                      fail_count    INTEGER NOT NULL DEFAULT 0,
                      enabled       INTEGER NOT NULL DEFAULT 1,
-                     created_at    INTEGER NOT NULL
+                     created_at    INTEGER NOT NULL,
+                     recurrence    TEXT NOT NULL DEFAULT 'cron',
+                     run_at        INTEGER,
+                     every_secs    INTEGER,
+                     max_runs      INTEGER,
+                     runs          INTEGER NOT NULL DEFAULT 0
                  );
                  CREATE TABLE IF NOT EXISTS cron_run (
                      job_id       TEXT NOT NULL,
@@ -136,6 +170,16 @@ impl Database {
                  CREATE INDEX IF NOT EXISTS cron_run_status
                      ON cron_run(status, started_at);",
             )?;
+            // Existing databases predate the recurrence columns.
+            for (name, ddl) in [
+                ("recurrence", "TEXT NOT NULL DEFAULT 'cron'"),
+                ("run_at", "INTEGER"),
+                ("every_secs", "INTEGER"),
+                ("max_runs", "INTEGER"),
+                ("runs", "INTEGER NOT NULL DEFAULT 0"),
+            ] {
+                ensure_column(conn, name, ddl)?;
+            }
             Ok(())
         })
         .await
@@ -149,10 +193,12 @@ impl Database {
                      id, scope, kind, command, script_path, interpreter, workdir,
                      prompt, brief, name, origin_thread, created_by, schedule,
                      timezone, notify, next_run_at, last_run_at, last_result,
-                     fail_count, enabled, created_at
+                     fail_count, enabled, created_at, recurrence, run_at,
+                     every_secs, max_runs, runs
                  ) VALUES (
                      ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
+                     ?25, ?26
                  )",
                 params![
                     job.id,
@@ -176,6 +222,11 @@ impl Database {
                     job.fail_count,
                     job.enabled as i64,
                     job.created_at,
+                    job.recurrence,
+                    job.run_at,
+                    job.every_secs,
+                    job.max_runs,
+                    job.runs,
                 ],
             )?;
             Ok(())
@@ -313,10 +364,16 @@ impl Database {
         .await
     }
 
+    /// Record one firing.
+    ///
+    /// `next_run_at = None` means the job has no future — it ran once, or used
+    /// up `max_runs` — so it is disabled instead of being rescheduled. The run
+    /// counter moves on every attempt, failures included: "how many times has
+    /// this fired" is a different question from "did it succeed".
     pub async fn reschedule_cron(
         &self,
         id: &str,
-        next_run_at: i64,
+        next_run_at: Option<i64>,
         last_run_at: i64,
         last_result: &str,
     ) -> Result<()> {
@@ -324,9 +381,13 @@ impl Database {
         let last_result = last_result.to_owned();
         self.write(move |conn| {
             conn.execute(
-                "UPDATE cron_job SET next_run_at = ?2, last_run_at = ?3,
-                        last_result = ?4
-                 WHERE id = ?1",
+                "UPDATE cron_job
+                    SET runs = runs + 1,
+                        next_run_at = COALESCE(?2, next_run_at),
+                        last_run_at = ?3,
+                        last_result = ?4,
+                        enabled = CASE WHEN ?2 IS NULL THEN 0 ELSE enabled END
+                  WHERE id = ?1",
                 params![id, next_run_at, last_run_at, last_result],
             )?;
             Ok(())
@@ -505,7 +566,8 @@ impl Database {
 
 const CRON_COLUMNS: &str = "id, scope, kind, command, script_path, interpreter, workdir, \
      prompt, brief, name, origin_thread, created_by, schedule, timezone, notify, \
-     next_run_at, last_run_at, last_result, fail_count, enabled, created_at";
+     next_run_at, last_run_at, last_result, fail_count, enabled, created_at, \
+     recurrence, run_at, every_secs, max_runs, runs";
 
 fn cron_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CronJob> {
     Ok(CronJob {
@@ -530,6 +592,11 @@ fn cron_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CronJob> {
         fail_count: row.get(18)?,
         enabled: row.get::<_, i64>(19)? != 0,
         created_at: row.get(20)?,
+        recurrence: row.get(21)?,
+        run_at: row.get(22)?,
+        every_secs: row.get(23)?,
+        max_runs: row.get(24)?,
+        runs: row.get(25)?,
     })
 }
 
@@ -560,6 +627,11 @@ mod tests {
             fail_count: 0,
             enabled: true,
             created_at: 0,
+            recurrence: "cron".to_string(),
+            run_at: None,
+            every_secs: None,
+            max_runs: None,
+            runs: 0,
         }
     }
 
@@ -574,7 +646,7 @@ mod tests {
         assert_eq!(due[0].id, "c1");
 
         database
-            .reschedule_cron("c1", 20_000, 5_000, "ok")
+            .reschedule_cron("c1", Some(20_000), 5_000, "ok")
             .await
             .unwrap();
         assert!(database.due_crons(5_000, 10).await.unwrap().is_empty());

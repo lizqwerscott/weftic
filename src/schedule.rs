@@ -359,3 +359,181 @@ mod tests {
         );
     }
 }
+
+/// How a job repeats.
+///
+/// A five-field expression answers "when does it fire next", but it cannot say
+/// "in two minutes" — and a reminder written as `11 23 26 11 *` would come back
+/// next year. Reminders that must happen exactly once, or at a fixed interval
+/// that cron cannot express, get their own shape here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recurrence {
+    Cron(Schedule),
+    Once { at: i64 },
+    Every { secs: u64 },
+}
+
+/// The shortest interval a job may repeat at: anything faster outruns the
+/// ticker and would let one job occupy the process.
+pub const MIN_EVERY_SECS: u64 = 60;
+
+impl Recurrence {
+    pub fn cron(spec: &str) -> Result<Self> {
+        Ok(Self::Cron(Schedule::parse(spec)?))
+    }
+
+    /// `+90s`, `+3m`, `+2h`, `+1d`, or a wall-clock time like
+    /// `2026-11-26 09:00` read in the configured zone.
+    pub fn once(text: &str, now_ms: i64, clock: &Clock) -> Result<Self> {
+        let raw = text.trim();
+        if raw.is_empty() {
+            bail!("empty `at` (expected +2m, or 2026-11-26 09:00)");
+        }
+        let at = match raw.strip_prefix('+') {
+            Some(offset) => now_ms + duration_ms(offset)? as i64,
+            None => wall_clock_ms(raw, clock)?,
+        };
+        if at <= now_ms {
+            bail!("`at` {raw:?} is not in the future");
+        }
+        Ok(Self::Once { at })
+    }
+
+    /// `90s`, `5m`, `2h`, `1d`.
+    pub fn every(text: &str) -> Result<Self> {
+        let raw = text.trim();
+        let ms = duration_ms(raw)?;
+        let secs = ms / 1_000;
+        if secs < MIN_EVERY_SECS {
+            bail!("every repeats no faster than {MIN_EVERY_SECS}s, got {raw:?}");
+        }
+        Ok(Self::Every { secs })
+    }
+
+    /// The next firing after `base_ms`, or `None` when the job has no future.
+    pub fn next_after(&self, base_ms: i64, clock: &Clock) -> Result<Option<i64>> {
+        match self {
+            Self::Cron(schedule) => Ok(Some(schedule.next_after(base_ms, clock)?)),
+            Self::Once { at } => Ok((*at > base_ms).then_some(*at)),
+            Self::Every { secs } => Ok(Some(base_ms + (*secs as i64) * 1_000)),
+        }
+    }
+
+    /// What the row stores in `schedule`, so a job shows what was agreed to.
+    pub fn spec(&self) -> String {
+        match self {
+            Self::Cron(schedule) => schedule.spec().to_string(),
+            Self::Once { at } => format!("once@{at}"),
+            Self::Every { secs } => format!("every {secs}s"),
+        }
+    }
+}
+
+/// `90s` / `5m` / `2h` / `1d` into milliseconds.
+fn duration_ms(raw: &str) -> Result<u64> {
+    let text = raw.trim();
+    let Some(unit) = text.chars().last() else {
+        bail!("empty duration (expected 30s, 5m, 2h)");
+    };
+    let scale = match unit {
+        's' => 1_000u64,
+        'm' => 60 * 1_000,
+        'h' => 60 * 60 * 1_000,
+        'd' => 24 * 60 * 60 * 1_000,
+        other => bail!("duration {text:?} needs a unit: s, m, h or d (got {other:?})"),
+    };
+    let amount: u64 = text[..text.len() - unit.len_utf8()]
+        .trim()
+        .parse()
+        .map_err(|err| anyhow!("duration {text:?} is not a number: {err}"))?;
+    if amount == 0 {
+        bail!("duration {text:?} is zero");
+    }
+    Ok(amount * scale)
+}
+
+/// `2026-11-26 09:00` (or with a `T`) read in the clock's zone.
+fn wall_clock_ms(raw: &str, clock: &Clock) -> Result<i64> {
+    let formats = [
+        time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]"),
+        time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]"),
+    ];
+    for format in formats {
+        if let Ok(parsed) = time::PrimitiveDateTime::parse(raw, format) {
+            let local = parsed.assume_offset(clock.offset());
+            return Ok(local.unix_timestamp() * 1_000);
+        }
+    }
+    bail!("`at` {raw:?} is neither +2m nor a time like 2026-11-26 09:00");
+}
+#[cfg(test)]
+mod recurrence_tests {
+    use super::*;
+
+    fn clock() -> Clock {
+        Clock::parse("+08:00").unwrap()
+    }
+
+    #[test]
+    fn a_one_off_reminder_is_pinned_to_an_instant() {
+        let now = 1_790_000_000_000i64;
+        let once = Recurrence::once("+2m", now, &clock()).unwrap();
+        assert_eq!(once, Recurrence::Once { at: now + 120_000 });
+        assert_eq!(once.next_after(now, &clock()).unwrap(), Some(now + 120_000));
+        // Once it has fired there is no next time: the row stops instead of
+        // coming back next year.
+        assert_eq!(once.next_after(now + 120_000, &clock()).unwrap(), None);
+    }
+
+    #[test]
+    fn a_one_off_in_the_past_is_refused() {
+        let now = 1_790_000_000_000i64;
+        assert_eq!(
+            Recurrence::once("2026-01-01 09:00", now, &clock())
+                .unwrap_err()
+                .to_string(),
+            "`at` \"2026-01-01 09:00\" is not in the future"
+        );
+        assert_eq!(
+            Recurrence::once("tomorrow", now, &clock())
+                .unwrap_err()
+                .to_string(),
+            "`at` \"tomorrow\" is neither +2m nor a time like 2026-11-26 09:00"
+        );
+    }
+
+    #[test]
+    fn a_wall_clock_one_off_is_read_in_the_configured_zone() {
+        let expected = time::macros::datetime!(2026-11-26 09:00 +8).unix_timestamp() * 1_000;
+        let now = expected - 3_600_000;
+        let once = Recurrence::once("2026-11-26 09:00", now, &clock()).unwrap();
+        assert_eq!(once, Recurrence::Once { at: expected });
+    }
+
+    #[test]
+    fn an_interval_needs_a_unit_and_a_minute() {
+        assert_eq!(
+            Recurrence::every("5m").unwrap(),
+            Recurrence::Every { secs: 300 }
+        );
+        assert_eq!(
+            Recurrence::every("30s").unwrap_err().to_string(),
+            "every repeats no faster than 60s, got \"30s\""
+        );
+        assert_eq!(
+            Recurrence::every("5").unwrap_err().to_string(),
+            "duration \"5\" needs a unit: s, m, h or d (got '5')"
+        );
+    }
+
+    #[test]
+    fn an_interval_steps_from_the_run_it_follows() {
+        let base = 1_790_000_000_000i64;
+        let every = Recurrence::every("1h").unwrap();
+        assert_eq!(
+            every.next_after(base, &clock()).unwrap(),
+            Some(base + 3_600_000)
+        );
+        assert_eq!(every.spec(), "every 3600s");
+    }
+}
