@@ -187,7 +187,7 @@ impl Tool for CronTool {
     }
 
     fn system_description(&self) -> &str {
-        "cron stores a decision you already made so the host can repeat it: kind=shell runs a command in this scope's workspace and tells you its exit code and output, kind=remind hands you a line to say, and kind=task starts a worker with brief and gives it a new thread rooted at the scheduled event. When it fires is one of three: `schedule` is a standard five-field cron expression (minute hour day month weekday) in the configured time zone, 0 9 * * 1-5 is weekdays at 09:00; `at` is a single time, +2m or 2026-11-26 09:00, and the job disables itself after that one firing; `every` is a fixed interval cron cannot express, 90m or 45s, minimum one minute. `times=3` stops a job after three firings. notify decides when a run reaches you: every run, only failures, only when the output changed, or never (the run is still recorded). A job that fails three times in a row is disabled and you are told. Nothing fires while the process is down; on restart a missed schedule runs once, never the backlog."
+        "cron stores a decision you already made so the host can repeat it: kind=shell runs a command in this scope's workspace and tells you its exit code and output, kind=remind hands you a line to say, and kind=task starts a worker with brief and gives it a new thread rooted at the scheduled event. When it fires is one of three: `schedule` is a standard five-field cron expression (minute hour day month weekday) in the configured time zone, 0 9 * * 1-5 is weekdays at 09:00; `at` is a single time — +2m, a clock time like 22:00 meaning the next time it comes around, or a date like 2026-11-26 09:00 — and the job disables itself after that one firing; `every` is a fixed interval cron cannot express, 90m or 45s, minimum one minute. `times=3` stops a job after three firings. notify decides when a run reaches you: every run, only failures, only when the output changed, or never (the run is still recorded). A job that fails three times in a row is disabled and you are told. Nothing fires while the process is down; on restart a missed schedule runs once, never the backlog."
     }
 
     fn parameters(&self) -> Value {
@@ -197,7 +197,7 @@ impl Tool for CronTool {
                 "action": {"type": "string", "enum": ["add", "list", "enable", "disable", "remove"], "description": "what to do"},
                 "id": {"type": "string", "description": "job id, for enable / disable / remove"},
                 "schedule": {"type": "string", "description": "repeating: five-field cron expression, like 0 9 * * 1-5"},
-                "at": {"type": "string", "description": "one-off: +2m, +1h, or 2026-11-26 09:00"},
+                "at": {"type": "string", "description": "one-off: +2m, +1h, 22:00 (the next time it comes around), or 2026-11-26 09:00"},
                 "every": {"type": "string", "description": "fixed interval cron cannot express: 90s, 5m, 2h"},
                 "times": {"type": "integer", "description": "stop after this many firings"},
                 "kind": {"type": "string", "enum": ["shell", "remind", "task"], "description": "what to run when it fires"},

@@ -382,16 +382,17 @@ impl Recurrence {
         Ok(Self::Cron(Schedule::parse(spec)?))
     }
 
-    /// `+90s`, `+3m`, `+2h`, `+1d`, or a wall-clock time like
-    /// `2026-11-26 09:00` read in the configured zone.
+    /// `+90s`, `+3m`, `+2h`, `+1d`, a clock time like `22:00` meaning the next
+    /// time it comes around, or a date like `2026-11-26 09:00` read in the
+    /// configured zone.
     pub fn once(text: &str, now_ms: i64, clock: &Clock) -> Result<Self> {
         let raw = text.trim();
         if raw.is_empty() {
-            bail!("empty `at` (expected +2m, or 2026-11-26 09:00)");
+            bail!("empty `at` (expected +2m, 22:00, or 2026-11-26 09:00)");
         }
         let at = match raw.strip_prefix('+') {
             Some(offset) => now_ms + duration_ms(offset)? as i64,
-            None => wall_clock_ms(raw, clock)?,
+            None => wall_clock_ms(raw, now_ms, clock)?,
         };
         if at <= now_ms {
             bail!("`at` {raw:?} is not in the future");
@@ -452,8 +453,28 @@ fn duration_ms(raw: &str) -> Result<u64> {
     Ok(amount * scale)
 }
 
-/// `2026-11-26 09:00` (or with a `T`) read in the clock's zone.
-fn wall_clock_ms(raw: &str, clock: &Clock) -> Result<i64> {
+/// `2026-11-26 09:00` (or with a `T`) read in the clock's zone, or `22:00`
+/// meaning the next time that clock time comes around.
+fn wall_clock_ms(raw: &str, now_ms: i64, clock: &Clock) -> Result<i64> {
+    if let Ok(at) = time::Time::parse(raw, time::macros::format_description!("[hour]:[minute]")) {
+        let now = time::OffsetDateTime::from_unix_timestamp(now_ms.div_euclid(1_000))?
+            .to_offset(clock.offset());
+        let date = now.date();
+        let today = date.with_time(at).assume_offset(clock.offset());
+        // The next time 22:00 comes around is today if it is still ahead, and
+        // tomorrow once it has passed — so "tonight at ten" needs no date.
+        let date = if today.unix_timestamp() * 1_000 > now_ms {
+            date
+        } else {
+            date.next_day()
+                .ok_or_else(|| anyhow!("`at` {raw:?} is past the end of the calendar"))?
+        };
+        return Ok(date
+            .with_time(at)
+            .assume_offset(clock.offset())
+            .unix_timestamp()
+            * 1_000);
+    }
     let formats = [
         time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]"),
         time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]"),
@@ -464,7 +485,7 @@ fn wall_clock_ms(raw: &str, clock: &Clock) -> Result<i64> {
             return Ok(local.unix_timestamp() * 1_000);
         }
     }
-    bail!("`at` {raw:?} is neither +2m nor a time like 2026-11-26 09:00");
+    bail!("`at` {raw:?} is neither +2m, 22:00, nor a date like 2026-11-26 09:00");
 }
 #[cfg(test)]
 mod recurrence_tests {
@@ -498,7 +519,26 @@ mod recurrence_tests {
             Recurrence::once("tomorrow", now, &clock())
                 .unwrap_err()
                 .to_string(),
-            "`at` \"tomorrow\" is neither +2m nor a time like 2026-11-26 09:00"
+            "`at` \"tomorrow\" is neither +2m, 22:00, nor a date like 2026-11-26 09:00"
+        );
+    }
+
+    #[test]
+    fn a_clock_time_is_read_as_the_next_time_it_comes_around() {
+        let clock = clock();
+        let morning = time::macros::datetime!(2026-11-26 08:00 +8).unix_timestamp() * 1_000;
+        assert_eq!(
+            Recurrence::once("22:00", morning, &clock).unwrap(),
+            Recurrence::Once {
+                at: time::macros::datetime!(2026-11-26 22:00 +8).unix_timestamp() * 1_000
+            }
+        );
+        let night = time::macros::datetime!(2026-11-26 23:30 +8).unix_timestamp() * 1_000;
+        assert_eq!(
+            Recurrence::once("22:00", night, &clock).unwrap(),
+            Recurrence::Once {
+                at: time::macros::datetime!(2026-11-27 22:00 +8).unix_timestamp() * 1_000
+            }
         );
     }
 
