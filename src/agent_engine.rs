@@ -42,6 +42,11 @@ const WRAP_UP_INSTRUCTION: &str = "上下文接近上限，停止探索，给出
 /// session forever. The engine is built from a config that overrides it.
 const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// How long a model stream may stay silent before the step is abandoned. The
+/// upstream sometimes accepts a request and then never sends another chunk;
+/// waiting on that forever leaves the session unable to answer anything else.
+const DEFAULT_STREAM_IDLE: Duration = Duration::from_secs(90);
+
 #[derive(Default)]
 struct TurnMeta {
     stop_reason: Option<StopReason>,
@@ -111,6 +116,7 @@ pub struct AgentEngine {
     idle_turns: usize,
     idle_after: Duration,
     turn_timeout: Duration,
+    stream_idle: Duration,
     spill: crate::spill::SpillSettings,
     /// The media ledger, when one is wired; tools use it to report transfer
     /// state for a `media://` handle that has not landed yet.
@@ -137,6 +143,7 @@ impl AgentEngine {
             idle_turns: budget.idle_turns,
             idle_after: budget.idle_after(),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
+            stream_idle: DEFAULT_STREAM_IDLE,
             spill: crate::spill::SpillSettings::default(),
             database: None,
         }
@@ -153,6 +160,12 @@ impl AgentEngine {
     /// turn has to end on its own.
     pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
         self.turn_timeout = timeout;
+        self
+    }
+
+    /// How long a model stream may stay silent before that step is abandoned.
+    pub fn with_stream_idle(mut self, idle: Duration) -> Self {
+        self.stream_idle = idle;
         self
     }
 
@@ -498,11 +511,20 @@ impl AgentEngine {
                 serde_json::to_string_pretty(&chat_req).unwrap_or_default()
             );
 
-            let mut chat_stream = self
-                .model
-                .stream_chat(chat_req)
-                .await
-                .map_err(|e| TurnError::Request(format!("{e:#}")))?;
+            let mut chat_stream = match tokio::time::timeout(
+                self.stream_idle,
+                self.model.stream_chat(chat_req),
+            )
+            .await
+            {
+                Ok(stream) => stream.map_err(|e| TurnError::Request(format!("{e:#}")))?,
+                Err(_) => {
+                    return Err(TurnError::Stream(format!(
+                        "the model did not open a stream within {}s",
+                        self.stream_idle.as_secs()
+                    )));
+                }
+            };
 
             let mut captured_reasoning: Option<String> = None;
             let mut assistant_content: Option<MessageContent> = None;
@@ -510,7 +532,10 @@ impl AgentEngine {
             let mut call_usage: Option<CallMetric> = None;
             let mut call_stop: Option<StopKind> = None;
 
-            while let Some(result) = chat_stream.next().await {
+            loop {
+                let Some(result) = next_chunk(&mut chat_stream, self.stream_idle).await? else {
+                    break;
+                };
                 match result.map_err(|e| TurnError::Stream(format!("{e:#}")))? {
                     ChatStreamEvent::Start => {}
                     ChatStreamEvent::Chunk(chunk) => {
@@ -725,6 +750,21 @@ fn record_call(
         request: request.clone(),
         response: response.clone(),
     });
+}
+
+/// Await the next chunk of a model stream, giving up once the peer has been
+/// quiet for `idle`. A stream that stops mid-answer otherwise waits forever.
+async fn next_chunk<S, T>(stream: &mut S, idle: Duration) -> Result<Option<T>, TurnError>
+where
+    S: futures::Stream<Item = T> + Unpin,
+{
+    match tokio::time::timeout(idle, stream.next()).await {
+        Ok(item) => Ok(item),
+        Err(_) => Err(TurnError::Stream(format!(
+            "the model sent nothing for {}s; the stream was dropped",
+            idle.as_secs()
+        ))),
+    }
 }
 
 fn history_floor(turns: usize, idle: bool, keep: usize) -> usize {

@@ -202,6 +202,7 @@ async fn main() -> Result<()> {
         )
         .with_spill(config.spill.settings())
         .with_turn_timeout(config.engine.turn_timeout())
+        .with_stream_idle(config.engine.stream_idle())
         .with_database(database.clone()),
     );
     engine.init()?;

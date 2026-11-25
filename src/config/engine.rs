@@ -4,6 +4,7 @@ use std::time::Duration;
 
 const DEFAULT_MAX_ITERATIONS: usize = 100;
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
+const DEFAULT_STREAM_IDLE_SECS: u64 = 90;
 
 #[derive(Debug, Deserialize)]
 pub struct EngineConfig {
@@ -14,6 +15,10 @@ pub struct EngineConfig {
     /// can wedge a session forever.
     #[serde(default = "default_turn_timeout_secs")]
     pub turn_timeout_secs: u64,
+    /// How long a model stream may stay silent before that step is abandoned.
+    /// The upstream occasionally accepts a request and then sends nothing more.
+    #[serde(default = "default_stream_idle_secs")]
+    pub stream_idle_secs: u64,
 }
 
 impl Default for EngineConfig {
@@ -21,6 +26,7 @@ impl Default for EngineConfig {
         Self {
             max_iterations: DEFAULT_MAX_ITERATIONS,
             turn_timeout_secs: DEFAULT_TURN_TIMEOUT_SECS,
+            stream_idle_secs: DEFAULT_STREAM_IDLE_SECS,
         }
     }
 }
@@ -35,11 +41,19 @@ impl EngineConfig {
             bail!("engine.turn_timeout_secs must be greater than zero");
         }
 
+        if self.stream_idle_secs == 0 {
+            bail!("engine.stream_idle_secs must be greater than zero");
+        }
+
         Ok(())
     }
 
     pub fn turn_timeout(&self) -> Duration {
         Duration::from_secs(self.turn_timeout_secs)
+    }
+
+    pub fn stream_idle(&self) -> Duration {
+        Duration::from_secs(self.stream_idle_secs)
     }
 }
 
@@ -49,6 +63,10 @@ fn default_max_iterations() -> usize {
 
 fn default_turn_timeout_secs() -> u64 {
     DEFAULT_TURN_TIMEOUT_SECS
+}
+
+fn default_stream_idle_secs() -> u64 {
+    DEFAULT_STREAM_IDLE_SECS
 }
 
 #[cfg(test)]
@@ -77,6 +95,26 @@ mod tests {
         assert_eq!(
             config.validate().unwrap_err().to_string(),
             "engine.max_iterations must be at least 1"
+        );
+    }
+
+    #[test]
+    fn default_drops_a_quiet_stream_after_ninety_seconds() {
+        assert_eq!(
+            EngineConfig::default().stream_idle(),
+            Duration::from_secs(90)
+        );
+    }
+
+    #[test]
+    fn a_zero_stream_idle_is_rejected() {
+        let config = EngineConfig {
+            stream_idle_secs: 0,
+            ..EngineConfig::default()
+        };
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "engine.stream_idle_secs must be greater than zero"
         );
     }
 

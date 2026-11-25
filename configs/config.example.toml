@@ -30,6 +30,10 @@ max_iterations = 100
 # stops sending chunks never ends its stream, and without a cap that one call
 # would wedge the session (and everything queued behind it) forever. Default 600.
 # turn_timeout_secs = 600
+# How long a model stream may stay silent before that step is abandoned, in
+# seconds. The upstream sometimes accepts a request and then sends no chunks at
+# all. Default 90.
+# stream_idle_secs = 90
 
 [budget]
 # Headroom reserved below the window (capped at W/10). Default 65536.
