@@ -212,7 +212,9 @@ cleanup_days = 7
 # Off means nothing fires; stored jobs stay stored and resume when you turn it
 # back on.
 enabled = true
-# How often the ticker looks for due jobs, in seconds.
+# The ticker sleeps until the next job is due; this is the longest it will
+# ever sleep, in seconds. It only matters after a clock jump or when the host
+# was suspended — storing a job wakes it at once.
 tick_secs = 30
 # How long one scheduled command may run before it is killed, in seconds.
 shell_timeout_secs = 60
