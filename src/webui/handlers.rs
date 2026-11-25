@@ -26,8 +26,8 @@ use crate::{
 use super::{
     ApiError, AppState,
     views::{
-        SessionView, TurnView, UsageView, call_view, event_view, job_view, message_view,
-        report_view, thread_view, tool_view, worker_view,
+        SessionView, TurnView, UsageView, call_view, cron_run_view, cron_view, event_view,
+        job_view, message_view, report_view, thread_view, tool_view, worker_view,
     },
 };
 
@@ -1027,6 +1027,57 @@ pub async fn workers(
     Ok(Json(json!({
         "total": total,
         "workers": rows.iter().map(worker_view).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CronParams {
+    scope: Option<String>,
+    limit: Option<usize>,
+}
+
+/// Every scheduled job, disabled ones included: the webui answers "what is set
+/// to run", which is not the same question the ticker asks.
+pub async fn crons(
+    State(state): State<AppState>,
+    Query(params): Query<CronParams>,
+) -> Result<Json<Value>, ApiError> {
+    let rows = state
+        .db
+        .list_crons(params.scope, clamp_limit(params.limit))
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "total": rows.len(),
+        "crons": rows.iter().map(cron_view).collect::<Vec<_>>(),
+    })))
+}
+
+/// The runs of one job, newest first, so a bad firing is visible without ssh.
+pub async fn cron_runs(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(params): Query<JobParams>,
+) -> Result<Json<Value>, ApiError> {
+    if state
+        .db
+        .cron_job(&id)
+        .await
+        .map_err(ApiError::internal)?
+        .is_none()
+    {
+        return Err(ApiError::not_found(format!("no such cron job: {id}")));
+    }
+    let rows = state
+        .db
+        .cron_runs(&id, clamp_limit(params.limit))
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "total": rows.len(),
+        "runs": rows.iter().map(cron_run_view).collect::<Vec<_>>(),
     })))
 }
 

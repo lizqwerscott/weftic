@@ -236,6 +236,38 @@ impl Database {
         .await
     }
 
+    /// Every job, disabled ones included, for the webui: it shows what exists,
+    /// not only what is about to fire.
+    pub async fn list_crons(&self, scope: Option<String>, limit: usize) -> Result<Vec<CronJob>> {
+        self.read(move |conn| {
+            let mut jobs = Vec::new();
+            match scope {
+                Some(scope) => {
+                    let mut stmt = conn.prepare(&format!(
+                        "SELECT {CRON_COLUMNS} FROM cron_job WHERE scope = ?1
+                         ORDER BY enabled DESC, next_run_at LIMIT ?2"
+                    ))?;
+                    let rows = stmt.query_map(params![scope, limit as i64], cron_row)?;
+                    for row in rows {
+                        jobs.push(row?);
+                    }
+                }
+                None => {
+                    let mut stmt = conn.prepare(&format!(
+                        "SELECT {CRON_COLUMNS} FROM cron_job
+                         ORDER BY enabled DESC, next_run_at LIMIT ?1"
+                    ))?;
+                    let rows = stmt.query_map(params![limit as i64], cron_row)?;
+                    for row in rows {
+                        jobs.push(row?);
+                    }
+                }
+            }
+            Ok(jobs)
+        })
+        .await
+    }
+
     /// When the earliest enabled job wants to run, so the ticker can sleep
     /// until then instead of polling.
     pub async fn next_due_at(&self) -> Result<Option<i64>> {

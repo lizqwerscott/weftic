@@ -277,6 +277,93 @@ pub fn worker_view(row: &WorkerListRow) -> WorkerView {
 }
 
 #[derive(Debug, Serialize)]
+pub struct CronView {
+    pub id: String,
+    pub scope: String,
+    pub kind: String,
+    /// What the job would do, in one line: the command, the reminder or the brief.
+    pub what: String,
+    pub label: String,
+    pub schedule: String,
+    pub timezone: String,
+    pub notify: String,
+    pub next_run_at: String,
+    pub next_run_ms: i64,
+    pub last_run_at: Option<String>,
+    pub last_result: Option<String>,
+    pub fail_count: i64,
+    pub enabled: bool,
+    pub created_by: String,
+    pub created_at: String,
+    pub origin_thread: Option<String>,
+}
+
+pub fn cron_view(job: &crate::database::crons::CronJob) -> CronView {
+    let what = match job.kind.as_str() {
+        "shell" => job
+            .script_path
+            .clone()
+            .or_else(|| job.command.clone())
+            .unwrap_or_else(|| "(no command)".to_string()),
+        "remind" => job.prompt.clone().unwrap_or_default(),
+        "task" => job.brief.clone().unwrap_or_default(),
+        other => format!("({other})"),
+    };
+    CronView {
+        id: job.id.clone(),
+        scope: job.scope.clone(),
+        kind: job.kind.clone(),
+        what,
+        label: job
+            .name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| job.id.clone()),
+        schedule: job.schedule.clone(),
+        timezone: job.timezone.clone(),
+        notify: job.notify.clone(),
+        next_run_at: iso(job.next_run_at),
+        next_run_ms: job.next_run_at,
+        last_run_at: job.last_run_at.map(iso),
+        last_result: job.last_result.clone(),
+        fail_count: job.fail_count,
+        enabled: job.enabled,
+        created_by: job.created_by.clone(),
+        created_at: iso(job.created_at),
+        origin_thread: job.origin_thread.clone(),
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct CronRunView {
+    pub job_id: String,
+    pub scheduled_at: String,
+    pub status: String,
+    pub exit_code: Option<i64>,
+    pub output: Option<String>,
+    pub worker_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub event_id: Option<i64>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
+pub fn cron_run_view(run: &crate::database::crons::CronRun) -> CronRunView {
+    CronRunView {
+        job_id: run.job_id.clone(),
+        scheduled_at: iso(run.scheduled_at),
+        status: run.status.clone(),
+        exit_code: run.exit_code,
+        output: run.output.clone(),
+        worker_id: run.worker_id.clone(),
+        thread_id: run.thread_id.clone(),
+        event_id: run.event_id,
+        started_at: iso(run.started_at),
+        finished_at: run.finished_at.map(iso),
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct ReportView {
     pub id: i64,
     pub worker_id: String,

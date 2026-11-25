@@ -148,6 +148,8 @@ pub fn router(
         )
         .route("/api/workers", get(handlers::workers))
         .route("/api/jobs", get(handlers::jobs))
+    .route("/api/crons", get(handlers::crons))
+    .route("/api/crons/{id}/runs", get(handlers::cron_runs))
         .route("/api/reports", get(handlers::reports))
         .route("/api/media", get(media::list))
         .route("/api/media/prune", axum::routing::post(media::prune))
@@ -312,6 +314,78 @@ mod tests {
             .unwrap();
         let status = response.status();
         (status, body_json(response).await)
+    }
+
+    #[tokio::test]
+    async fn the_api_lists_cron_jobs_and_their_runs() {
+        use crate::database::crons::{CronJob, CronOutcome};
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        db.create_cron(&CronJob {
+            id: "c1".to_string(),
+            scope: "chat:qq:group:1".to_string(),
+            kind: "shell".to_string(),
+            command: Some("df -h".to_string()),
+            script_path: None,
+            interpreter: None,
+            workdir: None,
+            prompt: None,
+            brief: None,
+            name: Some("看磁盘".to_string()),
+            origin_thread: None,
+            created_by: "agent:main:router".to_string(),
+            schedule: "0 9 * * *".to_string(),
+            timezone: "Asia/Shanghai".to_string(),
+            notify: "on_failure".to_string(),
+            next_run_at: 1_000,
+            last_run_at: None,
+            last_result: None,
+            fail_count: 0,
+            enabled: true,
+            created_at: 1,
+        })
+        .await
+        .expect("create cron");
+        db.claim_cron_run("c1", 1_000, 900).await.expect("claim");
+        db.finish_cron_run(
+            "c1",
+            1_000,
+            "done",
+            CronOutcome {
+                exit_code: Some(0),
+                output: Some("ok"),
+                worker_id: None,
+                thread_id: None,
+                event_id: None,
+            },
+            1_100,
+        )
+        .await
+        .expect("finish");
+        let app = router(
+            db,
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        );
+
+        let (status, jobs) = get_json(app.clone(), "/api/crons").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(jobs["total"], 1);
+        assert_eq!(jobs["crons"][0]["id"], "c1");
+        assert_eq!(jobs["crons"][0]["what"], "df -h");
+        assert_eq!(jobs["crons"][0]["label"], "看磁盘");
+        assert_eq!(jobs["crons"][0]["enabled"], true);
+
+        let (status, runs) = get_json(app.clone(), "/api/crons/c1/runs").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(runs["total"], 1);
+        assert_eq!(runs["runs"][0]["status"], "done");
+        assert_eq!(runs["runs"][0]["exit_code"], 0);
+
+        let (status, missing) = get_json(app, "/api/crons/nope/runs").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(missing["message"], "no such cron job: nope");
     }
 
     #[tokio::test]
