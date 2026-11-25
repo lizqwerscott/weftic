@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use genai::chat::ContentPart;
 
 use crate::database::events::StoredEvent;
@@ -292,9 +294,45 @@ impl InlineMedia for ImageInliner {
         }
 
         let path = self.store.resolve(uri).ok()?;
+        let bytes = std::fs::read(&path).ok()?;
 
-        ContentPart::from_binary_file(path).ok()
+        // The stored extension came from the platform's mime, and platforms are
+        // not always honest about it (QQ labels JPEG payloads `image/png`).
+        // genai derives the data-URL mime from the extension, so label what the
+        // bytes actually are; an unrecognised stream keeps the extension's mime.
+        match sniff_image_mime(&bytes) {
+            Some(mime) => Some(ContentPart::from_binary_base64(
+                mime,
+                BASE64.encode(&bytes),
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string),
+            )),
+            None => ContentPart::from_binary_file(&path).ok(),
+        }
     }
+}
+
+/// Recognise an image format by its magic bytes: a platform's declared mime can
+/// be wrong (QQ stamps JPEG payloads `image/png`), the header cannot.
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+
+    None
 }
 
 /// A file extension for a mime type, when we know one.
@@ -456,6 +494,32 @@ mod tests {
                 })
                 .is_none()
         );
+    }
+
+    #[test]
+    fn the_image_inliner_labels_the_stream_by_its_magic_bytes() {
+        let store = Arc::new(store());
+        let handle = handle("lying");
+        // QQ stamps every photo `image/png`, so the store key ends in `.png`
+        // even when the stream is a JPEG.
+        let id = MediaStore::id_for(&handle, Some("image/png"));
+        store
+            .save(&id, &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46])
+            .unwrap();
+
+        let inliner = ImageInliner::new(store);
+        let image = Media {
+            handle: handle.clone(),
+            unique_id: MediaHandle::default(),
+            uri: Some(MediaStore::uri(&handle, Some("image/png"))),
+            mime: Some("image/png".to_string()),
+        };
+
+        let part = inliner.inline(&image).expect("inlined");
+        let binary = part.as_binary().expect("a binary part");
+
+        assert_eq!(binary.content_type, "image/jpeg");
+        assert_eq!(binary.name.as_deref(), Some(id.as_str()));
     }
 
     #[test]

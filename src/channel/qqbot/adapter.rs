@@ -76,9 +76,7 @@ impl QqbotAdapter {
         let openid = field(data, "author.user_openid")?;
         let target = DeliveryTarget::direct(Channel::QQ, &self.account_id, openid);
 
-        let content = field(data, "content")?;
-
-        self.event(data, target, openid, Vec::new(), content)
+        self.event(data, target, openid, Vec::new(), body(data, "content"))
     }
 
     /// A group message. `mentioned` says whether the bot itself was @'d: in
@@ -90,7 +88,7 @@ impl QqbotAdapter {
 
         // In full mode QQ puts the mention in the content as `<@openid>`; turn
         // it back into text so the model never sees raw openids.
-        let content = clean_group_content(field(data, "content")?, data);
+        let content = clean_group_content(body(data, "content"), data);
 
         // QQ does not put an @ of the bot in the content of the AT dispatch:
         // synthesize it so the access gate and the prompt see a real mention.
@@ -348,9 +346,9 @@ fn attachment_part(item: &Value) -> Option<Part> {
         });
     }
 
-    if content_type.starts_with("image/") {
+    if let Some(mime) = photo_mime(&content_type, item) {
         return Some(Part::Photo {
-            media: attachment_media(attachment_url(item, "url")?, Some(content_type)),
+            media: attachment_media(attachment_url(item, "url")?, Some(mime)),
             caption: None,
         });
     }
@@ -367,6 +365,43 @@ fn attachment_part(item: &Value) -> Option<Part> {
             .map(str::to_string),
         caption: None,
     })
+}
+
+/// The mime to record for a photo. QQ documents `content_type` as a MIME type,
+/// but it also sends a bare `image`/`photo` for some media and leaves the field
+/// empty on others, so the filename is the second opinion. A stream whose subtype
+/// is wrong is corrected by the magic bytes when the image is inlined.
+fn photo_mime(content_type: &str, item: &Value) -> Option<String> {
+    if content_type.starts_with("image/") {
+        return Some(content_type.to_string());
+    }
+
+    let from_name = item
+        .get("filename")
+        .and_then(Value::as_str)
+        .and_then(image_extension_mime);
+
+    match content_type {
+        "image" | "photo" => Some(from_name.unwrap_or_else(|| "image/jpeg".to_string())),
+        "" => from_name,
+        _ => None,
+    }
+}
+
+/// The mime for an image file name, when the extension names a format the model
+/// can be handed. QQ's own filenames are something like `photo.jpg`.
+fn image_extension_mime(name: &str) -> Option<String> {
+    let extension = name.rsplit('.').next()?.to_ascii_lowercase();
+    let mime = match extension.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        _ => return None,
+    };
+
+    Some(mime.to_string())
 }
 
 fn is_voice(content_type: &str) -> bool {
@@ -420,6 +455,15 @@ fn field<'a>(data: &'a Value, path: &str) -> Result<&'a str, AdapterError> {
         .ok_or_else(|| AdapterError::MissingField {
             field: format!("d.{path}"),
         })
+}
+
+/// The message body, when the dispatch carries one. QQ omits `content` on some
+/// media-only events, so a missing body is an empty message, not a malformed one:
+/// the attachments are the whole point of such a dispatch.
+fn body<'a>(data: &'a Value, path: &str) -> &'a str {
+    data.pointer(&format!("/{}", path.replace('.', "/")))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
 }
 
 /// QQ sends an RFC 3339 string; fall back to the local clock rather than
@@ -881,6 +925,93 @@ mod tests {
                 media: Media::new(
                     handle("https://gchat.qpic.cn/x.png"),
                     handle("https://gchat.qpic.cn/x.png"),
+                    Some("image/png".to_string()),
+                ),
+                caption: None,
+            }
+        );
+    }
+
+    #[test]
+    fn an_image_only_dispatch_needs_no_content() {
+        let mut payload = direct_payload();
+        payload.as_object_mut().unwrap().remove("content");
+        payload["attachments"] = json!([{
+            "content_type": "image/jpeg",
+            "url": "https://multimedia.nt.qq.com.cn/a.jpg",
+            "filename": "a.jpg",
+        }]);
+
+        let events = adapter()
+            .normalize(&raw(C2C_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(platform.parts.len(), 2);
+        assert_eq!(
+            platform.parts[1],
+            Part::Photo {
+                media: Media::new(
+                    handle("https://multimedia.nt.qq.com.cn/a.jpg"),
+                    handle("https://multimedia.nt.qq.com.cn/a.jpg"),
+                    Some("image/jpeg".to_string()),
+                ),
+                caption: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_bare_image_type_is_still_a_photo() {
+        let mut payload = direct_payload();
+        payload["attachments"] = json!([{
+            "content_type": "image",
+            "url": "https://multimedia.nt.qq.com.cn/a",
+        }]);
+
+        let events = adapter()
+            .normalize(&raw(C2C_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(
+            platform.parts[1],
+            Part::Photo {
+                media: Media::new(
+                    handle("https://multimedia.nt.qq.com.cn/a"),
+                    handle("https://multimedia.nt.qq.com.cn/a"),
+                    Some("image/jpeg".to_string()),
+                ),
+                caption: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_photo_with_an_empty_type_falls_back_to_the_filename() {
+        let mut payload = direct_payload();
+        payload["attachments"] = json!([{
+            "url": "https://multimedia.nt.qq.com.cn/a",
+            "filename": "a.PNG",
+        }]);
+
+        let events = adapter()
+            .normalize(&raw(C2C_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(
+            platform.parts[1],
+            Part::Photo {
+                media: Media::new(
+                    handle("https://multimedia.nt.qq.com.cn/a"),
+                    handle("https://multimedia.nt.qq.com.cn/a"),
                     Some("image/png".to_string()),
                 ),
                 caption: None,

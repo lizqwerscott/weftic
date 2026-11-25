@@ -18,8 +18,18 @@ use crate::media::{
 
 /// The hosts QQ serves attachments from. Suffix-matched on a dot boundary, so
 /// `multimedia.nt.qq.com.cn` and `gchat.qpic.cn` both pass while `evilqq.com`
-/// does not.
-const ALLOWED_HOSTS: [&str; 4] = ["qq.com", "qq.com.cn", "qpic.cn", "gtimg.com"];
+/// does not. The Tencent object-storage domains are here because a signed CDN
+/// link can redirect to them (`myqcloud.com`, `tencentcos.com`) and some clients
+/// hand out `ugcimg.cn` links outright.
+const ALLOWED_HOSTS: [&str; 7] = [
+    "qq.com",
+    "qq.com.cn",
+    "qpic.cn",
+    "gtimg.com",
+    "myqcloud.com",
+    "tencentcos.com",
+    "ugcimg.cn",
+];
 
 /// How many CDN redirects one download may take.
 const MAX_REDIRECTS: usize = 3;
@@ -215,6 +225,13 @@ mod tests {
     fn a_cdn_url_is_accepted() {
         assert!(checked_url("https://multimedia.nt.qq.com.cn/download?fileid=1").is_ok());
         assert!(checked_url("https://gchat.qpic.cn/gchatpic_new/1/2").is_ok());
+    }
+
+    #[test]
+    fn a_tencent_object_storage_url_is_accepted() {
+        assert!(checked_url("https://multimedia.nt.ugcimg.cn/x.jpg").is_ok());
+        assert!(checked_url("https://1234.cos.myqcloud.com/x.jpg").is_ok());
+        assert!(checked_url("https://cdn.tencentcos.com/x.jpg").is_ok());
     }
 
     #[test]
