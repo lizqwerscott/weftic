@@ -49,9 +49,16 @@ pub async fn owner(
     let EventOrigin::Platform(platform) = &stored.event.origin else {
         return Ok(None);
     };
+    // Only a group needs the "who rooted this" shortcut: several people talk at
+    // once there, and the shortcut saves a judge call. A direct chat has one
+    // person in it, so the judge can answer "is this still the same job?" for
+    // every follow-up instead of the message being taken as the job's.
     let candidate = match by_reply_chain(db, platform.as_ref(), &live).await? {
         Some(id) => Some(id),
-        None => by_sender(platform.as_ref(), &live, now_ms),
+        None if platform.target.chat_type() == crate::channel::ChannelChatType::Group => {
+            by_sender(platform.as_ref(), &live, now_ms)
+        }
+        None => None,
     };
     let Some(id) = candidate else {
         return Ok(None);
@@ -422,6 +429,53 @@ mod tests {
         let stray = store(&db, &message("101", "member_z", None)).await;
 
         assert_eq!(owner(&db, &stray, &thread(), 1_000).await.unwrap(), None);
+    }
+
+    /// A direct chat's event, which lands on the chat's own `dm` thread.
+    fn direct_message(id: &str, sender: &str) -> Event {
+        let mut event = Event::platform_text(
+            DeliveryTarget::direct(Channel::Telegram, "default", "999"),
+            ActorRef::new(sender),
+            id.to_string(),
+            "接着问一句",
+        );
+        let EventOrigin::Platform(platform) = &mut event.origin else {
+            panic!("helper must build a platform event");
+        };
+        platform.envelope.date = Timestamp::from_millis(0);
+        platform.dedup = Some(crate::event::DedupKey {
+            platform: Channel::Telegram,
+            platform_event_id: id.to_string(),
+        });
+        event
+    }
+
+    fn direct_thread() -> ThreadId {
+        ThreadId::from("telegram:direct:default:999:dm")
+    }
+
+    async fn running_direct_thread(db: &Database, trigger: EventId) -> WorkerRecord {
+        let mut record = worker("w1", "member_a", 0);
+        record.thread_id = format!("telegram:direct:default:999:msg%3A{}", trigger.0);
+        record.trigger_event_id = Some(trigger.0 as i64);
+        db.create_worker(&record).await.unwrap();
+        record
+    }
+
+    #[tokio::test]
+    async fn a_direct_chat_leaves_follow_ups_to_the_judge() {
+        let db = database().await;
+        let root = store(&db, &direct_message("100", "member_a")).await;
+        running_direct_thread(&db, root.id).await;
+
+        // Same person, well inside the follow-up window: in a group this would
+        // be delivered straight to the topic. A direct chat has one person in
+        // it, so the judge decides whether this is still the same job.
+        let follow = store(&db, &direct_message("101", "member_a")).await;
+        assert_eq!(
+            owner(&db, &follow, &direct_thread(), 1_000).await.unwrap(),
+            None
+        );
     }
 
     #[test]

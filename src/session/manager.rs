@@ -799,6 +799,13 @@ impl SessionManager {
         live: &[crate::database::workers::WorkerRecord],
         now: crate::event::Timestamp,
     ) -> bool {
+        // A direct chat has no crowd to filter, and nothing to protect the judge
+        // budget from: every message a person typed there is worth one call,
+        // because the judge is the only thing that can tell a follow-up from a
+        // new request once the direct-delivery window has passed.
+        if platform.target.chat_type() == ChannelChatType::Direct {
+            return !body.trim().is_empty();
+        }
         let envelope = &platform.envelope;
         if envelope.mentions.iter().any(|mention| mention.is_self) {
             return true;
@@ -1601,6 +1608,29 @@ mod tests {
         fn finish(&self) {
             *self.finished.lock().unwrap() = true;
         }
+    }
+
+    /// The same message in a group: the sender shortcut only exists there, so
+    /// tests of "the same person keeps talking to the thread" need a group.
+    fn group_event(target: &str, text: &str) -> Event {
+        let mut built = Event::platform_text(
+            DeliveryTarget::group(Channel::Webui, "default", target),
+            ActorRef::new(LOCAL_SENDER),
+            "webui".to_string(),
+            text,
+        );
+        let EventOrigin::Platform(platform) = &mut built.origin else {
+            panic!("helper must build a platform event");
+        };
+        platform.envelope.mentions.push(crate::event::Mention {
+            actor: Some(ActorRef::new("bot")),
+            platform_id: Some("bot".to_string()),
+            username: Some("weftic_bot".to_string()),
+            name: "weftic_bot".to_string(),
+            is_bot: true,
+            is_self: true,
+        });
+        built
     }
 
     fn event_to(target: &str, text: &str) -> Event {
@@ -2715,7 +2745,7 @@ mod tests {
         use crate::database::events::EventQuery;
 
         let sender = MockChannelSender::new();
-        let sample = event("sample");
+        let sample = group_event("webui", "sample");
         let thread = crate::thread::thread_of(&sample).unwrap();
 
         let router_model = ScriptedModel::new(vec![
@@ -2847,7 +2877,7 @@ mod tests {
         let (reply, reply_rx) = oneshot::channel();
         let first = manager
             .ingest(
-                event_to("webui", "@bot 修 CI"),
+                group_event("webui", "@bot 修 CI"),
                 Arc::new(RecordingSink::default()),
                 reply,
             )
@@ -2875,7 +2905,7 @@ mod tests {
         let (reply, reply_rx) = oneshot::channel();
         let second = manager
             .ingest(
-                event_to("webui", "顺便看下别的"),
+                group_event("webui", "顺便看下别的"),
                 Arc::new(RecordingSink::default()),
                 reply,
             )
@@ -3189,7 +3219,7 @@ mod tests {
     #[tokio::test]
     async fn a_worker_that_only_talks_gets_its_words_to_the_router() {
         let sender = MockChannelSender::new();
-        let sample = event("sample");
+        let sample = group_event("webui", "sample");
         let thread = crate::thread::thread_of(&sample).unwrap();
 
         let router_model = ScriptedModel::new(vec![
@@ -3316,7 +3346,7 @@ mod tests {
         let (reply, reply_rx) = oneshot::channel();
         manager
             .ingest(
-                event_to("webui", "@bot 陪我聊会儿"),
+                group_event("webui", "@bot 陪我聊会儿"),
                 Arc::new(RecordingSink::default()),
                 reply,
             )
@@ -3346,7 +3376,7 @@ mod tests {
         let (reply, reply_rx) = oneshot::channel();
         manager
             .ingest(
-                event_to("webui", "给你看个表情包"),
+                group_event("webui", "给你看个表情包"),
                 Arc::new(RecordingSink::default()),
                 reply,
             )
@@ -3391,7 +3421,7 @@ mod tests {
     #[tokio::test]
     async fn an_event_the_worker_never_answers_comes_back_to_the_router() {
         let sender = MockChannelSender::new();
-        let sample = event("sample");
+        let sample = group_event("webui", "sample");
         let thread = crate::thread::thread_of(&sample).unwrap();
 
         let router_model = ScriptedModel::new(vec![
@@ -3520,7 +3550,7 @@ mod tests {
         let (reply, reply_rx) = oneshot::channel();
         manager
             .ingest(
-                event_to("webui", "@bot 查一下那个 PR"),
+                group_event("webui", "@bot 查一下那个 PR"),
                 Arc::new(RecordingSink::default()),
                 reply,
             )
@@ -3548,7 +3578,7 @@ mod tests {
         let (reply, reply_rx) = oneshot::channel();
         manager
             .ingest(
-                event_to("webui", "给你看个表情包"),
+                group_event("webui", "给你看个表情包"),
                 Arc::new(RecordingSink::default()),
                 reply,
             )
@@ -3607,7 +3637,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_message_goes_only_to_the_topic_that_owns_it() {
-        let sample = event("sample");
+        let sample = group_event("webui", "sample");
         let thread = crate::thread::thread_of(&sample).unwrap();
         let sender = MockChannelSender::new();
 
@@ -3744,7 +3774,7 @@ mod tests {
         let (reply, reply_rx) = oneshot::channel();
         manager
             .ingest(
-                event_to("webui", "@bot 修 CI"),
+                group_event("webui", "@bot 修 CI"),
                 Arc::new(RecordingSink::default()),
                 reply,
             )
@@ -3815,7 +3845,7 @@ mod tests {
         let (reply, reply_rx) = oneshot::channel();
         let second = manager
             .ingest(
-                event_to("webui", "补充：这条只该到 w1"),
+                group_event("webui", "补充：这条只该到 w1"),
                 Arc::new(RecordingSink::default()),
                 reply,
             )
@@ -4117,6 +4147,211 @@ mod tests {
             "the judged message never reached w1: {rendered}"
         );
     }
+    /// In a direct chat the person who rooted the thread is the only person in
+    /// the room, so "they are talking to the thread" is a guess. The judge
+    /// answers it instead: a message it cannot place goes to the router, even
+    /// though the sender is the one who started the job.
+    #[tokio::test]
+    async fn a_direct_chat_asks_the_judge_instead_of_assuming_the_sender() {
+        let sample = event("sample");
+        let thread = crate::thread::thread_of(&sample).unwrap();
+
+        let router_model = ScriptedModel::new(vec![
+            tool_call_events(
+                "d1",
+                "dispatch",
+                serde_json::json!({"thread": thread.to_string(), "trigger": "m1", "note": "修 CI", "name": "修 CI"}),
+            ),
+            text_events("已派单"),
+            // The same person keeps talking, and the judge says this is not the
+            // CI job any more.
+            text_events(r#"{"target": "none", "confidence": 0.2, "reason": "他在问别的事"}"#),
+            text_events("那件事先记着"),
+        ]);
+        let worker_model = ScriptedModel::new(vec![
+            tool_call_events(
+                "r1",
+                "report",
+                serde_json::json!({"digest": "日志在 artifacts 里", "intent": "done"}),
+            ),
+            text_events("w1 reported"),
+        ]);
+
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let media =
+            Arc::new(MediaStore::new(crate::workspace::temp_base("judge-dm-media")).unwrap());
+        let prompts = || {
+            SystemPromptManager::new(
+                &SystemPromptConfig {
+                    character_path: PathBuf::from("./characters/default.md"),
+                },
+                ["router".to_string(), "worker_task".to_string()],
+            )
+            .unwrap()
+        };
+        let workers = crate::worker::WorkerManager::new(
+            database.clone(),
+            crate::workspace::temp_base("judge-dm-workers"),
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                max_workers_per_scope: 10,
+                idle_timeout: std::time::Duration::from_secs(120),
+                settle: std::time::Duration::from_millis(50),
+                max_threads_per_chat: 10,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
+            },
+            Clock::utc(),
+        );
+        let mut tools = ToolRouter::new();
+        tools.register_builtin_tools().unwrap();
+        tools
+            .register(crate::tools::dispatch::DispatchTool::new(
+                workers.clone(),
+                false,
+            ))
+            .unwrap();
+        tools
+            .register(crate::tools::attach::AttachTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::report::ReportTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::handback::HandbackTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::resume::ResumeTaskTool::new(workers.clone()))
+            .unwrap();
+        tools
+            .register(crate::tools::close::CloseTaskTool::new(workers.clone()))
+            .unwrap();
+        let router_engine = Arc::new(AgentEngine::new(
+            router_model.clone(),
+            media.clone(),
+            tools.clone(),
+            prompts(),
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+        let worker_engine = Arc::new(AgentEngine::new(
+            worker_model.clone(),
+            media,
+            tools,
+            prompts(),
+            100,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+        workers.attach_engine(worker_engine).unwrap();
+
+        let sender = MockChannelSender::new();
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Webui, MockRuntime::outbound(sender.clone()));
+        let registry = Arc::new(registry);
+        let mut templates = HashMap::new();
+        templates.insert(Channel::Webui, ChannelTemplates::uniform("telegram_direct"));
+        let resolver = SessionResolver::new(
+            crate::workspace::temp_base("judge-dm-session"),
+            templates,
+            registry.clone(),
+            Permissions::default(),
+            AccessPolicy::default(),
+        );
+        let config = crate::config::super_agent::SuperAgentConfig {
+            batch_window_ms: 50,
+            ..Default::default()
+        };
+        let router = crate::router::registry(
+            router_engine.clone(),
+            database.clone(),
+            registry,
+            &config,
+            crate::workspace::temp_base("judge-dm-router"),
+            Clock::utc(),
+        );
+        workers.attach_router(router.clone()).unwrap();
+        let manager = SessionManager::new(
+            router_engine,
+            resolver,
+            "main",
+            database.clone(),
+            Arc::new(MediaStore::new(crate::workspace::temp_base("judge-dm-media-2")).unwrap()),
+            Clock::utc(),
+        )
+        .with_router(router)
+        .with_workers(workers.clone())
+        .with_thread_judge(crate::config::thread_judge::ThreadJudgeConfig::default());
+
+        let (reply, reply_rx) = oneshot::channel();
+        manager
+            .ingest(
+                event_to("webui", "@bot 修 CI"),
+                Arc::new(RecordingSink::default()),
+                reply,
+            )
+            .await
+            .unwrap();
+        assert!(reply_rx.await.unwrap().is_ok());
+
+        let mut rooted = false;
+        for _ in 0..250 {
+            if !database
+                .live_workers_in_chat(&thread.chat())
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                rooted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(rooted, "the dispatch never rooted a topic");
+
+        // The same person says something unrelated, without quoting anything.
+        let (reply, reply_rx) = oneshot::channel();
+        let outcome = manager
+            .ingest(
+                event_to("webui", "顺便问一句，今天星期几"),
+                Arc::new(RecordingSink::default()),
+                reply,
+            )
+            .await
+            .unwrap();
+        let second_id = match outcome {
+            IngestOutcome::Dispatched { event_id } => event_id,
+            other => panic!("expected the router to take it, got {other:?}"),
+        };
+        assert!(reply_rx.await.unwrap().is_ok());
+
+        let (_, events) = database
+            .list_events(EventQuery {
+                route: None,
+                thread: Some(thread.as_str().to_string()),
+                channel: None,
+                limit: 10,
+                offset: 0,
+            })
+            .await
+            .unwrap();
+        let routed = events.iter().find(|record| record.id == second_id).unwrap();
+        assert_eq!(
+            routed.route, "router",
+            "a direct chat's follow-up must be judged, not assumed to be the thread's"
+        );
+
+        let decisions = database
+            .reply_decisions(Some(thread.as_str()), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(decisions.len(), 1, "the judge was not asked");
+        assert_eq!(decisions[0].cause, "topic");
+        assert_eq!(decisions[0].outcome, "no_topic");
+    }
+
     #[tokio::test]
     async fn two_chats_in_two_scopes_start_two_routers() {
         let database = Arc::new(Database::in_memory().await.unwrap());
