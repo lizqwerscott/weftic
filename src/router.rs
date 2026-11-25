@@ -449,6 +449,7 @@ async fn run(
         }
 
         busy.store(true, Ordering::SeqCst);
+        let affected: Vec<u64> = events.iter().map(|event| event.id.0).collect();
         if let Err(error) = flush(
             &engine,
             &database,
@@ -467,7 +468,12 @@ async fn run(
         )
         .await
         {
-            warn!(target: "router", "flushing a batch failed: {error:#}");
+            // The batch is gone with the turn, so name the events it carried:
+            // otherwise a failed turn silently swallows what the user said.
+            warn!(
+                target: "router",
+                "flushing a batch failed (events {affected:?}): {error:#}"
+            );
         }
         busy.store(false, Ordering::SeqCst);
     }
