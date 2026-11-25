@@ -18,7 +18,9 @@ use super::{
 };
 use crate::database::Database;
 use crate::database::events::StoredEvent;
-use crate::database::media::{MediaRecord, NewMedia, STATUS_DOWNLOADING, STATUS_PENDING};
+use crate::database::media::{
+    DIRECTION_INBOUND, MediaRecord, NewMedia, STATUS_DOWNLOADING, STATUS_PENDING,
+};
 use crate::event::{EventOrigin, MediaHandle, Part};
 
 /// How long a turn waits for its attachments before it starts without them.
@@ -103,11 +105,17 @@ impl MediaDownloads {
             && path.is_file()
         {
             let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-            // Copy first: a row that reads `ready` must already be visible in
+            let digest = super::digest_of(&path).ok();
+            // Mirror first: a row that reads `ready` must already be visible in
             // the inbox.
-            copy_to_inbox(&path, request.inbox.as_deref());
+            mirror_to_inbox(&path, request.inbox.as_deref());
             self.db
-                .mark_media_ready(&request.id, size, &path.to_string_lossy())
+                .mark_media_ready(
+                    &request.id,
+                    size,
+                    &path.to_string_lossy(),
+                    digest.as_deref(),
+                )
                 .await?;
             return Ok(true);
         }
@@ -189,14 +197,71 @@ impl MediaDownloads {
 
         std::fs::rename(&partial, &destination)
             .map_err(|error| anyhow::anyhow!("committing {}: {error}", destination.display()))?;
-        // Copy first: a row that reads `ready` must already be visible in the
+
+        let digest = match super::digest_of(&destination) {
+            Ok(digest) => Some(digest),
+            Err(error) => {
+                tracing::warn!(
+                    target: "media",
+                    "hashing {} failed: {error:#}",
+                    destination.display()
+                );
+                None
+            }
+        };
+
+        // A re-sent attachment gets a fresh id (its platform URL carries a new
+        // signature) but often the very same bytes. Link it to the copy already
+        // stored: the handle stays per-message, the bytes live once.
+        if let Some(digest) = digest.as_deref()
+            && let Some(existing) = self.duplicate_of(&destination, digest).await
+        {
+            match link_over(&existing, &destination) {
+                Ok(()) => tracing::debug!(
+                    target: "media",
+                    "linked {} to the bytes of {}",
+                    request.id,
+                    existing.display()
+                ),
+                Err(error) => tracing::warn!(
+                    target: "media",
+                    "linking {} to {} failed: {error}",
+                    destination.display(),
+                    existing.display()
+                ),
+            }
+        }
+
+        // Mirror first: a row that reads `ready` must already be visible in the
         // inbox.
-        copy_to_inbox(&destination, request.inbox.as_deref());
+        mirror_to_inbox(&destination, request.inbox.as_deref());
         self.db
-            .mark_media_ready(&request.id, size, &destination.to_string_lossy())
+            .mark_media_ready(
+                &request.id,
+                size,
+                &destination.to_string_lossy(),
+                digest.as_deref(),
+            )
             .await?;
 
         Ok(size)
+    }
+
+    /// An already-stored file with the same content digest as `destination`,
+    /// if the ledger knows one. Candidates whose bytes vanished are skipped.
+    async fn duplicate_of(&self, destination: &Path, digest: &str) -> Option<std::path::PathBuf> {
+        let candidates = match self.db.media_paths_with_digest(digest).await {
+            Ok(paths) => paths,
+            Err(error) => {
+                tracing::warn!(target: "media", "looking up digest {digest} failed: {error:#}");
+                return None;
+            }
+        };
+
+        candidates
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .find(|path| path != destination && path.is_file())
     }
 
     /// Wait until every id is terminal (`ready`/`failed`, or unknown to the
@@ -291,10 +356,98 @@ pub fn part_file_name(part: &Part) -> Option<&str> {
 
 pub use crate::database::media::is_available;
 
-/// Copy a committed transfer into the scope inbox. The inbox is a visible,
-/// durable convenience for the model; the store stays the ledger's copy, so a
-/// copy failure must never turn a successful transfer into a failure.
-fn copy_to_inbox(source: &Path, inbox: Option<&Path>) {
+/// Replace `destination` with a hard link to `source`, keeping the name
+/// continuously present: the link is made beside it first and renamed over.
+fn link_over(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let staging = destination.with_extension("link");
+    let _ = std::fs::remove_file(&staging);
+    std::fs::hard_link(source, &staging)?;
+
+    match std::fs::rename(&staging, destination) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&staging);
+            Err(error)
+        }
+    }
+}
+
+/// Fill in the content identity of rows stored before the ledger carried one,
+/// so a re-sent picture can be linked to the copy already on disk. Best-effort:
+/// a row whose bytes are gone is skipped, and the store reconciliation removes
+/// it anyway.
+pub async fn backfill_digests(db: &Database) -> Result<usize> {
+    let mut filled = 0;
+    let mut records = db.list_media(Some(DIRECTION_INBOUND), 10_000).await?;
+    // Oldest first, so the earliest copy of a picture keeps the bytes and later
+    // duplicates become links to it.
+    records.sort_by_key(|record| record.created_at);
+
+    for record in records {
+        if record.digest.is_some() || !is_available(&record.status) {
+            continue;
+        }
+        let Some(path) = record.path.as_deref().map(Path::new) else {
+            continue;
+        };
+        if !path.is_file() {
+            continue;
+        }
+
+        match super::digest_of(path) {
+            Ok(digest) => {
+                db.set_media_digest(&record.id, &digest).await?;
+                filled += 1;
+                link_stored_duplicate(db, path, &digest).await;
+            }
+            Err(error) => tracing::warn!(
+                target: "media",
+                "hashing {} failed: {error:#}",
+                path.display()
+            ),
+        }
+    }
+
+    Ok(filled)
+}
+
+/// Replace an already-stored file with a link to another row holding the same
+/// bytes, so pre-existing duplicates stop occupying disk. Best-effort.
+async fn link_stored_duplicate(db: &Database, path: &Path, digest: &str) {
+    let Ok(candidates) = db.media_paths_with_digest(digest).await else {
+        return;
+    };
+
+    let Some(existing) = candidates
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .find(|candidate| candidate != path && candidate.is_file())
+    else {
+        return;
+    };
+
+    match link_over(&existing, path) {
+        Ok(()) => tracing::debug!(
+            target: "media",
+            "linked {} to the bytes of {}",
+            path.display(),
+            existing.display()
+        ),
+        Err(error) => tracing::warn!(
+            target: "media",
+            "linking {} to {} failed: {error}",
+            path.display(),
+            existing.display()
+        ),
+    }
+}
+
+/// Mirror a committed transfer into the scope inbox as a hard link, so the
+/// bytes the model reads are the same bytes the store keeps. The inbox is a
+/// visible, durable convenience; the store stays the ledger's copy, so neither
+/// a link nor a copy failure may turn a successful transfer into a failure.
+/// Cross-device inboxes (a workspace on another filesystem) fall back to a copy.
+fn mirror_to_inbox(source: &Path, inbox: Option<&Path>) {
     let Some(destination) = inbox else {
         return;
     };
@@ -302,6 +455,11 @@ fn copy_to_inbox(source: &Path, inbox: Option<&Path>) {
         && let Err(error) = std::fs::create_dir_all(parent)
     {
         tracing::warn!(target: "media", "creating inbox {} failed: {error}", parent.display());
+        return;
+    }
+
+    let _ = std::fs::remove_file(destination);
+    if std::fs::hard_link(source, destination).is_ok() {
         return;
     }
     if let Err(error) = std::fs::copy(source, destination) {
@@ -410,7 +568,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_committed_transfer_is_copied_into_the_scope_inbox() {
+    async fn a_committed_transfer_is_linked_into_the_scope_inbox() {
+        use std::os::unix::fs::MetadataExt;
+
         let db = Arc::new(Database::in_memory().await.unwrap());
         let store =
             Arc::new(MediaStore::new(crate::workspace::temp_base("downloads-inbox")).unwrap());
@@ -430,6 +590,168 @@ mod tests {
             .await;
 
         assert_eq!(std::fs::read(&inbox).unwrap(), b"zip bytes");
+        assert_eq!(
+            std::fs::metadata(&inbox).unwrap().ino(),
+            std::fs::metadata(store.path("inbox.zip").unwrap())
+                .unwrap()
+                .ino(),
+            "the inbox mirror must share the store's bytes, not duplicate them"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_re_sent_attachment_shares_the_bytes_already_stored() {
+        use std::os::unix::fs::MetadataExt;
+
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let store =
+            Arc::new(MediaStore::new(crate::workspace::temp_base("downloads-dedup")).unwrap());
+        let downloads = MediaDownloads::new(Arc::clone(&store), Arc::clone(&db), 1);
+
+        // Same picture, two dispatches: QQ signs a new URL each time, so the
+        // ids differ while the bytes do not.
+        let bytes: &'static [u8] = b"the very same photo";
+        downloads
+            .enqueue(request(
+                "first.jpg",
+                Arc::new(FakeFetcher {
+                    bytes,
+                    calls: AtomicUsize::new(0),
+                    fail: false,
+                }),
+            ))
+            .await
+            .unwrap();
+        downloads
+            .wait_ready(&["first.jpg".to_string()], Duration::from_secs(5))
+            .await;
+
+        downloads
+            .enqueue(request(
+                "second.jpg",
+                Arc::new(FakeFetcher {
+                    bytes,
+                    calls: AtomicUsize::new(0),
+                    fail: false,
+                }),
+            ))
+            .await
+            .unwrap();
+        let records = downloads
+            .wait_ready(&["second.jpg".to_string()], Duration::from_secs(5))
+            .await;
+
+        assert_eq!(records[0].status, STATUS_READY);
+        assert_eq!(records[0].size, 19);
+        let first = std::fs::metadata(store.path("first.jpg").unwrap()).unwrap();
+        let second = std::fs::metadata(store.path("second.jpg").unwrap()).unwrap();
+        assert_eq!(second.ino(), first.ino());
+        assert_eq!(second.nlink(), 2);
+        assert_eq!(
+            std::fs::read(store.path("second.jpg").unwrap()).unwrap(),
+            bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn a_row_stored_before_digests_gets_one_at_startup() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let store =
+            Arc::new(MediaStore::new(crate::workspace::temp_base("downloads-backfill")).unwrap());
+        let path = store.path("old.jpg").unwrap();
+        std::fs::write(&path, b"legacy bytes").unwrap();
+
+        db.insert_media_pending(NewMedia {
+            id: "old.jpg",
+            event_id: Some(3),
+            thread_id: None,
+            channel: "qq",
+            file_name: None,
+            mime: Some("image/jpeg"),
+            kind: "photo",
+        })
+        .await
+        .unwrap();
+        db.mark_media_ready("old.jpg", 12, &path.display().to_string(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(backfill_digests(&db).await.unwrap(), 1);
+
+        let record = db.media_record("old.jpg").await.unwrap().unwrap();
+        assert_eq!(record.digest, Some(super::super::digest_of(&path).unwrap()));
+    }
+
+    #[tokio::test]
+    async fn backfilling_links_duplicates_stored_before_content_addressing() {
+        use std::os::unix::fs::MetadataExt;
+
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let store = Arc::new(
+            MediaStore::new(crate::workspace::temp_base("downloads-backfill-dupes")).unwrap(),
+        );
+
+        for id in ["old-a.jpg", "old-b.jpg"] {
+            let path = store.path(id).unwrap();
+            std::fs::write(&path, b"the same legacy photo").unwrap();
+            db.insert_media_pending(NewMedia {
+                id,
+                event_id: Some(1),
+                thread_id: None,
+                channel: "qq",
+                file_name: None,
+                mime: Some("image/jpeg"),
+                kind: "photo",
+            })
+            .await
+            .unwrap();
+            db.mark_media_ready(id, 21, &path.display().to_string(), None)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(backfill_digests(&db).await.unwrap(), 2);
+
+        let first = std::fs::metadata(store.path("old-a.jpg").unwrap()).unwrap();
+        let second = std::fs::metadata(store.path("old-b.jpg").unwrap()).unwrap();
+        assert_eq!(second.ino(), first.ino());
+        assert_eq!(second.nlink(), 2);
+    }
+
+    #[tokio::test]
+    async fn different_bytes_are_never_linked() {
+        use std::os::unix::fs::MetadataExt;
+
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let store =
+            Arc::new(MediaStore::new(crate::workspace::temp_base("downloads-distinct")).unwrap());
+        let downloads = MediaDownloads::new(Arc::clone(&store), Arc::clone(&db), 1);
+
+        for (id, bytes) in [("one.jpg", &b"aaaa"[..]), ("two.jpg", &b"bbbb"[..])] {
+            downloads
+                .enqueue(request(
+                    id,
+                    Arc::new(FakeFetcher {
+                        bytes,
+                        calls: AtomicUsize::new(0),
+                        fail: false,
+                    }),
+                ))
+                .await
+                .unwrap();
+            downloads
+                .wait_ready(&[id.to_string()], Duration::from_secs(5))
+                .await;
+        }
+
+        assert_ne!(
+            std::fs::metadata(store.path("one.jpg").unwrap())
+                .unwrap()
+                .ino(),
+            std::fs::metadata(store.path("two.jpg").unwrap())
+                .unwrap()
+                .ino()
+        );
     }
 
     #[tokio::test]

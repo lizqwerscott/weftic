@@ -37,6 +37,9 @@ pub struct MediaRecord {
     pub created_at: u64,
     pub ready_at: Option<u64>,
     pub last_used_at: Option<u64>,
+    /// MD5 of the bytes, as lowercase hex; the content identity used to share
+    /// one stored file between re-sent attachments (§11.5.1).
+    pub digest: Option<String>,
 }
 
 impl MediaRecord {
@@ -115,7 +118,7 @@ pub struct MediaUsage {
     pub pending: u64,
 }
 
-const COLUMNS: &str = "id, direction, event_id, thread_id, channel, file_name, mime, kind, size, bytes_done, status, path, error, created_at, ready_at, last_used_at";
+const COLUMNS: &str = "id, direction, event_id, thread_id, channel, file_name, mime, kind, size, bytes_done, status, path, error, created_at, ready_at, last_used_at, digest";
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRecord> {
     Ok(MediaRecord {
@@ -135,6 +138,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRecord> {
         created_at: row.get::<_, i64>(13)? as u64,
         ready_at: row.get::<_, Option<i64>>(14)?.map(|at| at as u64),
         last_used_at: row.get::<_, Option<i64>>(15)?.map(|at| at as u64),
+        digest: row.get(16)?,
     })
 }
 
@@ -162,12 +166,28 @@ impl Database {
                    error        TEXT,
                    created_at   INTEGER NOT NULL,
                    ready_at     INTEGER,
-                   last_used_at INTEGER
+                   last_used_at INTEGER,
+                   digest       TEXT
                  );
                  CREATE INDEX IF NOT EXISTS media_status ON media(status);
                  CREATE INDEX IF NOT EXISTS media_thread ON media(thread_id);
                  CREATE INDEX IF NOT EXISTS media_direction ON media(direction, created_at);",
             )?;
+
+            // Rows written before content addressing carry no digest; the
+            // downloader fills them in on startup.
+            let digested: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM pragma_table_info('media') WHERE name = 'digest'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if digested.is_none() {
+                conn.execute_batch("ALTER TABLE media ADD COLUMN digest TEXT;")?;
+            }
+            conn.execute_batch("CREATE INDEX IF NOT EXISTS media_digest ON media(digest);")?;
+
             Ok(())
         })
         .await
@@ -240,17 +260,41 @@ impl Database {
         .await
     }
 
-    pub async fn mark_media_ready(&self, id: &str, size: u64, path: &str) -> Result<()> {
+    /// Mark a transfer ready. `digest` is the MD5 of the bytes when the caller
+    /// hashed them; `None` keeps whatever the row already carries.
+    pub async fn mark_media_ready(
+        &self,
+        id: &str,
+        size: u64,
+        path: &str,
+        digest: Option<&str>,
+    ) -> Result<()> {
         let id = id.to_owned();
         let path = path.to_owned();
+        let digest = digest.map(str::to_owned);
         let at = now_ms() as i64;
         self.write(move |conn| {
             conn.execute(
                 "UPDATE media
                     SET   status = 'ready', size = ?2, bytes_done = ?2, path = ?3,
-                          error = NULL, ready_at = ?4, last_used_at = ?4
+                          error = NULL, ready_at = ?4, last_used_at = ?4,
+                          digest = COALESCE(?5, digest)
                   WHERE  id = ?1",
-                params![id, size as i64, path, at],
+                params![id, size as i64, path, at, digest],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Record the content identity of a row that was stored earlier.
+    pub async fn set_media_digest(&self, id: &str, digest: &str) -> Result<()> {
+        let id = id.to_owned();
+        let digest = digest.to_owned();
+        self.write(move |conn| {
+            conn.execute(
+                "UPDATE media SET digest = ?2 WHERE id = ?1",
+                params![id, digest],
             )?;
             Ok(())
         })
@@ -309,6 +353,29 @@ impl Database {
         self.read(move |conn| {
             let sql = format!("SELECT {COLUMNS} FROM media WHERE id = ?1");
             Ok(conn.query_row(&sql, params![id], row).optional()?)
+        })
+        .await
+    }
+
+    /// The stored files whose bytes hash to `digest`, oldest first. The
+    /// downloader links a re-sent attachment to one of these instead of keeping
+    /// a second copy (§11.5.1).
+    pub async fn media_paths_with_digest(&self, digest: &str) -> Result<Vec<String>> {
+        let digest = digest.to_owned();
+        self.read(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT path FROM media
+                  WHERE digest = ?1
+                    AND path IS NOT NULL
+                    AND status IN (?2, ?3)
+                  ORDER BY created_at, id",
+            )?;
+            let rows = statement
+                .query_map(params![digest, STATUS_READY, STATUS_SENT], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
         })
         .await
     }

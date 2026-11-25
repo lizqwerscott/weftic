@@ -268,6 +268,22 @@ impl MediaStore {
     }
 }
 
+/// The MD5 of a stored file, as lowercase hex. It is the *content* identity
+/// behind a `media://` handle: a re-sent picture arrives as a new platform URL
+/// (QQ signs a fresh one every time), so the handle differs while the bytes do
+/// not. Streamed through the hasher, so a document at the 200 MiB cap never
+/// lands in memory.
+pub fn digest_of(path: &Path) -> Result<String> {
+    use md5::{Digest, Md5};
+
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("opening {} for hashing", path.display()))?;
+    let mut hasher = Md5::new();
+    std::io::copy(&mut file, &mut hasher).with_context(|| format!("hashing {}", path.display()))?;
+
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 /// Inlines a resolvable image media part as a binary content part, so a
 /// vision-capable model sees the pixels (§11.5). Anything else — non-images, a
 /// missing file, a read error — stays a `media://` text reference.
@@ -460,6 +476,29 @@ mod tests {
             },
             caption: None,
         }
+    }
+
+    #[test]
+    fn a_digest_is_the_known_md5_of_the_bytes() {
+        let store = store();
+        store.save("abc.jpg", b"abc").unwrap();
+
+        assert_eq!(
+            digest_of(&store.path("abc.jpg").unwrap()).unwrap(),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
+    }
+
+    #[test]
+    fn a_digest_changes_with_the_bytes() {
+        let store = store();
+        store.save("one.jpg", b"aaaa").unwrap();
+        store.save("two.jpg", b"bbbb").unwrap();
+
+        assert_ne!(
+            digest_of(&store.path("one.jpg").unwrap()).unwrap(),
+            digest_of(&store.path("two.jpg").unwrap()).unwrap()
+        );
     }
 
     #[test]

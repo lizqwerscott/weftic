@@ -87,6 +87,13 @@ async fn main() -> Result<()> {
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "could not reconcile the media ledger with the store"),
     }
+    match weftic::media::download::backfill_digests(&database).await {
+        Ok(filled) if filled > 0 => {
+            info!("hashed {filled} media file(s) stored before content addressing")
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "could not hash the media store"),
+    }
     match database.interrupt_orphaned_workers().await {
         Ok(0) => {}
         Ok(count) => info!("closed {count} worker(s) left running by the previous process"),
