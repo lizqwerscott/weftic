@@ -47,6 +47,10 @@ pub enum Channel {
     Webui,
     Telegram,
     QQ,
+    /// Events the gateway produced itself: cron runs, watch deadlines,
+    /// worker outcomes. They never arrive from a network, but they still need
+    /// a dedup identity so a tick that fires twice cannot be delivered twice.
+    System,
 }
 
 impl fmt::Display for Channel {
@@ -55,6 +59,7 @@ impl fmt::Display for Channel {
             Self::QQ => write!(f, "qq"),
             Self::Telegram => write!(f, "telegram"),
             Self::Webui => write!(f, "webui"),
+            Self::System => write!(f, "system"),
         }
     }
 }
@@ -65,6 +70,7 @@ impl Channel {
             "webui" => Some(Self::Webui),
             "telegram" => Some(Self::Telegram),
             "qq" => Some(Self::QQ),
+            "system" => Some(Self::System),
             _ => None,
         }
     }

@@ -311,7 +311,8 @@ mod tests {
             delivery: Delivery::Durable,
             origin: EventOrigin::Runtime(crate::event::RuntimeEvent {
                 kind: crate::event::RuntimeKind::Heartbeat,
-                scope: crate::event::InternalScope::Heartbeat,
+                origin: crate::event::InternalScope::Heartbeat,
+                audience: None,
                 correlation_id: None,
                 body: String::new(),
             }),

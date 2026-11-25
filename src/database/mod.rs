@@ -9,6 +9,7 @@ pub mod access;
 pub mod admin;
 pub mod call_metrics;
 pub mod chats;
+pub mod crons;
 pub mod decisions;
 pub mod events;
 pub mod identities;
@@ -104,6 +105,7 @@ impl Database {
         database.init_quote_schema().await?;
         database.init_workspace_schema().await?;
         database.init_admin_schema().await?;
+        database.init_crons_schema().await?;
 
         Ok(database)
     }

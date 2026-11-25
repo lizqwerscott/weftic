@@ -121,7 +121,13 @@ pub struct PlatformEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeEvent {
     pub kind: RuntimeKind,
-    pub scope: InternalScope,
+    /// Where the event came from: a timer, a worker winding down, a notice.
+    /// It says nothing about who should see the event.
+    pub origin: InternalScope,
+    /// The scope that should receive this event, when it has a recipient.
+    /// Absent on events that are only kept for the memory ledger.
+    #[serde(default)]
+    pub audience: Option<String>,
     pub correlation_id: Option<CorrelationId>,
     /// The text the memory ledger keeps for this event. Runtime events are
     /// internal, so this is the only place their content exists.
@@ -133,7 +139,7 @@ impl RuntimeEvent {
     /// Who a memory line should attribute this event to. A worker's outcome is
     /// the worker's work, so it is not folded into a generic runtime bucket.
     pub fn speaker(&self) -> String {
-        match &self.scope {
+        match &self.origin {
             InternalScope::WorkerTask { worker } => format!("worker:{worker}"),
             _ => format!("runtime:{:?}", self.kind),
         }
@@ -493,7 +499,8 @@ mod tests {
             delivery: Delivery::Durable,
             origin: EventOrigin::Runtime(RuntimeEvent {
                 kind: RuntimeKind::ToolDone,
-                scope: InternalScope::Heartbeat,
+                origin: InternalScope::Heartbeat,
+                audience: None,
                 correlation_id: Some(CorrelationId("call_1".to_string())),
                 body: String::new(),
             }),
@@ -516,9 +523,10 @@ mod tests {
             delivery: Delivery::Durable,
             origin: EventOrigin::Runtime(RuntimeEvent {
                 kind: RuntimeKind::WorkerOutcome,
-                scope: InternalScope::WorkerTask {
+                origin: InternalScope::WorkerTask {
                     worker: "w7".to_string(),
                 },
+                audience: None,
                 correlation_id: None,
                 body: "任务「查黄仁勋」结束。\n结论：没有回归".to_string(),
             }),

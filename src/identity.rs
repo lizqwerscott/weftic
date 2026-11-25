@@ -139,7 +139,8 @@ mod tests {
             delivery: Delivery::Durable,
             origin: EventOrigin::Runtime(RuntimeEvent {
                 kind: RuntimeKind::Notice,
-                scope: InternalScope::Heartbeat,
+                origin: InternalScope::Heartbeat,
+                audience: None,
                 correlation_id: None,
                 body: String::new(),
             }),

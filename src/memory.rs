@@ -597,9 +597,10 @@ mod tests {
             delivery: Delivery::Durable,
             origin: EventOrigin::Runtime(RuntimeEvent {
                 kind: RuntimeKind::WorkerOutcome,
-                scope: InternalScope::WorkerTask {
+                origin: InternalScope::WorkerTask {
                     worker: "w7".to_string(),
                 },
+                audience: None,
                 correlation_id: None,
                 body: "任务「查黄仁勋」结束。\n结论：没有回归".to_string(),
             }),

@@ -1293,9 +1293,10 @@ impl WorkerManager {
             delivery: Delivery::Durable,
             origin: EventOrigin::Runtime(RuntimeEvent {
                 kind: RuntimeKind::WorkerOutcome,
-                scope: InternalScope::WorkerTask {
+                origin: InternalScope::WorkerTask {
                     worker: id.to_string(),
                 },
+                audience: None,
                 correlation_id: None,
                 body,
             }),
