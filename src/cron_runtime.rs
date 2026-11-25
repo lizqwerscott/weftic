@@ -308,6 +308,7 @@ impl CronRuntime {
             name,
             trigger: event_id,
             owner_sender: String::new(),
+            origin: crate::worker::WorkerOrigin::Scheduled,
             workspace: None,
         };
         match self.workers.spawn_task(start).await {

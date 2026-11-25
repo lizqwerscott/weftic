@@ -904,6 +904,7 @@ mod tests {
             resume_count: 0,
             close_reason: String::new(),
             owner_sender: String::new(),
+            origin: "interactive".to_owned(),
             created_at: Timestamp::now().as_millis(),
             finished_at: None,
         })

@@ -576,6 +576,7 @@ mod tests {
                 resume_count: 0,
                 close_reason: String::new(),
                 owner_sender: String::new(),
+                origin: "interactive".to_owned(),
                 created_at: 0,
                 finished_at: None,
             })

@@ -211,6 +211,7 @@ mod tests {
             resume_count: 0,
             close_reason: String::new(),
             owner_sender: owner_sender.to_string(),
+            origin: "interactive".to_owned(),
         }
     }
 

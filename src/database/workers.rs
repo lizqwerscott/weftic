@@ -16,12 +16,12 @@ use crate::thread::{ChatId, ThreadId};
 /// Spelled once so a new column cannot drift between queries.
 const WORKER_COLUMNS: &str = "id, kind, thread_id, session_key, role, status, brief, name, \
      created_at, finished_at, trigger_event_id, scope, last_active_at, closed_at, \
-     resume_count, close_reason, owner_sender";
+     resume_count, close_reason, owner_sender, origin";
 
 /// [`WORKER_COLUMNS`] qualified for a query that joins or aliases the table.
 const WORKER_COLUMNS_ALIASED: &str = "w.id, w.kind, w.thread_id, w.session_key, w.role, \
      w.status, w.brief, w.name, w.created_at, w.finished_at, w.trigger_event_id, w.scope, \
-     w.last_active_at, w.closed_at, w.resume_count, w.close_reason, w.owner_sender";
+     w.last_active_at, w.closed_at, w.resume_count, w.close_reason, w.owner_sender, w.origin";
 
 /// SQLite integers are signed; event ids never are.
 fn as_i64(event: EventId) -> i64 {
@@ -51,6 +51,7 @@ fn worker_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkerRecord> {
         resume_count: u32::try_from(row.get::<_, i64>(14)?).unwrap_or(0),
         close_reason: row.get(15)?,
         owner_sender: row.get(16)?,
+        origin: row.get(17)?,
     })
 }
 
@@ -84,6 +85,8 @@ pub struct WorkerRecord {
     /// Messages from this person, while the topic is live, are almost always
     /// follow-ups to it, so they are candidates for the direct path.
     pub owner_sender: String,
+    /// "interactive" or "scheduled": which pool this worker was counted in.
+    pub origin: String,
 }
 
 /// A worker plus the aggregate counters the webui shows.
@@ -188,6 +191,10 @@ impl Database {
                     "owner_sender",
                     "ALTER TABLE worker_state ADD COLUMN owner_sender TEXT NOT NULL DEFAULT '';",
                 ),
+                (
+                    "origin",
+                    "ALTER TABLE worker_state ADD COLUMN origin TEXT NOT NULL DEFAULT 'interactive';",
+                ),
             ] {
                 let present: Option<i64> = conn
                     .query_row(
@@ -223,9 +230,9 @@ impl Database {
                 "INSERT INTO worker_state
                    (id, kind, thread_id, session_key, role, status, brief, name,
                     trigger_event_id, created_at, finished_at, scope, last_active_at,
-                    closed_at, resume_count, close_reason, owner_sender)
+                    closed_at, resume_count, close_reason, owner_sender, origin)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                         ?15, ?16, ?17)",
+                         ?15, ?16, ?17, ?18)",
                 params![
                     worker.id,
                     worker.kind,
@@ -244,6 +251,7 @@ impl Database {
                     i64::from(worker.resume_count),
                     worker.close_reason,
                     worker.owner_sender,
+                    worker.origin,
                 ],
             )?;
             Ok(())
@@ -1087,6 +1095,40 @@ impl Database {
     }
 
     /// Running task workers inside one scope: what the per-scope cap counts.
+    /// Running task workers in one scope, narrowed to one pool: the interactive
+    /// pool answers people, the scheduled pool carries out cron jobs, and each
+    /// has its own cap so a noisy cron cannot starve somebody waiting.
+    pub async fn running_task_count_in_scope_for(
+        &self,
+        scope: &str,
+        origin: &str,
+    ) -> Result<usize> {
+        let scope = scope.to_owned();
+        let origin = origin.to_owned();
+        self.read(move |conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM worker_state WHERE kind = 'task' AND status = 'running'\n                 AND scope = ?1 AND origin = ?2",
+                params![scope, origin],
+                |row| row.get(0),
+            )?;
+            Ok(count as usize)
+        })
+        .await
+    }
+
+    pub async fn running_task_count_for(&self, origin: &str) -> Result<usize> {
+        let origin = origin.to_owned();
+        self.read(move |conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM worker_state WHERE kind = 'task' AND status = 'running'\n                 AND origin = ?1",
+                [&origin],
+                |row| row.get(0),
+            )?;
+            Ok(count as usize)
+        })
+        .await
+    }
+
     pub async fn running_task_count_in_scope(&self, scope: &str) -> Result<usize> {
         let scope = scope.to_owned();
         self.read(move |conn| {
@@ -1152,6 +1194,7 @@ mod tests {
             resume_count: 0,
             close_reason: String::new(),
             owner_sender: String::new(),
+            origin: "interactive".to_owned(),
         }
     }
 

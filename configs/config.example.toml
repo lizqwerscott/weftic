@@ -217,6 +217,11 @@ max_task_workers = 12
 # its own), so a busy group cannot use up the whole budget; dispatch fails
 # once a scope holds this many.
 max_task_workers_per_scope = 4
+# Scheduled work gets its own pools, so a cron that fires every ten minutes
+# cannot starve a person who is waiting for an answer. Same split: a global
+# ceiling and a per-scope one.
+max_scheduled_workers = 12
+max_scheduled_workers_per_scope = 6
 # Threads one chat may run at once (a thread is one worker plus the events it
 # owns). Dispatch fails once a chat holds this many, so the router has to
 # close or hand back one first.

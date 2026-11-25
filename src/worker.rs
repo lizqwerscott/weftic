@@ -53,6 +53,8 @@ pub struct WorkerManager {
     template: String,
     max_workers: usize,
     max_workers_per_scope: usize,
+    max_scheduled_workers: usize,
+    max_scheduled_workers_per_scope: usize,
     clock: Clock,
     seq: AtomicU64,
     engine: std::sync::OnceLock<Arc<AgentEngine>>,
@@ -101,6 +103,31 @@ pub(crate) const PROGRESS_INTERVAL_MS: i64 = 120_000;
 
 /// Everything needed to start one thread worker: the thread it lives on, the
 /// first message the model sees, who rooted the thread, and what to call it.
+/// Which budget a task worker is counted against. Interactive workers answer
+/// people; scheduled ones carry out cron jobs, and each pool has its own cap
+/// so a noisy cron cannot starve somebody who is waiting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerOrigin {
+    Interactive,
+    Scheduled,
+}
+
+impl WorkerOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorkerOrigin::Interactive => "interactive",
+            WorkerOrigin::Scheduled => "scheduled",
+        }
+    }
+
+    pub fn from_label(raw: &str) -> WorkerOrigin {
+        match raw {
+            "scheduled" => WorkerOrigin::Scheduled,
+            _ => WorkerOrigin::Interactive,
+        }
+    }
+}
+
 pub struct TaskStart {
     pub thread: ThreadId,
     /// Where the thread sends its words; a task thread is not derived from
@@ -112,6 +139,7 @@ pub struct TaskStart {
     pub trigger: EventId,
     pub owner_sender: String,
     pub workspace: Option<String>,
+    pub origin: WorkerOrigin,
 }
 
 /// The knobs a worker pool is built with: where its prompt lives, how many
@@ -122,6 +150,8 @@ pub struct WorkerSettings {
     pub template: String,
     pub max_workers: usize,
     pub max_workers_per_scope: usize,
+    pub max_scheduled_workers: usize,
+    pub max_scheduled_workers_per_scope: usize,
     pub idle_timeout: Duration,
     pub settle: Duration,
     pub max_threads_per_chat: usize,
@@ -137,6 +167,8 @@ impl From<&crate::config::worker::WorkerConfig> for WorkerSettings {
             template: config.template.clone(),
             max_workers: config.max_task_workers,
             max_workers_per_scope: config.max_task_workers_per_scope,
+            max_scheduled_workers: config.max_scheduled_workers,
+            max_scheduled_workers_per_scope: config.max_scheduled_workers_per_scope,
             idle_timeout: Duration::from_secs(config.idle_timeout_secs),
             settle: Duration::from_millis(config.settle_ms),
             max_threads_per_chat: config.max_threads_per_chat,
@@ -159,6 +191,8 @@ impl WorkerManager {
             template,
             max_workers,
             max_workers_per_scope,
+            max_scheduled_workers,
+            max_scheduled_workers_per_scope,
             idle_timeout,
             settle,
             max_threads_per_chat,
@@ -173,6 +207,8 @@ impl WorkerManager {
             template,
             max_workers,
             max_workers_per_scope,
+            max_scheduled_workers,
+            max_scheduled_workers_per_scope,
             clock,
             seq: AtomicU64::new(0),
             engine: std::sync::OnceLock::new(),
@@ -340,6 +376,7 @@ impl WorkerManager {
                 trigger,
                 owner_sender: sender.as_str().to_owned(),
                 workspace,
+                origin: WorkerOrigin::Interactive,
             })
             .await?;
         Ok((id, false))
@@ -358,19 +395,39 @@ impl WorkerManager {
 
     /// Both worker caps in one place: the scope's own budget first (the
     /// actionable one), then the global ceiling.
-    async fn check_capacity(&self, scope: &str) -> Result<()> {
-        let in_scope = self.database.running_task_count_in_scope(scope).await?;
-        if in_scope >= self.max_workers_per_scope {
+    async fn check_capacity(&self, scope: &str, origin: WorkerOrigin) -> Result<()> {
+        let (per_scope, global, per_scope_key, global_key) = match origin {
+            WorkerOrigin::Interactive => (
+                self.max_workers_per_scope,
+                self.max_workers,
+                "worker.max_task_workers_per_scope",
+                "worker.max_task_workers",
+            ),
+            WorkerOrigin::Scheduled => (
+                self.max_scheduled_workers_per_scope,
+                self.max_scheduled_workers,
+                "worker.max_scheduled_workers_per_scope",
+                "worker.max_scheduled_workers",
+            ),
+        };
+        let in_scope = self
+            .database
+            .running_task_count_in_scope_for(scope, origin.as_str())
+            .await?;
+        if in_scope >= per_scope {
             bail!(
-                "this scope already runs {in_scope} task workers (worker.max_task_workers_per_scope is {}); close or hand back one, or raise the cap",
-                self.max_workers_per_scope
+                "this scope already runs {in_scope} {} task workers ({per_scope_key} is {per_scope}); close or hand back one, or raise the cap",
+                origin.as_str()
             );
         }
-        let running = self.database.running_task_count().await?;
-        if running >= self.max_workers {
+        let running = self
+            .database
+            .running_task_count_for(origin.as_str())
+            .await?;
+        if running >= global {
             bail!(
-                "too many running task workers ({running} of {})",
-                self.max_workers
+                "too many running {} task workers ({running} of {global}, {global_key})",
+                origin.as_str()
             );
         }
         Ok(())
@@ -386,12 +443,13 @@ impl WorkerManager {
             trigger,
             owner_sender,
             workspace,
+            origin,
         } = start;
         if first_message.trim().is_empty() {
             bail!("a task worker needs a message");
         }
         let scope = self.scope_of(&thread).await?;
-        self.check_capacity(&scope).await?;
+        self.check_capacity(&scope, origin).await?;
         // A task thread is derived from its root message, so no event ever
         // recorded it: write the row the delivery path looks up.
         self.database.ensure_thread_for(&thread, &target).await?;
@@ -429,6 +487,7 @@ impl WorkerManager {
                 closed_at: None,
                 resume_count: 0,
                 close_reason: String::new(),
+                origin: origin.as_str().to_owned(),
                 owner_sender,
                 created_at: now.as_millis(),
             })
@@ -1009,7 +1068,8 @@ impl WorkerManager {
             .get()
             .cloned()
             .ok_or_else(|| anyhow!("worker engine is not attached"))?;
-        self.check_capacity(&home_scope).await?;
+        self.check_capacity(&home_scope, WorkerOrigin::from_label(&worker.origin))
+            .await?;
 
         let latest = self
             .database
@@ -1112,6 +1172,7 @@ impl WorkerManager {
                 trigger: root,
                 owner_sender: record.owner_sender.clone(),
                 workspace: None,
+                origin: WorkerOrigin::from_label(&record.origin),
             })
             .await?;
         Ok(format!(
@@ -1767,6 +1828,7 @@ mod tests {
                 resume_count: 0,
                 close_reason: String::new(),
                 owner_sender: String::new(),
+                origin: "interactive".to_owned(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -1780,6 +1842,8 @@ mod tests {
                 template: "worker_task".to_string(),
                 max_workers: 4,
                 max_workers_per_scope: 10,
+                max_scheduled_workers: 12,
+                max_scheduled_workers_per_scope: 6,
                 idle_timeout: Duration::from_secs(5),
                 settle,
                 max_threads_per_chat: 10,
@@ -2046,6 +2110,8 @@ mod tests {
                 template: "worker_task".to_string(),
                 max_workers: 4,
                 max_workers_per_scope: 10,
+                max_scheduled_workers: 12,
+                max_scheduled_workers_per_scope: 6,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::ZERO,
                 max_threads_per_chat: 10,
@@ -2090,6 +2156,8 @@ mod tests {
                 template: "worker_task".to_string(),
                 max_workers: 4,
                 max_workers_per_scope: 10,
+                max_scheduled_workers: 12,
+                max_scheduled_workers_per_scope: 6,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::ZERO,
                 max_threads_per_chat: 10,
@@ -2124,6 +2192,8 @@ mod tests {
                 template: "worker_task".to_string(),
                 max_workers: 4,
                 max_workers_per_scope: 10,
+                max_scheduled_workers: 12,
+                max_scheduled_workers_per_scope: 6,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_threads_per_chat: 10,
@@ -2152,6 +2222,7 @@ mod tests {
                 resume_count: 0,
                 close_reason: String::new(),
                 owner_sender: String::new(),
+                origin: "interactive".to_owned(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -2195,6 +2266,8 @@ mod tests {
                 template: "worker_task".to_string(),
                 max_workers: 4,
                 max_workers_per_scope: 10,
+                max_scheduled_workers: 12,
+                max_scheduled_workers_per_scope: 6,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_threads_per_chat: 10,
@@ -2223,6 +2296,7 @@ mod tests {
                 resume_count: 0,
                 close_reason: String::new(),
                 owner_sender: String::new(),
+                origin: "interactive".to_owned(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -2262,6 +2336,8 @@ mod tests {
                 template: "worker_task".to_string(),
                 max_workers: 4,
                 max_workers_per_scope: 10,
+                max_scheduled_workers: 12,
+                max_scheduled_workers_per_scope: 6,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_threads_per_chat: 10,
@@ -2290,6 +2366,7 @@ mod tests {
                 resume_count: 0,
                 close_reason: String::new(),
                 owner_sender: String::new(),
+                origin: "interactive".to_owned(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -2340,6 +2417,7 @@ mod tests {
                     resume_count: 0,
                     close_reason: String::new(),
                     owner_sender: String::new(),
+                    origin: "interactive".to_owned(),
                     created_at: 0,
                 })
                 .await
@@ -2354,6 +2432,8 @@ mod tests {
                 template: "worker_task".to_string(),
                 max_workers: 4,
                 max_workers_per_scope: 10,
+                max_scheduled_workers: 12,
+                max_scheduled_workers_per_scope: 6,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_threads_per_chat: 10,
@@ -2378,6 +2458,8 @@ mod tests {
                 template: "worker_task".to_string(),
                 max_workers: 4,
                 max_workers_per_scope: 10,
+                max_scheduled_workers: 12,
+                max_scheduled_workers_per_scope: 6,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_threads_per_chat: 10,
@@ -2415,6 +2497,7 @@ mod tests {
                 resume_count: 0,
                 close_reason: String::new(),
                 owner_sender: String::new(),
+                origin: "interactive".to_owned(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -2470,6 +2553,8 @@ mod tests {
                 template: "worker_task".to_string(),
                 max_workers: 4,
                 max_workers_per_scope: 10,
+                max_scheduled_workers: 12,
+                max_scheduled_workers_per_scope: 6,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_threads_per_chat: 10,
@@ -2500,6 +2585,7 @@ mod tests {
                 resume_count: 0,
                 close_reason: String::new(),
                 owner_sender: String::new(),
+                origin: "interactive".to_owned(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -2634,6 +2720,7 @@ mod tests {
                 resume_count: 0,
                 close_reason: String::new(),
                 owner_sender: "member_a".to_string(),
+                origin: "interactive".to_owned(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -2646,6 +2733,8 @@ mod tests {
                 template: "worker_task".to_string(),
                 max_workers: 4,
                 max_workers_per_scope: 10,
+                max_scheduled_workers: 12,
+                max_scheduled_workers_per_scope: 6,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_threads_per_chat: 10,
@@ -2731,6 +2820,8 @@ mod tests {
                 template: "worker_task".to_string(),
                 max_workers: 4,
                 max_workers_per_scope: 10,
+                max_scheduled_workers: 12,
+                max_scheduled_workers_per_scope: 6,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_threads_per_chat: 1,
@@ -2778,6 +2869,7 @@ mod tests {
                 resume_count: 0,
                 close_reason: String::new(),
                 owner_sender: String::new(),
+                origin: "interactive".to_owned(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -2790,6 +2882,8 @@ mod tests {
                 template: "worker_task".to_string(),
                 max_workers: 12,
                 max_workers_per_scope: 1,
+                max_scheduled_workers: 12,
+                max_scheduled_workers_per_scope: 6,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_threads_per_chat: 10,
@@ -2814,12 +2908,13 @@ mod tests {
                 trigger: EventId(150),
                 owner_sender: String::new(),
                 workspace: None,
+                origin: WorkerOrigin::Interactive,
             })
             .await
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "this scope already runs 1 task workers (worker.max_task_workers_per_scope is 1); close or hand back one, or raise the cap"
+            "this scope already runs 1 interactive task workers (worker.max_task_workers_per_scope is 1); close or hand back one, or raise the cap"
         );
     }
 
@@ -2845,6 +2940,7 @@ mod tests {
                 resume_count: 0,
                 close_reason: String::new(),
                 owner_sender: String::new(),
+                origin: "interactive".to_owned(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -2899,6 +2995,7 @@ mod tests {
                 resume_count: 0,
                 close_reason: String::new(),
                 owner_sender: String::new(),
+                origin: "interactive".to_owned(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -3047,6 +3144,8 @@ mod tests {
                 template: "worker_task".to_string(),
                 max_workers: 4,
                 max_workers_per_scope: 10,
+                max_scheduled_workers: 12,
+                max_scheduled_workers_per_scope: 6,
                 idle_timeout: Duration::from_secs(5),
                 settle: Duration::from_millis(10),
                 max_threads_per_chat: 10,
@@ -3077,6 +3176,7 @@ mod tests {
                 resume_count: 0,
                 close_reason: String::new(),
                 owner_sender: String::new(),
+                origin: "interactive".to_owned(),
                 created_at: 0,
                 finished_at: None,
             })
@@ -3127,5 +3227,87 @@ mod tests {
         let key = crate::channel::SessionKey::from("agent:main:worker:w1");
         let turns = database.load_history(&key).await.unwrap().turns.len();
         assert_eq!(turns, 1, "one turn carried both messages");
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_worker_uses_its_own_pool() {
+        // A cron that fires every few minutes must not eat the budget a person
+        // waiting for an answer needs, so the two pools are counted apart.
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        database
+            .create_worker(&WorkerRecord {
+                id: "w1".to_string(),
+                kind: "task".to_string(),
+                thread_id: "telegram:group:default:-100:msg%3A1".to_string(),
+                session_key: "agent:main:worker:w1".to_string(),
+                role: "ops".to_string(),
+                status: "running".to_string(),
+                brief: "每天看一眼部署".to_string(),
+                name: "看部署".to_string(),
+                trigger_event_id: Some(1),
+                scope: crate::scope::OWNER_SCOPE.to_string(),
+                last_active_at: 0,
+                closed_at: None,
+                resume_count: 0,
+                close_reason: String::new(),
+                owner_sender: String::new(),
+                origin: "scheduled".to_owned(),
+                created_at: 0,
+                finished_at: None,
+            })
+            .await
+            .unwrap();
+        let workers = WorkerManager::new(
+            database,
+            crate::workspace::temp_base("scheduled-cap"),
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 12,
+                max_workers_per_scope: 4,
+                max_scheduled_workers: 12,
+                max_scheduled_workers_per_scope: 1,
+                idle_timeout: Duration::from_secs(5),
+                settle: Duration::from_millis(10),
+                max_threads_per_chat: 10,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
+            },
+            utc_clock(),
+        );
+
+        let scheduled = workers
+            .spawn_task(TaskStart {
+                thread: ThreadId::from("telegram:group:default:-100:msg%3A2"),
+                target: crate::channel::DeliveryTarget::group(
+                    crate::channel::Channel::Telegram,
+                    "default",
+                    "-100",
+                ),
+                first_message: "## 来源\n消息 #2".to_string(),
+                brief: "每天看一眼部署".to_string(),
+                name: "看部署".to_string(),
+                trigger: EventId(2),
+                owner_sender: String::new(),
+                workspace: None,
+                origin: WorkerOrigin::Scheduled,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            scheduled.to_string(),
+            "this scope already runs 1 scheduled task workers (worker.max_scheduled_workers_per_scope is 1); close or hand back one, or raise the cap"
+        );
+
+        // The interactive pool is untouched, so a person can still be served.
+        assert_eq!(
+            workers
+                .database
+                .running_task_count_in_scope_for(crate::scope::OWNER_SCOPE, "interactive")
+                .await
+                .unwrap(),
+            0
+        );
     }
 }

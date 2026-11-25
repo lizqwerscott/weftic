@@ -17,6 +17,8 @@ pub struct WorkerConfig {
     /// each scope gets its own budget.
     #[serde(default = "default_max_task_workers_per_scope")]
     pub max_task_workers_per_scope: usize,
+    pub max_scheduled_workers: usize,
+    pub max_scheduled_workers_per_scope: usize,
     /// Live topics one chat may run at once. A topic is one worker plus the
     /// events it owns, so this is a per-chat cap on concurrent work.
     #[serde(default = "default_max_threads_per_chat")]
@@ -51,6 +53,14 @@ fn default_template() -> String {
 
 fn default_max_task_workers() -> usize {
     12
+}
+
+fn default_max_scheduled_workers() -> usize {
+    12
+}
+
+fn default_max_scheduled_workers_per_scope() -> usize {
+    6
 }
 
 fn default_max_task_workers_per_scope() -> usize {
@@ -91,6 +101,8 @@ impl Default for WorkerConfig {
             template: default_template(),
             max_task_workers: default_max_task_workers(),
             max_task_workers_per_scope: default_max_task_workers_per_scope(),
+            max_scheduled_workers: default_max_scheduled_workers(),
+            max_scheduled_workers_per_scope: default_max_scheduled_workers_per_scope(),
             max_threads_per_chat: default_max_threads_per_chat(),
             idle_timeout_secs: default_idle_timeout(),
             settle_ms: default_settle_ms(),
@@ -112,6 +124,12 @@ impl WorkerConfig {
         }
         if self.max_task_workers_per_scope == 0 {
             bail!("worker.max_task_workers_per_scope must be greater than zero");
+        }
+        if self.max_scheduled_workers == 0 {
+            bail!("worker.max_scheduled_workers must be greater than zero");
+        }
+        if self.max_scheduled_workers_per_scope == 0 {
+            bail!("worker.max_scheduled_workers_per_scope must be greater than zero");
         }
         if self.max_threads_per_chat == 0 {
             bail!("worker.max_threads_per_chat must be greater than zero");
