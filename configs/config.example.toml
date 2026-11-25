@@ -207,6 +207,24 @@ stream_dir = "stream"
 # Delete spilled files older than this many days; 0 disables pruning.
 cleanup_days = 7
 
+[cron]
+# The host ticker that fires the jobs the router stored with the `cron` tool.
+# Off means nothing fires; stored jobs stay stored and resume when you turn it
+# back on.
+enabled = true
+# How often the ticker looks for due jobs, in seconds.
+tick_secs = 30
+# How long one scheduled command may run before it is killed, in seconds.
+shell_timeout_secs = 60
+# How much of a command's output travels to the router, in characters.
+output_limit = 4096
+# Consecutive host failures after which a job is disabled and the router told.
+# A command that exits non-zero is a result, not a failure.
+max_failures = 3
+# Scheduled commands that may run at the same time; further ones wait for a
+# slot instead of being skipped or started twice.
+max_concurrent_shells = 2
+
 [worker]
 # Prompt template under prompts/ for task workers (no character, no message).
 template = "worker_task"

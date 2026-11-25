@@ -17,7 +17,12 @@ pub struct WorkerConfig {
     /// each scope gets its own budget.
     #[serde(default = "default_max_task_workers_per_scope")]
     pub max_task_workers_per_scope: usize,
+    /// Concurrent workers started by cron. Scheduled work gets its own pool so
+    /// a job every ten minutes cannot starve the people waiting for an answer.
+    #[serde(default = "default_max_scheduled_workers")]
     pub max_scheduled_workers: usize,
+    /// Concurrent scheduled workers inside one scope.
+    #[serde(default = "default_max_scheduled_workers_per_scope")]
     pub max_scheduled_workers_per_scope: usize,
     /// Live topics one chat may run at once. A topic is one worker plus the
     /// events it owns, so this is a per-chat cap on concurrent work.
@@ -150,5 +155,26 @@ impl WorkerConfig {
             bail!("worker.turn_window_secs must be greater than zero");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WorkerConfig;
+    use figment::{
+        Figment,
+        providers::{Format, Toml},
+    };
+
+    /// A [worker] section written before the scheduled pools existed must keep
+    /// loading: both keys fall back to their defaults instead of failing.
+    #[test]
+    fn a_section_without_the_scheduled_pools_still_loads() {
+        let config: WorkerConfig = Figment::new()
+            .merge(Toml::string("template = \"worker_task\""))
+            .extract()
+            .unwrap();
+        assert_eq!(config.max_scheduled_workers, 12);
+        assert_eq!(config.max_scheduled_workers_per_scope, 6);
     }
 }

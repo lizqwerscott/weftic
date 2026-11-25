@@ -13,6 +13,7 @@ use crate::config::{
     budget::BudgetConfig,
     channel::{ChannelConfig, ChannelTemplates},
     clock::ClockConfig,
+    cron::CronConfig,
     engine::EngineConfig,
     memory::MemoryConfig,
     model_provider::{ModelRegister, load_model_config},
@@ -33,6 +34,7 @@ pub mod admin;
 pub mod budget;
 pub mod channel;
 pub mod clock;
+pub mod cron;
 pub mod engine;
 pub mod memory;
 pub mod model_provider;
@@ -52,6 +54,7 @@ pub struct Config {
     pub system_prompt: SystemPromptConfig,
     pub channels: HashMap<String, ChannelConfig>,
     pub engine: EngineConfig,
+    pub cron: CronConfig,
     pub budget: BudgetConfig,
     pub storage: StorageConfig,
     pub spill: SpillConfig,
@@ -92,6 +95,13 @@ impl Config {
             EngineConfig::default()
         };
         engine.validate()?;
+
+        let cron = if app_config.contains("cron") {
+            app_config.extract_inner("cron")?
+        } else {
+            CronConfig::default()
+        };
+        cron.validate()?;
 
         let budget = if app_config.contains("budget") {
             app_config.extract_inner("budget")?
@@ -218,6 +228,7 @@ impl Config {
             system_prompt: app_config.extract_inner("system_prompt")?,
             channels: app_config.extract_inner("channels")?,
             engine,
+            cron,
             budget,
             storage,
             spill,

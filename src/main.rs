@@ -262,16 +262,20 @@ async fn main() -> Result<()> {
     // One ticker fires the jobs the router stored, whichever channel they
     // report into. It needs both halves of the pair, so it only starts when the
     // super-agent and its router are configured.
-    if let (Some(workers), Some(routers)) = (&workers, &routers) {
+    if config.cron.enabled
+        && let (Some(workers), Some(routers)) = (&workers, &routers)
+    {
         let crons = weftic::cron_runtime::CronRuntime::new(
             database.clone(),
             workers.clone(),
             Some(routers.clone()),
             config.workspace.base.clone(),
             config.clock,
-            weftic::cron_runtime::CronSettings::default(),
+            weftic::cron_runtime::CronSettings::from(&config.cron),
         );
         tokio::spawn(crons.run());
+    } else if !config.super_agent.enabled {
+        tracing::info!("cron: no ticker, [super_agent] is disabled");
     }
 
     let mut manager = SessionManager::new(

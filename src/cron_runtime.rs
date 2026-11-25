@@ -41,12 +41,28 @@ pub const OUTPUT_LIMIT: usize = 4096;
 /// Consecutive failures after which a job is disabled and the router told.
 pub const MAX_FAILURES: i64 = 3;
 
+/// How many scheduled commands may run at once; the rest wait for a slot.
+pub const MAX_CONCURRENT_SHELLS: usize = 2;
+
 #[derive(Debug, Clone)]
 pub struct CronSettings {
     pub tick: Duration,
     pub shell_timeout: Duration,
     pub output_limit: usize,
     pub max_failures: i64,
+    pub max_concurrent_shells: usize,
+}
+
+impl From<&crate::config::cron::CronConfig> for CronSettings {
+    fn from(config: &crate::config::cron::CronConfig) -> Self {
+        Self {
+            tick: Duration::from_secs(config.tick_secs),
+            shell_timeout: Duration::from_secs(config.shell_timeout_secs),
+            output_limit: config.output_limit,
+            max_failures: config.max_failures,
+            max_concurrent_shells: config.max_concurrent_shells,
+        }
+    }
 }
 
 impl Default for CronSettings {
@@ -56,6 +72,7 @@ impl Default for CronSettings {
             shell_timeout: SHELL_TIMEOUT,
             output_limit: OUTPUT_LIMIT,
             max_failures: MAX_FAILURES,
+            max_concurrent_shells: MAX_CONCURRENT_SHELLS,
         }
     }
 }
@@ -94,6 +111,9 @@ pub struct CronRuntime {
     workspaces: WorkspaceResolver,
     clock: Clock,
     settings: CronSettings,
+    /// Bounds how many scheduled commands run at once; the rest wait here
+    /// instead of starting a second copy or being skipped.
+    shells: Arc<tokio::sync::Semaphore>,
 }
 
 impl CronRuntime {
@@ -106,6 +126,7 @@ impl CronRuntime {
         settings: CronSettings,
     ) -> Self {
         let workspaces = WorkspaceResolver::new(base, database.clone());
+        let shells = Arc::new(tokio::sync::Semaphore::new(settings.max_concurrent_shells));
         Self {
             database,
             workers,
@@ -113,6 +134,7 @@ impl CronRuntime {
             workspaces,
             clock,
             settings,
+            shells,
         }
     }
 
@@ -163,70 +185,86 @@ impl CronRuntime {
     /// One pass over the due jobs. Returns how many fired.
     pub async fn tick(&self, now: i64) -> Result<usize> {
         let due = self.database.due_crons(now, 32).await?;
+        // Jobs of one tick run side by side, so a sixty-second command does
+        // not delay the reminder that is due in the same minute. The shell
+        // semaphore caps how many commands actually start.
+        let outcomes = futures::future::join_all(
+            due.into_iter()
+                .map(|job| async move { self.fire_due(&job, now).await }),
+        )
+        .await;
         let mut fired = 0;
-        for job in due {
-            let scheduled = job.next_run_at;
-            if !self
-                .database
-                .claim_cron_run(&job.id, scheduled, now)
-                .await?
-            {
-                // Another tick already took this run; the row is the guard.
-                continue;
-            }
-            fired += 1;
-            match self.fire(&job, scheduled).await {
-                Ok(report) => {
-                    self.database
-                        .finish_cron_run(&job.id, scheduled, &report.status, report.outcome(), now)
-                        .await?;
-                    if report.notify
-                        && let Err(error) = self.deliver(&job, report.body.clone()).await
-                    {
-                        warn!(target: "cron", "delivering {} failed: {error:#}", job.id);
-                    }
-                    self.database.reset_cron_failures(&job.id).await?;
-                    let next = self.next_run(&job, scheduled)?;
-                    self.database
-                        .reschedule_cron(&job.id, next, scheduled, &report.body)
-                        .await?;
-                }
-                Err(error) => {
-                    let reason = format!("{error:#}");
-                    warn!(target: "cron", "job {} failed: {reason}", job.id);
-                    self.database
-                        .finish_cron_run(
-                            &job.id,
-                            scheduled,
-                            "failed",
-                            CronOutcome {
-                                output: Some(&reason),
-                                ..CronOutcome::default()
-                            },
-                            now,
-                        )
-                        .await?;
-                    let failures = self
-                        .database
-                        .fail_cron(&job.id, self.settings.max_failures, &reason)
-                        .await?;
-                    let next = self.next_run(&job, scheduled)?;
-                    self.database
-                        .reschedule_cron(&job.id, next, scheduled, &reason)
-                        .await?;
-                    let mut body = format!("定时任务 {} 出错了：{reason}", job.id);
-                    if failures >= self.settings.max_failures {
-                        body.push_str("\n连续失败太多次，这个任务已经自动停掉。");
-                    }
-                    if let Err(error) = self.deliver(&job, body).await {
-                        warn!(target: "cron", "reporting {} failed: {error:#}", job.id);
-                    }
-                }
+        for outcome in outcomes {
+            match outcome {
+                Ok(true) => fired += 1,
+                Ok(false) => {}
+                Err(error) => warn!(target: "cron", "a scheduled job was not recorded: {error:#}"),
             }
         }
         Ok(fired)
     }
 
+    /// Fire one job, recording the run before and after it happens.
+    async fn fire_due(&self, job: &CronJob, now: i64) -> Result<bool> {
+        let scheduled = job.next_run_at;
+        if !self
+            .database
+            .claim_cron_run(&job.id, scheduled, now)
+            .await?
+        {
+            // Another tick already took this run; the row is the guard.
+            return Ok(false);
+        }
+        match self.fire(job, scheduled).await {
+            Ok(report) => {
+                self.database
+                    .finish_cron_run(&job.id, scheduled, &report.status, report.outcome(), now)
+                    .await?;
+                if report.notify
+                    && let Err(error) = self.deliver(job, report.body.clone()).await
+                {
+                    warn!(target: "cron", "delivering {} failed: {error:#}", job.id);
+                }
+                self.database.reset_cron_failures(&job.id).await?;
+                let next = self.next_run(job, scheduled)?;
+                self.database
+                    .reschedule_cron(&job.id, next, scheduled, &report.body)
+                    .await?;
+            }
+            Err(error) => {
+                let reason = format!("{error:#}");
+                warn!(target: "cron", "job {} failed: {reason}", job.id);
+                self.database
+                    .finish_cron_run(
+                        &job.id,
+                        scheduled,
+                        "failed",
+                        CronOutcome {
+                            output: Some(&reason),
+                            ..CronOutcome::default()
+                        },
+                        now,
+                    )
+                    .await?;
+                let failures = self
+                    .database
+                    .fail_cron(&job.id, self.settings.max_failures, &reason)
+                    .await?;
+                let next = self.next_run(job, scheduled)?;
+                self.database
+                    .reschedule_cron(&job.id, next, scheduled, &reason)
+                    .await?;
+                let mut body = format!("定时任务 {} 出错了：{reason}", job.id);
+                if failures >= self.settings.max_failures {
+                    body.push_str("\n连续失败太多次，这个任务已经自动停掉。");
+                }
+                if let Err(error) = self.deliver(job, body).await {
+                    warn!(target: "cron", "reporting {} failed: {error:#}", job.id);
+                }
+            }
+        }
+        Ok(true)
+    }
     fn next_run(&self, job: &CronJob, scheduled: i64) -> Result<i64> {
         let schedule = Schedule::parse(&job.schedule)?;
         schedule.next_after(scheduled, &self.clock)
@@ -351,6 +389,13 @@ impl CronRuntime {
     }
 
     async fn run_shell(&self, job: &CronJob) -> Result<ShellRun> {
+        // Wait for a slot rather than starting a third command: the other
+        // jobs of this tick keep going while this one waits.
+        let _slot = self
+            .shells
+            .acquire()
+            .await
+            .context("cron stopped before a command slot opened")?;
         let view = self
             .workspaces
             .for_scope(&job.scope, Room::Worker(job.id.clone()))
@@ -676,5 +721,24 @@ mod tests {
         );
         let runs = database.cron_runs("c1", 10).await.unwrap();
         assert!(runs.iter().all(|run| run.status == "failed"));
+    }
+
+    /// Every knob of [cron] reaches the runtime as written.
+    #[test]
+    fn the_settings_follow_the_config() {
+        let config = crate::config::cron::CronConfig {
+            enabled: true,
+            tick_secs: 5,
+            shell_timeout_secs: 300,
+            output_limit: 1024,
+            max_failures: 7,
+            max_concurrent_shells: 3,
+        };
+        let settings = CronSettings::from(&config);
+        assert_eq!(settings.tick, Duration::from_secs(5));
+        assert_eq!(settings.shell_timeout, Duration::from_secs(300));
+        assert_eq!(settings.output_limit, 1024);
+        assert_eq!(settings.max_failures, 7);
+        assert_eq!(settings.max_concurrent_shells, 3);
     }
 }
