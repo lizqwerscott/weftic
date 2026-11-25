@@ -29,6 +29,11 @@ impl Clock {
         }
     }
 
+    /// The fixed offset this clock renders and schedules in.
+    pub const fn offset(&self) -> UtcOffset {
+        self.offset
+    }
+
     /// Parse a fixed offset: `UTC` / `Z`, `+08:00`, `-05:30`, `UTC+8`, `+0800`.
     pub fn parse(spec: &str) -> Result<Self> {
         let raw = spec.trim();

@@ -45,6 +45,7 @@ pub mod reply_eval;
 pub mod reply_judge;
 pub mod router;
 pub mod sandbox;
+pub mod schedule;
 pub mod scope;
 pub mod session;
 pub mod spill;
