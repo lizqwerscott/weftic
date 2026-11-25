@@ -9,7 +9,10 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -38,6 +41,7 @@ use crate::permissions::{Mode, Role, ToolGroup};
 use crate::projection::{self, Projected, Roster};
 use crate::reply_eval::ReplyEvaluator;
 use crate::session::history::SessionTurn;
+use crate::session::inbox::SharedInbox;
 use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::tools::message::MessageTool;
 use crate::tools::outbound::{ChannelOutbound, Outbound};
@@ -79,6 +83,11 @@ const MAX_OBSERVED: usize = 60;
 pub struct RouterHandle {
     tx: mpsc::Sender<RouterInput>,
     observed: Arc<Mutex<VecDeque<StoredEvent>>>,
+    /// What the router reads while a turn is already running. Only progress
+    /// reports go here: they never ask the router to act, so nothing is lost
+    /// by handing them to the model mid-turn instead of waking a new batch.
+    inbox: Arc<SharedInbox>,
+    busy: Arc<AtomicBool>,
 }
 
 impl RouterHandle {
@@ -110,6 +119,17 @@ impl RouterHandle {
     /// Wake the router after a worker reported. The report is already in the
     /// database; the queue only carries the wake-up.
     pub async fn submit_report(&self, report: WorkerReport) -> Result<()> {
+        // A progress report is context, not a decision: if the router is
+        // already thinking, it belongs in the step that comes next.
+        if report.intent == "progress" && self.busy.load(Ordering::SeqCst) {
+            let line = progress_line(&report);
+            match self.inbox.inject(line, None).await {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    warn!(target: "router", "injecting a progress report failed: {error:#}");
+                }
+            }
+        }
         self.tx
             .send(RouterInput::Report(report))
             .await
@@ -262,11 +282,18 @@ fn spawn(
     // re-enqueued after the batch that was supposed to answer it.
     let task_tx = tx.clone();
     let observed = Arc::new(Mutex::new(VecDeque::new()));
+    let inbox = SharedInbox::new(
+        database.clone(),
+        router_session_key(&scope).as_str().to_string(),
+    );
+    let busy = Arc::new(AtomicBool::new(false));
     let window = Duration::from_millis(config.batch_window_ms);
     let max_batch = config.max_batch;
     let template = config.template.clone();
 
     let task_observed = observed.clone();
+    let task_inbox = inbox.clone();
+    let task_busy = busy.clone();
     tokio::spawn(async move {
         run(
             engine,
@@ -282,11 +309,18 @@ fn spawn(
             task_tx,
             rx,
             options,
+            task_inbox,
+            task_busy,
         )
         .await;
     });
 
-    RouterHandle { tx, observed }
+    RouterHandle {
+        tx,
+        observed,
+        inbox,
+        busy,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -304,6 +338,8 @@ async fn run(
     tx: mpsc::Sender<RouterInput>,
     mut rx: mpsc::Receiver<RouterInput>,
     options: RouterOptions,
+    inbox: Arc<SharedInbox>,
+    busy: Arc<AtomicBool>,
 ) {
     let key = router_session_key(&scope);
     let history = match database.load_history(&key).await {
@@ -412,6 +448,7 @@ async fn run(
             }
         }
 
+        busy.store(true, Ordering::SeqCst);
         if let Err(error) = flush(
             &engine,
             &database,
@@ -426,11 +463,13 @@ async fn run(
             &tx,
             options.reply_decision.as_ref(),
             &options.memory,
+            Some(&inbox),
         )
         .await
         {
             warn!(target: "router", "flushing a batch failed: {error:#}");
         }
+        busy.store(false, Ordering::SeqCst);
     }
 
     info!(target: "router", "router for scope {scope} stopped");
@@ -566,18 +605,29 @@ fn progress_block(reports: &[WorkerReport]) -> Option<String> {
     if reports.is_empty() {
         return None;
     }
-    let mut lines = vec![
-        "[分身的进度 · 还没结账]".to_string(),
-        "这些只是过程，不是结果：用户问了什么仍然由你来答，除非进度本身就是用户要的答案。"
-            .to_string(),
-    ];
+    let mut lines = vec![PROGRESS_HEADER.to_string()];
     for report in reports {
-        lines.push(format!(
-            "- {} (thread {}) {}",
-            report.worker_id, report.thread_id, report.digest
-        ));
+        lines.push(progress_entry(report));
     }
     Some(lines.join("\n"))
+}
+
+/// The block header both copies share: a batch block and a mid-turn injection
+/// must read the same, or the router would treat one of them as a result.
+const PROGRESS_HEADER: &str = "[分身的进度 · 还没结账]\n这些只是过程，不是结果：用户问了什么仍然由你来答，除非进度本身就是用户要的答案。";
+
+fn progress_entry(report: &WorkerReport) -> String {
+    format!(
+        "- {} (thread {}) {}",
+        report.worker_id, report.thread_id, report.digest
+    )
+}
+
+/// One progress report rendered on its own, for the copy that arrives while the
+/// router is already in a turn. Same wording as the batch block so the router
+/// cannot tell the two apart.
+fn progress_line(report: &WorkerReport) -> String {
+    format!("{PROGRESS_HEADER}\n{}", progress_entry(report))
 }
 
 /// Events a worker read and never brought to an exit. The router owes each of
@@ -717,6 +767,7 @@ async fn flush(
     tx: &mpsc::Sender<RouterInput>,
     reply_decision: Option<&ReplyDecisionConfig>,
     memory: &MemoryConfig,
+    inbox: Option<&SharedInbox>,
 ) -> Result<()> {
     // Observations never wake the router on their own; they only ride along
     // with a batch that an event, a report or an unresolved batch already
@@ -850,7 +901,7 @@ async fn flush(
     };
 
     let turn = engine
-        .run_turn(session, message, carrier, source_event_id, sink, now)
+        .run_turn_with_inbox(session, message, carrier, source_event_id, sink, now, inbox)
         .await
         .map_err(|error| anyhow!("router turn failed: {error}"))?;
 
@@ -874,6 +925,11 @@ async fn flush(
         .await
     {
         warn!(target: "usage", "persisting router usage failed: {error:#}");
+    }
+    if let Some(inbox) = inbox
+        && let Err(error) = inbox.commit().await
+    {
+        warn!(target: "router", "forgetting delivered messages failed: {error:#}");
     }
     let outbound = turn
         .steps()
@@ -1316,5 +1372,76 @@ mod tests {
         assert!(!is_router_key("agent:main:worker:w1"));
         assert!(!is_router_key("agent:main:routerx"));
         assert!(!is_router_key("agent:main:rout"));
+    }
+    fn a_report(intent: &str) -> WorkerReport {
+        WorkerReport {
+            id: 1,
+            worker_id: "w1".to_string(),
+            thread_id: "qq:group:default:1:msg%3A9".to_string(),
+            intent: intent.to_string(),
+            digest: "看完了，正在写总结".to_string(),
+            refs: Vec::new(),
+            created_at: 0,
+        }
+    }
+
+    fn handle(database: Arc<Database>, busy: bool) -> (RouterHandle, mpsc::Receiver<RouterInput>) {
+        let (tx, rx) = mpsc::channel(8);
+        (
+            RouterHandle {
+                tx,
+                observed: Arc::new(Mutex::new(VecDeque::new())),
+                inbox: SharedInbox::new(database, "agent:main:router:owner"),
+                busy: Arc::new(AtomicBool::new(busy)),
+            },
+            rx,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_progress_report_reaches_a_busy_router_without_waking_it() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let (router, mut rx) = handle(database.clone(), true);
+        router.submit_report(a_report("progress")).await.unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "a busy router is not woken for a progress report"
+        );
+        assert_eq!(
+            database
+                .pending_count("agent:main:router:owner", crate::database::inbox::STEP)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_router_is_woken_by_a_progress_report() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let (router, mut rx) = handle(database.clone(), false);
+        router.submit_report(a_report("progress")).await.unwrap();
+        assert!(
+            matches!(rx.try_recv(), Ok(RouterInput::Report(_))),
+            "an idle router takes the report as a batch"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_result_report_always_wakes_the_router() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let (router, mut rx) = handle(database.clone(), true);
+        router.submit_report(a_report("done")).await.unwrap();
+        assert!(
+            matches!(rx.try_recv(), Ok(RouterInput::Report(_))),
+            "a result still needs a batch of its own"
+        );
+    }
+
+    #[test]
+    fn a_progress_line_matches_the_batch_block_wording() {
+        let line = progress_line(&a_report("progress"));
+        assert!(line.starts_with("[分身的进度 · 还没结账]"));
+        assert!(line.ends_with("- w1 (thread qq:group:default:1:msg%3A9) 看完了，正在写总结"));
     }
 }
