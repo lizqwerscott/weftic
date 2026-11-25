@@ -217,6 +217,25 @@ impl Database {
     /// Jobs that are due, oldest first. The caller advances `next_run_at` after
     /// it has actually run one, so a crash means a retry rather than a skip —
     /// which is why the run table, not this query, is the idempotency guard.
+    /// Enabled jobs closest to running first, so the ticker can sleep until the
+    /// earliest one. Stagger is applied by the caller, which knows the window.
+    pub async fn upcoming_crons(&self, limit: usize) -> Result<Vec<CronJob>> {
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {CRON_COLUMNS} FROM cron_job
+                 WHERE enabled = 1
+                 ORDER BY next_run_at LIMIT ?1"
+            ))?;
+            let rows = stmt.query_map(params![limit as i64], cron_row)?;
+            let mut jobs = Vec::new();
+            for row in rows {
+                jobs.push(row?);
+            }
+            Ok(jobs)
+        })
+        .await
+    }
+
     /// When the earliest enabled job wants to run, so the ticker can sleep
     /// until then instead of polling.
     pub async fn next_due_at(&self) -> Result<Option<i64>> {

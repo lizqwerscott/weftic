@@ -226,6 +226,23 @@ max_failures = 3
 # Scheduled commands that may run at the same time; further ones wait for a
 # slot instead of being skipped or started twice.
 max_concurrent_shells = 2
+# While a run is still going, the ticker wakes at least this often, so a wedged
+# run is noticed instead of being waited on in silence.
+recheck_secs = 60
+# A run going longer than this is logged as stalled (it is not killed here:
+# shell_timeout_secs already bounds commands).
+stalled_after_secs = 300
+# Jobs scheduled on the hour ("0 9 * * *", "0 * * * *") are spread over this
+# many seconds, deterministically per job, so a dozen of them do not all start
+# in the same second. 0 fires them exactly on time.
+top_of_hour_stagger_secs = 300
+# After a restart, how many already-due jobs fire straight away; the rest are
+# spread out below, so a long outage does not fire everything at once.
+catchup_limit = 5
+catchup_stagger_ms = 5000
+# Extra delay before a caught-up job that starts a worker: a worker costs far
+# more than a reminder.
+catchup_agent_delay_secs = 120
 
 [worker]
 # Prompt template under prompts/ for task workers (no character, no message).

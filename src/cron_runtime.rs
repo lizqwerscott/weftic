@@ -5,7 +5,7 @@
 //! recorded before it starts, so a crash between claim and completion is
 //! reported instead of repeated.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,6 +33,26 @@ use crate::workspace::{Room, Workspace, WorkspaceResolver};
 /// a new job never waits longer than this to be noticed.
 pub const TICK: Duration = Duration::from_secs(30);
 
+/// How often a running job is looked at, so a wedged one is noticed.
+pub const RECHECK: Duration = Duration::from_secs(60);
+
+/// A run going longer than this is logged as stalled.
+pub const STALLED_AFTER: Duration = Duration::from_secs(300);
+
+/// Window over which jobs on the hour are spread, so a dozen "9:00" jobs do not
+/// all start in the same second.
+pub const TOP_OF_HOUR_STAGGER: Duration = Duration::from_secs(300);
+
+/// After a restart, how many overdue jobs fire straight away.
+pub const CATCHUP_LIMIT: usize = 5;
+
+/// Gap between the catch-up firings.
+pub const CATCHUP_STAGGER: Duration = Duration::from_secs(5);
+
+/// Extra delay before a caught-up job that starts a worker: a worker costs far
+/// more than a reminder.
+pub const CATCHUP_AGENT_DELAY: Duration = Duration::from_secs(120);
+
 /// Never fire the same job twice in less than this. A job whose next run is
 /// already past would keep the ticker awake, so a short floor keeps an
 /// in-flight run from turning into a spin.
@@ -58,6 +78,18 @@ pub struct CronSettings {
     pub output_limit: usize,
     pub max_failures: i64,
     pub max_concurrent_shells: usize,
+    /// How often to look at a running job, so a wedged one is noticed.
+    pub recheck: Duration,
+    /// How long a run may go before it is logged as stalled.
+    pub stalled_after: Duration,
+    /// Window over which jobs on the hour are spread.
+    pub top_of_hour_stagger: Duration,
+    /// After a restart, how many overdue jobs fire straight away.
+    pub catchup_limit: usize,
+    /// Gap between the catch-up firings.
+    pub catchup_stagger: Duration,
+    /// Extra delay before a caught-up job that starts a worker.
+    pub catchup_agent_delay: Duration,
 }
 
 impl From<&crate::config::cron::CronConfig> for CronSettings {
@@ -68,6 +100,12 @@ impl From<&crate::config::cron::CronConfig> for CronSettings {
             output_limit: config.output_limit,
             max_failures: config.max_failures,
             max_concurrent_shells: config.max_concurrent_shells,
+            recheck: Duration::from_secs(config.recheck_secs),
+            stalled_after: Duration::from_secs(config.stalled_after_secs),
+            top_of_hour_stagger: Duration::from_secs(config.top_of_hour_stagger_secs),
+            catchup_limit: config.catchup_limit,
+            catchup_stagger: Duration::from_millis(config.catchup_stagger_ms),
+            catchup_agent_delay: Duration::from_secs(config.catchup_agent_delay_secs),
         }
     }
 }
@@ -80,6 +118,12 @@ impl Default for CronSettings {
             output_limit: OUTPUT_LIMIT,
             max_failures: MAX_FAILURES,
             max_concurrent_shells: MAX_CONCURRENT_SHELLS,
+            recheck: RECHECK,
+            stalled_after: STALLED_AFTER,
+            top_of_hour_stagger: TOP_OF_HOUR_STAGGER,
+            catchup_limit: CATCHUP_LIMIT,
+            catchup_stagger: CATCHUP_STAGGER,
+            catchup_agent_delay: CATCHUP_AGENT_DELAY,
         }
     }
 }
@@ -126,7 +170,26 @@ pub struct CronRuntime {
     wake: Arc<Notify>,
     /// Runs this process claimed but has not finished yet. The start-up sweep
     /// must not mistake them for runs an earlier process abandoned.
-    inflight: Arc<Mutex<HashSet<(String, i64)>>>,
+    inflight: Arc<Mutex<HashMap<(String, i64), InFlight>>>,
+    /// Overdue jobs pushed back by the catch-up plan, keyed by job id.
+    deferred: Arc<Mutex<HashMap<String, i64>>>,
+}
+
+/// One run this process is carrying out.
+struct InFlight {
+    started_at: i64,
+    warned: bool,
+}
+
+/// FNV-1a: a small deterministic hash, so a job always staggers to the same
+/// second no matter when the process restarts.
+fn fnv1a(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 impl CronRuntime {
@@ -171,7 +234,8 @@ impl CronRuntime {
             settings,
             shells,
             wake,
-            inflight: Arc::new(Mutex::new(HashSet::new())),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+            deferred: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -192,11 +256,21 @@ impl CronRuntime {
             self.settings.tick.as_secs(),
             self.settings.shell_timeout.as_secs()
         );
+        let mut first_pass = true;
         loop {
             let now = self.now();
+            if first_pass {
+                // A long outage leaves many jobs due at once; spread the tail
+                // out instead of firing everything the moment we start.
+                if let Err(error) = self.plan_catch_up(now).await {
+                    warn!(target: "cron", "planning the catch-up failed: {error:#}");
+                }
+                first_pass = false;
+            }
             if let Err(error) = self.report_unfinished(now).await {
                 warn!(target: "cron", "reading unfinished runs failed: {error:#}");
             }
+            self.watch_stalled(now);
             match self.spawn_due(now).await {
                 Ok(0) => debug!(target: "cron", "no job is due"),
                 Ok(fired) => info!(target: "cron", "fired {fired} job(s)"),
@@ -206,10 +280,39 @@ impl CronRuntime {
         }
     }
 
+    /// After a restart, let the first few overdue jobs fire now and spread the
+    /// rest over the next moments: a worker costs far more than a reminder, so
+    /// those wait longer.
+    async fn plan_catch_up(&self, now: i64) -> Result<()> {
+        let due = self.due(now, 64).await?;
+        let overflow = due.iter().skip(self.settings.catchup_limit);
+        let mut rank = 0_i64;
+        for job in overflow {
+            rank += 1;
+            let gap = self.settings.catchup_stagger.as_millis() as i64 * rank;
+            let extra = if job.kind == "task" {
+                self.settings.catchup_agent_delay.as_millis() as i64
+            } else {
+                0
+            };
+            self.deferred
+                .lock()
+                .expect("cron deferral lock")
+                .insert(job.id.clone(), now + gap + extra);
+        }
+        if rank > 0 {
+            info!(
+                target: "cron",
+                "catch-up: {rank} overdue job(s) spread over the next minutes"
+            );
+        }
+        Ok(())
+    }
+
     /// Claim every due job and let it run on its own task, so a slow command
     /// does not hold the ticker back from the next job.
     async fn spawn_due(self: &Arc<Self>, now: i64) -> Result<usize> {
-        let due = self.database.due_crons(now, 32).await?;
+        let due = self.due(now, 32).await?;
         let mut started = 0;
         for job in due {
             let scheduled = job.next_run_at;
@@ -221,35 +324,112 @@ impl CronRuntime {
                 // Another tick already took this run; the row is the guard.
                 continue;
             }
-            self.mark_inflight(&job.id, scheduled, true);
+            self.deferred
+                .lock()
+                .expect("cron deferral lock")
+                .remove(&job.id);
+            self.mark_inflight(&job.id, scheduled, true, now);
             let this = self.clone();
             tokio::spawn(async move {
                 if let Err(error) = this.fire_claimed(&job, scheduled, now).await {
                     warn!(target: "cron", "a scheduled job was not recorded: {error:#}");
                 }
-                this.mark_inflight(&job.id, scheduled, false);
+                this.mark_inflight(&job.id, scheduled, false, now);
             });
             started += 1;
         }
         Ok(started)
     }
 
+    /// The jobs that are due right now, stagger and deferrals applied.
+    async fn due(&self, now: i64, limit: usize) -> Result<Vec<CronJob>> {
+        // Staggered jobs become due up to a window after their minute, so ask
+        // for a little more than the plain query would return and filter here.
+        let window = self.settings.top_of_hour_stagger.as_millis() as i64;
+        let candidates = self
+            .database
+            .due_crons(now + window, limit.saturating_mul(2))
+            .await?;
+        let deferred = self.deferred.lock().expect("cron deferral lock").clone();
+        Ok(candidates
+            .into_iter()
+            .filter(|job| {
+                if let Some(until) = deferred.get(&job.id) {
+                    return *until <= now;
+                }
+                job.next_run_at + self.stagger(job) <= now
+            })
+            .take(limit)
+            .collect())
+    }
+
+    /// Jobs on the hour are spread over a fixed window, keyed by their id, so a
+    /// dozen "9:00" jobs do not all start in the same second. Zero disables it.
+    fn stagger(&self, job: &CronJob) -> i64 {
+        let window = self.settings.top_of_hour_stagger.as_millis() as i64;
+        if window == 0 {
+            return 0;
+        }
+        let minute = job.schedule.split_whitespace().next().unwrap_or_default();
+        if minute != "0" {
+            return 0;
+        }
+        (fnv1a(&job.id) % window as u64) as i64
+    }
+
+    /// Log a run that has been going far too long. It is not killed here: the
+    /// shell timeout handles commands, and a hung task is a process-level bug.
+    fn watch_stalled(&self, now: i64) {
+        let limit = self.settings.stalled_after.as_millis() as i64;
+        let mut inflight = self.inflight.lock().expect("cron inflight lock");
+        for ((job, scheduled), run) in inflight.iter_mut() {
+            if run.warned || now - run.started_at < limit {
+                continue;
+            }
+            run.warned = true;
+            warn!(
+                target: "cron",
+                "job {job} has been running since {scheduled} ({}s); it is still going",
+                (now - run.started_at) / 1000
+            );
+        }
+    }
+
     async fn sleep_until_next_due(&self) {
-        let cap = self.settings.tick.max(MIN_REFIRE_GAP);
-        let delay = match self.database.next_due_at().await {
-            Ok(Some(at)) => {
-                let wait = at - self.now();
-                if wait < MIN_REFIRE_GAP.as_millis() as i64 {
-                    MIN_REFIRE_GAP
-                } else {
-                    Duration::from_millis(wait as u64)
+        let now = self.now();
+        let mut cap = self.settings.tick.max(MIN_REFIRE_GAP);
+        // While something runs, wake at least every recheck so a wedged run is
+        // noticed instead of silently blocking the schedule.
+        if !self.inflight.lock().expect("cron inflight lock").is_empty() {
+            cap = cap.min(self.settings.recheck.max(MIN_REFIRE_GAP));
+        }
+        let deferred = self.deferred.lock().expect("cron deferral lock").clone();
+        let mut next: Option<i64> = None;
+        let mut keep = |at: i64| next = Some(next.map_or(at, |early: i64| early.min(at)));
+        for until in deferred.values() {
+            keep(*until);
+        }
+        match self.database.upcoming_crons(64).await {
+            Ok(jobs) => {
+                for job in jobs {
+                    // A deferred job waits for its slot, not for its schedule.
+                    let at = match deferred.get(&job.id) {
+                        Some(until) => *until,
+                        None => job.next_run_at + self.stagger(&job),
+                    };
+                    keep(at);
                 }
             }
-            Ok(None) => cap,
-            Err(error) => {
-                warn!(target: "cron", "reading the next job failed: {error:#}");
-                cap
-            }
+            Err(error) => warn!(target: "cron", "reading the next job failed: {error:#}"),
+        }
+        let wait = match next {
+            Some(at) => at - now,
+            None => cap.as_millis() as i64,
+        };
+        let delay = if wait < MIN_REFIRE_GAP.as_millis() as i64 {
+            MIN_REFIRE_GAP
+        } else {
+            Duration::from_millis(wait as u64)
         }
         .min(cap);
         tokio::select! {
@@ -258,12 +438,19 @@ impl CronRuntime {
         }
     }
 
-    fn mark_inflight(&self, job: &str, scheduled: i64, running: bool) {
+    fn mark_inflight(&self, job: &str, scheduled: i64, running: bool, now: i64) {
         let mut inflight = self.inflight.lock().expect("cron inflight lock");
+        let key = (job.to_owned(), scheduled);
         if running {
-            inflight.insert((job.to_owned(), scheduled));
+            inflight.insert(
+                key,
+                InFlight {
+                    started_at: now,
+                    warned: false,
+                },
+            );
         } else {
-            inflight.remove(&(job.to_owned(), scheduled));
+            inflight.remove(&key);
         }
     }
 
@@ -271,7 +458,7 @@ impl CronRuntime {
         self.inflight
             .lock()
             .expect("cron inflight lock")
-            .contains(&(job.to_owned(), scheduled))
+            .contains_key(&(job.to_owned(), scheduled))
     }
 
     /// Report runs a previous process claimed but never finished, once each.
@@ -314,9 +501,9 @@ impl CronRuntime {
                 // Another tick already took this run; the row is the guard.
                 continue;
             }
-            self.mark_inflight(&job.id, scheduled, true);
+            self.mark_inflight(&job.id, scheduled, true, now);
             let outcome = self.fire_claimed(&job, scheduled, now).await;
-            self.mark_inflight(&job.id, scheduled, false);
+            self.mark_inflight(&job.id, scheduled, false, now);
             match outcome {
                 Ok(()) => fired += 1,
                 Err(error) => warn!(target: "cron", "a scheduled job was not recorded: {error:#}"),
@@ -792,13 +979,106 @@ mod tests {
         assert!(database.claim_cron_run("c1", due, due).await.unwrap());
         let runtime = runtime(database.clone(), base("inflight")).await;
 
-        runtime.mark_inflight("c1", due, true);
+        runtime.mark_inflight("c1", due, true, due);
         assert_eq!(runtime.report_unfinished(due).await.unwrap(), 0);
         assert_eq!(database.unfinished_cron_runs().await.unwrap().len(), 1);
 
-        runtime.mark_inflight("c1", due, false);
+        runtime.mark_inflight("c1", due, false, due);
         assert_eq!(runtime.report_unfinished(due).await.unwrap(), 1);
         assert!(database.unfinished_cron_runs().await.unwrap().is_empty());
+    }
+
+    /// Jobs on the hour are spread over the window, deterministically per job;
+    /// a schedule that does not sit on the hour is not touched.
+    #[tokio::test]
+    async fn a_job_on_the_hour_is_spread_over_the_window() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let runtime = CronRuntime::new(
+            database.clone(),
+            WorkerManager::new(
+                database.clone(),
+                base("stagger"),
+                WorkerSettings::from(&WorkerConfig::default()),
+                clock(),
+            ),
+            None,
+            base("stagger-base"),
+            clock(),
+            CronSettings {
+                top_of_hour_stagger: Duration::from_secs(300),
+                ..CronSettings::default()
+            },
+        );
+
+        let mut hourly = reminder("c1", 0);
+        hourly.schedule = "0 9 * * *".to_owned();
+        let offset = runtime.stagger(&hourly);
+        assert!(
+            (0..300_000).contains(&offset),
+            "offset {offset} must sit inside the window"
+        );
+        assert_eq!(offset, runtime.stagger(&hourly), "the offset is stable");
+
+        let mut every_five = reminder("c2", 0);
+        every_five.schedule = "*/5 * * * *".to_owned();
+        assert_eq!(runtime.stagger(&every_five), 0);
+    }
+
+    /// A long outage leaves a pile of due jobs; only the first few start at
+    /// once and the rest wait their turn.
+    #[tokio::test]
+    async fn an_overdue_stampede_is_spread_out() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let overdue = (now_ms() / 60_000) * 60_000 - 600_000;
+        for index in 0..8 {
+            database
+                .create_cron(&reminder(&format!("c{index}"), overdue))
+                .await
+                .unwrap();
+        }
+        let runtime = CronRuntime::new(
+            database.clone(),
+            WorkerManager::new(
+                database.clone(),
+                base("stampede"),
+                WorkerSettings::from(&WorkerConfig::default()),
+                clock(),
+            ),
+            None,
+            base("stampede-base"),
+            clock(),
+            CronSettings {
+                catchup_limit: 2,
+                catchup_stagger: Duration::from_secs(5),
+                ..CronSettings::default()
+            },
+        );
+
+        runtime.plan_catch_up(overdue + 600_000).await.unwrap();
+
+        let now = overdue + 600_000;
+        assert_eq!(runtime.due(now, 32).await.unwrap().len(), 2);
+        let deferred = runtime.deferred.lock().unwrap().clone();
+        assert_eq!(deferred.len(), 6);
+        assert!(deferred.values().all(|until| *until > now));
+    }
+
+    /// A run that has been going far too long is flagged once, not every pass.
+    #[tokio::test]
+    async fn a_run_that_takes_too_long_is_flagged_once() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let runtime = runtime(database, base("stalled")).await;
+        let started = now_ms() - 400_000;
+        runtime.mark_inflight("c1", started, true, started);
+
+        runtime.watch_stalled(started + 400_000);
+        let warned = runtime
+            .inflight
+            .lock()
+            .unwrap()
+            .values()
+            .all(|run| run.warned);
+        assert!(warned, "a run over the limit must be flagged");
     }
 
     /// The loop fires a job that is already due straight away, without waiting
@@ -943,6 +1223,12 @@ mod tests {
             output_limit: 1024,
             max_failures: 7,
             max_concurrent_shells: 3,
+            recheck_secs: 15,
+            stalled_after_secs: 600,
+            top_of_hour_stagger_secs: 0,
+            catchup_limit: 2,
+            catchup_stagger_ms: 1_000,
+            catchup_agent_delay_secs: 30,
         };
         let settings = CronSettings::from(&config);
         assert_eq!(settings.tick, Duration::from_secs(5));
@@ -950,5 +1236,11 @@ mod tests {
         assert_eq!(settings.output_limit, 1024);
         assert_eq!(settings.max_failures, 7);
         assert_eq!(settings.max_concurrent_shells, 3);
+        assert_eq!(settings.recheck, Duration::from_secs(15));
+        assert_eq!(settings.stalled_after, Duration::from_secs(600));
+        assert_eq!(settings.top_of_hour_stagger, Duration::ZERO);
+        assert_eq!(settings.catchup_limit, 2);
+        assert_eq!(settings.catchup_stagger, Duration::from_millis(1_000));
+        assert_eq!(settings.catchup_agent_delay, Duration::from_secs(30));
     }
 }

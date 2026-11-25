@@ -28,6 +28,30 @@ pub struct CronConfig {
     /// wait for a slot instead of being skipped.
     #[serde(default = "default_max_concurrent_shells")]
     pub max_concurrent_shells: usize,
+    /// While a run is still going, the ticker wakes at least this often so a
+    /// wedged run is noticed instead of waited on forever.
+    #[serde(default = "default_recheck_secs")]
+    pub recheck_secs: u64,
+    /// A run that has been going this long is logged as stalled. It is not
+    /// killed here: a stuck command is what `shell_timeout_secs` is for.
+    #[serde(default = "default_stalled_after_secs")]
+    pub stalled_after_secs: u64,
+    /// Jobs scheduled on the hour ("0 * * * *", "0 9 * * *") are spread over
+    /// this many seconds, deterministically per job, so several of them do not
+    /// all start in the same second. Zero fires them exactly on time.
+    #[serde(default = "default_top_of_hour_stagger_secs")]
+    pub top_of_hour_stagger_secs: u64,
+    /// After a restart, how many already-due jobs fire straight away. The rest
+    /// are spread out below, so a long outage does not fire everything at once.
+    #[serde(default = "default_catchup_limit")]
+    pub catchup_limit: usize,
+    /// Gap between the extra catch-up firings, in milliseconds.
+    #[serde(default = "default_catchup_stagger_ms")]
+    pub catchup_stagger_ms: u64,
+    /// Extra delay before a missed `task` job (one that starts a worker) is
+    /// caught up: a worker costs far more than a reminder.
+    #[serde(default = "default_catchup_agent_delay_secs")]
+    pub catchup_agent_delay_secs: u64,
 }
 
 fn default_enabled() -> bool {
@@ -54,6 +78,30 @@ fn default_max_concurrent_shells() -> usize {
     2
 }
 
+fn default_recheck_secs() -> u64 {
+    60
+}
+
+fn default_stalled_after_secs() -> u64 {
+    300
+}
+
+fn default_top_of_hour_stagger_secs() -> u64 {
+    300
+}
+
+fn default_catchup_limit() -> usize {
+    5
+}
+
+fn default_catchup_stagger_ms() -> u64 {
+    5_000
+}
+
+fn default_catchup_agent_delay_secs() -> u64 {
+    120
+}
+
 impl Default for CronConfig {
     fn default() -> Self {
         Self {
@@ -63,6 +111,12 @@ impl Default for CronConfig {
             output_limit: default_output_limit(),
             max_failures: default_max_failures(),
             max_concurrent_shells: default_max_concurrent_shells(),
+            recheck_secs: default_recheck_secs(),
+            stalled_after_secs: default_stalled_after_secs(),
+            top_of_hour_stagger_secs: default_top_of_hour_stagger_secs(),
+            catchup_limit: default_catchup_limit(),
+            catchup_stagger_ms: default_catchup_stagger_ms(),
+            catchup_agent_delay_secs: default_catchup_agent_delay_secs(),
         }
     }
 }
@@ -84,6 +138,15 @@ impl CronConfig {
         if self.max_concurrent_shells == 0 {
             bail!("cron.max_concurrent_shells must be greater than zero");
         }
+        if self.recheck_secs == 0 {
+            bail!("cron.recheck_secs must be greater than zero");
+        }
+        if self.stalled_after_secs == 0 {
+            bail!("cron.stalled_after_secs must be greater than zero");
+        }
+        if self.catchup_stagger_ms == 0 {
+            bail!("cron.catchup_stagger_ms must be greater than zero");
+        }
         Ok(())
     }
 }
@@ -101,6 +164,12 @@ mod tests {
         assert_eq!(config.output_limit, 4096);
         assert_eq!(config.max_failures, 3);
         assert_eq!(config.max_concurrent_shells, 2);
+        assert_eq!(config.recheck_secs, 60);
+        assert_eq!(config.stalled_after_secs, 300);
+        assert_eq!(config.top_of_hour_stagger_secs, 300);
+        assert_eq!(config.catchup_limit, 5);
+        assert_eq!(config.catchup_stagger_ms, 5_000);
+        assert_eq!(config.catchup_agent_delay_secs, 120);
     }
 
     #[test]
