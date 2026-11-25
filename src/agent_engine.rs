@@ -304,6 +304,20 @@ impl AgentEngine {
 
         let error = self.drive(&mut state).await.err();
 
+        // A turn that failed never answered the messages it claimed, so they go
+        // back into the queue. A turn that succeeded keeps them held until its
+        // caller has written the transcript, then commits them.
+        if error.is_some()
+            && let Some(inbox) = inbox
+            && let Err(settle) = inbox.restore().await
+        {
+            warn!(
+                target: "inbox",
+                "putting back the messages {} claimed failed: {settle:#}",
+                inbox.session_key()
+            );
+        }
+
         let status = match error {
             Some(source) => TurnStatus::Failed(source),
             None => TurnStatus::Complete,
@@ -356,7 +370,13 @@ impl AgentEngine {
             // follow-up, a finished job, a timer) joins the transcript here, so
             // the model sees it at this step instead of after the whole turn.
             if let Some(inbox) = state.inbox {
-                let claimed = inbox.claim();
+                let claimed = match inbox.claim().await {
+                    Ok(claimed) => claimed,
+                    Err(error) => {
+                        warn!(target: "inbox", "claiming messages failed: {error:#}");
+                        Vec::new()
+                    }
+                };
                 if !claimed.is_empty() {
                     let mut steps = std::mem::take(&mut state.steps);
                     for message in &claimed {
@@ -634,8 +654,10 @@ impl AgentEngine {
             // New input landed while this step was in flight: the turn is not
             // done answering yet, so keep it alive for one more step. The
             // budget keeps a chatty thread from pinning the turn forever.
-            let more = state.inbox.is_some_and(|inbox| inbox.has_pending_step())
-                && extra < MAX_INJECTIONS_PER_TURN;
+            let more = match state.inbox {
+                Some(inbox) => inbox.has_pending_step().await && extra < MAX_INJECTIONS_PER_TURN,
+                None => false,
+            };
             if more {
                 extra += 1;
                 continue;

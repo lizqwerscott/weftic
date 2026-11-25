@@ -1,217 +1,209 @@
-//! Inputs that arrive while a turn is already running.
+//! The inbox a running session claims between steps (full duplex).
 //!
-//! A turn claims these at step boundaries only, so a message that arrives
-//! mid-turn is seen by the next model call instead of waiting for the whole
-//! turn to finish (`docs/architecture.md` §12.7). The queues mirror the two
-//! questions a caller can ask: "this turn should see it next" (`next_step`)
-//! and "this is the next turn's work" (`next_turn`).
+//! The queue lives in the database, not in memory: a turn that claims messages
+//! and then crashes must not take them with it. Claiming marks rows so no other
+//! claim sees them; `commit` forgets them once the turn is written, `restore`
+//! puts them back when it is not. Restarting the process un-claims whatever was
+//! in flight — at-least-once beats a silent loss.
 
-use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use anyhow::Result;
 use genai::chat::ChatMessage;
 
-/// How many messages may pile up for the next step before they are pushed to
-/// the next turn instead. A burst bigger than this is a backlog, not a
-/// conversation, and the turn boundary is a safer place for it.
+use crate::database::Database;
+use crate::database::inbox::{STEP, TURN};
+use crate::event::EventId;
+
+/// How many step messages one claim may take. A burst of forty messages in one
+/// chat becomes four steps' worth, not forty messages in one prompt.
 pub const MAX_STEP_QUEUE: usize = 32;
 
-/// How many times one turn may extend itself past `max_iterations` because new
-/// input arrived. Without a cap a chatty thread could keep one turn alive
-/// forever, which is exactly what the fuse exists to prevent.
+/// How many times one turn may be extended by a mid-turn message. Without this
+/// a chatty group keeps a worker running forever.
 pub const MAX_INJECTIONS_PER_TURN: usize = 10;
 
-#[derive(Default)]
-pub struct Inbox {
-    next_step: VecDeque<ChatMessage>,
-    next_turn: VecDeque<ChatMessage>,
-}
-
-impl Inbox {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Something the running turn should see at its next step (a human
-    /// follow-up, a correction). Overflows into the next turn.
-    pub fn steer(&mut self, message: ChatMessage) {
-        self.push_step(message);
-    }
-
-    /// An asynchronous result (a finished job, a timer). Same queue as
-    /// [`Inbox::steer`]; it exists separately because it does not ask anyone
-    /// to wake up.
-    pub fn inject(&mut self, message: ChatMessage) {
-        self.push_step(message);
-    }
-
-    /// Work for the next turn (a fresh batch of thread events).
-    pub fn followup(&mut self, message: ChatMessage) {
-        self.next_turn.push_back(message);
-    }
-
-    fn push_step(&mut self, message: ChatMessage) {
-        if self.next_step.len() >= MAX_STEP_QUEUE {
-            self.next_turn.push_back(message);
-        } else {
-            self.next_step.push_back(message);
-        }
-    }
-
-    /// Everything the running turn should see at its next step. Turn messages
-    /// stay queued: starting them is the loop's job (`take_one`), not a step's.
-    pub fn claim(&mut self) -> Vec<ChatMessage> {
-        self.next_step.drain(..).collect()
-    }
-
-    /// One message to start a turn with: queued turns first, then whatever is
-    /// waiting for a step (a message that arrived while no turn was running).
-    pub fn take_one(&mut self) -> Option<ChatMessage> {
-        self.next_turn
-            .pop_front()
-            .or_else(|| self.next_step.pop_front())
-    }
-
-    pub fn has_pending_step(&self) -> bool {
-        !self.next_step.is_empty()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.next_step.is_empty() && self.next_turn.is_empty()
-    }
-
-    pub fn step_len(&self) -> usize {
-        self.next_step.len()
-    }
-
-    pub fn turn_len(&self) -> usize {
-        self.next_turn.len()
-    }
-}
-
-/// The queue shared between the session that runs turns and the callers that
-/// deliver into it. Every operation is short and lock-scoped: a turn never
-/// holds the lock across a model call.
-#[derive(Default)]
+/// A session's queue, shared by the host that fills it and the turn that drains
+/// it.
 pub struct SharedInbox {
-    inner: Mutex<Inbox>,
+    database: Arc<Database>,
+    session_key: String,
+    /// Rows this turn has claimed but not committed yet.
+    held: Mutex<Vec<i64>>,
 }
 
 impl SharedInbox {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(database: Arc<Database>, session_key: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            database,
+            session_key: session_key.into(),
+            held: Mutex::new(Vec::new()),
+        })
     }
 
-    pub fn steer(&self, message: ChatMessage) {
-        self.lock().steer(message);
+    pub fn session_key(&self) -> &str {
+        &self.session_key
     }
 
-    pub fn inject(&self, message: ChatMessage) {
-        self.lock().inject(message);
+    /// A message that belongs to the turn already running.
+    pub async fn steer(&self, body: impl Into<String>, event_id: Option<EventId>) -> Result<bool> {
+        self.queue(STEP, body.into(), event_id).await
     }
 
-    pub fn followup(&self, message: ChatMessage) {
-        self.lock().followup(message);
+    /// An asynchronous result (a finished job, a timer) for the running turn.
+    pub async fn inject(&self, body: impl Into<String>, event_id: Option<EventId>) -> Result<bool> {
+        self.queue(STEP, body.into(), event_id).await
     }
 
-    pub fn claim(&self) -> Vec<ChatMessage> {
-        self.lock().claim()
+    /// A message that starts the next turn.
+    pub async fn followup(
+        &self,
+        body: impl Into<String>,
+        event_id: Option<EventId>,
+    ) -> Result<bool> {
+        self.queue(TURN, body.into(), event_id).await
     }
 
-    pub fn take_one(&self) -> Option<ChatMessage> {
-        self.lock().take_one()
+    async fn queue(&self, target: &str, body: String, event_id: Option<EventId>) -> Result<bool> {
+        let now = crate::database::inbox::now_ms();
+        self.database
+            .enqueue_message(&self.session_key, target, &body, "message", event_id, now)
+            .await
     }
 
-    pub fn has_pending_step(&self) -> bool {
-        self.lock().has_pending_step()
+    /// Take the step messages for the next model request.
+    pub async fn claim(&self) -> Result<Vec<ChatMessage>> {
+        let now = crate::database::inbox::now_ms();
+        let rows = self
+            .database
+            .claim_messages(&self.session_key, STEP, MAX_STEP_QUEUE, now)
+            .await?;
+        self.remember(&rows);
+        Ok(rows
+            .into_iter()
+            .map(|row| ChatMessage::user(row.body))
+            .collect())
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.lock().is_empty()
+    /// Take one message for the next turn, preferring queued turns over a step
+    /// message that was left over (a turn ended before it could be injected).
+    pub async fn take_one(&self) -> Result<Option<ChatMessage>> {
+        let now = crate::database::inbox::now_ms();
+        for target in [TURN, STEP] {
+            let rows = self
+                .database
+                .claim_messages(&self.session_key, target, 1, now)
+                .await?;
+            if let Some(row) = rows.into_iter().next() {
+                self.remember(std::slice::from_ref(&row));
+                return Ok(Some(ChatMessage::user(row.body)));
+            }
+        }
+        Ok(None)
     }
 
-    pub fn step_len(&self) -> usize {
-        self.lock().step_len()
+    /// Whether the running turn still owes a step to a waiting message.
+    pub async fn has_pending_step(&self) -> bool {
+        match self.database.pending_count(&self.session_key, STEP).await {
+            Ok(count) => count > 0,
+            Err(error) => {
+                tracing::warn!(target: "inbox", "counting pending messages failed: {error:#}");
+                false
+            }
+        }
     }
 
-    pub fn turn_len(&self) -> usize {
-        self.lock().turn_len()
+    /// The turn is written: forget what it claimed.
+    pub async fn commit(&self) -> Result<()> {
+        let ids = std::mem::take(&mut *self.held.lock().unwrap());
+        self.database.ack_messages(&ids).await
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inbox> {
-        self.inner.lock().unwrap_or_else(|error| error.into_inner())
+    /// The turn did not finish: let the next one see the same messages.
+    pub async fn restore(&self) -> Result<()> {
+        let ids = std::mem::take(&mut *self.held.lock().unwrap());
+        self.database.restore_messages(&ids).await.map(|_| ())
+    }
+
+    /// Drop everything queued for this session (its worker is gone).
+    pub async fn clear(&self) -> Result<usize> {
+        self.held.lock().unwrap().clear();
+        self.database.clear_messages(&self.session_key).await
+    }
+
+    fn remember(&self, rows: &[crate::database::inbox::PendingMessage]) {
+        let mut held = self.held.lock().unwrap();
+        held.extend(rows.iter().map(|row| row.id));
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn user(text: &str) -> ChatMessage {
-        ChatMessage::user(text)
+    async fn queue() -> Arc<SharedInbox> {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        SharedInbox::new(database, "agent:main:worker:w1")
     }
 
-    fn texts(messages: &[ChatMessage]) -> Vec<String> {
-        messages
-            .iter()
-            .map(|message| message.content.texts().join(""))
-            .collect()
-    }
-
-    #[test]
-    fn a_claim_takes_every_step_message_and_leaves_the_turns_alone() {
-        let mut inbox = Inbox::new();
-        inbox.followup(user("新的一批"));
-        inbox.steer(user("插一句"));
-        inbox.inject(user("job 跑完了"));
-
-        assert_eq!(
-            texts(&inbox.claim()),
-            vec!["插一句".to_string(), "job 跑完了".to_string()]
+    #[tokio::test]
+    async fn a_steered_message_joins_the_step_that_claims_it() {
+        let inbox = queue().await;
+        inbox.steer("插一句", Some(EventId(9))).await.unwrap();
+        let claimed = inbox.claim().await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].content.texts(), vec!["插一句"]);
+        assert!(
+            !inbox.has_pending_step().await,
+            "a claimed message is no longer waiting"
         );
-        assert_eq!(inbox.turn_len(), 1);
-        assert!(!inbox.has_pending_step());
     }
 
-    #[test]
-    fn a_flood_waits_for_the_next_turn_instead_of_growing_without_bound() {
-        let mut inbox = Inbox::new();
-        for index in 0..MAX_STEP_QUEUE {
-            inbox.steer(user(&format!("m{index}")));
-        }
-        inbox.steer(user("overflow"));
-
-        assert_eq!(inbox.step_len(), MAX_STEP_QUEUE);
-        assert_eq!(inbox.turn_len(), 1);
-        let claimed = texts(&inbox.claim());
-        assert_eq!(claimed.len(), MAX_STEP_QUEUE);
-        assert_eq!(claimed.first().map(String::as_str), Some("m0"));
+    #[tokio::test]
+    async fn a_committed_message_is_gone_for_good() {
+        let inbox = queue().await;
+        inbox.steer("插一句", None).await.unwrap();
+        inbox.claim().await.unwrap();
+        inbox.commit().await.unwrap();
+        assert!(inbox.claim().await.unwrap().is_empty());
     }
 
-    #[test]
-    fn take_one_prefers_queued_turns_over_waiting_steps() {
-        let mut inbox = Inbox::new();
-        inbox.steer(user("先说了一句"));
-        inbox.followup(user("派了活"));
-
-        assert_eq!(
-            texts(&[inbox.take_one().unwrap()]),
-            vec!["派了活".to_string()]
-        );
-        assert_eq!(
-            texts(&[inbox.take_one().unwrap()]),
-            vec!["先说了一句".to_string()]
-        );
-        assert!(inbox.take_one().is_none());
+    #[tokio::test]
+    async fn a_turn_message_waits_for_the_next_turn() {
+        let inbox = queue().await;
+        inbox.followup("下一件事", None).await.unwrap();
+        assert!(inbox.claim().await.unwrap().is_empty());
+        let next = inbox.take_one().await.unwrap().expect("the turn message");
+        assert_eq!(next.content.texts(), vec!["下一件事"]);
     }
 
-    #[test]
-    fn a_shared_inbox_hands_the_same_messages_to_anybody_who_claims() {
-        let inbox = SharedInbox::new();
-        inbox.steer(user("插话"));
-        assert!(inbox.has_pending_step());
-        assert_eq!(texts(&inbox.claim()), vec!["插话".to_string()]);
-        assert!(!inbox.has_pending_step());
-        assert!(inbox.is_empty());
+    #[tokio::test]
+    async fn a_restart_delivers_claimed_messages_again() {
+        let inbox = queue().await;
+        inbox.steer("插一句", Some(EventId(9))).await.unwrap();
+        assert_eq!(inbox.claim().await.unwrap().len(), 1);
+
+        // The process died before the turn was written: on restart nothing may
+        // stay claimed.
+        let database = inbox.database.clone();
+        assert_eq!(database.restore_all_messages(None).await.unwrap(), 1);
+        let again = SharedInbox::new(database, "agent:main:worker:w1");
+        assert_eq!(again.claim().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_same_event_queues_once() {
+        let inbox = queue().await;
+        assert!(inbox.steer("插一句", Some(EventId(9))).await.unwrap());
+        assert!(!inbox.steer("插一句", Some(EventId(9))).await.unwrap());
+        assert_eq!(inbox.claim().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn clearing_a_session_drops_what_was_queued() {
+        let inbox = queue().await;
+        inbox.steer("插一句", None).await.unwrap();
+        inbox.followup("下一件事", None).await.unwrap();
+        assert_eq!(inbox.clear().await.unwrap(), 2);
+        assert!(inbox.claim().await.unwrap().is_empty());
     }
 }

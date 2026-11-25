@@ -12,6 +12,7 @@ pub mod chats;
 pub mod decisions;
 pub mod events;
 pub mod identities;
+pub mod inbox;
 pub mod jobs;
 pub mod ledger;
 pub mod media;
@@ -90,6 +91,7 @@ impl Database {
         database.init_scope_schema().await?;
         database.init_memory_schema().await?;
         database.init_transcript_schema().await?;
+        database.init_inbox_schema().await?;
         database.init_call_metrics_schema().await?;
         database.init_threads_schema().await?;
         database.init_workers_schema().await?;

@@ -61,7 +61,6 @@ pub struct WorkerManager {
     inboxes: Mutex<HashMap<String, mpsc::Sender<WorkerInput>>>,
     /// The queue a running turn reads at each step boundary. A message that
     /// arrives mid-turn is steered here instead of waiting for the turn to end.
-    queues: Mutex<HashMap<String, Arc<crate::session::inbox::SharedInbox>>>,
     /// Workers whose turn is running right now: that is what decides whether a
     /// delivery is steered into the running turn or starts the next one.
     busy: Mutex<std::collections::HashSet<String>>,
@@ -179,7 +178,6 @@ impl WorkerManager {
             engine: std::sync::OnceLock::new(),
             router: std::sync::OnceLock::new(),
             inboxes: Mutex::new(HashMap::new()),
-            queues: Mutex::new(HashMap::new()),
             busy: Mutex::new(std::collections::HashSet::new()),
             idle_timeout,
             settle,
@@ -411,11 +409,8 @@ impl WorkerManager {
         // drop the event for that worker.
         let (tx, rx) = mpsc::channel::<WorkerInput>(32);
         self.inboxes.lock().unwrap().insert(id.clone(), tx);
-        let queue = Arc::new(crate::session::inbox::SharedInbox::new());
-        self.queues
-            .lock()
-            .unwrap()
-            .insert(id.clone(), queue.clone());
+        let queue =
+            crate::session::inbox::SharedInbox::new(self.database.clone(), session_key.clone());
         if let Err(error) = self
             .database
             .create_worker(&WorkerRecord {
@@ -507,7 +502,7 @@ impl WorkerManager {
         };
         let mut delivered = 0;
         for worker_id in subscribers {
-            if !self.push(&worker_id, &text) {
+            if !self.push(&worker_id, &text).await {
                 continue;
             }
             delivered += 1;
@@ -527,7 +522,7 @@ impl WorkerManager {
         event_id: EventId,
         classifiable: bool,
     ) -> bool {
-        if !self.push(worker_id, &text) {
+        if !self.push(worker_id, &text).await {
             return false;
         }
         self.mark_delivered(worker_id, thread, event_id, classifiable)
@@ -538,11 +533,20 @@ impl WorkerManager {
     /// Hand one input to a worker: steered into the running turn when there is
     /// one, otherwise queued as that worker's next turn. False when the worker
     /// is gone (or its wake channel is full).
-    fn push(&self, worker_id: &str, text: &str) -> bool {
-        let busy = self.busy.lock().unwrap().contains(worker_id);
-        if busy && let Some(queue) = self.queues.lock().unwrap().get(worker_id) {
-            queue.steer(ChatMessage::user(text));
-            return true;
+    async fn push(&self, worker_id: &str, text: &str) -> bool {
+        if self.busy.lock().unwrap().contains(worker_id) {
+            let Ok(Some(record)) = self.database.worker(worker_id).await else {
+                return false;
+            };
+            let queue =
+                crate::session::inbox::SharedInbox::new(self.database.clone(), record.session_key);
+            return queue
+                .steer(text.to_string(), None)
+                .await
+                .unwrap_or_else(|error| {
+                    warn!(target: "worker", "steering into {worker_id} failed: {error:#}");
+                    false
+                });
         }
         let Some(inbox) = self.inboxes.lock().unwrap().get(worker_id).cloned() else {
             return false;
@@ -555,10 +559,10 @@ impl WorkerManager {
     }
 
     /// Drop every runtime handle for a worker that is going away: the wake
-    /// channel, its step queue, and the busy flag.
+    /// channel and the busy flag. Its queued messages live in the database and
+    /// are cleared by the turn loop that knows the session key.
     fn drop_inbox(&self, id: &str) {
         self.inboxes.lock().unwrap().remove(id);
-        self.queues.lock().unwrap().remove(id);
         self.busy.lock().unwrap().remove(id);
     }
 
@@ -1033,11 +1037,10 @@ impl WorkerManager {
 
         let (tx, rx) = mpsc::channel::<WorkerInput>(32);
         self.inboxes.lock().unwrap().insert(id.to_string(), tx);
-        let queue = Arc::new(crate::session::inbox::SharedInbox::new());
-        self.queues
-            .lock()
-            .unwrap()
-            .insert(id.to_string(), queue.clone());
+        let queue = crate::session::inbox::SharedInbox::new(
+            self.database.clone(),
+            format!("agent:main:worker:{id}"),
+        );
         let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
         if !self.database.wake_worker(id, &home_scope, now).await? {
             self.drop_inbox(id);
@@ -1506,6 +1509,12 @@ impl WorkerManager {
                     {
                         warn!(target: "worker", "persisting worker {id} usage failed: {error:#}");
                     }
+                    // The turn that claimed those messages is on disk now, so
+                    // the queue can forget them. A crash before this line means
+                    // they are delivered once more, not lost.
+                    if let Err(error) = queue.commit().await {
+                        warn!(target: "worker", "committing worker {id} inbox failed: {error:#}");
+                    }
                     last_said = last_assistant_text(&turn);
                     session.append_turn(turn);
                     if let Err(error) = self.database.touch_worker(&id, now).await {
@@ -1537,10 +1546,16 @@ impl WorkerManager {
             }
             // A message that landed after the last step claimed its queue is
             // this worker's next turn, not a lost one.
-            if let Some(message) = queue.take_one() {
-                next = Some(WorkerInput {
-                    text: message.content.texts().join("\n"),
-                });
+            match queue.take_one().await {
+                Ok(Some(message)) => {
+                    next = Some(WorkerInput {
+                        text: message.content.texts().join("\n"),
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(target: "worker", "reading worker {id} inbox failed: {error:#}");
+                }
             }
         }
 
@@ -1555,6 +1570,9 @@ impl WorkerManager {
             self.finish(&id, status).await;
         }
         self.drop_inbox(&id);
+        if let Err(error) = queue.clear().await {
+            warn!(target: "worker", "clearing worker {id} inbox failed: {error:#}");
+        }
         if let Err(error) = self.database.unsubscribe_all(&id).await {
             warn!(target: "worker", "unsubscribing worker {id} failed: {error:#}");
         }

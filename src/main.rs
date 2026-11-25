@@ -62,6 +62,15 @@ async fn main() -> Result<()> {
     }
 
     let database = Arc::new(Database::new(config.storage.db_path()).await?);
+    // Messages a crashed turn had claimed are delivered once more rather than
+    // lost: at-least-once is the promise the inbox makes.
+    match database.restore_all_messages(None).await {
+        Ok(restored) if restored > 0 => {
+            info!("{restored} message(s) left claimed by a previous run were put back")
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!("restoring claimed messages failed: {error:#}"),
+    }
     // Before any channel starts: move old chat directories under the scoped
     // layout and archive what cannot be attributed.
     weftic::migration::migrate_workspaces(&config.workspace.base, &database).await?;
