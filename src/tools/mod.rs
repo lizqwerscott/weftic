@@ -2,6 +2,7 @@ pub mod admin;
 pub mod attach;
 pub mod bash;
 pub mod close;
+pub mod cron;
 pub mod decline;
 pub mod dispatch;
 pub mod files;

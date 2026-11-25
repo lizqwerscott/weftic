@@ -234,6 +234,20 @@ impl Database {
         .await
     }
 
+    /// A run that got through clears the failure streak; only the host's own
+    /// errors add to it, so the two counters live in different places.
+    pub async fn reset_cron_failures(&self, id: &str) -> Result<()> {
+        let id = id.to_owned();
+        self.write(move |conn| {
+            conn.execute(
+                "UPDATE cron_job SET fail_count = 0 WHERE id = ?1",
+                params![id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn reschedule_cron(
         &self,
         id: &str,
@@ -246,10 +260,20 @@ impl Database {
         self.write(move |conn| {
             conn.execute(
                 "UPDATE cron_job SET next_run_at = ?2, last_run_at = ?3,
-                        last_result = ?4, fail_count = 0
+                        last_result = ?4
                  WHERE id = ?1",
                 params![id, next_run_at, last_run_at, last_result],
             )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn remove_cron(&self, id: &str) -> Result<()> {
+        let id = id.to_owned();
+        self.write(move |conn| {
+            conn.execute("DELETE FROM cron_job WHERE id = ?1", params![id])?;
+            conn.execute("DELETE FROM cron_run WHERE job_id = ?1", params![id])?;
             Ok(())
         })
         .await

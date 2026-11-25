@@ -112,7 +112,7 @@ impl Schedule {
         // Sunday is 0 in cron; `time` uses Monday = 1 .. Sunday = 7.
         let weekday = match at.weekday() {
             time::Weekday::Sunday => 0,
-            other => other.number_days_from_monday() as u8 + 1,
+            other => other.number_days_from_monday() + 1,
         };
         let dow = self.weekdays & (1 << weekday) != 0;
         match (self.day_restricted, self.weekday_restricted) {

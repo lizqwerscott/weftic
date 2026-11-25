@@ -30,6 +30,7 @@ pub mod clock;
 pub mod command;
 pub mod config;
 pub mod context;
+pub mod cron_runtime;
 pub mod database;
 pub mod event;
 pub mod identity;

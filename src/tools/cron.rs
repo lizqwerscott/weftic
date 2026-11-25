@@ -1,0 +1,376 @@
+//! cron: the router's own repeating jobs.
+//!
+//! A job is a decision the router already made once, stored so the host can
+//! carry it out on time: run a command, say a line, or start a worker. The
+//! tool only writes rows; the cron runtime does the firing.
+
+use std::sync::Arc;
+
+use anyhow::{Result, bail};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::clock::Clock;
+use crate::database::Database;
+use crate::database::crons::CronJob;
+use crate::permissions::ToolGroup;
+use crate::schedule::Schedule;
+use crate::thread::ThreadId;
+use crate::tools::{BoxedFuture, Tool, ToolContext};
+
+/// How many jobs one scope may keep. A router that schedules more than this
+/// is almost certainly looping on its own reminders.
+const MAX_JOBS_PER_SCOPE: usize = 50;
+
+pub struct CronTool {
+    database: Arc<Database>,
+    clock: Clock,
+}
+
+impl CronTool {
+    pub fn new(database: Arc<Database>, clock: Clock) -> Self {
+        Self { database, clock }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CronArgs {
+    /// add, list, enable, disable or remove
+    pub action: String,
+    /// The job id, for enable / disable / remove.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Five-field cron expression: minute hour day month weekday.
+    #[serde(default)]
+    pub schedule: Option<String>,
+    /// shell, remind or task.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// kind=shell: the command to run.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// kind=shell: a script inside the scope workspace instead of a command.
+    #[serde(default)]
+    pub script: Option<String>,
+    /// kind=shell with script: the interpreter, bash by default.
+    #[serde(default)]
+    pub interpreter: Option<String>,
+    /// Where the command runs, relative to the workspace; defaults to its root.
+    #[serde(default)]
+    pub workdir: Option<String>,
+    /// kind=remind: the line the router should say.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// kind=task: what the worker is being started to do.
+    #[serde(default)]
+    pub brief: Option<String>,
+    /// A short label for lists.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// When the router hears about a run: always, on_failure, on_change, never.
+    #[serde(default)]
+    pub notify: Option<String>,
+    /// The chat thread this job reports into; its target is where results go.
+    #[serde(default)]
+    pub thread: Option<String>,
+}
+
+fn trimmed(raw: &Option<String>) -> Option<String> {
+    raw.as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn notify_for(kind: &str, raw: Option<&str>) -> Result<String> {
+    let notify = match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
+        Some(notify) => notify.to_owned(),
+        // A shell job that prints the same thing every hour would otherwise
+        // wake the router on every tick; a reminder has nothing to compare.
+        None => match kind {
+            "shell" => "on_failure".to_owned(),
+            _ => "always".to_owned(),
+        },
+    };
+    if !matches!(
+        notify.as_str(),
+        "always" | "on_failure" | "on_change" | "never"
+    ) {
+        bail!("notify must be always, on_failure, on_change or never, got {notify:?}");
+    }
+    Ok(notify)
+}
+
+fn job_line(job: &CronJob) -> String {
+    let state = if job.enabled { "on" } else { "off" };
+    let notify = if job.notify.is_empty() {
+        "-"
+    } else {
+        job.notify.as_str()
+    };
+    format!(
+        "{} · {} · notify={} · {} · next {}",
+        job.id,
+        state,
+        notify,
+        job.describe(),
+        job.next_run_at
+    )
+}
+
+impl Tool for CronTool {
+    type Args = CronArgs;
+    const NAME: &'static str = "cron";
+    const GROUP: ToolGroup = ToolGroup::Supervisor;
+
+    fn description(&self) -> &str {
+        "Schedule repeating work for this scope: run a shell command, say a line at a fixed time, or start a worker on a schedule. Jobs are yours alone and survive restarts; every firing comes back to you as an event you can answer or ignore."
+    }
+
+    fn system_description(&self) -> &str {
+        "cron stores a decision you already made so the host can repeat it: kind=shell runs a command in this scope's workspace and tells you its exit code and output, kind=remind hands you a line to say, and kind=task starts a worker with brief and gives it a new thread rooted at the scheduled event. Schedule is a standard five-field cron expression (minute hour day month weekday) evaluated in the configured time zone: 0 9 * * 1-5 is weekdays at 09:00, */30 * * * * every half hour. notify decides when a run reaches you: every run, only failures, only when the output changed, or never (the run is still recorded). A job that fails three times in a row is disabled and you are told. Nothing fires while the process is down; on restart a missed schedule runs once, never the backlog."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["add", "list", "enable", "disable", "remove"], "description": "what to do"},
+                "id": {"type": "string", "description": "job id, for enable / disable / remove"},
+                "schedule": {"type": "string", "description": "five-field cron expression, like 0 9 * * 1-5"},
+                "kind": {"type": "string", "enum": ["shell", "remind", "task"], "description": "what to run when it fires"},
+                "command": {"type": "string", "description": "kind=shell: the command"},
+                "script": {"type": "string", "description": "kind=shell: a script path inside the workspace"},
+                "interpreter": {"type": "string", "description": "kind=shell with script: bash by default"},
+                "workdir": {"type": "string", "description": "where the command runs, relative to the workspace root"},
+                "text": {"type": "string", "description": "kind=remind: the line to say"},
+                "brief": {"type": "string", "description": "kind=task: what the worker should do"},
+                "name": {"type": "string", "description": "short label for lists"},
+                "notify": {"type": "string", "enum": ["always", "on_failure", "on_change", "never"], "description": "when a run reaches you"},
+                "thread": {"type": "string", "description": "the chat thread this job reports into"}
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        })
+    }
+
+    fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let action = args.action.trim();
+            match action {
+                "list" => {
+                    let jobs = self.database.crons_for_scope(&ctx.scope).await?;
+                    if jobs.is_empty() {
+                        return Ok("no cron jobs in this scope".to_owned());
+                    }
+                    let lines: Vec<String> = jobs.iter().map(job_line).collect();
+                    return Ok(lines.join("\n"));
+                }
+                "enable" | "disable" | "remove" => {
+                    let id = trimmed(&args.id)
+                        .ok_or_else(|| anyhow::anyhow!("cron {action} needs an id"))?;
+                    let Some(job) = self.database.cron_job(&id).await? else {
+                        bail!("no cron job {id:?} in this scope");
+                    };
+                    if job.scope != ctx.scope {
+                        bail!("cron job {id:?} belongs to another scope");
+                    }
+                    if action == "remove" {
+                        self.database.remove_cron(&id).await?;
+                        return Ok(format!("removed {id}"));
+                    }
+                    let enabled = action == "enable";
+                    self.database.set_cron_enabled(&id, enabled).await?;
+                    return Ok(format!(
+                        "{id} is now {}",
+                        if enabled { "on" } else { "off" }
+                    ));
+                }
+                "add" => {}
+                other => {
+                    bail!("cron action must be add, list, enable, disable or remove, got {other:?}")
+                }
+            }
+
+            let schedule_text = trimmed(&args.schedule)
+                .ok_or_else(|| anyhow::anyhow!("cron add needs a schedule, like 0 9 * * 1-5"))?;
+            let schedule = Schedule::parse(&schedule_text)?;
+            let kind = trimmed(&args.kind)
+                .ok_or_else(|| anyhow::anyhow!("cron add needs a kind: shell, remind or task"))?;
+            let thread_text = trimmed(&args.thread).ok_or_else(|| {
+                anyhow::anyhow!("cron add needs a thread: the chat this job reports into")
+            })?;
+            let thread = ThreadId::from(thread_text.as_str());
+            if self.database.thread_target(&thread).await?.is_none() {
+                bail!(
+                    "thread {thread_text:?} has no delivery target; schedule from a chat that exists"
+                );
+            }
+
+            let (command, script, interpreter, prompt, brief) = match kind.as_str() {
+                "shell" => {
+                    let command = trimmed(&args.command);
+                    let script = trimmed(&args.script);
+                    if command.is_some() && script.is_some() {
+                        bail!("cron shell takes a command or a script, not both");
+                    }
+                    if command.is_none() && script.is_none() {
+                        bail!("cron kind shell needs a command or a script");
+                    }
+                    (command, script, trimmed(&args.interpreter), None, None)
+                }
+                "remind" => {
+                    let text = trimmed(&args.text)
+                        .ok_or_else(|| anyhow::anyhow!("cron kind remind needs text to say"))?;
+                    (None, None, None, Some(text), None)
+                }
+                "task" => {
+                    let brief = trimmed(&args.brief)
+                        .ok_or_else(|| anyhow::anyhow!("cron kind task needs a brief"))?;
+                    (None, None, None, None, Some(brief))
+                }
+                other => bail!("cron kind must be shell, remind or task, got {other:?}"),
+            };
+
+            let existing = self.database.crons_for_scope(&ctx.scope).await?;
+            if existing.len() >= MAX_JOBS_PER_SCOPE {
+                bail!("this scope already has {MAX_JOBS_PER_SCOPE} cron jobs; remove one first");
+            }
+
+            let now = (self.clock.now().unix_timestamp_nanos() / 1_000_000) as i64;
+            let next_run_at = schedule.next_after(now, &self.clock)?;
+            let id = format!("c{now}");
+            let notify = notify_for(&kind, args.notify.as_deref())?;
+            let job = CronJob {
+                id: id.clone(),
+                scope: ctx.scope.clone(),
+                kind,
+                command,
+                script_path: script,
+                interpreter,
+                workdir: trimmed(&args.workdir),
+                prompt,
+                brief,
+                name: trimmed(&args.name),
+                origin_thread: Some(thread_text.clone()),
+                created_by: ctx.session_key.as_str().to_owned(),
+                schedule: schedule_text.clone(),
+                timezone: self.clock.label().to_owned(),
+                notify,
+                next_run_at,
+                last_run_at: None,
+                last_result: None,
+                fail_count: 0,
+                enabled: true,
+                created_at: now,
+            };
+            self.database.create_cron(&job).await?;
+
+            Ok(json!({
+                "id": id,
+                "schedule": schedule_text,
+                "next_run_at": next_run_at,
+                "thread": thread_text,
+            })
+            .to_string())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clock() -> Clock {
+        Clock::parse("+08:00").unwrap()
+    }
+
+    async fn tool() -> CronTool {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        CronTool::new(database, clock())
+    }
+
+    async fn call(tool: &CronTool, args: CronArgs) -> String {
+        match tool.call(args, crate::tools::test_context()).await {
+            Ok(answer) => answer,
+            Err(error) => format!("{error:#}"),
+        }
+    }
+
+    fn args(action: &str) -> CronArgs {
+        CronArgs {
+            action: action.to_owned(),
+            id: None,
+            schedule: None,
+            kind: None,
+            command: None,
+            script: None,
+            interpreter: None,
+            workdir: None,
+            text: None,
+            brief: None,
+            name: None,
+            notify: None,
+            thread: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_scope_lists_nothing() {
+        let tool = tool().await;
+        assert_eq!(
+            call(&tool, args("list")).await,
+            "no cron jobs in this scope"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_names_what_is_missing() {
+        let tool = tool().await;
+        assert_eq!(
+            call(&tool, args("add")).await,
+            "cron add needs a schedule, like 0 9 * * 1-5"
+        );
+
+        let mut with_schedule = args("add");
+        with_schedule.schedule = Some("0 9 * * 1-5".to_owned());
+        assert_eq!(
+            call(&tool, with_schedule).await,
+            "cron add needs a kind: shell, remind or task"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_action_is_named_back() {
+        let tool = tool().await;
+        assert_eq!(
+            call(&tool, args("fire")).await,
+            "cron action must be add, list, enable, disable or remove, got \"fire\""
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_job_says_so() {
+        let tool = tool().await;
+        let mut remove = args("remove");
+        remove.id = Some("c9".to_owned());
+        assert_eq!(
+            call(&tool, remove).await,
+            "no cron job \"c9\" in this scope"
+        );
+    }
+
+    #[test]
+    fn notify_defaults_follow_the_kind() {
+        assert_eq!(notify_for("shell", None).unwrap(), "on_failure");
+        assert_eq!(notify_for("remind", None).unwrap(), "always");
+        assert_eq!(notify_for("task", None).unwrap(), "always");
+        assert_eq!(notify_for("shell", Some("never")).unwrap(), "never");
+        assert_eq!(
+            notify_for("task", Some("sometimes"))
+                .unwrap_err()
+                .to_string(),
+            "notify must be always, on_failure, on_change or never, got \"sometimes\""
+        );
+    }
+}

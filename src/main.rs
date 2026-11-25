@@ -18,6 +18,7 @@ use weftic::system_prompt::SystemPromptManager;
 use weftic::tools::ToolRouter;
 use weftic::tools::attach::AttachTool;
 use weftic::tools::close::CloseTaskTool;
+use weftic::tools::cron::CronTool;
 use weftic::tools::decline::DeclineTool;
 use weftic::tools::dispatch::DispatchTool;
 use weftic::tools::handback::HandbackTool;
@@ -137,6 +138,7 @@ async fn main() -> Result<()> {
         tool_router.register(DeclineTool::new(workers.clone()))?;
         tool_router.register(ResumeTaskTool::new(workers.clone()))?;
         tool_router.register(CloseTaskTool::new(workers.clone()))?;
+        tool_router.register(CronTool::new(database.clone(), config.clock))?;
     }
     if config.super_agent.enabled {
         tool_router.register(ReadTriggerTool::new(database.clone()))?;
@@ -255,6 +257,21 @@ async fn main() -> Result<()> {
     });
     if let (Some(workers), Some(routers)) = (&workers, &routers) {
         workers.attach_router(routers.clone())?;
+    }
+
+    // One ticker fires the jobs the router stored, whichever channel they
+    // report into. It needs both halves of the pair, so it only starts when the
+    // super-agent and its router are configured.
+    if let (Some(workers), Some(routers)) = (&workers, &routers) {
+        let crons = weftic::cron_runtime::CronRuntime::new(
+            database.clone(),
+            workers.clone(),
+            Some(routers.clone()),
+            config.workspace.base.clone(),
+            config.clock,
+            weftic::cron_runtime::CronSettings::default(),
+        );
+        tokio::spawn(crons.run());
     }
 
     let mut manager = SessionManager::new(
