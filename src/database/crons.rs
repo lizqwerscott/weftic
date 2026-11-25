@@ -68,8 +68,26 @@ pub struct CronRun {
     pub status: String,
     pub exit_code: Option<i64>,
     pub output: Option<String>,
+    /// The worker a `task` run started, if it started one.
+    pub worker_id: Option<String>,
+    /// The thread that worker watches.
+    pub thread_id: Option<String>,
+    /// The event this run produced, so a batch line traces back to it.
+    pub event_id: Option<i64>,
     pub started_at: i64,
     pub finished_at: Option<i64>,
+}
+
+/// What one run turned out to be. `shell` fills the exit code and output,
+/// `task` fills the worker and thread, `remind` usually fills neither. Every
+/// kind records the event it produced.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CronOutcome<'a> {
+    pub exit_code: Option<i64>,
+    pub output: Option<&'a str>,
+    pub worker_id: Option<&'a str>,
+    pub thread_id: Option<&'a str>,
+    pub event_id: Option<i64>,
 }
 
 impl Database {
@@ -105,6 +123,9 @@ impl Database {
                      status       TEXT NOT NULL,
                      exit_code    INTEGER,
                      output       TEXT,
+                     worker_id    TEXT,
+                     thread_id    TEXT,
+                     event_id     INTEGER,
                      started_at   INTEGER NOT NULL,
                      finished_at  INTEGER,
                      PRIMARY KEY (job_id, scheduled_at)
@@ -290,24 +311,39 @@ impl Database {
         .await
     }
 
+    /// Close a run. `status` is what the host managed to do (`done`, `failed`,
+    /// `unknown`); what the work itself achieved lives in the worker or the
+    /// exit code, never in this column.
     pub async fn finish_cron_run(
         &self,
         job_id: &str,
         scheduled_at: i64,
         status: &str,
-        exit_code: Option<i64>,
-        output: Option<&str>,
+        outcome: CronOutcome<'_>,
         now_ms: i64,
     ) -> Result<()> {
         let job_id = job_id.to_owned();
         let status = status.to_owned();
-        let output = output.map(str::to_owned);
+        let output = outcome.output.map(str::to_owned);
+        let worker_id = outcome.worker_id.map(str::to_owned);
+        let thread_id = outcome.thread_id.map(str::to_owned);
         self.write(move |conn| {
             conn.execute(
                 "UPDATE cron_run SET status = ?3, exit_code = ?4, output = ?5,
-                        finished_at = ?6
+                        worker_id = ?6, thread_id = ?7, event_id = ?8,
+                        finished_at = ?9
                  WHERE job_id = ?1 AND scheduled_at = ?2",
-                params![job_id, scheduled_at, status, exit_code, output, now_ms],
+                params![
+                    job_id,
+                    scheduled_at,
+                    status,
+                    outcome.exit_code,
+                    output,
+                    worker_id,
+                    thread_id,
+                    outcome.event_id,
+                    now_ms
+                ],
             )?;
             Ok(())
         })
@@ -319,7 +355,7 @@ impl Database {
     pub async fn unfinished_cron_runs(&self) -> Result<Vec<CronRun>> {
         self.read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT job_id, scheduled_at, status, exit_code, output, started_at, finished_at
+                "SELECT job_id, scheduled_at, status, exit_code, output, worker_id, thread_id, event_id, started_at, finished_at
                  FROM cron_run WHERE status = 'running' ORDER BY started_at",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -329,8 +365,11 @@ impl Database {
                     status: row.get(2)?,
                     exit_code: row.get(3)?,
                     output: row.get(4)?,
-                    started_at: row.get(5)?,
-                    finished_at: row.get(6)?,
+                    worker_id: row.get(5)?,
+                    thread_id: row.get(6)?,
+                    event_id: row.get(7)?,
+                    started_at: row.get(8)?,
+                    finished_at: row.get(9)?,
                 })
             })?;
             let mut runs = Vec::new();
@@ -346,7 +385,7 @@ impl Database {
         let job_id = job_id.to_owned();
         self.read(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT job_id, scheduled_at, status, exit_code, output, started_at, finished_at
+                "SELECT job_id, scheduled_at, status, exit_code, output, worker_id, thread_id, event_id, started_at, finished_at
                  FROM cron_run WHERE job_id = ?1
                  ORDER BY scheduled_at DESC LIMIT ?2",
             )?;
@@ -357,8 +396,11 @@ impl Database {
                     status: row.get(2)?,
                     exit_code: row.get(3)?,
                     output: row.get(4)?,
-                    started_at: row.get(5)?,
-                    finished_at: row.get(6)?,
+                    worker_id: row.get(5)?,
+                    thread_id: row.get(6)?,
+                    event_id: row.get(7)?,
+                    started_at: row.get(8)?,
+                    finished_at: row.get(9)?,
                 })
             })?;
             let mut runs = Vec::new();
@@ -459,8 +501,13 @@ mod tests {
         assert!(database.claim_cron_run("c1", 1_000, 1_000).await.unwrap());
         assert!(!database.claim_cron_run("c1", 1_000, 1_500).await.unwrap());
 
+        let outcome = CronOutcome {
+            exit_code: Some(0),
+            output: Some("hi"),
+            ..Default::default()
+        };
         database
-            .finish_cron_run("c1", 1_000, "done", Some(0), Some("hi"), 2_000)
+            .finish_cron_run("c1", 1_000, "done", outcome, 2_000)
             .await
             .unwrap();
         let runs = database.cron_runs("c1", 5).await.unwrap();
@@ -492,6 +539,37 @@ mod tests {
         assert!(database.cron_job("c1").await.unwrap().unwrap().enabled);
         assert_eq!(database.fail_cron("c1", 3, "boom").await.unwrap(), 3);
         assert!(!database.cron_job("c1").await.unwrap().unwrap().enabled);
+    }
+
+    #[tokio::test]
+    async fn a_task_run_records_the_worker_it_started() {
+        let database = Database::in_memory().await.unwrap();
+        let mut job = a_job("c1", 1_000);
+        job.kind = "task".to_string();
+        job.command = None;
+        job.brief = Some("查一下发布情况".to_string());
+        database.create_cron(&job).await.unwrap();
+        database.claim_cron_run("c1", 1_000, 1_000).await.unwrap();
+
+        let outcome = CronOutcome {
+            worker_id: Some("w13"),
+            thread_id: Some("qq:group:default:1:msg%3A9"),
+            event_id: Some(77),
+            ..Default::default()
+        };
+        database
+            .finish_cron_run("c1", 1_000, "done", outcome, 2_000)
+            .await
+            .unwrap();
+
+        let runs = database.cron_runs("c1", 5).await.unwrap();
+        assert_eq!(runs[0].status, "done");
+        assert_eq!(runs[0].worker_id.as_deref(), Some("w13"));
+        assert_eq!(
+            runs[0].thread_id.as_deref(),
+            Some("qq:group:default:1:msg%3A9")
+        );
+        assert_eq!(runs[0].event_id, Some(77));
     }
 
     #[tokio::test]
