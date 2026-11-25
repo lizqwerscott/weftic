@@ -566,7 +566,13 @@ impl CronRuntime {
     }
     fn next_run(&self, job: &CronJob, scheduled: i64) -> Result<i64> {
         let schedule = Schedule::parse(&job.schedule)?;
-        schedule.next_after(scheduled, &self.clock)
+        let next = schedule.next_after(scheduled, &self.clock)?;
+        if next > self.now() {
+            return Ok(next);
+        }
+        // A long outage must not replay every missed occurrence: catch up once,
+        // then jump to the first run that is still ahead.
+        schedule.next_after(self.now(), &self.clock)
     }
 
     async fn fire(&self, job: &CronJob, scheduled: i64) -> Result<FireReport> {
@@ -986,6 +992,21 @@ mod tests {
         runtime.mark_inflight("c1", due, false, due);
         assert_eq!(runtime.report_unfinished(due).await.unwrap(), 1);
         assert!(database.unfinished_cron_runs().await.unwrap().is_empty());
+    }
+
+    /// A job that missed several occurrences catches up once and then lands on
+    /// the first future run, instead of replaying every missed one.
+    #[tokio::test]
+    async fn a_long_outage_catches_up_once_then_moves_on() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let runtime = runtime(database.clone(), base("outage")).await;
+        let mut job = reminder("c1", 0);
+        job.schedule = "0 9 * * *".to_owned();
+        let missed = (now_ms() / 60_000) * 60_000 - 3 * 86_400_000;
+
+        let next = runtime.next_run(&job, missed).unwrap();
+        assert!(next > now_ms(), "next run {next} must be in the future");
+        assert!(next - now_ms() <= 86_400_000, "and within one day");
     }
 
     /// Jobs on the hour are spread over the window, deterministically per job;
