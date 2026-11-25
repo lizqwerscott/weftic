@@ -127,6 +127,10 @@ async fn main() -> Result<()> {
         )
     });
 
+    // Shared with the cron runtime: storing a job wakes the ticker, so a job
+    // due in three seconds does not wait for the cap.
+    let cron_wake = Arc::new(tokio::sync::Notify::new());
+
     let mut tool_router = ToolRouter::new();
     tool_router.register_builtin_tools()?;
     if let Some(workers) = &workers {
@@ -138,7 +142,11 @@ async fn main() -> Result<()> {
         tool_router.register(DeclineTool::new(workers.clone()))?;
         tool_router.register(ResumeTaskTool::new(workers.clone()))?;
         tool_router.register(CloseTaskTool::new(workers.clone()))?;
-        tool_router.register(CronTool::new(database.clone(), config.clock))?;
+        tool_router.register(CronTool::with_wake(
+            database.clone(),
+            config.clock,
+            cron_wake.clone(),
+        ))?;
     }
     if config.super_agent.enabled {
         tool_router.register(ReadTriggerTool::new(database.clone()))?;
@@ -265,14 +273,15 @@ async fn main() -> Result<()> {
     if config.cron.enabled
         && let (Some(workers), Some(routers)) = (&workers, &routers)
     {
-        let crons = weftic::cron_runtime::CronRuntime::new(
+        let crons = Arc::new(weftic::cron_runtime::CronRuntime::with_wake(
             database.clone(),
             workers.clone(),
             Some(routers.clone()),
             config.workspace.base.clone(),
             config.clock,
             weftic::cron_runtime::CronSettings::from(&config.cron),
-        );
+            cron_wake.clone(),
+        ));
         tokio::spawn(crons.run());
     } else if !config.super_agent.enabled {
         tracing::info!("cron: no ticker, [super_agent] is disabled");

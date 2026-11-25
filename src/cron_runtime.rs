@@ -5,13 +5,14 @@
 //! recorded before it starts, so a crash between claim and completion is
 //! reported instead of repeated.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::process::Command;
-use tokio::time::MissedTickBehavior;
+use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 use crate::clock::Clock;
@@ -27,9 +28,15 @@ use crate::thread::ThreadId;
 use crate::worker::{TaskStart, WorkerManager};
 use crate::workspace::{Room, Workspace, WorkspaceResolver};
 
-/// How often the ticker looks for due jobs. Cron has minute resolution, so a
-/// thirty-second poll is enough and keeps the query cheap.
+/// The longest the ticker sleeps. It normally wakes exactly when the next job
+/// is due; this cap only covers a clock jump or a host that was suspended, so
+/// a new job never waits longer than this to be noticed.
 pub const TICK: Duration = Duration::from_secs(30);
+
+/// Never fire the same job twice in less than this. A job whose next run is
+/// already past would keep the ticker awake, so a short floor keeps an
+/// in-flight run from turning into a spin.
+pub const MIN_REFIRE_GAP: Duration = Duration::from_secs(2);
 
 /// A scheduled command may not run forever; the router is waiting for the
 /// result, and a wedged job would block the ticker.
@@ -114,6 +121,12 @@ pub struct CronRuntime {
     /// Bounds how many scheduled commands run at once; the rest wait here
     /// instead of starting a second copy or being skipped.
     shells: Arc<tokio::sync::Semaphore>,
+    /// Wakes the ticker when a job is added or changed, so a job due in three
+    /// seconds is not left waiting for the cap.
+    wake: Arc<Notify>,
+    /// Runs this process claimed but has not finished yet. The start-up sweep
+    /// must not mistake them for runs an earlier process abandoned.
+    inflight: Arc<Mutex<HashSet<(String, i64)>>>,
 }
 
 impl CronRuntime {
@@ -125,6 +138,28 @@ impl CronRuntime {
         clock: Clock,
         settings: CronSettings,
     ) -> Self {
+        Self::with_wake(
+            database,
+            workers,
+            routers,
+            base,
+            clock,
+            settings,
+            Arc::new(Notify::new()),
+        )
+    }
+
+    /// Same as [`Self::new`], sharing the wake handle with the tool that writes
+    /// jobs, so a new job takes effect immediately instead of at the cap.
+    pub fn with_wake(
+        database: Arc<Database>,
+        workers: Arc<WorkerManager>,
+        routers: Option<Arc<RouterRegistry>>,
+        base: PathBuf,
+        clock: Clock,
+        settings: CronSettings,
+        wake: Arc<Notify>,
+    ) -> Self {
         let workspaces = WorkspaceResolver::new(base, database.clone());
         let shells = Arc::new(tokio::sync::Semaphore::new(settings.max_concurrent_shells));
         Self {
@@ -135,30 +170,108 @@ impl CronRuntime {
             clock,
             settings,
             shells,
+            wake,
+            inflight: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
-    /// Fire due jobs forever. A failing tick logs and waits for the next one.
-    pub async fn run(self) {
+    /// The handle that wakes the ticker; give it to whoever stores jobs.
+    pub fn waker(&self) -> Arc<Notify> {
+        self.wake.clone()
+    }
+
+    fn now(&self) -> i64 {
+        (self.clock.now().unix_timestamp_nanos() / 1_000_000) as i64
+    }
+
+    /// Fire due jobs forever. It sleeps until the next job is due, never longer
+    /// than the configured cap, and wakes early when a job is added.
+    pub async fn run(self: Arc<Self>) {
         info!(
-            "cron: checking every {}s, shell timeout {}s",
+            "cron: sleeping until the next job, at most {}s; shell timeout {}s",
             self.settings.tick.as_secs(),
             self.settings.shell_timeout.as_secs()
         );
-        let mut ticker = tokio::time::interval(self.settings.tick);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
-            ticker.tick().await;
-            let now = (self.clock.now().unix_timestamp_nanos() / 1_000_000) as i64;
+            let now = self.now();
             if let Err(error) = self.report_unfinished(now).await {
                 warn!(target: "cron", "reading unfinished runs failed: {error:#}");
             }
-            match self.tick(now).await {
+            match self.spawn_due(now).await {
                 Ok(0) => debug!(target: "cron", "no job is due"),
                 Ok(fired) => info!(target: "cron", "fired {fired} job(s)"),
                 Err(error) => warn!(target: "cron", "the cron tick failed: {error:#}"),
             }
+            self.sleep_until_next_due().await;
         }
+    }
+
+    /// Claim every due job and let it run on its own task, so a slow command
+    /// does not hold the ticker back from the next job.
+    async fn spawn_due(self: &Arc<Self>, now: i64) -> Result<usize> {
+        let due = self.database.due_crons(now, 32).await?;
+        let mut started = 0;
+        for job in due {
+            let scheduled = job.next_run_at;
+            if !self
+                .database
+                .claim_cron_run(&job.id, scheduled, now)
+                .await?
+            {
+                // Another tick already took this run; the row is the guard.
+                continue;
+            }
+            self.mark_inflight(&job.id, scheduled, true);
+            let this = self.clone();
+            tokio::spawn(async move {
+                if let Err(error) = this.fire_claimed(&job, scheduled, now).await {
+                    warn!(target: "cron", "a scheduled job was not recorded: {error:#}");
+                }
+                this.mark_inflight(&job.id, scheduled, false);
+            });
+            started += 1;
+        }
+        Ok(started)
+    }
+
+    async fn sleep_until_next_due(&self) {
+        let cap = self.settings.tick.max(MIN_REFIRE_GAP);
+        let delay = match self.database.next_due_at().await {
+            Ok(Some(at)) => {
+                let wait = at - self.now();
+                if wait < MIN_REFIRE_GAP.as_millis() as i64 {
+                    MIN_REFIRE_GAP
+                } else {
+                    Duration::from_millis(wait as u64)
+                }
+            }
+            Ok(None) => cap,
+            Err(error) => {
+                warn!(target: "cron", "reading the next job failed: {error:#}");
+                cap
+            }
+        }
+        .min(cap);
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = self.wake.notified() => {}
+        }
+    }
+
+    fn mark_inflight(&self, job: &str, scheduled: i64, running: bool) {
+        let mut inflight = self.inflight.lock().expect("cron inflight lock");
+        if running {
+            inflight.insert((job.to_owned(), scheduled));
+        } else {
+            inflight.remove(&(job.to_owned(), scheduled));
+        }
+    }
+
+    fn is_inflight(&self, job: &str, scheduled: i64) -> bool {
+        self.inflight
+            .lock()
+            .expect("cron inflight lock")
+            .contains(&(job.to_owned(), scheduled))
     }
 
     /// Report runs a previous process claimed but never finished, once each.
@@ -166,8 +279,12 @@ impl CronRuntime {
         let runs = self.database.unfinished_cron_runs().await?;
         let mut reported = 0;
         for run in runs {
-            // Only the tick right after a start sees these; marking the run
-            // unknown is what keeps it from being re-run.
+            if self.is_inflight(&run.job_id, run.scheduled_at) {
+                // This process is running it right now, so it is not abandoned.
+                continue;
+            }
+            // Only the start-up sweep sees these; marking the run unknown is
+            // what keeps an abandoned run from being repeated.
             self.database
                 .finish_cron_run(
                     &run.job_id,
@@ -182,39 +299,34 @@ impl CronRuntime {
         Ok(reported)
     }
 
-    /// One pass over the due jobs. Returns how many fired.
+    /// One pass over the due jobs, awaited. The ticker spawns each job on its
+    /// own task; this path stays for tests and for a deliberate catch-up.
     pub async fn tick(&self, now: i64) -> Result<usize> {
         let due = self.database.due_crons(now, 32).await?;
-        // Jobs of one tick run side by side, so a sixty-second command does
-        // not delay the reminder that is due in the same minute. The shell
-        // semaphore caps how many commands actually start.
-        let outcomes = futures::future::join_all(
-            due.into_iter()
-                .map(|job| async move { self.fire_due(&job, now).await }),
-        )
-        .await;
         let mut fired = 0;
-        for outcome in outcomes {
+        for job in due {
+            let scheduled = job.next_run_at;
+            if !self
+                .database
+                .claim_cron_run(&job.id, scheduled, now)
+                .await?
+            {
+                // Another tick already took this run; the row is the guard.
+                continue;
+            }
+            self.mark_inflight(&job.id, scheduled, true);
+            let outcome = self.fire_claimed(&job, scheduled, now).await;
+            self.mark_inflight(&job.id, scheduled, false);
             match outcome {
-                Ok(true) => fired += 1,
-                Ok(false) => {}
+                Ok(()) => fired += 1,
                 Err(error) => warn!(target: "cron", "a scheduled job was not recorded: {error:#}"),
             }
         }
         Ok(fired)
     }
 
-    /// Fire one job, recording the run before and after it happens.
-    async fn fire_due(&self, job: &CronJob, now: i64) -> Result<bool> {
-        let scheduled = job.next_run_at;
-        if !self
-            .database
-            .claim_cron_run(&job.id, scheduled, now)
-            .await?
-        {
-            // Another tick already took this run; the row is the guard.
-            return Ok(false);
-        }
+    /// Carry out a run that was already claimed, recording how it ended.
+    async fn fire_claimed(&self, job: &CronJob, scheduled: i64, now: i64) -> Result<()> {
         match self.fire(job, scheduled).await {
             Ok(report) => {
                 self.database
@@ -263,7 +375,7 @@ impl CronRuntime {
                 }
             }
         }
-        Ok(true)
+        Ok(())
     }
     fn next_run(&self, job: &CronJob, scheduled: i64) -> Result<i64> {
         let schedule = Schedule::parse(&job.schedule)?;
@@ -648,6 +760,104 @@ mod tests {
 
         assert_eq!(runtime.tick(due).await.unwrap(), 0);
         assert!(database.all_events().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_next_wake_follows_the_earliest_job() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let early = (now_ms() / 60_000) * 60_000 + 60_000;
+        let late = early + 3_600_000;
+        database
+            .create_cron(&reminder("early", early))
+            .await
+            .unwrap();
+        database.create_cron(&reminder("late", late)).await.unwrap();
+
+        assert_eq!(database.next_due_at().await.unwrap(), Some(early));
+
+        database.set_cron_enabled("early", false).await.unwrap();
+        assert_eq!(database.next_due_at().await.unwrap(), Some(late));
+
+        database.set_cron_enabled("late", false).await.unwrap();
+        assert_eq!(database.next_due_at().await.unwrap(), None);
+    }
+
+    /// A run this process is still carrying out must not be mistaken for one an
+    /// earlier process abandoned: marking it unknown would invite a re-run.
+    #[tokio::test]
+    async fn a_run_in_flight_is_not_reported_as_abandoned() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let due = (now_ms() / 60_000) * 60_000;
+        database.create_cron(&reminder("c1", due)).await.unwrap();
+        assert!(database.claim_cron_run("c1", due, due).await.unwrap());
+        let runtime = runtime(database.clone(), base("inflight")).await;
+
+        runtime.mark_inflight("c1", due, true);
+        assert_eq!(runtime.report_unfinished(due).await.unwrap(), 0);
+        assert_eq!(database.unfinished_cron_runs().await.unwrap().len(), 1);
+
+        runtime.mark_inflight("c1", due, false);
+        assert_eq!(runtime.report_unfinished(due).await.unwrap(), 1);
+        assert!(database.unfinished_cron_runs().await.unwrap().is_empty());
+    }
+
+    /// The loop fires a job that is already due straight away, without waiting
+    /// for a fixed polling phase.
+    #[tokio::test]
+    async fn the_ticker_fires_a_due_job_right_away() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let due = (now_ms() / 60_000) * 60_000 - 60_000;
+        database.create_cron(&reminder("c1", due)).await.unwrap();
+        let runtime = Arc::new(runtime(database.clone(), base("ticker")).await);
+
+        let handle = tokio::spawn(runtime.run());
+        let mut fired = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if !database.cron_runs("c1", 10).await.unwrap().is_empty() {
+                fired = true;
+                break;
+            }
+        }
+        handle.abort();
+
+        assert!(
+            fired,
+            "a job that is already due must fire on the first pass"
+        );
+        assert_eq!(
+            database.cron_runs("c1", 10).await.unwrap()[0].status,
+            "done"
+        );
+    }
+
+    /// Storing a job wakes the ticker: it must not sit out the whole cap.
+    #[tokio::test]
+    async fn a_stored_job_wakes_the_ticker_early() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let far = (now_ms() / 60_000) * 60_000 + 3_600_000;
+        database.create_cron(&reminder("c1", far)).await.unwrap();
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let workers = WorkerManager::new(
+            database.clone(),
+            base("wake"),
+            WorkerSettings::from(&WorkerConfig::default()),
+            clock(),
+        );
+        let runtime = CronRuntime::with_wake(
+            database,
+            workers,
+            None,
+            base("wake-base"),
+            clock(),
+            CronSettings::default(),
+            wake.clone(),
+        );
+
+        wake.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), runtime.sleep_until_next_due())
+            .await
+            .expect("the ticker should wake as soon as a job is stored");
     }
 
     fn shell_job(id: &str, due: i64, command: &str) -> CronJob {

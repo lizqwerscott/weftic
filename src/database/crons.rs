@@ -217,6 +217,20 @@ impl Database {
     /// Jobs that are due, oldest first. The caller advances `next_run_at` after
     /// it has actually run one, so a crash means a retry rather than a skip —
     /// which is why the run table, not this query, is the idempotency guard.
+    /// When the earliest enabled job wants to run, so the ticker can sleep
+    /// until then instead of polling.
+    pub async fn next_due_at(&self) -> Result<Option<i64>> {
+        self.read(|conn| {
+            let next: Option<i64> = conn.query_row(
+                "SELECT MIN(next_run_at) FROM cron_job WHERE enabled = 1",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(next)
+        })
+        .await
+    }
+
     pub async fn due_crons(&self, now_ms: i64, limit: usize) -> Result<Vec<CronJob>> {
         self.read(move |conn| {
             let mut stmt = conn.prepare(&format!(

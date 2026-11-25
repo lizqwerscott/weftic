@@ -25,11 +25,37 @@ const MAX_JOBS_PER_SCOPE: usize = 50;
 pub struct CronTool {
     database: Arc<Database>,
     clock: Clock,
+    /// Wakes the runtime after a write, so a job due in a few seconds does not
+    /// wait for the ticker's cap.
+    wake: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl CronTool {
     pub fn new(database: Arc<Database>, clock: Clock) -> Self {
-        Self { database, clock }
+        Self {
+            database,
+            clock,
+            wake: None,
+        }
+    }
+
+    /// Same as [`Self::new`], waking the cron runtime whenever a job changes.
+    pub fn with_wake(
+        database: Arc<Database>,
+        clock: Clock,
+        wake: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            database,
+            clock,
+            wake: Some(wake),
+        }
+    }
+
+    fn wake_ticker(&self) {
+        if let Some(wake) = &self.wake {
+            wake.notify_one();
+        }
     }
 }
 
@@ -181,6 +207,10 @@ impl Tool for CronTool {
                     }
                     let enabled = action == "enable";
                     self.database.set_cron_enabled(&id, enabled).await?;
+                    if enabled {
+                        // It may be due already; do not make it wait for the cap.
+                        self.wake_ticker();
+                    }
                     return Ok(format!(
                         "{id} is now {}",
                         if enabled { "on" } else { "off" }
@@ -265,6 +295,8 @@ impl Tool for CronTool {
                 created_at: now,
             };
             self.database.create_cron(&job).await?;
+            // A job due in a few seconds must not wait for the ticker's cap.
+            self.wake_ticker();
 
             Ok(json!({
                 "id": id,
