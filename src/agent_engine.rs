@@ -38,6 +38,10 @@ use crate::tools::message::MessageTool;
 
 const WRAP_UP_INSTRUCTION: &str = "上下文接近上限，停止探索，给出最终结论。";
 
+/// The default cap on one turn, so a stream that goes quiet cannot wedge a
+/// session forever. The engine is built from a config that overrides it.
+const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(600);
+
 #[derive(Default)]
 struct TurnMeta {
     stop_reason: Option<StopReason>,
@@ -106,6 +110,7 @@ pub struct AgentEngine {
     headroom: usize,
     idle_turns: usize,
     idle_after: Duration,
+    turn_timeout: Duration,
     spill: crate::spill::SpillSettings,
     /// The media ledger, when one is wired; tools use it to report transfer
     /// state for a `media://` handle that has not landed yet.
@@ -131,6 +136,7 @@ impl AgentEngine {
             headroom: budget.headroom,
             idle_turns: budget.idle_turns,
             idle_after: budget.idle_after(),
+            turn_timeout: DEFAULT_TURN_TIMEOUT,
             spill: crate::spill::SpillSettings::default(),
             database: None,
         }
@@ -139,6 +145,14 @@ impl AgentEngine {
     /// Let tools read the media ledger (download progress, sent files).
     pub fn with_database(mut self, database: Arc<crate::database::Database>) -> Self {
         self.database = Some(database);
+        self
+    }
+
+    /// How long one turn may run before it is abandoned. A stream that stops
+    /// sending chunks never finishes, and the caller would wait forever: the
+    /// turn has to end on its own.
+    pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
+        self.turn_timeout = timeout;
         self
     }
 
@@ -302,7 +316,13 @@ impl AgentEngine {
             inbox,
         };
 
-        let error = self.drive(&mut state).await.err();
+        let error = match tokio::time::timeout(self.turn_timeout, self.drive(&mut state)).await {
+            Ok(result) => result.err(),
+            Err(_) => Some(TurnError::Request(format!(
+                "the turn made no progress for {}s and was abandoned; the model probably stopped sending chunks",
+                self.turn_timeout.as_secs()
+            ))),
+        };
 
         // A turn that failed never answered the messages it claimed, so they go
         // back into the queue. A turn that succeeded keeps them held until its

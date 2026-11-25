@@ -26,6 +26,10 @@ max_send_attempts = 3
 
 [engine]
 max_iterations = 100
+# How long one turn may take before it is abandoned, in seconds. A model that
+# stops sending chunks never ends its stream, and without a cap that one call
+# would wedge the session (and everything queued behind it) forever. Default 600.
+# turn_timeout_secs = 600
 
 [budget]
 # Headroom reserved below the window (capped at W/10). Default 65536.

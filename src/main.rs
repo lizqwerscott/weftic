@@ -194,6 +194,7 @@ async fn main() -> Result<()> {
             config.budget.clone(),
         )
         .with_spill(config.spill.settings())
+        .with_turn_timeout(config.engine.turn_timeout())
         .with_database(database.clone()),
     );
     engine.init()?;
