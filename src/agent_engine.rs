@@ -16,6 +16,7 @@ use crate::{
     session::{
         Session,
         history::{SessionTurn, TurnError, TurnStatus},
+        inbox::{MAX_INJECTIONS_PER_TURN, SharedInbox},
         metric::{CallMetric, StopKind},
         trace::{CallTrace, TurnTrace},
         window::{message_tokens, messages_tokens, project_messages, prune_results},
@@ -69,6 +70,10 @@ struct TurnState<'a> {
     meta: TurnMeta,
     router: &'a ToolRouter,
     ctx: &'a ToolContext,
+    /// Inputs that arrive while this turn is running. Claimed at step
+    /// boundaries only, so a follow-up mid-turn is seen by the next call
+    /// instead of waiting for the turn to end.
+    inbox: Option<&'a SharedInbox>,
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +172,23 @@ impl AgentEngine {
         source_event_id: Option<EventId>,
         sink: &Arc<dyn OutputSink>,
         now: Timestamp,
+    ) -> Result<SessionTurn, TurnStartError> {
+        self.run_turn_with_inbox(session, input, carrier, source_event_id, sink, now, None)
+            .await
+    }
+
+    /// Like [`AgentEngine::run_turn`], but with an inbox the turn never has to
+    /// finish to hear you: each step claims whatever arrived meanwhile.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn_with_inbox(
+        &self,
+        session: &Session,
+        input: ChatMessage,
+        carrier: Option<ChatMessage>,
+        source_event_id: Option<EventId>,
+        sink: &Arc<dyn OutputSink>,
+        now: Timestamp,
+        inbox: Option<&SharedInbox>,
     ) -> Result<SessionTurn, TurnStartError> {
         let router = self.tool_router.for_session(
             session.groups(),
@@ -277,6 +299,7 @@ impl AgentEngine {
             meta: TurnMeta::default(),
             router: &router,
             ctx: &ctx,
+            inbox,
         };
 
         let error = self.drive(&mut state).await.err();
@@ -317,8 +340,33 @@ impl AgentEngine {
         let mut steps_tokens = messages_tokens(&state.steps.messages);
         let mut measured: Option<usize> = None;
         let mut steps_at_call = 0usize;
+        let mut iteration: usize = 0;
+        let mut extra: usize = 0;
 
-        for iteration in 1..=self.max_iterations {
+        loop {
+            iteration += 1;
+            let limit = self.max_iterations + extra;
+            if iteration > limit {
+                return Err(TurnError::MaxIterations {
+                    limit: self.max_iterations,
+                });
+            }
+
+            // Whatever arrived while the previous step was in flight (a human
+            // follow-up, a finished job, a timer) joins the transcript here, so
+            // the model sees it at this step instead of after the whole turn.
+            if let Some(inbox) = state.inbox {
+                let claimed = inbox.claim();
+                if !claimed.is_empty() {
+                    let mut steps = std::mem::take(&mut state.steps);
+                    for message in &claimed {
+                        steps_tokens += message_tokens(message);
+                        steps = steps.append_message(message.clone());
+                    }
+                    state.steps = steps;
+                }
+            }
+
             let mut used = used_tokens(state.base_used, measured, steps_at_call, steps_tokens);
 
             let components = [Component {
@@ -344,7 +392,7 @@ impl AgentEngine {
                 prune_plan = plan(&components, &state.window, &state.policy, used);
             }
 
-            let fuse = iteration == self.max_iterations;
+            let fuse = iteration == limit;
             let fail = prune_plan
                 .actions
                 .iter()
@@ -583,12 +631,18 @@ impl AgentEngine {
 
             state.meta.final_text = final_text;
 
+            // New input landed while this step was in flight: the turn is not
+            // done answering yet, so keep it alive for one more step. The
+            // budget keeps a chatty thread from pinning the turn forever.
+            let more = state.inbox.is_some_and(|inbox| inbox.has_pending_step())
+                && extra < MAX_INJECTIONS_PER_TURN;
+            if more {
+                extra += 1;
+                continue;
+            }
+
             return Ok(());
         }
-
-        Err(TurnError::MaxIterations {
-            limit: self.max_iterations,
-        })
     }
 }
 

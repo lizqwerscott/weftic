@@ -59,6 +59,12 @@ pub struct WorkerManager {
     router: std::sync::OnceLock<Arc<RouterRegistry>>,
     /// Live worker inboxes: the fast path enqueues thread events here.
     inboxes: Mutex<HashMap<String, mpsc::Sender<WorkerInput>>>,
+    /// The queue a running turn reads at each step boundary. A message that
+    /// arrives mid-turn is steered here instead of waiting for the turn to end.
+    queues: Mutex<HashMap<String, Arc<crate::session::inbox::SharedInbox>>>,
+    /// Workers whose turn is running right now: that is what decides whether a
+    /// delivery is steered into the running turn or starts the next one.
+    busy: Mutex<std::collections::HashSet<String>>,
     /// How long a worker waits for a follow-up before it stops.
     idle_timeout: Duration,
     /// How long a thread has to stay quiet before the events a worker still
@@ -173,6 +179,8 @@ impl WorkerManager {
             engine: std::sync::OnceLock::new(),
             router: std::sync::OnceLock::new(),
             inboxes: Mutex::new(HashMap::new()),
+            queues: Mutex::new(HashMap::new()),
+            busy: Mutex::new(std::collections::HashSet::new()),
             idle_timeout,
             settle,
             max_threads_per_chat,
@@ -403,6 +411,11 @@ impl WorkerManager {
         // drop the event for that worker.
         let (tx, rx) = mpsc::channel::<WorkerInput>(32);
         self.inboxes.lock().unwrap().insert(id.clone(), tx);
+        let queue = Arc::new(crate::session::inbox::SharedInbox::new());
+        self.queues
+            .lock()
+            .unwrap()
+            .insert(id.clone(), queue.clone());
         if let Err(error) = self
             .database
             .create_worker(&WorkerRecord {
@@ -426,11 +439,11 @@ impl WorkerManager {
             })
             .await
         {
-            self.inboxes.lock().unwrap().remove(&id);
+            self.drop_inbox(&id);
             return Err(error);
         }
         if let Err(error) = self.subscribe(&id, &thread).await {
-            self.inboxes.lock().unwrap().remove(&id);
+            self.drop_inbox(&id);
             return Err(error);
         }
 
@@ -445,6 +458,7 @@ impl WorkerManager {
                 workspace,
                 first_message,
                 rx,
+                queue,
             )
             .await;
         });
@@ -521,8 +535,15 @@ impl WorkerManager {
         true
     }
 
-    /// Hand one input to a worker's inbox; false when it is gone or full.
+    /// Hand one input to a worker: steered into the running turn when there is
+    /// one, otherwise queued as that worker's next turn. False when the worker
+    /// is gone (or its wake channel is full).
     fn push(&self, worker_id: &str, text: &str) -> bool {
+        let busy = self.busy.lock().unwrap().contains(worker_id);
+        if busy && let Some(queue) = self.queues.lock().unwrap().get(worker_id) {
+            queue.steer(ChatMessage::user(text));
+            return true;
+        }
         let Some(inbox) = self.inboxes.lock().unwrap().get(worker_id).cloned() else {
             return false;
         };
@@ -531,6 +552,14 @@ impl WorkerManager {
                 text: text.to_string(),
             })
             .is_ok()
+    }
+
+    /// Drop every runtime handle for a worker that is going away: the wake
+    /// channel, its step queue, and the busy flag.
+    fn drop_inbox(&self, id: &str) {
+        self.inboxes.lock().unwrap().remove(id);
+        self.queues.lock().unwrap().remove(id);
+        self.busy.lock().unwrap().remove(id);
     }
 
     /// The bookkeeping after a successful delivery: the event lands in this
@@ -827,7 +856,7 @@ impl WorkerManager {
         // A worker may follow several threads; hand back all of them.
         self.database.unsubscribe_all(&worker.id).await?;
         self.finish(&worker.id, "handed_back").await;
-        self.inboxes.lock().unwrap().remove(&worker.id);
+        self.drop_inbox(&worker.id);
         Ok(worker.id)
     }
 
@@ -906,7 +935,7 @@ impl WorkerManager {
             Ok(false) => warn!(target: "worker", "worker {id} could not sleep: its status changed"),
             Err(error) => warn!(target: "worker", "sleeping worker {id} failed: {error:#}"),
         }
-        self.inboxes.lock().unwrap().remove(id);
+        self.drop_inbox(id);
         if let Err(error) = self.database.unsubscribe_all(id).await {
             warn!(target: "worker", "unsubscribing sleeping worker {id} failed: {error:#}");
         }
@@ -1004,13 +1033,18 @@ impl WorkerManager {
 
         let (tx, rx) = mpsc::channel::<WorkerInput>(32);
         self.inboxes.lock().unwrap().insert(id.to_string(), tx);
+        let queue = Arc::new(crate::session::inbox::SharedInbox::new());
+        self.queues
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), queue.clone());
         let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
         if !self.database.wake_worker(id, &home_scope, now).await? {
-            self.inboxes.lock().unwrap().remove(id);
+            self.drop_inbox(id);
             bail!("worker {id} is no longer dormant");
         }
         if let Err(error) = self.subscribe(id, &thread).await {
-            self.inboxes.lock().unwrap().remove(id);
+            self.drop_inbox(id);
             let _ = self.database.sleep_worker(id, &home_scope, now).await;
             return Err(error);
         }
@@ -1019,8 +1053,10 @@ impl WorkerManager {
         let worker_id = id.to_string();
         let run_thread = thread.clone();
         tokio::spawn(async move {
-            me.run_worker(engine, worker_id, run_thread, home_scope, None, first, rx)
-                .await;
+            me.run_worker(
+                engine, worker_id, run_thread, home_scope, None, first, rx, queue,
+            )
+            .await;
         });
 
         Ok(ResumedTask {
@@ -1223,7 +1259,7 @@ impl WorkerManager {
         if !self.database.close_worker(id, reason, now).await? {
             bail!("worker {id} is already closed");
         }
-        self.inboxes.lock().unwrap().remove(id);
+        self.drop_inbox(id);
         if let Err(error) = self.database.unsubscribe_all(id).await {
             warn!(target: "worker", "unsubscribing closed worker {id} failed: {error:#}");
         }
@@ -1307,6 +1343,7 @@ impl WorkerManager {
         workspace: Option<String>,
         first_message: String,
         mut rx: mpsc::Receiver<WorkerInput>,
+        queue: Arc<crate::session::inbox::SharedInbox>,
     ) {
         let key = SessionKey::from(format!("agent:main:worker:{id}"));
         let workspaces = WorkspaceResolver::new(self.base.clone(), self.database.clone());
@@ -1320,7 +1357,7 @@ impl WorkerManager {
             Err(error) => {
                 warn!(target: "worker", "resolving the workspace of worker {id} failed: {error:#}");
                 self.finish(&id, "failed").await;
-                self.inboxes.lock().unwrap().remove(&id);
+                self.drop_inbox(&id);
                 let _ = self.database.unsubscribe(&thread, &id).await;
                 return;
             }
@@ -1352,7 +1389,7 @@ impl WorkerManager {
             Err(error) => {
                 warn!(target: "worker", "building worker {id} session failed: {error:#}");
                 self.finish(&id, "failed").await;
-                self.inboxes.lock().unwrap().remove(&id);
+                self.drop_inbox(&id);
                 let _ = self.database.unsubscribe(&thread, &id).await;
                 return;
             }
@@ -1436,16 +1473,22 @@ impl WorkerManager {
                 warn!(target: "worker", "marking worker {id} running failed: {error:#}");
             }
             let now = Timestamp::from_millis(self.clock.now().unix_timestamp() * 1000);
+            // A delivery that lands while this turn runs is steered into the
+            // queue, not queued behind the turn: the model sees it at its next
+            // step. `busy` is what tells `push` which of the two to do.
+            self.busy.lock().unwrap().insert(id.clone());
             let result = engine
-                .run_turn(
+                .run_turn_with_inbox(
                     &session,
                     ChatMessage::user(input.render()),
                     None,
                     None,
                     &sink,
                     now,
+                    Some(&queue),
                 )
                 .await;
+            self.busy.lock().unwrap().remove(&id);
             match result {
                 Ok(turn) => {
                     let turn_idx = session.turn_count();
@@ -1492,6 +1535,13 @@ impl WorkerManager {
             if let Err(error) = self.database.set_worker_status(&id, "idle").await {
                 warn!(target: "worker", "marking worker {id} idle failed: {error:#}");
             }
+            // A message that landed after the last step claimed its queue is
+            // this worker's next turn, not a lost one.
+            if let Some(message) = queue.take_one() {
+                next = Some(WorkerInput {
+                    text: message.content.texts().join("\n"),
+                });
+            }
         }
 
         // The last wait point: a worker that ends with events it never
@@ -1504,7 +1554,7 @@ impl WorkerManager {
         if status != "closed" {
             self.finish(&id, status).await;
         }
-        self.inboxes.lock().unwrap().remove(&id);
+        self.drop_inbox(&id);
         if let Err(error) = self.database.unsubscribe_all(&id).await {
             warn!(target: "worker", "unsubscribing worker {id} failed: {error:#}");
         }
@@ -2893,5 +2943,170 @@ mod tests {
             error,
             "worker w1 is closed; only a live thread takes a second worker"
         );
+    }
+
+    #[tokio::test]
+    async fn a_message_that_arrives_mid_turn_is_seen_before_the_turn_ends() {
+        use crate::config::budget::BudgetConfig;
+        use crate::config::model_provider::testing::{
+            ScriptedModel, text_events, tool_call_events,
+        };
+        use crate::config::system_prompt::SystemPromptConfig;
+        use crate::media::MediaStore;
+        use crate::permissions::ToolGroup;
+        use crate::system_prompt::SystemPromptManager;
+        use crate::tools::{BoxedFuture, Tool, ToolContext, ToolRouter};
+        use serde_json::json;
+        use tokio::sync::Semaphore;
+
+        struct HoldTool {
+            entered: mpsc::Sender<()>,
+            release: Arc<Semaphore>,
+        }
+
+        impl Tool for HoldTool {
+            type Args = serde_json::Value;
+            const NAME: &'static str = "hold";
+            const GROUP: ToolGroup = ToolGroup::Exec;
+
+            fn description(&self) -> &str {
+                "Hold the step open until the test lets go."
+            }
+
+            fn system_description(&self) -> &str {
+                "Hold the step open until the test lets go."
+            }
+
+            fn call<'a>(
+                &'a self,
+                _args: Self::Args,
+                _ctx: ToolContext,
+            ) -> BoxedFuture<'a, anyhow::Result<String>> {
+                Box::pin(async move {
+                    let _ = self.entered.try_send(());
+                    let _ = self.release.acquire().await;
+                    Ok("held".to_string())
+                })
+            }
+        }
+
+        let model = ScriptedModel::new(vec![
+            tool_call_events("c1", "hold", json!({})),
+            text_events("收到了"),
+        ]);
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let media = Arc::new(MediaStore::new(crate::workspace::temp_base("duplex-media")).unwrap());
+        let prompts = SystemPromptManager::new(
+            &SystemPromptConfig {
+                character_path: std::path::PathBuf::from("./characters/default.md"),
+            },
+            ["worker_task".to_string()],
+        )
+        .unwrap();
+        let mut tools = ToolRouter::new();
+        tools.register_builtin_tools().unwrap();
+        let (entered_tx, mut entered_rx) = mpsc::channel(1);
+        let release = Arc::new(Semaphore::new(0));
+        tools
+            .register(HoldTool {
+                entered: entered_tx,
+                release: release.clone(),
+            })
+            .unwrap();
+        let engine = Arc::new(AgentEngine::new(
+            model.clone(),
+            media,
+            tools,
+            prompts,
+            100,
+            BudgetConfig::default(),
+        ));
+        let workers = WorkerManager::new(
+            database.clone(),
+            crate::workspace::temp_base("duplex-workers"),
+            WorkerSettings {
+                template: "worker_task".to_string(),
+                max_workers: 4,
+                max_workers_per_scope: 10,
+                idle_timeout: Duration::from_secs(5),
+                settle: Duration::from_millis(10),
+                max_threads_per_chat: 10,
+                batch_window: std::time::Duration::ZERO,
+                max_batch: 10,
+                max_turns_per_min: 0,
+                turn_window: std::time::Duration::from_secs(60),
+            },
+            Clock::utc(),
+        );
+        workers.attach_engine(engine).unwrap();
+
+        let thread = ThreadId::from("telegram:direct:default:1:dm");
+        database
+            .create_worker(&WorkerRecord {
+                id: "w1".to_string(),
+                kind: "task".to_string(),
+                thread_id: thread.to_string(),
+                session_key: "agent:main:worker:w1".to_string(),
+                role: "ops".to_string(),
+                status: "dormant".to_string(),
+                brief: "看下日志".to_string(),
+                name: "看日志".to_string(),
+                trigger_event_id: Some(7),
+                scope: crate::scope::OWNER_SCOPE.to_string(),
+                last_active_at: 0,
+                closed_at: None,
+                resume_count: 0,
+                close_reason: String::new(),
+                owner_sender: String::new(),
+                created_at: 0,
+                finished_at: None,
+            })
+            .await
+            .unwrap();
+
+        workers
+            .resume_task("w1", "先看一眼", crate::scope::OWNER_SCOPE)
+            .await
+            .unwrap();
+
+        // Wait until the first step is parked inside the tool, then talk to the
+        // worker while its turn is still running.
+        entered_rx.recv().await.expect("the tool should run");
+        let delivered = workers
+            .deliver_to("w1", &thread, "插一句".to_string(), EventId(9), false)
+            .await;
+        assert!(delivered, "a busy worker takes the message into its queue");
+        release.add_permits(1);
+
+        let mut status = String::new();
+        for _ in 0..500 {
+            status = database.worker("w1").await.unwrap().unwrap().status;
+            if status == "idle" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(status, "idle", "the turn should have finished");
+
+        let requests = model.requests();
+        let seen = requests
+            .iter()
+            .map(|request| {
+                request
+                    .messages
+                    .iter()
+                    .map(|message| message.content.texts().join(""))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            seen[1].contains("插一句"),
+            "the steered message belongs to the running turn: {:?}",
+            seen
+        );
+        let key = crate::channel::SessionKey::from("agent:main:worker:w1");
+        let turns = database.load_history(&key).await.unwrap().turns.len();
+        assert_eq!(turns, 1, "one turn carried both messages");
     }
 }

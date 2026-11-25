@@ -16,6 +16,7 @@ use crate::tools::outbound::Outbound;
 use crate::workspace::Workspace;
 
 pub mod history;
+pub mod inbox;
 pub mod manager;
 pub mod metric;
 pub mod resolver;
