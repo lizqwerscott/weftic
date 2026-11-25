@@ -31,6 +31,7 @@ pub struct CronJob {
     pub origin_thread: Option<String>,
     /// The session that created the job; must be the router of `scope`.
     pub created_by: String,
+    /// A five-field cron expression: `minute hour day month weekday`.
     pub schedule: String,
     pub timezone: String,
     /// `always`, `on_failure`, `on_change` or `never`.
