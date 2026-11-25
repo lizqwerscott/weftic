@@ -909,6 +909,100 @@ mod tests {
         std::env::temp_dir().join(format!("weftic-cron-{name}-{}", now_ms()))
     }
 
+    /// The bug this guards: a runtime event has no platform envelope, so the
+    /// projection rendered nothing for it and the router silently dropped the
+    /// whole batch — every cron reminder was appended and never seen.
+    #[tokio::test]
+    async fn a_due_reminder_reaches_the_router() {
+        use crate::ChannelRegistry;
+        use crate::channel::Channel;
+        use crate::channel::registry::testing::MockRuntime;
+        use crate::channel::sender::testing::MockChannelSender;
+        use crate::config::model_provider::testing::ScriptedModel;
+        use crate::config::system_prompt::SystemPromptConfig;
+        use crate::system_prompt::SystemPromptManager;
+        use crate::tools::ToolRouter;
+
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let due = (now_ms() / 60_000) * 60_000;
+        database.create_cron(&reminder("c1", due)).await.unwrap();
+
+        let model = ScriptedModel::text_reply("好（这次只是说一句）");
+        let media = Arc::new(crate::media::MediaStore::new(base("remind-media")).unwrap());
+        let prompts = SystemPromptManager::new(
+            &SystemPromptConfig {
+                character_path: std::path::PathBuf::from("./characters/default.md"),
+            },
+            ["router".to_string()],
+        )
+        .unwrap();
+        let mut tools = ToolRouter::new();
+        tools.register_builtin_tools().unwrap();
+        let engine = Arc::new(crate::agent_engine::AgentEngine::new(
+            model.clone(),
+            media,
+            tools,
+            prompts,
+            10,
+            crate::config::budget::BudgetConfig::default(),
+        ));
+
+        let mut channels = ChannelRegistry::new();
+        channels.register(
+            Channel::Webui,
+            MockRuntime::outbound(MockChannelSender::new()),
+        );
+        let routers = crate::router::registry(
+            engine,
+            database.clone(),
+            Arc::new(channels),
+            &crate::config::super_agent::SuperAgentConfig {
+                batch_window_ms: 20,
+                ..Default::default()
+            },
+            base("remind-router"),
+            clock(),
+        );
+
+        let workers = WorkerManager::new(
+            database.clone(),
+            base("remind-workers"),
+            WorkerSettings::from(&WorkerConfig::default()),
+            clock(),
+        );
+        let runtime = Arc::new(CronRuntime::new(
+            database.clone(),
+            workers,
+            Some(routers),
+            base("remind-runtime"),
+            clock(),
+            CronSettings::default(),
+        ));
+
+        assert_eq!(runtime.tick(due).await.unwrap(), 1);
+
+        // The router runs on its own task; give it the few hundred ms its
+        // window plus one model call needs.
+        for _ in 0..150 {
+            if !model.requests().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let requests = model.requests();
+        assert_eq!(requests.len(), 1, "the router must take the reminder");
+        let text = requests[0]
+            .messages
+            .iter()
+            .flat_map(|message| message.content.texts())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("该喝水了"),
+            "the reminder body must reach the model, got: {text}"
+        );
+    }
+
     #[tokio::test]
     async fn a_due_reminder_is_recorded_and_rescheduled() {
         let database = Arc::new(Database::in_memory().await.unwrap());

@@ -850,9 +850,35 @@ async fn flush(
             source_event_id,
         } = projection::project_bounded(&events, &roster, None, &workers, clock);
 
-        let Some(source_event_id) = source_event_id else {
-            debug!(target: "router", "batch had nothing model-facing; dropped");
-            return Ok(());
+        // Runtime events (a cron reminder, a job notice) carry their body and
+        // no platform envelope, so the projection — which only knows how to
+        // render messages a person sent — yields nothing for them. They are
+        // still things the router has to see, so render their bodies here
+        // rather than dropping the whole batch.
+        let (message, source_event_id) = match source_event_id {
+            Some(id) => (message, id),
+            None => {
+                let parts: Vec<String> = events
+                    .iter()
+                    .filter_map(|stored| match &stored.event.origin {
+                        EventOrigin::Runtime(runtime) => Some(format!(
+                            "[系统事件 · {:?}]\n{}",
+                            runtime.kind,
+                            runtime.body.trim()
+                        )),
+                        EventOrigin::Platform(_) => None,
+                    })
+                    .collect();
+                let Some(first) = events.first() else {
+                    debug!(target: "router", "batch had nothing model-facing; dropped");
+                    return Ok(());
+                };
+                if parts.is_empty() {
+                    debug!(target: "router", "batch had nothing model-facing; dropped");
+                    return Ok(());
+                }
+                (ChatMessage::user(parts.join("\n\n")), first.id)
+            }
         };
 
         // Folded memory rides in the carrier, never in the stable prefix: it
