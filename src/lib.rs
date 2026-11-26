@@ -32,6 +32,7 @@ pub mod config;
 pub mod context;
 pub mod cron_runtime;
 pub mod database;
+pub mod draw;
 pub mod event;
 pub mod identity;
 pub mod inbound;

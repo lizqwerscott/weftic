@@ -93,6 +93,7 @@ pub(crate) const WORKER_TOOL_GROUPS: &[ToolGroup] = &[
     ToolGroup::Exec,
     ToolGroup::Report,
     ToolGroup::Media,
+    ToolGroup::Draw,
     ToolGroup::Web,
 ];
 

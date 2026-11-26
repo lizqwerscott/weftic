@@ -5,6 +5,7 @@ pub mod close;
 pub mod cron;
 pub mod decline;
 pub mod dispatch;
+pub mod draw;
 pub mod files;
 pub mod glob;
 pub mod grep;

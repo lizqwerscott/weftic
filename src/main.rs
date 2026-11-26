@@ -9,6 +9,9 @@ use weftic::access::AccessStore;
 use weftic::agent_engine::AgentEngine;
 use weftic::config::{Config, model_provider::ChatModel};
 use weftic::database::Database;
+use weftic::draw::comfy::{Comfy, ComfyClient};
+use weftic::draw::scheduler::DrawHandle;
+use weftic::draw::workflow::Registry;
 use weftic::media::MediaStore;
 use weftic::memory::MemoryService;
 use weftic::registry_channels;
@@ -21,6 +24,7 @@ use weftic::tools::close::CloseTaskTool;
 use weftic::tools::cron::CronTool;
 use weftic::tools::decline::DeclineTool;
 use weftic::tools::dispatch::DispatchTool;
+use weftic::tools::draw::{DrawImageTool, EditImageTool, ImageJobTool};
 use weftic::tools::handback::HandbackTool;
 use weftic::tools::ignore::IgnoreTool;
 use weftic::tools::join_thread::JoinThreadTool;
@@ -138,6 +142,36 @@ async fn main() -> Result<()> {
     // due in three seconds does not wait for the cap.
     let cron_wake = Arc::new(tokio::sync::Notify::new());
 
+    // The draw queue is one long-lived actor, not a per-call render: a ComfyUI
+    // run outlives any turn, so the tools enqueue a job and read it back.
+    let drawing = if config.draw.enabled {
+        let registry = Arc::new(Registry::load(
+            &config.draw.workflows,
+            &config.draw.default_style,
+        )?);
+        let client: Arc<dyn Comfy> = Arc::new(ComfyClient::new(&config.draw.base_url)?);
+        let (events, receiver) = tokio::sync::mpsc::channel(64);
+        let base = config.draw.base_url.clone();
+        tokio::spawn(async move {
+            weftic::draw::comfy::watch(&base, events).await;
+        });
+        let handle = DrawHandle::spawn(
+            client.clone(),
+            registry.clone(),
+            config.draw.clone(),
+            Some(receiver),
+        );
+        info!(
+            "drawing: {} workflow(s) from {}, comfy at {}",
+            registry.styles().len(),
+            config.draw.workflows.display(),
+            config.draw.base_url
+        );
+        Some((handle, registry, client))
+    } else {
+        None
+    };
+
     let mut tool_router = ToolRouter::new();
     tool_router.register_builtin_tools()?;
     if let Some(workers) = &workers {
@@ -176,6 +210,20 @@ async fn main() -> Result<()> {
         if config.web.fetch {
             tool_router.register(WebFetchTool::new(web))?;
         }
+    }
+    if let Some((handle, registry, client)) = drawing {
+        tool_router.register(DrawImageTool::new(
+            handle.clone(),
+            registry.clone(),
+            config.draw.clone(),
+        ))?;
+        tool_router.register(EditImageTool::new(
+            handle.clone(),
+            registry,
+            config.draw.clone(),
+            client,
+        ))?;
+        tool_router.register(ImageJobTool::new(handle))?;
     }
 
     let channel_templates = config.channel_templates()?;

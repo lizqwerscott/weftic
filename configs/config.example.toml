@@ -213,8 +213,38 @@ order = ["tavily", "deepseek"]
 # base_url = "https://api.deepseek.com"
 # api_key = "<DEEPSEEK_API_KEY>"
 
-[spill]
-# Long tool output is written under <workspace>/.weftic/spill and the model is
+[draw]
+# Local image generation through a ComfyUI on the same machine. Off means
+# `draw_image`, `edit_image` and `image_job` do not exist and nothing connects.
+# One card renders one prompt at a time, so a call that has to wait answers with
+# a job id instead of holding the turn open.
+enabled = false
+# Where ComfyUI listens. It has no auth of its own: keep it on a local port.
+# base_url = "http://127.0.0.1:8188"
+# One directory per style, each holding `manifest.toml` and an API-format graph
+# (`Save (API Format)` in the ComfyUI UI, not the UI workflow). The manifest
+# names the nodes and inputs a style exposes, so the model never sees a graph.
+# workflows = "./draw"
+# The style a call gets when it does not name one; must be one of the manifests.
+# default_style = "moss"
+# Waiting jobs before new calls are refused as busy.
+# queue_limit = 8
+# How long a draw call waits for its render before answering with the job id, in
+# ms. Keep this well under engine.turn_timeout_secs.
+# submit_wait_ms = 25000
+# Deadline for one render on the card, in seconds, when the manifest sets no
+# `timeout_s`. Time spent queued does not count.
+# exec_timeout_s = 300
+# A prompt ComfyUI accepted but never started is checked against /queue after
+# this many seconds, in case the websocket event was missed.
+# stale_after_s = 120
+# Images land in <workspace>/images/<sha256>.png and the tool returns that path
+# and its id. Relative, and must stay inside the workspace.
+# image_dir = "images"
+# Keep at most this many images per workspace, oldest removed first.
+# keep_images = 200
+
+[spill]# Long tool output is written under <workspace>/.weftic/spill and the model is
 # shown the tail plus the file's absolute path; it reads the rest with read/grep.
 # Off leaves the old lossy footers ("full output unavailable" / "narrow ...").
 enabled = true

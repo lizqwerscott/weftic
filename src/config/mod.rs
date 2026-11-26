@@ -14,6 +14,7 @@ use crate::config::{
     channel::{ChannelConfig, ChannelTemplates},
     clock::ClockConfig,
     cron::CronConfig,
+    draw::DrawConfig,
     engine::EngineConfig,
     memory::MemoryConfig,
     model_provider::{ModelRegister, load_model_config},
@@ -35,6 +36,7 @@ pub mod budget;
 pub mod channel;
 pub mod clock;
 pub mod cron;
+pub mod draw;
 pub mod engine;
 pub mod memory;
 pub mod model_provider;
@@ -67,6 +69,7 @@ pub struct Config {
     pub thread_judge: ThreadJudgeConfig,
     pub memory: MemoryConfig,
     pub worker: WorkerConfig,
+    pub draw: DrawConfig,
     pub web: WebConfig,
     pub webui: WebuiConfig,
     pub admin: AdminConfig,
@@ -155,6 +158,13 @@ impl Config {
         };
         worker.validate()?;
 
+        let draw = if app_config.contains("draw") {
+            app_config.extract_inner("draw")?
+        } else {
+            DrawConfig::default()
+        };
+        draw.validate()?;
+
         let mut web = if app_config.contains("web") {
             app_config.extract_inner("web")?
         } else {
@@ -241,6 +251,7 @@ impl Config {
             thread_judge,
             memory,
             worker,
+            draw,
             web,
             webui,
             admin,
