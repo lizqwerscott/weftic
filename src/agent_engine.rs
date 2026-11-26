@@ -47,6 +47,16 @@ const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(600);
 /// waiting on that forever leaves the session unable to answer anything else.
 const DEFAULT_STREAM_IDLE: Duration = Duration::from_secs(90);
 
+/// How many extra requests one model call may make after a transient failure.
+/// The engine is built from a config that overrides it.
+const DEFAULT_MAX_RETRIES: usize = 3;
+
+/// The delay before the first retry; every further retry doubles it.
+const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+
+/// A retry never waits longer than this, however many attempts stack up.
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(10);
+
 #[derive(Default)]
 struct TurnMeta {
     stop_reason: Option<StopReason>,
@@ -85,6 +95,54 @@ struct TurnState<'a> {
     inbox: Option<&'a SharedInbox>,
 }
 
+/// What one successful model stream captured before the caller turns it into a
+/// step. A retry rebuilds this from scratch, so a failed attempt contributes
+/// nothing to the transcript.
+#[derive(Default)]
+struct StreamedCall {
+    reasoning: Option<String>,
+    content: Option<MessageContent>,
+    prompt_tokens: Option<usize>,
+    usage: Option<CallMetric>,
+    stop: Option<StopKind>,
+}
+
+/// A failed model call, remembering whether another request could plausibly
+/// succeed.
+struct CallFailure {
+    retryable: bool,
+    error: TurnError,
+}
+
+impl CallFailure {
+    /// The request never opened a stream. A provider answer (a 5xx, a dropped
+    /// connection) may still succeed later; a rejected request will not.
+    fn request(error: anyhow::Error) -> Self {
+        Self {
+            retryable: error
+                .downcast_ref::<genai::Error>()
+                .is_some_and(retryable_model_error),
+            error: TurnError::Request(format!("{error:#}")),
+        }
+    }
+
+    /// The stream itself broke after it opened.
+    fn stream(error: genai::Error) -> Self {
+        Self {
+            retryable: retryable_model_error(&error),
+            error: TurnError::Stream(format!("{error:#}")),
+        }
+    }
+
+    /// A local timeout: an answer that never came is worth one more try.
+    fn timeout(error: TurnError) -> Self {
+        Self {
+            retryable: true,
+            error,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum TurnStartError {
     Render(String),
@@ -117,6 +175,8 @@ pub struct AgentEngine {
     idle_after: Duration,
     turn_timeout: Duration,
     stream_idle: Duration,
+    max_retries: usize,
+    retry_backoff: Duration,
     spill: crate::spill::SpillSettings,
     /// The media ledger, when one is wired; tools use it to report transfer
     /// state for a `media://` handle that has not landed yet.
@@ -144,6 +204,8 @@ impl AgentEngine {
             idle_after: budget.idle_after(),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
             stream_idle: DEFAULT_STREAM_IDLE,
+            max_retries: DEFAULT_MAX_RETRIES,
+            retry_backoff: DEFAULT_RETRY_BACKOFF,
             spill: crate::spill::SpillSettings::default(),
             database: None,
         }
@@ -166,6 +228,19 @@ impl AgentEngine {
     /// How long a model stream may stay silent before that step is abandoned.
     pub fn with_stream_idle(mut self, idle: Duration) -> Self {
         self.stream_idle = idle;
+        self
+    }
+
+    /// How many times one model call is retried after a transient access
+    /// failure. Retries stay inside the turn, so its timeout still applies.
+    pub fn with_retries(mut self, max_retries: usize) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
+    /// The delay before the first retry; every further retry doubles it.
+    pub fn with_retry_backoff(mut self, backoff: Duration) -> Self {
+        self.retry_backoff = backoff;
         self
     }
 
@@ -511,81 +586,13 @@ impl AgentEngine {
                 serde_json::to_string_pretty(&chat_req).unwrap_or_default()
             );
 
-            let mut chat_stream = match tokio::time::timeout(
-                self.stream_idle,
-                self.model.stream_chat(chat_req),
-            )
-            .await
-            {
-                Ok(stream) => stream.map_err(|e| TurnError::Request(format!("{e:#}")))?,
-                Err(_) => {
-                    return Err(TurnError::Stream(format!(
-                        "the model did not open a stream within {}s",
-                        self.stream_idle.as_secs()
-                    )));
-                }
-            };
+            let call = self.model_call(state, &chat_req, iteration).await?;
 
-            let mut captured_reasoning: Option<String> = None;
-            let mut assistant_content: Option<MessageContent> = None;
-            let mut prompt_tokens: Option<usize> = None;
-            let mut call_usage: Option<CallMetric> = None;
-            let mut call_stop: Option<StopKind> = None;
-
-            loop {
-                let Some(result) = next_chunk(&mut chat_stream, self.stream_idle).await? else {
-                    break;
-                };
-                match result.map_err(|e| TurnError::Stream(format!("{e:#}")))? {
-                    ChatStreamEvent::Start => {}
-                    ChatStreamEvent::Chunk(chunk) => {
-                        state.sink.on_content(&chunk.content);
-                    }
-
-                    ChatStreamEvent::ReasoningChunk(chunk) => {
-                        state.sink.on_reasoning(&chunk.content);
-                    }
-                    ChatStreamEvent::End(end) => {
-                        captured_reasoning = end.captured_reasoning_content;
-                        assistant_content = end.captured_content;
-                        state.meta.stop_reason = end.captured_stop_reason;
-                        prompt_tokens = end
-                            .captured_usage
-                            .as_ref()
-                            .and_then(|usage| usage.prompt_tokens)
-                            .map(|tokens| tokens as usize);
-
-                        // One row per call. The sink is told once, at turn end.
-                        if let Some(usage) = &end.captured_usage {
-                            let stop_reason = stop_kind(state.meta.stop_reason.as_ref());
-                            let cached_tokens = usage
-                                .prompt_tokens_details
-                                .as_ref()
-                                .and_then(|details| details.cached_tokens)
-                                .unwrap_or(0);
-                            let reasoning_tokens = usage
-                                .completion_tokens_details
-                                .as_ref()
-                                .and_then(|details| details.reasoning_tokens)
-                                .unwrap_or(0);
-
-                            let metric = CallMetric {
-                                call_idx: iteration as u32,
-                                prompt_tokens: usage.prompt_tokens.unwrap_or(0) as u64,
-                                completion_tokens: usage.completion_tokens.unwrap_or(0) as u64,
-                                cached_tokens: cached_tokens as u64,
-                                reasoning_tokens: reasoning_tokens as u64,
-                                model: self.model.model_id().to_string(),
-                                stop_reason,
-                            };
-                            call_stop = Some(stop_reason);
-                            call_usage = Some(metric.clone());
-                            state.meta.call_metrics.push(metric);
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            let mut captured_reasoning = call.reasoning;
+            let mut assistant_content = call.content;
+            let prompt_tokens = call.prompt_tokens;
+            let mut call_usage = call.usage;
+            let call_stop = call.stop;
 
             measured = prompt_tokens;
 
@@ -711,6 +718,141 @@ impl AgentEngine {
             return Ok(());
         }
     }
+
+    /// One model call with retries. A transient failure (a dropped connection,
+    /// a 5xx, a stream that dies mid-answer) is worth another request; a
+    /// rejected request (4xx, auth, malformed) is not. Retries happen inside
+    /// the turn, so its timeout still bounds them. A retry may repeat part of
+    /// an answer in the live preview, but only the successful attempt becomes
+    /// the step.
+    async fn model_call(
+        &self,
+        state: &mut TurnState<'_>,
+        request: &ChatRequest,
+        iteration: usize,
+    ) -> Result<StreamedCall, TurnError> {
+        let mut attempt: usize = 0;
+
+        loop {
+            match self
+                .model_call_once(state, request.clone(), iteration)
+                .await
+            {
+                Ok(call) => return Ok(call),
+                Err(failure) => {
+                    if !failure.retryable || attempt >= self.max_retries {
+                        return Err(failure.error);
+                    }
+
+                    let delay = self.retry_delay(attempt);
+                    attempt += 1;
+                    warn!(
+                        target: "engine",
+                        attempt,
+                        max_retries = self.max_retries,
+                        delay_ms = delay.as_millis() as u64,
+                        error = %failure.error,
+                        "retrying the model request after a transient failure"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+
+    /// One request: open the stream, then read it to its end.
+    async fn model_call_once(
+        &self,
+        state: &mut TurnState<'_>,
+        request: ChatRequest,
+        iteration: usize,
+    ) -> Result<StreamedCall, CallFailure> {
+        let mut stream =
+            match tokio::time::timeout(self.stream_idle, self.model.stream_chat(request)).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(error)) => return Err(CallFailure::request(error)),
+                Err(_) => {
+                    return Err(CallFailure::timeout(TurnError::Stream(format!(
+                        "the model did not open a stream within {}s",
+                        self.stream_idle.as_secs()
+                    ))));
+                }
+            };
+
+        let mut call = StreamedCall::default();
+
+        loop {
+            let Some(result) = next_chunk(&mut stream, self.stream_idle)
+                .await
+                .map_err(CallFailure::timeout)?
+            else {
+                break;
+            };
+
+            match result {
+                Ok(ChatStreamEvent::Chunk(chunk)) => state.sink.on_content(&chunk.content),
+                Ok(ChatStreamEvent::ReasoningChunk(chunk)) => {
+                    state.sink.on_reasoning(&chunk.content);
+                }
+                Ok(ChatStreamEvent::End(end)) => {
+                    call.reasoning = end.captured_reasoning_content;
+                    call.content = end.captured_content;
+                    state.meta.stop_reason = end.captured_stop_reason;
+                    call.prompt_tokens = end
+                        .captured_usage
+                        .as_ref()
+                        .and_then(|usage| usage.prompt_tokens)
+                        .map(|tokens| tokens as usize);
+
+                    // One row per call. The sink is told once, at turn end.
+                    if let Some(usage) = &end.captured_usage {
+                        let stop_reason = stop_kind(state.meta.stop_reason.as_ref());
+                        let cached_tokens = usage
+                            .prompt_tokens_details
+                            .as_ref()
+                            .and_then(|details| details.cached_tokens)
+                            .unwrap_or(0);
+                        let reasoning_tokens = usage
+                            .completion_tokens_details
+                            .as_ref()
+                            .and_then(|details| details.reasoning_tokens)
+                            .unwrap_or(0);
+
+                        let metric = CallMetric {
+                            call_idx: iteration as u32,
+                            prompt_tokens: usage.prompt_tokens.unwrap_or(0) as u64,
+                            completion_tokens: usage.completion_tokens.unwrap_or(0) as u64,
+                            cached_tokens: cached_tokens as u64,
+                            reasoning_tokens: reasoning_tokens as u64,
+                            model: self.model.model_id().to_string(),
+                            stop_reason,
+                        };
+                        call.stop = Some(stop_reason);
+                        call.usage = Some(metric.clone());
+                        state.meta.call_metrics.push(metric);
+                    }
+
+                    // The end of the stream ends this attempt: a stream that
+                    // errors afterwards has already delivered its answer, and
+                    // retrying would count its tokens twice.
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => return Err(CallFailure::stream(error)),
+            }
+        }
+
+        Ok(call)
+    }
+
+    /// The delay before retry number `attempt + 1`: doubling from the base,
+    /// capped so a long outage never stalls a turn for long.
+    fn retry_delay(&self, attempt: usize) -> Duration {
+        let factor = 1u32 << attempt.min(31);
+        self.retry_backoff
+            .saturating_mul(factor)
+            .min(MAX_RETRY_BACKOFF)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -765,6 +907,40 @@ where
             idle.as_secs()
         ))),
     }
+}
+
+/// Whether another request could plausibly succeed. Transport failures (no
+/// connection, TLS, a stream cut mid-answer), provider 5xx/429 answers, and
+/// empty or malformed responses are worth retrying; a definitive 4xx or a
+/// configuration problem is not.
+fn retryable_model_error(error: &genai::Error) -> bool {
+    match error {
+        genai::Error::WebAdapterCall { webc_error, .. }
+        | genai::Error::WebModelCall { webc_error, .. } => retryable_web_error(webc_error),
+        genai::Error::HttpError { status, .. } => retryable_status(status.as_u16()),
+        genai::Error::NoChatResponse { .. }
+        | genai::Error::ChatResponse { .. }
+        | genai::Error::ChatResponseGeneration { .. }
+        | genai::Error::StreamParse { .. }
+        | genai::Error::WebStream { .. } => true,
+        _ => false,
+    }
+}
+
+fn retryable_web_error(error: &genai::webc::Error) -> bool {
+    match error {
+        genai::webc::Error::ResponseFailedStatus { status, .. } => {
+            retryable_status(status.as_u16())
+        }
+        genai::webc::Error::Reqwest(error) => !error.is_builder(),
+        genai::webc::Error::ResponseFailedNotJson { .. }
+        | genai::webc::Error::ResponseFailedInvalidJson { .. } => true,
+        genai::webc::Error::JsonValueExt(_) => false,
+    }
+}
+
+fn retryable_status(code: u16) -> bool {
+    code == 408 || code == 429 || (500..600).contains(&code)
 }
 
 fn history_floor(turns: usize, idle: bool, keep: usize) -> usize {

@@ -5,6 +5,8 @@ use std::time::Duration;
 const DEFAULT_MAX_ITERATIONS: usize = 100;
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_STREAM_IDLE_SECS: u64 = 90;
+const DEFAULT_MAX_RETRIES: usize = 3;
+const DEFAULT_RETRY_BACKOFF_MS: u64 = 500;
 
 #[derive(Debug, Deserialize)]
 pub struct EngineConfig {
@@ -19,6 +21,15 @@ pub struct EngineConfig {
     /// The upstream occasionally accepts a request and then sends nothing more.
     #[serde(default = "default_stream_idle_secs")]
     pub stream_idle_secs: u64,
+    /// How many times one model call is retried after a transient access
+    /// failure (a dropped connection, a 5xx, a stream that dies mid-answer).
+    /// Zero disables retries; a rejected request (4xx, auth) is never retried.
+    #[serde(default = "default_max_retries")]
+    pub max_retries: usize,
+    /// The first retry delay; each further retry doubles it, up to 10s.
+    /// Retries happen inside the same turn and count against its timeout.
+    #[serde(default = "default_retry_backoff_ms")]
+    pub retry_backoff_ms: u64,
 }
 
 impl Default for EngineConfig {
@@ -27,6 +38,8 @@ impl Default for EngineConfig {
             max_iterations: DEFAULT_MAX_ITERATIONS,
             turn_timeout_secs: DEFAULT_TURN_TIMEOUT_SECS,
             stream_idle_secs: DEFAULT_STREAM_IDLE_SECS,
+            max_retries: DEFAULT_MAX_RETRIES,
+            retry_backoff_ms: DEFAULT_RETRY_BACKOFF_MS,
         }
     }
 }
@@ -55,6 +68,10 @@ impl EngineConfig {
     pub fn stream_idle(&self) -> Duration {
         Duration::from_secs(self.stream_idle_secs)
     }
+
+    pub fn retry_backoff(&self) -> Duration {
+        Duration::from_millis(self.retry_backoff_ms)
+    }
 }
 
 fn default_max_iterations() -> usize {
@@ -67,6 +84,14 @@ fn default_turn_timeout_secs() -> u64 {
 
 fn default_stream_idle_secs() -> u64 {
     DEFAULT_STREAM_IDLE_SECS
+}
+
+fn default_max_retries() -> usize {
+    DEFAULT_MAX_RETRIES
+}
+
+fn default_retry_backoff_ms() -> u64 {
+    DEFAULT_RETRY_BACKOFF_MS
 }
 
 #[cfg(test)]
@@ -127,6 +152,31 @@ mod tests {
         assert_eq!(
             config.validate().unwrap_err().to_string(),
             "engine.turn_timeout_secs must be greater than zero"
+        );
+    }
+
+    #[test]
+    fn default_retries_a_failed_call_three_times() {
+        assert_eq!(EngineConfig::default().max_retries, 3);
+    }
+
+    #[test]
+    fn default_waits_half_a_second_before_the_first_retry() {
+        assert_eq!(
+            EngineConfig::default().retry_backoff(),
+            Duration::from_millis(500)
+        );
+    }
+
+    #[test]
+    fn zero_retries_is_accepted() {
+        assert!(
+            EngineConfig {
+                max_retries: 0,
+                ..EngineConfig::default()
+            }
+            .validate()
+            .is_ok()
         );
     }
 

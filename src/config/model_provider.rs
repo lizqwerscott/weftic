@@ -853,9 +853,19 @@ pub mod testing {
     /// A context window wide enough for tests that do not exercise the budget.
     pub const TEST_CONTEXT_WINDOW: usize = 32768;
 
+    /// One scripted reply: a whole stream, a failure before it opens, or a
+    /// stream that dies after emitting some events.
+    pub enum ScriptedReply {
+        Events(Vec<ChatStreamEvent>),
+        /// The request fails before a stream opens.
+        Fail(genai::Error),
+        /// The stream emits these events, then fails.
+        Break(Vec<ChatStreamEvent>, genai::Error),
+    }
+
     #[derive(Default)]
     pub struct ScriptedModel {
-        replies: Mutex<VecDeque<Vec<ChatStreamEvent>>>,
+        replies: Mutex<VecDeque<ScriptedReply>>,
         requests: Mutex<Vec<ChatRequest>>,
         vision: bool,
         context_window: usize,
@@ -863,27 +873,39 @@ pub mod testing {
 
     impl ScriptedModel {
         pub fn new(replies: Vec<Vec<ChatStreamEvent>>) -> Arc<Self> {
-            Self::with_vision(replies, false)
+            Self::scripted(replies.into_iter().map(ScriptedReply::Events).collect())
+        }
+
+        /// A model scripted with explicit failures between replies.
+        pub fn scripted(replies: Vec<ScriptedReply>) -> Arc<Self> {
+            Self::build(replies, false, TEST_CONTEXT_WINDOW)
         }
 
         /// A model that reports the given image-input capability (§11.5).
         pub fn with_vision(replies: Vec<Vec<ChatStreamEvent>>, vision: bool) -> Arc<Self> {
-            Arc::new(Self {
-                replies: Mutex::new(replies.into()),
-                requests: Mutex::new(Vec::new()),
+            Self::build(
+                replies.into_iter().map(ScriptedReply::Events).collect(),
                 vision,
-                context_window: TEST_CONTEXT_WINDOW,
-            })
+                TEST_CONTEXT_WINDOW,
+            )
         }
 
         pub fn with_context_window(
             replies: Vec<Vec<ChatStreamEvent>>,
             context_window: usize,
         ) -> Arc<Self> {
+            Self::build(
+                replies.into_iter().map(ScriptedReply::Events).collect(),
+                false,
+                context_window,
+            )
+        }
+
+        fn build(replies: Vec<ScriptedReply>, vision: bool, context_window: usize) -> Arc<Self> {
             Arc::new(Self {
                 replies: Mutex::new(replies.into()),
                 requests: Mutex::new(Vec::new()),
-                vision: false,
+                vision,
                 context_window,
             })
         }
@@ -969,9 +991,24 @@ pub mod testing {
             Box::pin(async move {
                 self.requests.lock().unwrap().push(request);
 
-                let events = self.replies.lock().unwrap().pop_front().unwrap_or_default();
-                let stream: ChatEventStream<'a> =
-                    Box::pin(futures::stream::iter(events.into_iter().map(Ok)));
+                let reply = self
+                    .replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(ScriptedReply::Events(Vec::new()));
+
+                let events: Vec<genai::Result<ChatStreamEvent>> = match reply {
+                    ScriptedReply::Events(events) => events.into_iter().map(Ok).collect(),
+                    ScriptedReply::Fail(error) => return Err(error.into()),
+                    ScriptedReply::Break(events, error) => {
+                        let mut events: Vec<_> = events.into_iter().map(Ok).collect();
+                        events.push(Err(error));
+                        events
+                    }
+                };
+
+                let stream: ChatEventStream<'a> = Box::pin(futures::stream::iter(events));
 
                 Ok(stream)
             })

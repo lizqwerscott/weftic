@@ -34,6 +34,14 @@ max_iterations = 100
 # seconds. The upstream sometimes accepts a request and then sends no chunks at
 # all. Default 90.
 # stream_idle_secs = 90
+# How many times one model call is retried after a transient access failure
+# (a dropped connection, a 5xx, a stream that dies mid-answer). A rejected
+# request (4xx, auth) is never retried. 0 disables retries. Default 3.
+# max_retries = 3
+# The delay before the first retry, in milliseconds. Each further retry
+# doubles it, up to 10s. Retries stay inside the turn and count against
+# turn_timeout_secs. Default 500.
+# retry_backoff_ms = 500
 
 [budget]
 # Headroom reserved below the window (capped at W/10). Default 65536.

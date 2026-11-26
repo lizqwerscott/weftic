@@ -1529,7 +1529,8 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
-    use genai::chat::{StopReason, Usage};
+    use genai::chat::{ChatStreamEvent, StopReason, StreamChunk, Usage};
+    use reqwest::StatusCode;
 
     use super::*;
     use crate::access::{AccessPolicy, GroupAccess};
@@ -1539,7 +1540,9 @@ mod tests {
     use crate::channel::sender::testing::MockChannelSender;
     use crate::channel::{Channel, DeliveryTarget};
     use crate::config::channel::ChannelTemplates;
-    use crate::config::model_provider::testing::{ScriptedModel, text_events, tool_call_events};
+    use crate::config::model_provider::testing::{
+        ScriptedModel, ScriptedReply, text_events, tool_call_events,
+    };
     use crate::config::reply_decision::ReplyDecisionConfig;
     use crate::config::system_prompt::SystemPromptConfig;
     use crate::database::events::EventQuery;
@@ -1710,6 +1713,48 @@ mod tests {
         .await
     }
 
+    /// A manager whose engine retries a failed model call `retries` times
+    /// without waiting, so the failure tests stay fast.
+    async fn session_manager_retrying(model: Arc<ScriptedModel>, retries: usize) -> SessionManager {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Webui, MockRuntime::live());
+
+        assembled_with_tuning(
+            model,
+            database,
+            100,
+            false,
+            registry,
+            Permissions::default(),
+            AccessPolicy::default(),
+            Some(EngineTuning {
+                retries,
+                retry_backoff: Duration::ZERO,
+            }),
+        )
+        .await
+    }
+
+    /// A provider answer that never opened a stream, e.g. a 503 from the
+    /// gateway in front of the API. The status already carries its canonical
+    /// reason, so the field stays empty and the rendered message is stable.
+    fn provider_failure(status: StatusCode) -> ScriptedReply {
+        ScriptedReply::Fail(genai::Error::HttpError {
+            status,
+            canonical_reason: String::new(),
+            body: "provider said no".to_string(),
+        })
+    }
+
+    /// Retry knobs for tests that script model failures; `None` keeps the
+    /// engine defaults.
+    #[derive(Clone, Copy)]
+    struct EngineTuning {
+        retries: usize,
+        retry_backoff: Duration,
+    }
+
     /// The same manager with the channel wiring under the test's control:
     /// which runtimes exist (and whether they can send) decides whether a
     /// command can be answered, and the policies decide what reaches this
@@ -1722,6 +1767,30 @@ mod tests {
         registry: ChannelRegistry,
         permissions: Permissions,
         access: AccessPolicy,
+    ) -> SessionManager {
+        assembled_with_tuning(
+            model,
+            database,
+            max_iterations,
+            big_tool,
+            registry,
+            permissions,
+            access,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn assembled_with_tuning(
+        model: Arc<ScriptedModel>,
+        database: Arc<Database>,
+        max_iterations: usize,
+        big_tool: bool,
+        registry: ChannelRegistry,
+        permissions: Permissions,
+        access: AccessPolicy,
+        tuning: Option<EngineTuning>,
     ) -> SessionManager {
         let config = SystemPromptConfig {
             character_path: PathBuf::from("./characters/default.md"),
@@ -1739,14 +1808,20 @@ mod tests {
         let media =
             Arc::new(MediaStore::new(crate::workspace::temp_base("media-manager")).unwrap());
 
-        let engine = Arc::new(AgentEngine::new(
+        let mut engine = AgentEngine::new(
             model,
             media.clone(),
             tool_router,
             system_prompt_manager,
             max_iterations,
             crate::config::budget::BudgetConfig::default(),
-        ));
+        );
+        if let Some(tuning) = tuning {
+            engine = engine
+                .with_retries(tuning.retries)
+                .with_retry_backoff(tuning.retry_backoff);
+        }
+        let engine = Arc::new(engine);
 
         let mut templates = HashMap::new();
         templates.insert(Channel::Webui, ChannelTemplates::uniform("telegram_direct"));
@@ -1803,6 +1878,98 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(total, 1, "a legacy turn marks its event as direct");
+    }
+
+    #[tokio::test]
+    async fn a_transient_failure_is_retried_inside_the_turn() {
+        let model = ScriptedModel::scripted(vec![
+            provider_failure(StatusCode::SERVICE_UNAVAILABLE),
+            ScriptedReply::Events(text_events("hello back")),
+        ]);
+        let manager = session_manager_retrying(model.clone(), 3).await;
+
+        let (reply, sink) = enqueue(&manager, event("hello")).await;
+        let outcome = reply.await.unwrap();
+
+        assert!(outcome.is_ok(), "turn failed: {:?}", outcome.err());
+        assert_eq!(model.requests().len(), 2);
+        assert_eq!(sink.content(), "hello back");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_request_is_not_retried() {
+        let model = ScriptedModel::scripted(vec![provider_failure(StatusCode::BAD_REQUEST)]);
+        let manager = session_manager_retrying(model.clone(), 3).await;
+
+        let (reply, _sink) = enqueue(&manager, event("hello")).await;
+        let error = reply.await.unwrap().unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "model request failed: HTTP error.\nStatus: 400 Bad Request \nBody: provider said no"
+        );
+        assert_eq!(model.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retries_run_out_after_the_configured_attempts() {
+        let model = ScriptedModel::scripted(vec![
+            provider_failure(StatusCode::SERVICE_UNAVAILABLE),
+            provider_failure(StatusCode::SERVICE_UNAVAILABLE),
+            provider_failure(StatusCode::SERVICE_UNAVAILABLE),
+            provider_failure(StatusCode::SERVICE_UNAVAILABLE),
+        ]);
+        let manager = session_manager_retrying(model.clone(), 3).await;
+
+        let (reply, _sink) = enqueue(&manager, event("hello")).await;
+        let error = reply.await.unwrap().unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "model request failed: HTTP error.\nStatus: 503 Service Unavailable \nBody: provider said no"
+        );
+        assert_eq!(model.requests().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn zero_retries_fails_on_the_first_attempt() {
+        let model =
+            ScriptedModel::scripted(vec![provider_failure(StatusCode::SERVICE_UNAVAILABLE)]);
+        let manager = session_manager_retrying(model.clone(), 0).await;
+
+        let (reply, _sink) = enqueue(&manager, event("hello")).await;
+        let error = reply.await.unwrap().unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "model request failed: HTTP error.\nStatus: 503 Service Unavailable \nBody: provider said no"
+        );
+        assert_eq!(model.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_dies_mid_answer_is_retried() {
+        let model = ScriptedModel::scripted(vec![
+            ScriptedReply::Break(
+                vec![ChatStreamEvent::Chunk(StreamChunk {
+                    content: "partial".to_string(),
+                })],
+                genai::Error::HttpError {
+                    status: StatusCode::BAD_GATEWAY,
+                    canonical_reason: "Bad Gateway".to_string(),
+                    body: String::new(),
+                },
+            ),
+            ScriptedReply::Events(text_events("recovered")),
+        ]);
+        let manager = session_manager_retrying(model.clone(), 3).await;
+
+        let (reply, sink) = enqueue(&manager, event("hello")).await;
+        let outcome = reply.await.unwrap();
+
+        assert!(outcome.is_ok(), "turn failed: {:?}", outcome.err());
+        assert_eq!(model.requests().len(), 2);
+        assert_eq!(sink.content(), "partialrecovered");
     }
 
     fn telegram_dm(target: &str, text: &str) -> Event {
