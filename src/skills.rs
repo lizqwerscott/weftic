@@ -5,9 +5,11 @@
 //! so reading a skill never changes the prompt or the tools array mid-turn,
 //! which would drop the prefix cache on every turn of the conversation.
 //!
-//! On disk: `skills/<id>/SKILL.md`, a `---` front-matter block with `name` and
-//! `description`, then the text itself. Two keys do not justify a YAML
-//! dependency, so the block is scanned line by line.
+//! On disk: `skills/<id>/SKILL.md`, a `---` front-matter block with `name`,
+//! `description` and optionally the `tools` the skill expects, then the text
+//! itself. That handful of keys does not justify a YAML dependency, so the
+//! block is scanned line by line. `tools` is advisory: it rides back with the
+//! body, never into the catalog and never into the session's tool set.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -24,6 +26,10 @@ pub struct Skill {
     pub name: String,
     /// The single line the catalog shows -- what this skill covers.
     pub description: String,
+    /// The tools the body is written against, when the front matter names
+    /// them. A reminder for the model, not a grant: `ToolGroup` still decides
+    /// what a session may call, and the catalog line stays tool-free.
+    pub tools: Vec<String>,
     /// Everything after the front matter: what the model gets back.
     pub body: String,
 }
@@ -150,6 +156,7 @@ fn parse(id: &str, text: &str, max_bytes: usize) -> Result<Skill> {
 
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
+    let mut tools: Option<Vec<String>> = None;
     let mut body: Vec<&str> = Vec::new();
     let mut closed = false;
 
@@ -180,8 +187,9 @@ fn parse(id: &str, text: &str, max_bytes: usize) -> Result<Skill> {
         match key.trim() {
             "name" => name = Some(value.to_string()),
             "description" => description = Some(value.to_string()),
+            "tools" => tools = Some(parse_tools(id, value)?),
             other => bail!(
-                "skill `{id}`: unknown front-matter key `{other}`; use `name` and `description`"
+                "skill `{id}`: unknown front-matter key `{other}`; use `name`, `description` and `tools`"
             ),
         }
     }
@@ -191,11 +199,7 @@ fn parse(id: &str, text: &str, max_bytes: usize) -> Result<Skill> {
     }
 
     let name = name.unwrap_or_else(|| id.to_string());
-    let well_formed = !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
-    if !well_formed {
+    if !is_valid_name(&name) {
         bail!("skill `{id}`: name `{name}` must match [a-z0-9_-]+");
     }
 
@@ -213,8 +217,48 @@ fn parse(id: &str, text: &str, max_bytes: usize) -> Result<Skill> {
     Ok(Skill {
         name,
         description,
+        tools: tools.unwrap_or_default(),
         body,
     })
+}
+
+/// The shape a skill name or a tool name must have in the front matter.
+fn is_valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+/// `tools: [a, b]` or `tools: a, b`, each name optionally quoted.
+fn parse_tools(id: &str, value: &str) -> Result<Vec<String>> {
+    let inner = match value.strip_prefix('[') {
+        Some(rest) => rest
+            .strip_suffix(']')
+            .ok_or_else(|| anyhow!("skill `{id}`: `tools` opens `[` but never closes it"))?,
+        None => value,
+    };
+
+    if inner.trim().is_empty() {
+        bail!("skill `{id}`: `tools` is empty; name at least one tool or drop the key");
+    }
+
+    let mut tools: Vec<String> = Vec::new();
+    for item in inner.split(',') {
+        let name = unquote(item.trim());
+        if name.is_empty() {
+            bail!("skill `{id}`: `tools` lists an empty name");
+        }
+        if !is_valid_name(name) {
+            bail!("skill `{id}`: tool `{name}` must match [a-z0-9_-]+");
+        }
+        if tools.iter().any(|seen| seen == name) {
+            bail!("skill `{id}`: `{name}` is listed twice in `tools`");
+        }
+        tools.push(name.to_string());
+    }
+
+    Ok(tools)
 }
 
 /// Strips one pair of double quotes, so `description: "..."` works as well as
@@ -266,6 +310,100 @@ mod tests {
         assert_eq!(skill.body, "先挑 style。");
         assert_eq!(catalog.catalog(), "- `drawing` -- 画图");
         assert_eq!(catalog.names(), vec!["drawing"]);
+    }
+
+    #[test]
+    fn the_front_matter_names_the_tools_the_body_is_written_against() {
+        let dir = scratch("tools");
+        install(
+            &dir,
+            "drawing",
+            "---\ndescription: 画图\ntools: [draw_image, edit_image, \"send_file\"]\n---\nbody\n",
+        );
+
+        let catalog = SkillCatalog::load(&dir, 4096).unwrap();
+        let skill = catalog.get("drawing").expect("the skill is loaded");
+
+        assert_eq!(skill.tools, vec!["draw_image", "edit_image", "send_file"]);
+        // The catalog line stays tool-free: every session would pay for it.
+        assert_eq!(catalog.catalog(), "- `drawing` -- 画图");
+    }
+
+    #[test]
+    fn the_bare_comma_form_of_tools_works_too() {
+        let dir = scratch("tools-bare");
+        install(
+            &dir,
+            "drawing",
+            "---\ndescription: 画图\ntools: draw_image, send_file\n---\nbody\n",
+        );
+
+        let catalog = SkillCatalog::load(&dir, 4096).unwrap();
+
+        assert_eq!(
+            catalog.get("drawing").expect("the skill is loaded").tools,
+            vec!["draw_image", "send_file"]
+        );
+    }
+
+    #[test]
+    fn an_empty_tools_list_is_refused() {
+        let dir = scratch("tools-empty");
+        install(
+            &dir,
+            "drawing",
+            "---\ndescription: 画图\ntools: []\n---\nbody\n",
+        );
+
+        assert_eq!(
+            load_error(&dir, 4096),
+            "skill `drawing`: `tools` is empty; name at least one tool or drop the key"
+        );
+    }
+
+    #[test]
+    fn an_unclosed_tools_bracket_is_refused() {
+        let dir = scratch("tools-unclosed");
+        install(
+            &dir,
+            "drawing",
+            "---\ndescription: 画图\ntools: [draw_image\n---\nbody\n",
+        );
+
+        assert_eq!(
+            load_error(&dir, 4096),
+            "skill `drawing`: `tools` opens `[` but never closes it"
+        );
+    }
+
+    #[test]
+    fn a_tool_listed_twice_is_refused() {
+        let dir = scratch("tools-twice");
+        install(
+            &dir,
+            "drawing",
+            "---\ndescription: 画图\ntools: [draw_image, draw_image]\n---\nbody\n",
+        );
+
+        assert_eq!(
+            load_error(&dir, 4096),
+            "skill `drawing`: `draw_image` is listed twice in `tools`"
+        );
+    }
+
+    #[test]
+    fn a_tool_name_with_a_space_is_refused() {
+        let dir = scratch("tools-bad-name");
+        install(
+            &dir,
+            "drawing",
+            "---\ndescription: 画图\ntools: [draw image]\n---\nbody\n",
+        );
+
+        assert_eq!(
+            load_error(&dir, 4096),
+            "skill `drawing`: tool `draw image` must match [a-z0-9_-]+"
+        );
     }
 
     #[test]
@@ -321,7 +459,7 @@ mod tests {
 
         assert_eq!(
             load_error(&dir, 4096),
-            "skill `drawing`: unknown front-matter key `when`; use `name` and `description`"
+            "skill `drawing`: unknown front-matter key `when`; use `name`, `description` and `tools`"
         );
     }
 
@@ -422,6 +560,13 @@ mod tests {
             catalog.names().contains(&"drawing"),
             "{}",
             catalog.catalog()
+        );
+
+        let drawing = catalog.get("drawing").expect("the drawing skill is loaded");
+        assert!(
+            drawing.tools.iter().any(|tool| tool == "draw_image"),
+            "the drawing skill must name the tools it is written against; it names {:?}",
+            drawing.tools
         );
     }
 }

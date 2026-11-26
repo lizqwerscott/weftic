@@ -49,7 +49,7 @@ impl Tool for SkillTool {
     }
 
     fn system_description(&self) -> &str {
-        "Read one skill by name, e.g. skill(name=\"drawing\"). The prompt lists what each skill covers; read one before a task it covers and follow what it says over your own guesses about the tools."
+        "Read one skill by name, e.g. skill(name=\"drawing\"). The prompt lists what each skill covers; read one before a task it covers and follow what it says over your own guesses about the tools. The answer may open with the tools the skill expects -- that is a reminder, not a grant: what you can actually call is your own tool list."
     }
 
     fn parameters(&self) -> Value {
@@ -88,7 +88,16 @@ impl Tool for SkillTool {
                 ));
             };
 
-            Ok(format!("## skill: {}\n\n{}", skill.name, skill.body))
+            let mut answer = format!("## skill: {}", skill.name);
+            if !skill.tools.is_empty() {
+                answer.push_str(&format!(
+                    "\n\nTools this skill expects: {}",
+                    skill.tools.join(", ")
+                ));
+            }
+            answer.push_str(&format!("\n\n{}", skill.body));
+
+            Ok(answer)
         })
     }
 }
@@ -100,17 +109,17 @@ mod tests {
     use crate::tools::test_context;
 
     fn catalog(tag: &str) -> Arc<SkillCatalog> {
+        catalog_with(tag, "---\ndescription: 画图\n---\n先挑 style。\n")
+    }
+
+    fn catalog_with(tag: &str, text: &str) -> Arc<SkillCatalog> {
         let dir = crate::workspace::temp_base(tag);
         if dir.exists() {
             fs::remove_dir_all(&dir).unwrap();
         }
         let folder = dir.join("drawing");
         fs::create_dir_all(&folder).unwrap();
-        fs::write(
-            folder.join("SKILL.md"),
-            "---\ndescription: 画图\n---\n先挑 style。\n",
-        )
-        .unwrap();
+        fs::write(folder.join("SKILL.md"), text).unwrap();
 
         Arc::new(SkillCatalog::load(&dir, 4096).unwrap())
     }
@@ -129,6 +138,28 @@ mod tests {
             .unwrap();
 
         assert_eq!(body, "## skill: drawing\n\n先挑 style。");
+    }
+
+    #[tokio::test]
+    async fn the_declared_tools_ride_above_the_body() {
+        let tool = SkillTool::new(catalog_with(
+            "skill-tool-tools",
+            "---\ndescription: 画图\ntools: [draw_image, send_file]\n---\n先挑 style。\n",
+        ));
+        let body = tool
+            .call(
+                SkillArgs {
+                    name: "drawing".to_string(),
+                },
+                test_context(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            body,
+            "## skill: drawing\n\nTools this skill expects: draw_image, send_file\n\n先挑 style。"
+        );
     }
 
     #[tokio::test]
