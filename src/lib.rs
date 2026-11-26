@@ -50,6 +50,7 @@ pub mod sandbox;
 pub mod schedule;
 pub mod scope;
 pub mod session;
+pub mod skills;
 pub mod spill;
 pub mod system_prompt;
 pub mod thread;

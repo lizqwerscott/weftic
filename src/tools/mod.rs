@@ -23,6 +23,7 @@ pub mod report;
 pub mod resume;
 pub mod scope_access;
 pub mod send_file;
+pub mod skill;
 pub mod watch;
 pub mod web;
 

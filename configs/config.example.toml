@@ -244,7 +244,23 @@ enabled = false
 # Keep at most this many images per workspace, oldest removed first.
 # keep_images = 200
 
-[spill]# Long tool output is written under <workspace>/.weftic/spill and the model is
+[skills]
+# A directory of markdown skills the model reads on demand: the prompt lists
+# one short line per skill, and the `skill` tool hands over the body. Off leaves
+# both out, and with no skills installed nothing changes either.
+enabled = true
+
+# Where `*/SKILL.md` files live. Relative to the working directory, so run
+# from the repository root. A missing directory is an empty catalog, not an
+# error.
+# dir = "./skills"
+
+# Per-file size cap, in bytes. A skill larger than this is an error at boot
+# rather than a truncated prompt.
+# max_bytes = 20000
+
+[spill]
+# Long tool output is written under <workspace>/.weftic/spill and the model is
 # shown the tail plus the file's absolute path; it reads the rest with read/grep.
 # Off leaves the old lossy footers ("full output unavailable" / "narrow ...").
 enabled = true

@@ -19,6 +19,7 @@ use crate::config::{
     memory::MemoryConfig,
     model_provider::{ModelRegister, load_model_config},
     reply_decision::ReplyDecisionConfig,
+    skills::SkillsConfig,
     spill::SpillConfig,
     storage::StorageConfig,
     super_agent::SuperAgentConfig,
@@ -41,6 +42,7 @@ pub mod engine;
 pub mod memory;
 pub mod model_provider;
 pub mod reply_decision;
+pub mod skills;
 pub mod spill;
 pub mod storage;
 pub mod super_agent;
@@ -69,6 +71,7 @@ pub struct Config {
     pub thread_judge: ThreadJudgeConfig,
     pub memory: MemoryConfig,
     pub worker: WorkerConfig,
+    pub skills: SkillsConfig,
     pub draw: DrawConfig,
     pub web: WebConfig,
     pub webui: WebuiConfig,
@@ -165,6 +168,13 @@ impl Config {
         };
         draw.validate()?;
 
+        let skills = if app_config.contains("skills") {
+            app_config.extract_inner("skills")?
+        } else {
+            SkillsConfig::default()
+        };
+        skills.validate()?;
+
         let mut web = if app_config.contains("web") {
             app_config.extract_inner("web")?
         } else {
@@ -251,6 +261,7 @@ impl Config {
             thread_judge,
             memory,
             worker,
+            skills,
             draw,
             web,
             webui,

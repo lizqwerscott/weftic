@@ -17,6 +17,7 @@ use weftic::memory::MemoryService;
 use weftic::registry_channels;
 use weftic::session::manager::SessionManager;
 use weftic::session::resolver::SessionResolver;
+use weftic::skills::SkillCatalog;
 use weftic::system_prompt::SystemPromptManager;
 use weftic::tools::ToolRouter;
 use weftic::tools::attach::AttachTool;
@@ -32,6 +33,7 @@ use weftic::tools::memory::MemoryRecallTool;
 use weftic::tools::read::{ReadThreadTool, ReadTriggerTool, ReadWorkerTool};
 use weftic::tools::report::ReportTool;
 use weftic::tools::resume::ResumeTaskTool;
+use weftic::tools::skill::SkillTool;
 use weftic::tools::watch::WatchTool;
 use weftic::tools::web::{WebClient, WebFetchTool, WebSearchTool};
 use weftic::worker::{WorkerManager, WorkerSettings};
@@ -172,6 +174,24 @@ async fn main() -> Result<()> {
         None
     };
 
+    // Read once at boot: the prompt lists the catalog, so it is part of the
+    // prefix the model caches. A missing directory is an empty catalog.
+    let skills = if config.skills.enabled {
+        Arc::new(SkillCatalog::load(
+            &config.skills.dir,
+            config.skills.max_bytes,
+        )?)
+    } else {
+        Arc::new(SkillCatalog::empty())
+    };
+    if !skills.is_empty() {
+        info!(
+            "skills: {} from {}",
+            skills.len(),
+            config.skills.dir.display()
+        );
+    }
+
     let mut tool_router = ToolRouter::new();
     tool_router.register_builtin_tools()?;
     if let Some(workers) = &workers {
@@ -225,6 +245,9 @@ async fn main() -> Result<()> {
         ))?;
         tool_router.register(ImageJobTool::new(handle))?;
     }
+    if !skills.is_empty() {
+        tool_router.register(SkillTool::new(skills.clone()))?;
+    }
 
     let channel_templates = config.channel_templates()?;
 
@@ -237,7 +260,8 @@ async fn main() -> Result<()> {
         template_names.push(config.worker.template.clone());
     }
 
-    let system_prompt_manager = SystemPromptManager::new(&config.system_prompt, template_names)?;
+    let system_prompt_manager =
+        SystemPromptManager::new(&config.system_prompt, template_names)?.with_skills(&skills);
 
     let engine = Arc::new(
         AgentEngine::new(
