@@ -92,6 +92,18 @@ max_batch = 20
 # Prompt template under prompts/.
 template = "router"
 
+# The Ticket runtime: platform events become Conversations/Triggers, the
+# Router consumes slow-path batches, and Workers execute Assignments.
+# Mutually exclusive with the legacy [super_agent] router; enabling both
+# starts only the Ticket runtime. Keep disabled until you intend to cut over.
+[ticket]
+enabled = false
+# How often the Router drains its pending queue.
+router_interval_secs = 1
+# How often the Worker scheduler looks for deliverable Assignments.
+worker_interval_secs = 1
+# Upper bound on one Router batch.
+batch_limit = 20
 [admin]
 # Host-level escape hatch. When true, owner sessions get admin_bash: a shell
 # that runs directly on the host, outside bubblewrap, with every call recorded

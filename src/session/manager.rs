@@ -120,6 +120,10 @@ pub struct SessionManager {
     router: Option<Arc<RouterRegistry>>,
     /// Live task workers; a subscribed thread's events bypass the router.
     workers: Option<Arc<crate::worker::WorkerManager>>,
+    /// When set, admitted events are owned by the Ticket runtime: the Router
+    /// consumes them from `router_pending` and Workers execute Assignments.
+    /// The legacy worker/router branches below must not run as well.
+    ticket_mode: bool,
     /// The inbound transfer queue behind the media ledger; without it the
     /// manager falls back to the pre-turn blocking fetch.
     downloads: Option<Arc<crate::media::download::MediaDownloads>>,
@@ -164,6 +168,7 @@ impl SessionManager {
             clock,
             router: None,
             workers: None,
+            ticket_mode: false,
             downloads: None,
             reply_decision: None,
             judge: None,
@@ -183,6 +188,14 @@ impl SessionManager {
     /// to that worker instead of the router queue.
     pub fn with_workers(mut self, workers: Arc<crate::worker::WorkerManager>) -> Self {
         self.workers = Some(workers);
+        self
+    }
+
+    /// Hand admitted events to the Ticket runtime. The event is recorded as a
+    /// Conversation/Trigger (and queued for the Router) here, then this manager
+    /// returns `Dispatched`; the legacy worker and router branches are skipped.
+    pub fn with_ticket_mode(mut self, enabled: bool) -> Self {
+        self.ticket_mode = enabled;
         self
     }
 
@@ -325,12 +338,11 @@ impl SessionManager {
                     return Ok(outcome);
                 }
 
-                // Keep the new Ticket model in step with the event ledger.
-                // This is a bridge during the cutover: the legacy router and
-                // worker still run below, but every admitted event now has a
-                // Conversation, a Trigger and (when the platform gave one) a
-                // message ref. A failure here is logged, not fatal: the event
-                // itself is already durable.
+                // Every admitted event now has a Conversation, a Trigger and
+                // (when the platform gave one) a message ref. In legacy mode
+                // this mirrors the event ledger; in Ticket mode it is the only
+                // hand-off to the Router. A failure here is logged, not fatal:
+                // the event itself is already durable.
                 if let Err(error) = self
                     .database
                     .record_ingested_event(
@@ -347,6 +359,14 @@ impl SessionManager {
                 // Record and start fetching attachments before anyone routes
                 // the event: the router and a live worker both see the handle.
                 self.enqueue_media(&stored).await;
+
+                // In Ticket mode the new runtime owns this event from here: the
+                // Router consumes slow-path batches and Workers consume
+                // TicketInputs. Running the legacy branches too would answer
+                // the same message twice.
+                if self.ticket_mode {
+                    return Ok(IngestOutcome::Dispatched { event_id });
+                }
 
                 if let (Some(workers), Some(thread)) =
                     (&self.workers, crate::thread::thread_of(&stored.event))

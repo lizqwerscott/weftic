@@ -23,6 +23,7 @@ use crate::config::{
     super_agent::SuperAgentConfig,
     system_prompt::SystemPromptConfig,
     thread_judge::ThreadJudgeConfig,
+    ticket::TicketConfig,
     web::WebConfig,
     webui::WebuiConfig,
     worker::WorkerConfig,
@@ -44,6 +45,7 @@ pub mod storage;
 pub mod super_agent;
 pub mod system_prompt;
 pub mod thread_judge;
+pub mod ticket;
 pub mod web;
 pub mod webui;
 pub mod worker;
@@ -63,6 +65,7 @@ pub struct Config {
     pub workspace: WorkspaceConfig,
     pub clock: Clock,
     pub super_agent: SuperAgentConfig,
+    pub ticket: TicketConfig,
     pub reply_decision: ReplyDecisionConfig,
     pub thread_judge: ThreadJudgeConfig,
     pub memory: MemoryConfig,
@@ -116,6 +119,13 @@ impl Config {
             SuperAgentConfig::default()
         };
         super_agent.validate()?;
+
+        let ticket = if app_config.contains("ticket") {
+            app_config.extract_inner("ticket")?
+        } else {
+            TicketConfig::default()
+        };
+        ticket.validate()?;
 
         let reply_decision = if app_config.contains("reply_decision") {
             app_config.extract_inner("reply_decision")?
@@ -237,6 +247,7 @@ impl Config {
             workspace: app_config.extract_inner("workspace")?,
             clock,
             super_agent,
+            ticket,
             reply_decision,
             thread_judge,
             memory,

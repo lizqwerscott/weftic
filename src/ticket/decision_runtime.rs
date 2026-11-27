@@ -9,6 +9,7 @@
 use anyhow::{Result, bail};
 
 use crate::database::Database;
+use crate::ticket::ingest::message_ref_id;
 use crate::ticket::{
     DecisionSet, DispatchRequest, DispatchThread, Mandate, MandateIntent, MandateStrength,
     RouterAction, RouterBatch, RouterDecision, RouterOutbound, Thread, ThreadChoice, Trigger,
@@ -129,6 +130,7 @@ async fn attach(
             )
             .await?;
         database.set_trigger_thread(&trigger.id, &thread.id).await?;
+        move_message_ref(database, trigger, &thread.id).await?;
     }
     Ok(())
 }
@@ -181,6 +183,7 @@ async fn dispatch(
     let thread_id = ticket.origin_thread_id.as_deref().ok_or_else(|| {
         anyhow::anyhow!("ticket {} has no origin thread after dispatch", ticket.id)
     })?;
+    move_message_ref(database, root, thread_id).await?;
     for trigger in events.iter().filter(|trigger| trigger.id != root.id) {
         if database
             .load_ticket_input(&format!("input:{}", trigger.id))
@@ -201,7 +204,26 @@ async fn dispatch(
             )
             .await?;
         database.set_trigger_thread(&trigger.id, thread_id).await?;
+        move_message_ref(database, trigger, thread_id).await?;
     }
+    Ok(())
+}
+
+/// A Router decision resolved this Trigger into a Thread. The Trigger row is
+/// updated by `set_trigger_thread`; the message ref is the lookup table the
+/// next reply walks, so it must point at the same Thread.
+async fn move_message_ref(database: &Database, trigger: &Trigger, thread_id: &str) -> Result<()> {
+    let Some(external_id) = message_ref_id(trigger) else {
+        return Ok(());
+    };
+    let Some(mut reference) = database
+        .lookup_message_ref(&trigger.conversation_id, &external_id)
+        .await?
+    else {
+        return Ok(());
+    };
+    reference.thread_id = Some(thread_id.to_string());
+    database.save_message_ref(&reference).await?;
     Ok(())
 }
 
@@ -680,6 +702,40 @@ mod tests {
                 .event_ids(),
             vec!["m1".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn a_decided_thread_moves_the_inbound_ref() {
+        let db = seeded_database().await;
+        let thread = crate::ticket::Thread::reply_chain(
+            "th-9",
+            &conversation("conv:1"),
+            "telegram",
+            "m1",
+            10,
+        )
+        .unwrap();
+        db.save_thread(&thread).await.unwrap();
+        db.save_message_ref(
+            &crate::ticket::MessageRef::new(
+                "conv:1",
+                "m1",
+                crate::ticket::MessageDirection::Inbound,
+                10,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut trigger = trigger("m1");
+        trigger.meta = serde_json::json!({"message_id": "m1"});
+        move_message_ref(&db, &trigger, "th-9").await.unwrap();
+        let reference = db
+            .lookup_message_ref("conv:1", "m1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reference.thread_id.as_deref(), Some("th-9"));
     }
 
     #[tokio::test]

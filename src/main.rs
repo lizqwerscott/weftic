@@ -125,7 +125,10 @@ async fn main() -> Result<()> {
             }
         })
     });
-    let workers = config.super_agent.enabled.then(|| {
+    // Workers back the tools in both runtimes: the legacy super-agent and the
+    // Ticket runtime's Worker sessions. Construct them even when only [ticket]
+    // is enabled so `report` and the file/exec groups are registered.
+    let workers = (config.super_agent.enabled || config.ticket.enabled).then(|| {
         WorkerManager::new(
             database.clone(),
             config.workspace.base.clone(),
@@ -187,6 +190,8 @@ async fn main() -> Result<()> {
         .collect();
     if config.super_agent.enabled {
         template_names.push(config.super_agent.template.clone());
+    }
+    if config.super_agent.enabled || config.ticket.enabled {
         template_names.push(config.worker.template.clone());
     }
     // The Ticket Router is a separate, stateless decision session. Register its
@@ -251,6 +256,50 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // The Ticket runtime replaces the legacy router/worker pair. Enabling both
+    // would let two runtimes answer the same event.
+    let legacy = config.super_agent.enabled && !config.ticket.enabled;
+    if config.ticket.enabled {
+        if config.super_agent.enabled {
+            info!("ticket: [super_agent] is enabled, but the legacy router is not started");
+        }
+        let outbound = Arc::new(weftic::ticket::ChannelRouterOutbound::new(
+            registry.clone(),
+            database.clone(),
+        ));
+        let maker = Arc::new(weftic::ticket::AgentDecisionMaker::new(
+            engine.clone(),
+            config.workspace.base.clone(),
+            database.clone(),
+        ));
+        let router = Arc::new(weftic::ticket::TicketRouterService::new(
+            database.clone(),
+            outbound,
+            maker,
+            config.ticket.batch_limit,
+            std::time::Duration::from_secs(config.ticket.router_interval_secs),
+        ));
+        tokio::spawn(router.run());
+
+        let runner = Arc::new(weftic::ticket::AgentWorkerRunner::new(
+            database.clone(),
+            engine.clone(),
+            config.workspace.base.clone(),
+            config.worker.template.clone(),
+        ));
+        let workers = Arc::new(weftic::ticket::TicketWorkerService::new(
+            database.clone(),
+            runner,
+            config.ticket.batch_limit,
+            std::time::Duration::from_secs(config.ticket.worker_interval_secs),
+        ));
+        tokio::spawn(workers.run());
+        info!(
+            "ticket: router every {}s, workers every {}s",
+            config.ticket.router_interval_secs, config.ticket.worker_interval_secs
+        );
+    }
+
     let resolver = SessionResolver::with_access_store(
         config.workspace.base.clone(),
         channel_templates,
@@ -261,7 +310,7 @@ async fn main() -> Result<()> {
     .with_admin(config.admin.enabled);
     // One router per scope, started on demand: an event for a scope nobody has
     // written to yet is what creates that scope's router.
-    let routers = config.super_agent.enabled.then(|| {
+    let routers = legacy.then(|| {
         Arc::new(weftic::router::RouterRegistry::new(
             engine.clone(),
             database.clone(),
@@ -286,6 +335,7 @@ async fn main() -> Result<()> {
     // report into. It needs both halves of the pair, so it only starts when the
     // super-agent and its router are configured.
     if config.cron.enabled
+        && legacy
         && let (Some(workers), Some(routers)) = (&workers, &routers)
     {
         let crons = Arc::new(weftic::cron_runtime::CronRuntime::with_wake(
@@ -300,6 +350,8 @@ async fn main() -> Result<()> {
         tokio::spawn(crons.run());
     } else if !config.super_agent.enabled {
         tracing::info!("cron: no ticker, [super_agent] is disabled");
+    } else if config.ticket.enabled {
+        tracing::warn!("cron: no ticker, the Ticket runtime has no cron scheduler yet");
     }
 
     let mut manager = SessionManager::new(
@@ -311,11 +363,14 @@ async fn main() -> Result<()> {
         config.clock,
     );
     manager = manager.with_downloads(downloads.clone());
-    if let Some(routers) = routers {
-        manager = manager.with_router(routers);
-    }
-    if let Some(workers) = &workers {
-        manager = manager.with_workers(workers.clone());
+    manager = manager.with_ticket_mode(config.ticket.enabled);
+    if !config.ticket.enabled {
+        if let Some(routers) = routers {
+            manager = manager.with_router(routers);
+        }
+        if let Some(workers) = &workers {
+            manager = manager.with_workers(workers.clone());
+        }
     }
     if config.reply_decision.enabled {
         manager = manager.with_reply_decision(config.reply_decision.clone());

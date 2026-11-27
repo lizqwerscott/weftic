@@ -163,6 +163,24 @@ fn message_ref_for(
         })
 }
 
+/// The platform message id this Trigger came from, if the adapter gave one.
+/// Used to move the inbound `message_ref` into the Thread a Router decision
+/// chose, so replies to that message resolve on the next fast path.
+pub(crate) fn message_ref_id(trigger: &Trigger) -> Option<String> {
+    let meta_id = trigger
+        .meta
+        .get("message_id")
+        .and_then(|value| value.as_str());
+    let platform_ref = trigger
+        .meta
+        .get("platform_ref")
+        .and_then(|value| value.as_str());
+    meta_id
+        .or(platform_ref)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
 fn platform_text(platform: &PlatformEvent) -> String {
     platform
         .parts
