@@ -1,0 +1,553 @@
+//! Persistence for the Ticket / Mandate / TicketTarget / Follow layer.
+//!
+//! The new tables coexist with the legacy `threads` / `subscriptions` schema
+//! while the Router cutover is in progress. `origin_thread_id` therefore has
+//! no foreign key yet; the legacy table has a different shape.
+
+use anyhow::{Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::database::Database;
+use crate::ticket::{
+    Follow, FollowOutcome, Mandate, MandateStrength, Ticket, TicketEnd, TicketKind, TicketOutcome,
+    TicketTarget,
+};
+
+impl Database {
+    pub(crate) async fn init_ticket_schema(&self) -> Result<()> {
+        self.write(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS tickets (
+                     id                TEXT PRIMARY KEY,
+                     title             TEXT NOT NULL,
+                     kind              TEXT NOT NULL CHECK(kind IN ('conversation', 'automation')),
+                     scope             TEXT NOT NULL,
+                     origin_trigger_id TEXT,
+                     origin_thread_id  TEXT,
+                     created_at        INTEGER NOT NULL,
+                     updated_at        INTEGER NOT NULL,
+                     ended_at          INTEGER,
+                     ended_by          TEXT CHECK(ended_by IS NULL OR ended_by = 'executor'),
+                     outcome           TEXT CHECK(outcome IS NULL OR outcome IN ('completed', 'merged', 'closed', 'dropped', 'failed')),
+                     end_reason        TEXT,
+                     meta              TEXT NOT NULL DEFAULT '{}',
+                     CHECK (
+                         (ended_at IS NULL AND ended_by IS NULL AND outcome IS NULL) OR
+                         (ended_at IS NOT NULL AND ended_by = 'executor' AND outcome IS NOT NULL)
+                     ),
+                     CHECK (
+                         (kind = 'conversation' AND origin_thread_id IS NOT NULL AND origin_thread_id <> '') OR
+                         (kind = 'automation' AND origin_thread_id IS NULL)
+                     )
+                 );
+                 CREATE INDEX IF NOT EXISTS tickets_scope ON tickets(scope);
+
+                 CREATE TABLE IF NOT EXISTS mandates (
+                     id                TEXT PRIMARY KEY,
+                     ticket_id         TEXT NOT NULL UNIQUE REFERENCES tickets(id) ON DELETE CASCADE,
+                     actor             TEXT NOT NULL,
+                     source            TEXT NOT NULL,
+                     basis_trigger_id  TEXT,
+                     scope             TEXT NOT NULL,
+                     strength          TEXT NOT NULL CHECK(strength IN ('explicit', 'inferred')),
+                     policy_version    TEXT NOT NULL,
+                     created_at        INTEGER NOT NULL,
+                     expires_at        INTEGER
+                 );
+
+                 CREATE TABLE IF NOT EXISTS ticket_targets (
+                     id                 TEXT PRIMARY KEY,
+                     ticket_id          TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+                     conversation_id    TEXT NOT NULL,
+                     platform_thread_id TEXT,
+                     is_origin          INTEGER NOT NULL DEFAULT 0 CHECK(is_origin IN (0, 1)),
+                     created_at         INTEGER NOT NULL
+                 );
+                 CREATE UNIQUE INDEX IF NOT EXISTS ticket_targets_one_origin
+                     ON ticket_targets(ticket_id) WHERE is_origin = 1;
+                 CREATE INDEX IF NOT EXISTS ticket_targets_ticket ON ticket_targets(ticket_id);
+
+                 CREATE TABLE IF NOT EXISTS follows (
+                     ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+                     thread_id TEXT NOT NULL,
+                     own       INTEGER NOT NULL DEFAULT 0 CHECK(own IN (0, 1)),
+                     closed_at INTEGER,
+                     outcome   TEXT CHECK(outcome IS NULL OR outcome IN ('merged', 'closed')),
+                     PRIMARY KEY(ticket_id, thread_id),
+                     CHECK ((closed_at IS NULL AND outcome IS NULL) OR (closed_at IS NOT NULL AND outcome IS NOT NULL))
+                 );"
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Insert or replace a Ticket and its Mandate, Targets and Follows.
+    ///
+    /// The whole graph is written in one transaction, so a target edit cannot
+    /// leave a Ticket with zero or two origins.
+    pub async fn save_ticket(&self, ticket: &Ticket) -> Result<()> {
+        validate_ticket(ticket)?;
+        let ticket = ticket.clone();
+        self.write(move |conn| save_ticket_tx(conn, &ticket)).await
+    }
+
+    pub async fn load_ticket(&self, id: &str) -> Result<Option<Ticket>> {
+        let id = id.to_string();
+        self.read(move |conn| load_ticket(conn, &id)).await
+    }
+}
+
+fn validate_ticket(ticket: &Ticket) -> Result<()> {
+    let origins = ticket
+        .targets
+        .iter()
+        .filter(|target| target.is_origin)
+        .count();
+    if origins != 1 {
+        bail!(
+            "ticket {} must have exactly one origin target, found {}",
+            ticket.id,
+            origins
+        );
+    }
+    if ticket.mandate.ticket_id != ticket.id {
+        bail!(
+            "mandate {} belongs to ticket {}, not {}",
+            ticket.mandate.id,
+            ticket.mandate.ticket_id,
+            ticket.id
+        );
+    }
+    Ok(())
+}
+
+fn save_ticket_tx(conn: &mut Connection, ticket: &Ticket) -> Result<()> {
+    let tx = conn.transaction()?;
+    let ended_at = ticket.ended.as_ref().map(|ended| ended.at);
+    let ended_by = ticket.ended.as_ref().map(|_| "executor");
+    let outcome = ticket.ended.as_ref().map(|ended| ended.outcome.as_str());
+    let end_reason = ticket
+        .ended
+        .as_ref()
+        .and_then(|ended| ended.reason.as_deref());
+
+    tx.execute(
+        "INSERT INTO tickets
+             (id, title, kind, scope, origin_trigger_id, origin_thread_id,
+              created_at, updated_at, ended_at, ended_by, outcome, end_reason, meta)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(id) DO UPDATE SET
+             title = excluded.title,
+             kind = excluded.kind,
+             scope = excluded.scope,
+             origin_trigger_id = excluded.origin_trigger_id,
+             origin_thread_id = excluded.origin_thread_id,
+             updated_at = excluded.updated_at,
+             ended_at = excluded.ended_at,
+             ended_by = excluded.ended_by,
+             outcome = excluded.outcome,
+             end_reason = excluded.end_reason,
+             meta = excluded.meta",
+        params![
+            ticket.id,
+            ticket.title,
+            ticket.kind.as_str(),
+            ticket.scope,
+            ticket.origin_trigger_id,
+            ticket.origin_thread_id,
+            ticket.created_at,
+            ticket.updated_at,
+            ended_at,
+            ended_by,
+            outcome,
+            end_reason,
+            ticket.meta,
+        ],
+    )?;
+
+    tx.execute(
+        "DELETE FROM ticket_targets WHERE ticket_id = ?1",
+        [&ticket.id],
+    )?;
+    for target in &ticket.targets {
+        tx.execute(
+            "INSERT INTO ticket_targets
+                 (id, ticket_id, conversation_id, platform_thread_id, is_origin, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                target.id,
+                target.ticket_id,
+                target.conversation_id,
+                target.platform_thread_id,
+                target.is_origin as i64,
+                target.created_at,
+            ],
+        )?;
+    }
+
+    tx.execute("DELETE FROM follows WHERE ticket_id = ?1", [&ticket.id])?;
+    for follow in &ticket.follows {
+        tx.execute(
+            "INSERT INTO follows (ticket_id, thread_id, own, closed_at, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                follow.ticket_id,
+                follow.thread_id,
+                follow.own as i64,
+                follow.closed_at,
+                follow.outcome.map(|outcome| outcome.as_str()),
+            ],
+        )?;
+    }
+
+    tx.execute(
+        "INSERT INTO mandates
+             (id, ticket_id, actor, source, basis_trigger_id, scope, strength,
+              policy_version, created_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(ticket_id) DO UPDATE SET
+             actor = excluded.actor,
+             source = excluded.source,
+             basis_trigger_id = excluded.basis_trigger_id,
+             scope = excluded.scope,
+             strength = excluded.strength,
+             policy_version = excluded.policy_version,
+             created_at = excluded.created_at,
+             expires_at = excluded.expires_at",
+        params![
+            ticket.mandate.id,
+            ticket.mandate.ticket_id,
+            ticket.mandate.actor,
+            ticket.mandate.source,
+            ticket.mandate.basis_trigger_id,
+            ticket.mandate.scope,
+            ticket.mandate.strength.as_str(),
+            ticket.mandate.policy_version,
+            ticket.mandate.created_at,
+            ticket.mandate.expires_at,
+        ],
+    )?;
+
+    tx.commit()?;
+    Ok(())
+}
+
+struct TicketRow {
+    id: String,
+    title: String,
+    kind: String,
+    scope: String,
+    origin_trigger_id: Option<String>,
+    origin_thread_id: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+    ended_at: Option<i64>,
+    outcome: Option<String>,
+    end_reason: Option<String>,
+    meta: String,
+}
+
+fn load_ticket(conn: &Connection, id: &str) -> Result<Option<Ticket>> {
+    let row = conn
+        .query_row(
+            "SELECT id, title, kind, scope, origin_trigger_id, origin_thread_id,
+                    created_at, updated_at, ended_at, outcome, end_reason, meta
+             FROM tickets WHERE id = ?1",
+            [id],
+            |row| {
+                Ok(TicketRow {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    kind: row.get(2)?,
+                    scope: row.get(3)?,
+                    origin_trigger_id: row.get(4)?,
+                    origin_thread_id: row.get(5)?,
+                    created_at: row.get(6)?,
+                    updated_at: row.get(7)?,
+                    ended_at: row.get(8)?,
+                    outcome: row.get(9)?,
+                    end_reason: row.get(10)?,
+                    meta: row.get(11)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+
+    let kind = parse_ticket_kind(&row.kind)?;
+    let ended = match (row.ended_at, row.outcome.as_deref()) {
+        (None, None) => None,
+        (Some(at), Some(outcome)) => Some(TicketEnd {
+            at,
+            outcome: parse_ticket_outcome(outcome)?,
+            reason: row.end_reason,
+        }),
+        _ => bail!("ticket {} has inconsistent end fields", row.id),
+    };
+
+    let mandate = conn
+        .query_row(
+            "SELECT id, actor, source, basis_trigger_id, scope, strength,
+                    policy_version, created_at, expires_at
+             FROM mandates WHERE ticket_id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        mandate_id,
+        actor,
+        source,
+        basis_trigger_id,
+        mandate_scope,
+        strength,
+        policy_version,
+        mandate_created_at,
+        expires_at,
+    )) = mandate
+    else {
+        bail!("ticket {} has no mandate", row.id);
+    };
+    let mandate = Mandate {
+        id: mandate_id,
+        ticket_id: row.id.clone(),
+        actor,
+        source,
+        basis_trigger_id,
+        scope: mandate_scope,
+        strength: parse_mandate_strength(&strength)?,
+        policy_version,
+        created_at: mandate_created_at,
+        expires_at,
+    };
+
+    let mut targets = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT id, conversation_id, platform_thread_id, is_origin, created_at
+         FROM ticket_targets WHERE ticket_id = ?1
+         ORDER BY is_origin DESC, created_at, id",
+    )?;
+    let rows = stmt.query_map([id], |row| {
+        Ok(TicketTarget {
+            id: row.get(0)?,
+            ticket_id: id.to_string(),
+            conversation_id: row.get(1)?,
+            platform_thread_id: row.get(2)?,
+            is_origin: row.get::<_, i64>(3)? != 0,
+            created_at: row.get(4)?,
+        })
+    })?;
+    for row in rows {
+        targets.push(row?);
+    }
+
+    let mut follows = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT thread_id, own, closed_at, outcome
+         FROM follows WHERE ticket_id = ?1 ORDER BY thread_id",
+    )?;
+    let rows = stmt.query_map([id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)? != 0,
+            row.get::<_, Option<i64>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (thread_id, own, closed_at, outcome) = row?;
+        let outcome = outcome.as_deref().map(parse_follow_outcome).transpose()?;
+        follows.push(Follow {
+            ticket_id: id.to_string(),
+            thread_id,
+            own,
+            closed_at,
+            outcome,
+        });
+    }
+
+    Ok(Some(Ticket {
+        id: row.id,
+        title: row.title,
+        kind,
+        scope: row.scope,
+        origin_trigger_id: row.origin_trigger_id,
+        origin_thread_id: row.origin_thread_id,
+        mandate,
+        targets,
+        follows,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        ended,
+        meta: row.meta,
+    }))
+}
+
+fn parse_ticket_kind(raw: &str) -> Result<TicketKind> {
+    match raw {
+        "conversation" => Ok(TicketKind::Conversation),
+        "automation" => Ok(TicketKind::Automation),
+        other => bail!("unknown ticket kind {other}"),
+    }
+}
+
+fn parse_ticket_outcome(raw: &str) -> Result<TicketOutcome> {
+    match raw {
+        "completed" => Ok(TicketOutcome::Completed),
+        "merged" => Ok(TicketOutcome::Merged),
+        "closed" => Ok(TicketOutcome::Closed),
+        "dropped" => Ok(TicketOutcome::Dropped),
+        "failed" => Ok(TicketOutcome::Failed),
+        other => bail!("unknown ticket outcome {other}"),
+    }
+}
+
+fn parse_mandate_strength(raw: &str) -> Result<MandateStrength> {
+    match raw {
+        "explicit" => Ok(MandateStrength::Explicit),
+        "inferred" => Ok(MandateStrength::Inferred),
+        other => bail!("unknown mandate strength {other}"),
+    }
+}
+
+fn parse_follow_outcome(raw: &str) -> Result<FollowOutcome> {
+    match raw {
+        "merged" => Ok(FollowOutcome::Merged),
+        "closed" => Ok(FollowOutcome::Closed),
+        other => bail!("unknown follow outcome {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ticket::{TicketDraft, TicketService, TicketTargetDraft};
+
+    fn mandate(ticket_id: &str) -> Mandate {
+        Mandate {
+            id: format!("m-{ticket_id}"),
+            ticket_id: ticket_id.to_string(),
+            actor: "owner".to_string(),
+            source: "telegram".to_string(),
+            basis_trigger_id: Some("tr-1".to_string()),
+            scope: "chat:1".to_string(),
+            strength: MandateStrength::Explicit,
+            policy_version: "v1".to_string(),
+            created_at: 10,
+            expires_at: None,
+        }
+    }
+
+    fn conversation() -> Ticket {
+        let mut draft = TicketDraft::new("t1", "Fix the build", TicketKind::Conversation, "chat:1");
+        draft.initial_thread_id = Some("th-1".to_string());
+        TicketService::create(
+            draft,
+            mandate("t1"),
+            TicketTargetDraft {
+                id: "tt-1".to_string(),
+                conversation_id: "c-1".to_string(),
+                platform_thread_id: None,
+            },
+            20,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ticket_round_trips_with_targets_and_follows() {
+        let db = Database::in_memory().await.unwrap();
+        let mut ticket = conversation();
+        ticket.follows.push(Follow::new("t1", "th-pr", true));
+        ticket.targets.push(TicketTarget {
+            id: "tt-2".to_string(),
+            ticket_id: "t1".to_string(),
+            conversation_id: "c-2".to_string(),
+            platform_thread_id: Some("topic-1".to_string()),
+            is_origin: false,
+            created_at: 30,
+        });
+
+        db.save_ticket(&ticket).await.unwrap();
+        let loaded = db.load_ticket("t1").await.unwrap().unwrap();
+
+        assert_eq!(loaded, ticket);
+    }
+
+    #[tokio::test]
+    async fn saving_again_replaces_targets_and_follows() {
+        let db = Database::in_memory().await.unwrap();
+        let mut ticket = conversation();
+        ticket.follows.push(Follow::new("t1", "th-pr", true));
+        db.save_ticket(&ticket).await.unwrap();
+
+        ticket.follows.clear();
+        ticket.follows.push(Follow::new("t1", "th-other", false));
+        db.save_ticket(&ticket).await.unwrap();
+
+        let loaded = db.load_ticket("t1").await.unwrap().unwrap();
+        assert_eq!(loaded.follows.len(), 1);
+        assert_eq!(loaded.follows[0].thread_id, "th-other");
+        assert_eq!(loaded.targets.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ended_ticket_round_trips_and_can_resume_after_drop() {
+        let db = Database::in_memory().await.unwrap();
+        let mut ticket = conversation();
+        TicketService::end(
+            &mut ticket,
+            TicketOutcome::Dropped,
+            Some("nothing to do".to_string()),
+            40,
+        )
+        .unwrap();
+        db.save_ticket(&ticket).await.unwrap();
+
+        let mut loaded = db.load_ticket("t1").await.unwrap().unwrap();
+        assert_eq!(
+            loaded.ended.as_ref().unwrap().outcome,
+            TicketOutcome::Dropped
+        );
+        assert_eq!(loaded.ended.as_ref().unwrap().at, 40);
+
+        TicketService::resume(&mut loaded, 50).unwrap();
+        db.save_ticket(&loaded).await.unwrap();
+        let loaded = db.load_ticket("t1").await.unwrap().unwrap();
+        assert!(loaded.ended.is_none());
+    }
+
+    #[tokio::test]
+    async fn save_rejects_a_ticket_without_an_origin() {
+        let db = Database::in_memory().await.unwrap();
+        let mut ticket = conversation();
+        ticket.targets.clear();
+
+        let error = db.save_ticket(&ticket).await.unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "ticket t1 must have exactly one origin target, found 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_missing_ticket_is_none() {
+        let db = Database::in_memory().await.unwrap();
+        assert!(db.load_ticket("missing").await.unwrap().is_none());
+    }
+}
