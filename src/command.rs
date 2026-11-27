@@ -63,12 +63,14 @@ pub struct History {
 }
 
 /// Ticket-model work in this event's scope: open Tickets, running
-/// Assignments, and Workers still available for a claim.
+/// Assignments, Workers still available for a claim, and visible Reports that
+/// have not reached the user yet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Tasks {
     pub open_tickets: usize,
     pub running_assignments: usize,
     pub live_workers: usize,
+    pub pending_reports: usize,
 }
 
 /// What the session's model calls have cost so far.
@@ -230,11 +232,15 @@ fn status(request: &Request<'_>) -> String {
 }
 
 fn tasks_line(tasks: &Tasks) -> String {
-    if tasks.open_tickets == 0 && tasks.running_assignments == 0 && tasks.live_workers == 0 {
+    if tasks.open_tickets == 0
+        && tasks.running_assignments == 0
+        && tasks.live_workers == 0
+        && tasks.pending_reports == 0
+    {
         return "tasks: none".to_string();
     }
     format!(
-        "tasks: {} · {} · {}",
+        "tasks: {} · {} · {} · {}",
         count_label(tasks.open_tickets, "open ticket", "open tickets"),
         count_label(
             tasks.running_assignments,
@@ -242,6 +248,7 @@ fn tasks_line(tasks: &Tasks) -> String {
             "running assignments"
         ),
         count_label(tasks.live_workers, "live worker", "live workers"),
+        count_label(tasks.pending_reports, "pending report", "pending reports"),
     )
 }
 
@@ -434,13 +441,14 @@ mod tests {
                 open_tickets: 3,
                 running_assignments: 2,
                 live_workers: 1,
+                pending_reports: 4,
             }),
             now: Some(Timestamp::from_millis(now)),
         };
 
         assert_eq!(
             fixture.answer("/status", Role::Owner, facts),
-            "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: /srv/weftic/work/group\nthread: telegram:group:default:-100:topic%3A42\nhistory: 12 turns · last active 3m ago\nusage: 48 calls · 1,203,411 in / 34,522 out · 900,000 cached · 2,000 reasoning\ntotal usage: 50 calls · 1,300,000 in / 35,000 out · 1,000,000 cached · 2,500 reasoning\nworkers: 2 running\ntasks: 3 open tickets · 2 running assignments · 1 live worker"
+            "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: /srv/weftic/work/group\nthread: telegram:group:default:-100:topic%3A42\nhistory: 12 turns · last active 3m ago\nusage: 48 calls · 1,203,411 in / 34,522 out · 900,000 cached · 2,000 reasoning\ntotal usage: 50 calls · 1,300,000 in / 35,000 out · 1,000,000 cached · 2,500 reasoning\nworkers: 2 running\ntasks: 3 open tickets · 2 running assignments · 1 live worker · 4 pending reports"
         );
     }
 

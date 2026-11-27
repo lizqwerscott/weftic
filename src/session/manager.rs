@@ -667,6 +667,7 @@ impl SessionManager {
                 open_tickets: counts.open_tickets,
                 running_assignments: counts.running_assignments,
                 live_workers: counts.live_workers,
+                pending_reports: counts.pending_reports,
             }),
             Err(error) => {
                 warn!(target: "command", "counting the open tasks failed: {error:#}");

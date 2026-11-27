@@ -108,6 +108,55 @@ impl Database {
         self.read(move |conn| load_ticket(conn, &id)).await
     }
 
+    /// Open Tickets that have this Thread as a member. The Router uses this
+    /// to decide between attach and dispatch; ended Tickets are excluded.
+    pub async fn open_tickets_for_thread(&self, thread_id: &str) -> Result<Vec<Ticket>> {
+        let thread_id = thread_id.to_string();
+        self.read(move |conn| {
+            let ids = {
+                let mut stmt = conn.prepare(
+                    "SELECT t.id
+                       FROM tickets t
+                       JOIN subscriptions s ON s.ticket_id = t.id
+                      WHERE s.thread_id = ?1 AND s.mode = 'member'
+                        AND t.ended_at IS NULL
+                      ORDER BY t.created_at, t.id",
+                )?;
+                let rows = stmt.query_map([&thread_id], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut tickets = Vec::new();
+            for id in ids {
+                if let Some(ticket) = load_ticket(conn, &id)? {
+                    tickets.push(ticket);
+                }
+            }
+            Ok(tickets)
+        })
+        .await
+    }
+
+    /// The conversation Ticket a Trigger already created, if any. This is the
+    /// dispatch idempotency check.
+    pub async fn ticket_by_origin_trigger(&self, trigger_id: &str) -> Result<Option<Ticket>> {
+        let trigger_id = trigger_id.to_string();
+        self.read(move |conn| {
+            let id = conn
+                .query_row(
+                    "SELECT id FROM tickets WHERE origin_trigger_id = ?1
+                      ORDER BY created_at, id LIMIT 1",
+                    [trigger_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            match id {
+                Some(id) => load_ticket(conn, &id),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
     /// Member subscriptions on a Thread, including Tickets that have ended;
     /// the fanout service decides whether a Ticket can still receive input.
     /// Context subscriptions do not receive fanout.
@@ -652,6 +701,36 @@ mod tests {
             error,
             "ticket t1 must have exactly one origin target, found 0"
         );
+    }
+
+    #[tokio::test]
+    async fn a_thread_finds_only_its_open_member_tickets() {
+        let db = Database::in_memory().await.unwrap();
+        let mut ticket = conversation();
+        ticket.origin_trigger_id = Some("tr-1".to_string());
+        db.save_ticket(&ticket).await.unwrap();
+
+        assert_eq!(
+            db.open_tickets_for_thread("th-1").await.unwrap(),
+            vec![ticket.clone()]
+        );
+        assert_eq!(
+            db.ticket_by_origin_trigger("tr-1").await.unwrap().unwrap(),
+            ticket
+        );
+        assert!(db.ticket_by_origin_trigger("tr-2").await.unwrap().is_none());
+
+        let mut ticket = conversation();
+        ticket.origin_trigger_id = Some("tr-1".to_string());
+        TicketService::end(
+            &mut ticket,
+            TicketOutcome::Closed,
+            Some("done".to_string()),
+            40,
+        )
+        .unwrap();
+        db.save_ticket(&ticket).await.unwrap();
+        assert!(db.open_tickets_for_thread("th-1").await.unwrap().is_empty());
     }
 
     #[tokio::test]

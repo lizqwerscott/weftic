@@ -20,6 +20,7 @@ pub struct TaskCounts {
     pub open_tickets: usize,
     pub running_assignments: usize,
     pub live_workers: usize,
+    pub pending_reports: usize,
 }
 
 impl Database {
@@ -153,13 +154,20 @@ impl Database {
                         JOIN tickets t ON t.id = a.ticket_id
                        WHERE t.scope = ?1 AND a.state = 'running'),
                      (SELECT COUNT(*) FROM workers
-                       WHERE scope = ?1 AND lifecycle = 'active')",
+                       WHERE scope = ?1 AND lifecycle = 'active'),
+                     (SELECT COUNT(*) FROM reports r
+                        JOIN tickets t ON t.id = r.ticket_id
+                       WHERE t.scope = ?1 AND r.relayed_at IS NULL
+                         AND (r.state IN ('waiting', 'ready', 'blocked', 'failed', 'dropped')
+                              OR (r.state = 'progress'
+                                  AND trim(COALESCE(r.answers, '')) <> '')))",
                 [scope],
                 |row| {
                     Ok(TaskCounts {
                         open_tickets: row.get::<_, i64>(0)? as usize,
                         running_assignments: row.get::<_, i64>(1)? as usize,
                         live_workers: row.get::<_, i64>(2)? as usize,
+                        pending_reports: row.get::<_, i64>(3)? as usize,
                     })
                 },
             )?)
@@ -177,6 +185,56 @@ impl Database {
     pub async fn load_report(&self, id: &str) -> Result<Option<Report>> {
         let id = id.to_string();
         self.read(move |conn| load_report(conn, &id)).await
+    }
+
+    /// Visible Reports that have not been relayed yet, oldest first.
+    ///
+    /// Silence (`progress` without answers) stays out: the Router has nothing
+    /// to decide for it. Ticket scope is checked by joining `tickets`.
+    pub async fn unrelayed_reports_in_scope(&self, scope: &str) -> Result<Vec<Report>> {
+        let scope = scope.to_string();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT r.id, r.ticket_id, r.assignment_id, r.trigger_id, r.fanout_id,
+                        r.state, r.summary, r.question, r.answers, r.at,
+                        r.relayed_at, r.user_message_id, r.meta
+                   FROM reports r
+                   JOIN tickets t ON t.id = r.ticket_id
+                  WHERE t.scope = ?1 AND r.relayed_at IS NULL
+                    AND (r.state IN ('waiting', 'ready', 'blocked', 'failed', 'dropped')
+                         OR (r.state = 'progress'
+                             AND trim(COALESCE(r.answers, '')) <> ''))
+                  ORDER BY r.at, r.id",
+            )?;
+            let rows = stmt.query_map([scope], report_from_row)?;
+            let mut reports = Vec::new();
+            for row in rows {
+                reports.push(report_from_raw(row?)?);
+            }
+            Ok(reports)
+        })
+        .await
+    }
+
+    /// Mark one Report as relayed. Returns false when it was already relayed
+    /// (or does not exist), so retries cannot double-send.
+    pub async fn mark_report_relayed(
+        &self,
+        id: &str,
+        user_message_id: &str,
+        at: i64,
+    ) -> Result<bool> {
+        let id = id.to_string();
+        let user_message_id = user_message_id.to_string();
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "UPDATE reports SET relayed_at = ?2, user_message_id = ?3
+                  WHERE id = ?1 AND relayed_at IS NULL",
+                params![id, at, user_message_id],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
     }
 }
 
@@ -596,6 +654,7 @@ mod tests {
                 open_tickets: 1,
                 running_assignments: 1,
                 live_workers: 1,
+                pending_reports: 0,
             }
         );
         assert_eq!(
@@ -649,6 +708,55 @@ mod tests {
         let loaded = db.load_report("r1").await.unwrap().unwrap();
         assert_eq!(loaded.relayed_at, Some(15));
         assert_eq!(loaded.user_message_id.as_deref(), Some("m-1"));
+    }
+
+    #[tokio::test]
+    async fn pending_reports_skip_silent_progress_and_relay_only_once() {
+        let db = db_with_ticket().await;
+        let mut worker = worker();
+        worker.claim("a1", "t1", 11).unwrap();
+        worker.start("a1", 12).unwrap();
+        let assignment = worker.active_assignment().unwrap().clone();
+        db.save_worker(&worker).await.unwrap();
+        db.save_assignment(&assignment).await.unwrap();
+
+        let ready = Report::new("r1", "t1", "a1", ReportState::Ready, "done", 13);
+        let silent = Report::new("r2", "t1", "a1", ReportState::Progress, "working", 14);
+        let mut answered = Report::new("r3", "t1", "a1", ReportState::Progress, "working", 15);
+        answered.answers = Some("ok".to_string());
+        for report in [&ready, &silent, &answered] {
+            db.save_report(report).await.unwrap();
+        }
+
+        assert_eq!(
+            db.unrelayed_reports_in_scope("chat:1").await.unwrap(),
+            vec![ready.clone(), answered.clone()]
+        );
+        assert_eq!(
+            db.unrelayed_reports_in_scope("chat:2").await.unwrap(),
+            vec![]
+        );
+        assert_eq!(
+            db.task_counts_in_scope("chat:1")
+                .await
+                .unwrap()
+                .pending_reports,
+            2
+        );
+
+        assert!(db.mark_report_relayed("r1", "m-1", 20).await.unwrap());
+        assert!(!db.mark_report_relayed("r1", "m-1", 21).await.unwrap());
+        assert_eq!(
+            db.unrelayed_reports_in_scope("chat:1").await.unwrap(),
+            vec![answered]
+        );
+        assert_eq!(
+            db.task_counts_in_scope("chat:1")
+                .await
+                .unwrap()
+                .pending_reports,
+            1
+        );
     }
 
     #[tokio::test]
