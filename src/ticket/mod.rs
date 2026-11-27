@@ -18,12 +18,14 @@ pub mod ingest;
 pub mod input;
 pub mod message;
 pub mod outbound;
+pub mod prompt;
 pub mod recovery;
 pub mod relay;
 pub mod report;
 pub mod report_runtime;
 pub mod resolve;
 pub mod router;
+pub mod router_service;
 pub mod subscription;
 pub mod thread;
 pub mod ticket_model;
@@ -38,10 +40,14 @@ pub use dispatch::{DispatchRequest, DispatchThread};
 pub use input::{TicketInput, TicketInputKind};
 pub use message::MessageTarget;
 pub use outbound::{ChannelRouterOutbound, RouterOutbound, outbound_ref};
+pub use prompt::render_router_batch;
 pub use relay::RelayBatch;
 pub use report::{Report, ReportState};
 pub use resolve::{ThreadResolution, UnresolvedReason};
 pub use router::{RouteOutcome, RoutePath, SlowPathReason};
+pub use router_service::{
+    AgentDecisionMaker, DecisionFuture, DecisionMaker, TicketRouterService, clean_decision_json,
+};
 pub use subscription::{InputPolicy, Subscription, SubscriptionMode};
 pub use thread::{Thread, ThreadKind, reply_chain_id, source_thread_id};
 pub use ticket_model::{

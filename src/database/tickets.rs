@@ -136,6 +136,33 @@ impl Database {
         .await
     }
 
+    /// Open Tickets in one scope, newest first. The Router uses this as its
+    /// candidate list when an event has no resolved Thread yet.
+    pub async fn open_tickets_for_scope(&self, scope: &str, limit: usize) -> Result<Vec<Ticket>> {
+        let scope = scope.to_string();
+        self.read(move |conn| {
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let ids = {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM tickets
+                      WHERE scope = ?1 AND ended_at IS NULL
+                      ORDER BY updated_at DESC, id
+                      LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![scope, limit], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut tickets = Vec::new();
+            for id in ids {
+                if let Some(ticket) = load_ticket(conn, &id)? {
+                    tickets.push(ticket);
+                }
+            }
+            Ok(tickets)
+        })
+        .await
+    }
+
     /// The conversation Ticket a Trigger already created, if any. This is the
     /// dispatch idempotency check.
     pub async fn ticket_by_origin_trigger(&self, trigger_id: &str) -> Result<Option<Ticket>> {

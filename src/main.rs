@@ -188,6 +188,9 @@ async fn main() -> Result<()> {
         template_names.push(config.super_agent.template.clone());
         template_names.push(config.worker.template.clone());
     }
+    // The Ticket Router is a separate, stateless decision session. Register its
+    // template even while the legacy router is still the running path.
+    template_names.push("ticket_router".to_string());
 
     let system_prompt_manager = SystemPromptManager::new(&config.system_prompt, template_names)?;
 

@@ -1,0 +1,386 @@
+//! The Slow Path consumer: one Router model call per scope batch.
+//!
+//! `router_pending` is the durable queue written by ingest and report relay.
+//! This service drains it: it reads one batch for a scope, renders the batch
+//! for the model, parses the JSON decision set, and applies it. A scope that
+//! fails stays queued; the next tick retries it.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use genai::chat::ChatMessage;
+use tracing::{info, warn};
+
+use crate::agent_engine::AgentEngine;
+use crate::channel::SessionKey;
+use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode};
+use crate::database::Database;
+use crate::event::Timestamp;
+use crate::output::{NullSink, OutputSink};
+use crate::permissions::{Mode, Role};
+use crate::session::{ChannelBinding, Session, SessionSpec};
+use crate::ticket::{DecisionSet, RouterOutbound, apply_decisions, render_router_batch};
+use crate::workspace::{Room, WorkspaceResolver};
+
+/// How many open Tickets one scope sends to the Router for context.
+const OPEN_TICKET_LIMIT: usize = 50;
+
+pub type DecisionFuture<'a> = Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>>;
+
+/// Turns one rendered batch into the Router's JSON reply.
+pub trait DecisionMaker: Send + Sync {
+    fn decide<'a>(&'a self, scope: &'a str, prompt: &'a str) -> DecisionFuture<'a>;
+}
+
+/// The production decision maker: one stateless Router session per call.
+pub struct AgentDecisionMaker {
+    engine: Arc<AgentEngine>,
+    workspaces: WorkspaceResolver,
+    template: String,
+}
+
+impl AgentDecisionMaker {
+    pub fn new(
+        engine: Arc<AgentEngine>,
+        base: impl Into<std::path::PathBuf>,
+        database: Arc<Database>,
+    ) -> Self {
+        Self {
+            engine,
+            workspaces: WorkspaceResolver::new(base, database),
+            template: "ticket_router".to_string(),
+        }
+    }
+
+    pub fn with_template(mut self, template: impl Into<String>) -> Self {
+        self.template = template.into();
+        self
+    }
+}
+
+impl DecisionMaker for AgentDecisionMaker {
+    fn decide<'a>(&'a self, scope: &'a str, prompt: &'a str) -> DecisionFuture<'a> {
+        Box::pin(async move {
+            let view = self
+                .workspaces
+                .for_scope(scope, Room::Router)
+                .await
+                .with_context(|| format!("resolving the workspace of scope {scope}"))?;
+            let spec = SessionSpec {
+                key: SessionKey::from(format!("agent:main:ticket_router:{scope}")),
+                workspace_policy: view.policy(),
+                template: self.template.clone(),
+                mode: Mode::Chat,
+                role: Role::Owner,
+                binding: ChannelBinding {
+                    capabilities: ChannelCapabilities::new(StreamMode::Off, ReplyMode::Automatic),
+                    sender: None,
+                },
+                groups: Vec::new(),
+                speaker: false,
+                outbound: None,
+            };
+            let session = Session::new(spec)?;
+            session.set_scope(scope);
+            let sink: Arc<dyn OutputSink> = Arc::new(NullSink);
+            let turn = self
+                .engine
+                .run_turn(
+                    &session,
+                    ChatMessage::user(prompt),
+                    None,
+                    None,
+                    &sink,
+                    Timestamp::now(),
+                )
+                .await
+                .map_err(|error| anyhow!("ticket router turn failed: {error}"))?;
+            let text = turn
+                .steps()
+                .iter()
+                .rev()
+                .find(|step| step.data().role.to_string() == "Assistant")
+                .map(|step| step.data().content.texts().join(""))
+                .unwrap_or_default();
+            if text.trim().is_empty() {
+                bail!("ticket router returned no text for scope {scope}");
+            }
+            Ok(text)
+        })
+    }
+}
+
+/// Drains `router_pending` scope by scope.
+pub struct TicketRouterService {
+    database: Arc<Database>,
+    outbound: Arc<dyn RouterOutbound>,
+    maker: Arc<dyn DecisionMaker>,
+    batch_limit: usize,
+    interval: Duration,
+}
+
+impl TicketRouterService {
+    pub fn new(
+        database: Arc<Database>,
+        outbound: Arc<dyn RouterOutbound>,
+        maker: Arc<dyn DecisionMaker>,
+        batch_limit: usize,
+        interval: Duration,
+    ) -> Self {
+        Self {
+            database,
+            outbound,
+            maker,
+            batch_limit: batch_limit.max(1),
+            interval,
+        }
+    }
+
+    /// Drain every scope that has work once. Returns how many decisions were
+    /// applied. A per-scope failure is logged and leaves that scope queued;
+    /// only a database failure escapes.
+    pub async fn run_once(&self) -> Result<usize> {
+        let scopes = self.database.pending_router_scopes().await?;
+        let mut applied = 0;
+        for scope in scopes {
+            match self.route_scope(&scope).await {
+                Ok(count) => applied += count,
+                Err(error) => {
+                    warn!(target: "ticket_router", "scope {scope} stayed queued: {error:#}");
+                }
+            }
+        }
+        Ok(applied)
+    }
+
+    /// Run forever. Intended to be spawned by the gateway once the new Router
+    /// replaces the legacy one.
+    pub async fn run(self: Arc<Self>) {
+        loop {
+            match self.run_once().await {
+                Ok(0) => {}
+                Ok(count) => {
+                    info!(target: "ticket_router", "applied {count} router decision(s)")
+                }
+                Err(error) => {
+                    warn!(target: "ticket_router", "router batch sweep failed: {error:#}")
+                }
+            }
+            tokio::time::sleep(self.interval).await;
+        }
+    }
+
+    async fn route_scope(&self, scope: &str) -> Result<usize> {
+        let batch = self
+            .database
+            .pending_router_batch(scope, self.batch_limit)
+            .await?;
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        let tickets = self
+            .database
+            .open_tickets_for_scope(scope, OPEN_TICKET_LIMIT)
+            .await?;
+        let prompt = render_router_batch(&batch, &tickets);
+        let raw = self.maker.decide(scope, &prompt).await?;
+        let decisions = DecisionSet::parse(&clean_decision_json(&raw))?;
+        let outcome = apply_decisions(
+            &self.database,
+            &batch,
+            &decisions,
+            self.outbound.as_ref(),
+            now(),
+        )
+        .await?;
+        for failure in &outcome.failures {
+            warn!(
+                target: "ticket_router",
+                "decision {} ({}) for scope {scope} failed: {}",
+                failure.index,
+                failure.action.as_str(),
+                failure.error
+            );
+        }
+        Ok(outcome.applied)
+    }
+}
+
+fn now() -> i64 {
+    Timestamp::now().as_millis()
+}
+
+/// Models sometimes wrap JSON in a fenced block or add a sentence around it.
+/// Keep the outer object and let `DecisionSet::parse` reject everything else.
+pub fn clean_decision_json(raw: &str) -> String {
+    let mut text = raw.trim();
+    if let Some(rest) = text.strip_prefix("```") {
+        let rest = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest);
+        text = rest.trim_start();
+        if let Some(end) = text.rfind("```") {
+            text = &text[..end];
+        }
+    }
+    let text = text.trim();
+    match (text.find('{'), text.rfind('}')) {
+        (Some(start), Some(end)) if end > start => text[start..=end].to_string(),
+        _ => text.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use crate::channel::sender::SentMessage;
+    use crate::ticket::outbound::OutboundFuture;
+    use crate::ticket::{Conversation, ConversationKind, Trigger, TriggerDraft, TriggerKind};
+
+    struct FakeOutbound;
+
+    impl RouterOutbound for FakeOutbound {
+        fn send<'a>(
+            &'a self,
+            _conversation_id: &'a str,
+            _text: &'a str,
+        ) -> OutboundFuture<'a, Result<SentMessage>> {
+            Box::pin(async move { Ok(SentMessage::new("sent")) })
+        }
+    }
+
+    struct FakeMaker {
+        reply: String,
+        seen: Mutex<Vec<(String, String)>>,
+    }
+
+    impl FakeMaker {
+        fn new(reply: impl Into<String>) -> Self {
+            Self {
+                reply: reply.into(),
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl DecisionMaker for FakeMaker {
+        fn decide<'a>(&'a self, scope: &'a str, prompt: &'a str) -> DecisionFuture<'a> {
+            Box::pin(async move {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((scope.to_string(), prompt.to_string()));
+                Ok(self.reply.clone())
+            })
+        }
+    }
+
+    async fn queued() -> Database {
+        let db = Database::in_memory().await.unwrap();
+        let conversation = Conversation::new(
+            "conv:1",
+            "telegram",
+            "bot",
+            "-100",
+            ConversationKind::Group,
+            "chat:-100",
+            1,
+        )
+        .unwrap();
+        db.save_conversation(&conversation).await.unwrap();
+        let mut draft = TriggerDraft::new(
+            "m1",
+            "conv:1",
+            "chat:-100",
+            "telegram",
+            TriggerKind::Work,
+            10,
+        );
+        draft.human = true;
+        draft.addressed = true;
+        draft.text = Some("hello".to_string());
+        db.save_trigger(&Trigger::new(draft).unwrap())
+            .await
+            .unwrap();
+        db.enqueue_router_event("chat:-100", "m1", 10)
+            .await
+            .unwrap();
+        db
+    }
+
+    fn service(db: &Arc<Database>, maker: Arc<dyn DecisionMaker>) -> TicketRouterService {
+        TicketRouterService::new(
+            db.clone(),
+            Arc::new(FakeOutbound),
+            maker,
+            10,
+            Duration::from_millis(10),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_rendered_and_ignored() {
+        let db = Arc::new(queued().await);
+        let maker = Arc::new(FakeMaker::new(
+            "{\"decisions\":[{\"action\":\"ignore\",\"event_ids\":[\"m1\"]}]}",
+        ));
+        let applied = service(&db, maker.clone()).run_once().await.unwrap();
+        assert_eq!(applied, 1);
+        {
+            let seen = maker.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].0, "chat:-100");
+            assert!(seen[0].1.contains("event_id: m1"), "{}", seen[0].1);
+        }
+        assert!(
+            db.pending_router_batch("chat:-100", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fenced_reply_is_unwrapped() {
+        let db = Arc::new(queued().await);
+        let maker = Arc::new(FakeMaker::new(
+            "```json\n{\"decisions\":[{\"action\":\"ignore\",\"event_ids\":[\"m1\"]}]}\n```",
+        ));
+        let applied = service(&db, maker).run_once().await.unwrap();
+        assert_eq!(applied, 1);
+        assert!(
+            db.pending_router_batch("chat:-100", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_reply_keeps_the_batch_queued() {
+        let db = Arc::new(queued().await);
+        let maker = Arc::new(FakeMaker::new("not json"));
+        assert_eq!(service(&db, maker).run_once().await.unwrap(), 0);
+        assert_eq!(
+            db.pending_router_batch("chat:-100", 10)
+                .await
+                .unwrap()
+                .event_ids(),
+            vec!["m1".to_string()]
+        );
+    }
+
+    #[test]
+    fn clean_json_keeps_only_the_object() {
+        assert_eq!(
+            clean_decision_json("sure:\n```json\n{\"decisions\":[]}\n```\n"),
+            "{\"decisions\":[]}"
+        );
+    }
+}

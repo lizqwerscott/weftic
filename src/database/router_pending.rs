@@ -51,6 +51,18 @@ impl Database {
             .await
     }
 
+    /// Scopes with at least one pending item. The Router loop uses this to
+    /// find work without scanning every known scope.
+    pub async fn pending_router_scopes(&self) -> Result<Vec<String>> {
+        self.read(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT DISTINCT scope FROM router_pending ORDER BY scope")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
     /// Load at most `limit` pending items for one scope, oldest first.
     pub async fn pending_router_batch(&self, scope: &str, limit: usize) -> Result<RouterBatch> {
         let scope = scope.to_string();
