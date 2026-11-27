@@ -3,11 +3,12 @@
 //! `router_pending` is the durable queue written by ingest and report relay.
 //! This service drains it: it reads one batch for a scope, renders the batch
 //! for the model, parses the JSON decision set, and applies it. A scope that
-//! fails stays queued; the next tick retries it.
+//! fails stays queued and is retried with exponential backoff.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -113,6 +114,13 @@ impl DecisionMaker for AgentDecisionMaker {
     }
 }
 
+/// How a scope that failed a batch is retried.
+#[derive(Clone, Copy, Debug)]
+struct ScopeRetry {
+    failures: u32,
+    retry_at: i64,
+}
+
 /// Drains `router_pending` scope by scope.
 pub struct TicketRouterService {
     database: Arc<Database>,
@@ -120,6 +128,9 @@ pub struct TicketRouterService {
     maker: Arc<dyn DecisionMaker>,
     batch_limit: usize,
     interval: Duration,
+    retry_base: Duration,
+    retry_max: Duration,
+    retries: Mutex<HashMap<String, ScopeRetry>>,
 }
 
 impl TicketRouterService {
@@ -136,24 +147,71 @@ impl TicketRouterService {
             maker,
             batch_limit: batch_limit.max(1),
             interval,
+            retry_base: Duration::from_secs(2),
+            retry_max: Duration::from_secs(300),
+            retries: Mutex::new(HashMap::new()),
         }
     }
 
+    /// Set the exponential backoff used when a scope fails a batch.
+    pub fn with_scope_retry(mut self, base: Duration, max: Duration) -> Self {
+        self.retry_base = base.max(Duration::from_millis(1));
+        self.retry_max = max.max(self.retry_base);
+        self
+    }
+
     /// Drain every scope that has work once. Returns how many decisions were
-    /// applied. A per-scope failure is logged and leaves that scope queued;
-    /// only a database failure escapes.
+    /// applied. A per-scope failure is logged and leaves that scope queued with
+    /// exponential backoff; only a database failure escapes.
     pub async fn run_once(&self) -> Result<usize> {
+        self.run_once_at(now()).await
+    }
+
+    /// `run_once` with an explicit clock, for tests and schedulers.
+    pub async fn run_once_at(&self, now: i64) -> Result<usize> {
         let scopes = self.database.pending_router_scopes().await?;
         let mut applied = 0;
         for scope in scopes {
-            match self.route_scope(&scope).await {
-                Ok(count) => applied += count,
+            if self.retry_at(&scope).is_some_and(|retry_at| retry_at > now) {
+                continue;
+            }
+            match self.route_scope(&scope, now).await {
+                Ok(count) => {
+                    applied += count;
+                    self.retries.lock().unwrap().remove(&scope);
+                }
                 Err(error) => {
-                    warn!(target: "ticket_router", "scope {scope} stayed queued: {error:#}");
+                    let retry = self.record_failure(&scope, now);
+                    warn!(
+                        target: "ticket_router",
+                        "scope {scope} stayed queued after {} failure(s), next retry in {}s: {error:#}",
+                        retry.failures,
+                        (retry.retry_at - now) / 1000
+                    );
                 }
             }
         }
         Ok(applied)
+    }
+
+    fn retry_at(&self, scope: &str) -> Option<i64> {
+        self.retries
+            .lock()
+            .unwrap()
+            .get(scope)
+            .map(|retry| retry.retry_at)
+    }
+
+    fn record_failure(&self, scope: &str, now: i64) -> ScopeRetry {
+        let mut retries = self.retries.lock().unwrap();
+        let retry = retries.entry(scope.to_string()).or_insert(ScopeRetry {
+            failures: 0,
+            retry_at: now,
+        });
+        retry.failures = retry.failures.saturating_add(1);
+        let delay = backoff(self.retry_base, self.retry_max, retry.failures);
+        retry.retry_at = now.saturating_add(delay);
+        *retry
     }
 
     /// Run forever. Intended to be spawned by the gateway once the new Router
@@ -173,7 +231,7 @@ impl TicketRouterService {
         }
     }
 
-    async fn route_scope(&self, scope: &str) -> Result<usize> {
+    async fn route_scope(&self, scope: &str, now: i64) -> Result<usize> {
         let batch = self
             .database
             .pending_router_batch(scope, self.batch_limit)
@@ -193,7 +251,7 @@ impl TicketRouterService {
             &batch,
             &decisions,
             self.outbound.as_ref(),
-            now(),
+            now,
         )
         .await?;
         for failure in &outcome.failures {
@@ -211,6 +269,12 @@ impl TicketRouterService {
 
 fn now() -> i64 {
     Timestamp::now().as_millis()
+}
+
+fn backoff(base: Duration, max: Duration, failures: u32) -> i64 {
+    let shift = failures.saturating_sub(1).min(20);
+    let delay = base.saturating_mul(1u32 << shift);
+    delay.min(max).as_millis() as i64
 }
 
 /// Models sometimes wrap JSON in a fenced block or add a sentence around it.
@@ -237,6 +301,7 @@ pub fn clean_decision_json(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use std::sync::Mutex;
 
     use crate::channel::sender::SentMessage;
@@ -280,6 +345,37 @@ mod tests {
                     .unwrap()
                     .push((scope.to_string(), prompt.to_string()));
                 Ok(self.reply.clone())
+            })
+        }
+    }
+
+    struct SequenceMaker {
+        replies: Mutex<VecDeque<Result<String, String>>>,
+        calls: Mutex<usize>,
+    }
+
+    impl SequenceMaker {
+        fn new(replies: Vec<Result<String, String>>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into()),
+                calls: Mutex::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            *self.calls.lock().unwrap()
+        }
+    }
+
+    impl DecisionMaker for SequenceMaker {
+        fn decide<'a>(&'a self, _scope: &'a str, _prompt: &'a str) -> DecisionFuture<'a> {
+            Box::pin(async move {
+                *self.calls.lock().unwrap() += 1;
+                match self.replies.lock().unwrap().pop_front() {
+                    Some(Ok(reply)) => Ok(reply),
+                    Some(Err(error)) => Err(anyhow!(error)),
+                    None => Err(anyhow!("no scripted reply left")),
+                }
             })
         }
     }
@@ -377,6 +473,45 @@ mod tests {
                 .event_ids(),
             vec!["m1".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_scope_backs_off_before_retrying() {
+        let db = Arc::new(queued().await);
+        let maker = Arc::new(SequenceMaker::new(vec![
+            Ok("not json".to_string()),
+            Ok("{\"decisions\":[{\"action\":\"ignore\",\"event_ids\":[\"m1\"]}]}".to_string()),
+        ]));
+        let router = service(&db, maker.clone())
+            .with_scope_retry(Duration::from_secs(1), Duration::from_secs(10));
+
+        assert_eq!(router.run_once_at(1_000).await.unwrap(), 0);
+        assert_eq!(maker.calls(), 1);
+
+        // Still inside the first backoff window: the scope is not retried.
+        assert_eq!(router.run_once_at(1_500).await.unwrap(), 0);
+        assert_eq!(maker.calls(), 1);
+
+        // The window elapsed; the same batch is retried and now succeeds.
+        assert_eq!(router.run_once_at(2_000).await.unwrap(), 1);
+        assert_eq!(maker.calls(), 2);
+        assert!(
+            db.pending_router_batch("chat:-100", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn backoff_doubles_until_the_cap() {
+        let base = Duration::from_secs(2);
+        let max = Duration::from_secs(10);
+        assert_eq!(backoff(base, max, 1), 2_000);
+        assert_eq!(backoff(base, max, 2), 4_000);
+        assert_eq!(backoff(base, max, 3), 8_000);
+        assert_eq!(backoff(base, max, 4), 10_000);
+        assert_eq!(backoff(base, max, 99), 10_000);
     }
 
     struct RecordingOutbound {
