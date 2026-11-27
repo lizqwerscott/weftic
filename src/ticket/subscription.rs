@@ -29,6 +29,17 @@ pub enum InputPolicy {
 }
 
 impl InputPolicy {
+    /// Whether this policy lets a Trigger through. `human` is the Trigger's
+    /// human flag, not the Subscription's: a service event never wakes a
+    /// `human` subscription, and a human message never wakes a `service` one.
+    pub fn accepts(self, human: bool) -> bool {
+        match self {
+            Self::Human => human,
+            Self::Service => !human,
+            Self::All => true,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Human => "human",
@@ -115,6 +126,16 @@ impl Subscription {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_policy_only_lets_its_own_kind_through() {
+        assert!(InputPolicy::Human.accepts(true));
+        assert!(!InputPolicy::Human.accepts(false));
+        assert!(!InputPolicy::Service.accepts(true));
+        assert!(InputPolicy::Service.accepts(false));
+        assert!(InputPolicy::All.accepts(true));
+        assert!(InputPolicy::All.accepts(false));
+    }
 
     #[test]
     fn member_defaults_to_human_policy() {

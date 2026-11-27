@@ -17,6 +17,7 @@ pub enum FanoutSkip {
     TicketMissing,
     TicketEnded,
     NoLiveAssignment,
+    InputPolicyMismatch,
 }
 
 impl FanoutSkip {
@@ -25,6 +26,7 @@ impl FanoutSkip {
             Self::TicketMissing => "ticket_missing",
             Self::TicketEnded => "ticket_ended",
             Self::NoLiveAssignment => "no_live_assignment",
+            Self::InputPolicyMismatch => "input_policy",
         }
     }
 }
@@ -73,6 +75,7 @@ impl Database {
     /// Deliver `trigger_id` to every member of `thread_id`. Each Ticket gets
     /// exactly one TicketInput for this fanout; a retry reuses the same input
     /// id, so it cannot enqueue the same work twice.
+    #[allow(clippy::too_many_arguments)]
     pub async fn fanout_trigger(
         &self,
         scope: &str,
@@ -80,6 +83,7 @@ impl Database {
         trigger_id: &str,
         fanout_id: &str,
         body: &str,
+        human: bool,
         now: i64,
     ) -> Result<FanoutOutcome> {
         if scope.is_empty() {
@@ -108,6 +112,13 @@ impl Database {
                 outcome.skipped.push(FanoutSkipRow {
                     ticket_id,
                     reason: FanoutSkip::TicketEnded,
+                });
+                continue;
+            }
+            if !subscription.input_policy.accepts(human) {
+                outcome.skipped.push(FanoutSkipRow {
+                    ticket_id,
+                    reason: FanoutSkip::InputPolicyMismatch,
                 });
                 continue;
             }
@@ -162,8 +173,8 @@ impl Database {
 mod tests {
     use super::*;
     use crate::ticket::{
-        Mandate, MandateStrength, Subscription, Ticket, TicketDraft, TicketKind, TicketOutcome,
-        TicketService, TicketTargetDraft, Worker, WorkerKind,
+        InputPolicy, Mandate, MandateStrength, Subscription, Ticket, TicketDraft, TicketKind,
+        TicketOutcome, TicketService, TicketTargetDraft, Worker, WorkerKind,
     };
 
     fn mandate(ticket_id: &str) -> Mandate {
@@ -222,7 +233,7 @@ mod tests {
         live_worker(&db, "t1").await;
 
         let outcome = db
-            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "hello", 40)
+            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "hello", true, 40)
             .await
             .unwrap();
 
@@ -249,7 +260,7 @@ mod tests {
         db.save_ticket(&ticket("t1", "th-1")).await.unwrap();
 
         let outcome = db
-            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "hello", 40)
+            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "hello", true, 40)
             .await
             .unwrap();
 
@@ -279,7 +290,7 @@ mod tests {
         db.save_ticket(&ticket).await.unwrap();
 
         let outcome = db
-            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "hello", 40)
+            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "hello", true, 40)
             .await
             .unwrap();
 
@@ -297,7 +308,7 @@ mod tests {
         db.save_ticket(&ticket).await.unwrap();
 
         let outcome = db
-            .fanout_trigger("chat:1", "th-context", "tr-1", "f-1", "hello", 40)
+            .fanout_trigger("chat:1", "th-context", "tr-1", "f-1", "hello", true, 40)
             .await
             .unwrap();
 
@@ -307,17 +318,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn input_policy_decides_which_triggers_become_work() {
+        let db = Database::in_memory().await.unwrap();
+        let mut ticket = ticket("t1", "th-1");
+        ticket.subscriptions[0].input_policy = InputPolicy::Service;
+        db.save_ticket(&ticket).await.unwrap();
+        live_worker(&db, "t1").await;
+
+        let outcome = db
+            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "hello", true, 40)
+            .await
+            .unwrap();
+        assert!(outcome.delivered.is_empty());
+        assert_eq!(
+            outcome.skipped,
+            vec![FanoutSkipRow {
+                ticket_id: "t1".to_string(),
+                reason: FanoutSkip::InputPolicyMismatch,
+            }]
+        );
+        assert!(outcome.needs_router());
+
+        let outcome = db
+            .fanout_trigger("chat:1", "th-1", "tr-1", "f-2", "deploy", false, 41)
+            .await
+            .unwrap();
+        assert_eq!(outcome.delivered.len(), 1);
+        assert!(outcome.skipped.is_empty());
+        assert!(!outcome.needs_router());
+    }
+
+    #[tokio::test]
     async fn retrying_a_fanout_reuses_the_same_input() {
         let db = Database::in_memory().await.unwrap();
         db.save_ticket(&ticket("t1", "th-1")).await.unwrap();
         live_worker(&db, "t1").await;
 
         let first = db
-            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "hello", 40)
+            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "hello", true, 40)
             .await
             .unwrap();
         let second = db
-            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "hello", 41)
+            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "hello", true, 41)
             .await
             .unwrap();
 
@@ -330,13 +372,13 @@ mod tests {
         let db = Database::in_memory().await.unwrap();
 
         let error = db
-            .fanout_trigger("chat:1", "th-1", "", "f-1", "hello", 40)
+            .fanout_trigger("chat:1", "th-1", "", "f-1", "hello", true, 40)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "fanout must name a trigger");
 
         let error = db
-            .fanout_trigger("chat:1", "th-1", "tr-1", "", "hello", 40)
+            .fanout_trigger("chat:1", "th-1", "tr-1", "", "hello", true, 40)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "fanout must name a fanout id");

@@ -80,6 +80,7 @@ impl Database {
                 &trigger.id,
                 &fanout_id,
                 body,
+                trigger.human,
                 now,
             )
             .await?;
