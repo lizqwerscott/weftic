@@ -241,7 +241,10 @@ mod tests {
 
     use crate::channel::sender::SentMessage;
     use crate::ticket::outbound::OutboundFuture;
-    use crate::ticket::{Conversation, ConversationKind, Trigger, TriggerDraft, TriggerKind};
+    use crate::ticket::{
+        Conversation, ConversationKind, ReportState, Ticket, TicketInput, TicketWorkerService,
+        Trigger, TriggerDraft, TriggerKind, Worker, WorkerRunner, WorkerTurnFuture,
+    };
 
     struct FakeOutbound;
 
@@ -373,6 +376,126 @@ mod tests {
                 .unwrap()
                 .event_ids(),
             vec!["m1".to_string()]
+        );
+    }
+
+    struct RecordingOutbound {
+        sent: Mutex<Vec<(String, String)>>,
+    }
+
+    impl RecordingOutbound {
+        fn new() -> Self {
+            Self {
+                sent: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl RouterOutbound for RecordingOutbound {
+        fn send<'a>(
+            &'a self,
+            conversation_id: &'a str,
+            text: &'a str,
+        ) -> OutboundFuture<'a, Result<SentMessage>> {
+            Box::pin(async move {
+                let mut sent = self.sent.lock().unwrap();
+                sent.push((conversation_id.to_string(), text.to_string()));
+                Ok(SentMessage::new(format!("sent-{}", sent.len())))
+            })
+        }
+    }
+
+    struct ReportingRunner {
+        database: Arc<Database>,
+    }
+
+    impl WorkerRunner for ReportingRunner {
+        fn run<'a>(
+            &'a self,
+            _ticket: &'a Ticket,
+            worker: &'a Worker,
+            _inputs: &'a [TicketInput],
+        ) -> WorkerTurnFuture<'a> {
+            Box::pin(async move {
+                self.database
+                    .report_from_session(
+                        &worker.session_key,
+                        ReportState::Ready,
+                        "done",
+                        None,
+                        None,
+                        "{}",
+                        30,
+                    )
+                    .await?;
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dispatched_ticket_runs_a_worker_and_relays_its_report() {
+        let db = Arc::new(queued().await);
+        let dispatch = Arc::new(FakeMaker::new(
+            "{\"decisions\":[{\"action\":\"dispatch\",\"event_ids\":[\"m1\"],\"thread\":{\"mode\":\"new\"},\"mandate\":{\"reason\":\"fix it\"}}]}",
+        ));
+        let router = TicketRouterService::new(
+            db.clone(),
+            Arc::new(FakeOutbound),
+            dispatch,
+            10,
+            Duration::from_millis(10),
+        );
+        assert_eq!(router.run_once().await.unwrap(), 1);
+
+        let tickets = db.open_tickets_for_scope("chat:-100", 10).await.unwrap();
+        assert_eq!(tickets.len(), 1);
+        let ticket_id = tickets[0].id.clone();
+
+        let workers = TicketWorkerService::new(
+            db.clone(),
+            Arc::new(ReportingRunner {
+                database: db.clone(),
+            }),
+            10,
+            Duration::from_millis(10),
+        );
+        assert_eq!(workers.run_once(20).await.unwrap(), 1);
+        assert!(
+            db.load_ticket(&ticket_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_ended()
+        );
+
+        let reports = db.pending_router_batch("chat:-100", 10).await.unwrap();
+        assert_eq!(reports.report_ids().len(), 1);
+        let report_id = reports.report_ids()[0].clone();
+        let reply = Arc::new(FakeMaker::new(format!(
+            "{{\"decisions\":[{{\"action\":\"message\",\"report_ids\":[\"{report_id}\"],\"text\":\"done\"}}]}}"
+        )));
+        let outbound = Arc::new(RecordingOutbound::new());
+        let router = TicketRouterService::new(
+            db.clone(),
+            outbound.clone(),
+            reply,
+            10,
+            Duration::from_millis(10),
+        );
+        assert_eq!(router.run_once().await.unwrap(), 1);
+
+        assert_eq!(
+            outbound.sent.lock().unwrap().as_slice(),
+            &[("conv:1".to_string(), "done".to_string())]
+        );
+        let report = db.load_report(&report_id).await.unwrap().unwrap();
+        assert!(report.relayed_at.is_some());
+        assert!(
+            db.pending_router_batch("chat:-100", 10)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 

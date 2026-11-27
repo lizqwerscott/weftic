@@ -338,20 +338,22 @@ impl SessionManager {
                     return Ok(outcome);
                 }
 
-                // Every admitted event now has a Conversation, a Trigger and
-                // (when the platform gave one) a message ref. In legacy mode
-                // this mirrors the event ledger; in Ticket mode it is the only
-                // hand-off to the Router. A failure here is logged, not fatal:
-                // the event itself is already durable.
-                if let Err(error) = self
-                    .database
-                    .record_ingested_event(
-                        &stored.event,
-                        event_id,
-                        &scope,
-                        admission == Admission::Granted,
-                    )
-                    .await
+                // In Ticket mode this is the hand-off to the new Router: the
+                // event becomes a Conversation, a Trigger and (when the
+                // platform gave one) a message ref. Legacy mode leaves the new
+                // tables alone. A failure here is logged, not fatal: the event
+                // itself is already durable.
+                if self.ticket_mode
+                    && let Err(error) = self
+                        .database
+                        .record_ingested_event(
+                            &stored.event,
+                            event_id,
+                            &scope,
+                            admission == Admission::Granted,
+                            admission != Admission::Denied,
+                        )
+                        .await
                 {
                     warn!(target: "ticket", "recording the event in the ticket model failed: {error:#}");
                 }
@@ -3522,7 +3524,9 @@ mod tests {
                 max_scheduled_workers: 12,
                 max_scheduled_workers_per_scope: 6,
                 idle_timeout: std::time::Duration::from_secs(120),
-                settle: std::time::Duration::from_millis(50),
+                // Long enough for the follow-up to join this turn instead of
+                // settling as a miss before the test sends it.
+                settle: std::time::Duration::from_millis(500),
                 max_threads_per_chat: 10,
                 batch_window: std::time::Duration::ZERO,
                 max_batch: 10,
@@ -3582,7 +3586,9 @@ mod tests {
             AccessPolicy::default(),
         );
         let config = crate::config::super_agent::SuperAgentConfig {
-            batch_window_ms: 50,
+            // Outlast the worker's settle window, so the miss it reports is in
+            // this batch rather than the next one.
+            batch_window_ms: 1_000,
             ..Default::default()
         };
         let router = crate::router::registry(

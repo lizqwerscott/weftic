@@ -164,12 +164,56 @@ impl Database {
             );
         };
 
-        let thread_id = shared_thread(&triggers);
+        let thread_id = self
+            .report_thread(&triggers, &conversation_id, target_id, &tickets)
+            .await?;
         Ok(MessageTarget {
             conversation_id,
             platform_thread_id,
             thread_id,
         })
+    }
+}
+
+impl Database {
+    /// The model Thread to record on an outbound reply. A shared trigger's
+    /// thread wins; otherwise the Ticket's origin thread is used when the
+    /// destination is that origin target. A thread from another Conversation is
+    /// never recorded.
+    async fn report_thread(
+        &self,
+        triggers: &BTreeMap<String, Trigger>,
+        conversation_id: &str,
+        target_id: Option<&str>,
+        tickets: &BTreeMap<String, Ticket>,
+    ) -> Result<Option<String>> {
+        if let Some(thread_id) = shared_thread(triggers) {
+            return self
+                .thread_in_conversation(&thread_id, conversation_id)
+                .await;
+        }
+        if target_id.is_some() {
+            return Ok(None);
+        }
+        let Some(ticket) = tickets.values().next() else {
+            return Ok(None);
+        };
+        let Some(thread_id) = ticket.origin_thread_id.as_deref() else {
+            return Ok(None);
+        };
+        self.thread_in_conversation(thread_id, conversation_id)
+            .await
+    }
+
+    async fn thread_in_conversation(
+        &self,
+        thread_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<String>> {
+        let Some(thread) = self.load_thread(thread_id).await? else {
+            return Ok(None);
+        };
+        Ok((thread.conversation_id == conversation_id).then(|| thread.id.clone()))
     }
 }
 
@@ -268,6 +312,12 @@ mod tests {
         .await
         .unwrap();
         db.save_ticket(&ticket("t1", "c-1")).await.unwrap();
+        let conversation = db.load_conversation("c-1").await.unwrap().unwrap();
+        db.save_thread(
+            &Thread::reply_chain("th-t1", &conversation, "telegram", "root-t1", 1).unwrap(),
+        )
+        .await
+        .unwrap();
         let mut worker = Worker::new(
             "w1",
             "chat:1",
@@ -354,6 +404,11 @@ mod tests {
             .unwrap();
         assert_eq!(target.conversation_id, "c-1");
         assert_eq!(target.platform_thread_id, None);
+        assert_eq!(
+            target.thread_id.as_deref(),
+            Some("th-t1"),
+            "the reply belongs to the ticket's origin thread"
+        );
     }
 
     #[tokio::test]

@@ -26,15 +26,18 @@ impl Database {
     /// Record one appended platform event in the Ticket model.
     ///
     /// The event id makes the Trigger id deterministic, so a retry after a
-    /// crash cannot create a second Trigger for the same event. Only human
-    /// messages that were addressed to the gateway enter the Fast Path; a
-    /// context-only message is stored for reply resolution and left alone.
+    /// crash cannot create a second Trigger for the same event. A human message
+    /// enters the Fast Path when `route` is set (hard trigger or a soft-trigger
+    /// candidate); `addressed` only distinguishes a hard mention from a review
+    /// candidate. A context-only message is stored for reply resolution and
+    /// left alone.
     pub async fn record_ingested_event(
         &self,
         event: &Event,
         event_id: EventId,
         scope: &str,
         addressed: bool,
+        route: bool,
     ) -> Result<Option<RouteOutcome>> {
         let EventOrigin::Platform(platform) = &event.origin else {
             return Ok(None);
@@ -44,7 +47,14 @@ impl Database {
         }
 
         let conversation = conversation_for(platform, scope)?;
-        let trigger = trigger_for(platform, event_id, &conversation.id, scope, addressed)?;
+        let trigger = trigger_for(
+            platform,
+            event_id,
+            &conversation.id,
+            scope,
+            addressed,
+            route,
+        )?;
         let reference = message_ref_for(platform, event_id, &conversation.id)?;
 
         self.save_ingested(&conversation, &trigger, reference.as_ref())
@@ -101,10 +111,15 @@ fn trigger_for(
     conversation_id: &str,
     scope: &str,
     addressed: bool,
+    route: bool,
 ) -> Result<Trigger> {
     let human = platform.kind == PlatformKind::Message && platform.envelope.bot.as_ref().is_none();
     let addressed = addressed && human;
-    let kind = if addressed {
+    // A soft-trigger candidate is not addressed, but it still needs a Router
+    // decision: otherwise enabling the Ticket runtime would silently drop the
+    // messages the legacy reply judge used to review.
+    let work = route && human;
+    let kind = if work {
         TriggerKind::Work
     } else {
         TriggerKind::Observe
@@ -255,7 +270,7 @@ mod tests {
         let event = platform_event("hello", "42");
 
         let outcome = db
-            .record_ingested_event(&event, EventId(7), "chat:-100", true)
+            .record_ingested_event(&event, EventId(7), "chat:-100", true, true)
             .await
             .unwrap()
             .unwrap();
@@ -303,7 +318,7 @@ mod tests {
         let event = platform_event("just talking", "43");
 
         let outcome = db
-            .record_ingested_event(&event, EventId(8), "chat:-100", false)
+            .record_ingested_event(&event, EventId(8), "chat:-100", false, false)
             .await
             .unwrap();
 
@@ -315,10 +330,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_review_candidate_reaches_the_router_without_being_addressed() {
+        let db = Database::in_memory().await.unwrap();
+        let event = platform_event("铃喵 在吗", "45");
+
+        let outcome = db
+            .record_ingested_event(&event, EventId(11), "chat:-100", false, true)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let trigger = db.load_trigger("trig:11").await.unwrap().unwrap();
+        assert_eq!(trigger.kind, TriggerKind::Work);
+        assert!(!trigger.addressed);
+        assert!(outcome.needs_router());
+        assert_eq!(
+            db.pending_router_batch("chat:-100", 10)
+                .await
+                .unwrap()
+                .event_ids(),
+            vec!["trig:11"]
+        );
+    }
+
+    #[tokio::test]
     async fn a_reply_resolves_through_the_parent_message_ref() {
         let db = Database::in_memory().await.unwrap();
         let first = platform_event("root", "42");
-        db.record_ingested_event(&first, EventId(9), "chat:-100", true)
+        db.record_ingested_event(&first, EventId(9), "chat:-100", true, true)
             .await
             .unwrap();
         db.resolve_router_event("chat:-100", "trig:9")
@@ -360,7 +399,7 @@ mod tests {
         }
 
         let outcome = db
-            .record_ingested_event(&reply, EventId(10), "chat:-100", true)
+            .record_ingested_event(&reply, EventId(10), "chat:-100", true, true)
             .await
             .unwrap()
             .unwrap();
