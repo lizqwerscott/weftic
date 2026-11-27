@@ -1,9 +1,14 @@
 //! Ticket-architecture domain types.
 //!
-//! This module is the first slice of the new model: a Worker owns at most one
-//! active Assignment, and its lifecycle is independent from the Assignment
-//! state. Persistence and the Router are not wired up yet.
+//! The in-memory core of the new model: a Ticket owns work, a Worker owns an
+//! execution identity, and an Assignment connects them for a period of time.
+//! Persistence and the Router are not wired up yet.
 
+pub mod ticket_model;
 pub mod worker;
 
+pub use ticket_model::{
+    Mandate, MandateStrength, Ticket, TicketDraft, TicketEnd, TicketKind, TicketOutcome,
+    TicketService, TicketTarget, TicketTargetDraft,
+};
 pub use worker::{Assignment, AssignmentState, Worker, WorkerKind, WorkerLifecycle};
