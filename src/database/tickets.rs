@@ -1,8 +1,8 @@
 //! Persistence for the Ticket / Mandate / TicketTarget / Follow layer.
 //!
-//! The new tables coexist with the legacy `threads` / `thread_subscriptions` schema
-//! while the Router cutover is in progress. `origin_thread_id` therefore has
-//! no foreign key yet; the legacy table has a different shape.
+//! The new tables coexist with the legacy `legacy_threads` / `thread_subscriptions`
+//! schema while the Router cutover is in progress. `origin_thread_id` still has
+//! no foreign key; the legacy table has a different shape.
 
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};

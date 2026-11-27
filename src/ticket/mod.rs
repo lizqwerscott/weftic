@@ -3,21 +3,29 @@
 //! The core of the new model: a Ticket owns work, a Worker owns an execution
 //! identity, and an Assignment connects them for a period of time. Persistence
 //! lives in `src/database/tickets.rs`, `ticket_workers.rs`, and
-//! `ticket_inputs.rs`; the Fast Path fanout lives here. Router wiring is still
-//! pending.
+//! `ticket_inputs.rs`; deterministic Thread resolution and Fast Path fanout live
+//! here. Router wiring is still pending.
 
+pub mod conversation;
 pub mod fanout;
 pub mod input;
 pub mod report;
+pub mod resolve;
 pub mod subscription;
+pub mod thread;
 pub mod ticket_model;
+pub mod trigger;
 pub mod worker;
 
+pub use conversation::{Conversation, ConversationKind};
 pub use input::{TicketInput, TicketInputKind};
 pub use report::{Report, ReportState};
+pub use resolve::{ThreadResolution, UnresolvedReason};
 pub use subscription::{InputPolicy, Subscription, SubscriptionMode};
+pub use thread::{Thread, ThreadKind, source_thread_id};
 pub use ticket_model::{
     Follow, FollowOutcome, Mandate, MandateStrength, Ticket, TicketDraft, TicketEnd, TicketKind,
     TicketOutcome, TicketService, TicketTarget, TicketTargetDraft,
 };
+pub use trigger::{MessageDirection, MessageRef, Trigger, TriggerDraft, TriggerKind};
 pub use worker::{Assignment, AssignmentState, Worker, WorkerKind, WorkerLifecycle};

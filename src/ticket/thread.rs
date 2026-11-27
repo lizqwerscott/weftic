@@ -1,0 +1,197 @@
+//! Threads: reply chains and source-defined event streams.
+
+use anyhow::{Result, bail};
+use serde_json::Value;
+
+use crate::ticket::Conversation;
+
+/// How a Thread's identity is determined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadKind {
+    ReplyChain,
+    SourceThread,
+}
+
+impl ThreadKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReplyChain => "reply_chain",
+            Self::SourceThread => "source_thread",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "reply_chain" => Ok(Self::ReplyChain),
+            "source_thread" => Ok(Self::SourceThread),
+            other => bail!("unknown thread kind {other}"),
+        }
+    }
+}
+
+/// A message chain (Telegram/QQ/WebUI) or an external event stream (PR/mail).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thread {
+    pub id: String,
+    pub conversation_id: String,
+    pub source: String,
+    pub kind: ThreadKind,
+    pub root_trigger_id: Option<String>,
+    pub external_id: Option<String>,
+    pub title: Option<String>,
+    pub created_at: i64,
+    pub last_at: i64,
+    pub meta: Value,
+}
+
+impl Thread {
+    /// A Thread rooted at one Trigger; identity is the root, not the message.
+    pub fn reply_chain(
+        id: impl Into<String>,
+        conversation: &Conversation,
+        source: impl Into<String>,
+        root_trigger_id: impl Into<String>,
+        created_at: i64,
+    ) -> Result<Self> {
+        let id = id.into();
+        let source = source.into();
+        let root_trigger_id = root_trigger_id.into();
+        if id.is_empty() {
+            bail!("thread id must not be empty");
+        }
+        if source.is_empty() {
+            bail!("thread {id} must name a source");
+        }
+        if root_trigger_id.is_empty() {
+            bail!("reply-chain thread {id} must name a root trigger");
+        }
+        Ok(Self {
+            id,
+            conversation_id: conversation.id.clone(),
+            source,
+            kind: ThreadKind::ReplyChain,
+            root_trigger_id: Some(root_trigger_id),
+            external_id: None,
+            title: None,
+            created_at,
+            last_at: created_at,
+            meta: Value::Object(Default::default()),
+        })
+    }
+
+    /// A Thread defined by the source (GitHub PR/issue, mail conversation).
+    pub fn source_thread(
+        id: impl Into<String>,
+        conversation: &Conversation,
+        source: impl Into<String>,
+        external_id: impl Into<String>,
+        created_at: i64,
+    ) -> Result<Self> {
+        let id = id.into();
+        let source = source.into();
+        let external_id = external_id.into();
+        if id.is_empty() {
+            bail!("thread id must not be empty");
+        }
+        if source.is_empty() {
+            bail!("thread {id} must name a source");
+        }
+        if external_id.is_empty() {
+            bail!("source thread {id} must name an external id");
+        }
+        Ok(Self {
+            id,
+            conversation_id: conversation.id.clone(),
+            source,
+            kind: ThreadKind::SourceThread,
+            root_trigger_id: None,
+            external_id: Some(external_id),
+            title: None,
+            created_at,
+            last_at: created_at,
+            meta: Value::Object(Default::default()),
+        })
+    }
+
+    /// Record activity; a Thread's last_at never moves backwards.
+    pub fn touch(&mut self, at: i64) {
+        if at > self.last_at {
+            self.last_at = at;
+        }
+    }
+}
+
+/// Stable id for a reply chain rooted at a Trigger.
+pub fn reply_chain_id(root_trigger_id: &str) -> String {
+    format!("thread:reply:{root_trigger_id}")
+}
+
+/// Stable id for a source-defined Thread inside one Conversation.
+pub fn source_thread_id(conversation_id: &str, external_id: &str) -> String {
+    format!("thread:source:{conversation_id}:{external_id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ticket::ConversationKind;
+
+    fn conversation() -> Conversation {
+        Conversation::new(
+            "c1",
+            "telegram",
+            "bot",
+            "-100",
+            ConversationKind::Group,
+            "chat:-100",
+            1,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_reply_chain_is_rooted_at_a_trigger() {
+        let thread = Thread::reply_chain("t1", &conversation(), "telegram", "tr-1", 2).unwrap();
+        assert_eq!(thread.kind, ThreadKind::ReplyChain);
+        assert_eq!(thread.root_trigger_id.as_deref(), Some("tr-1"));
+        assert_eq!(thread.external_id, None);
+        assert_eq!(thread.id, "t1");
+        assert_eq!(thread.conversation_id, "c1");
+    }
+
+    #[test]
+    fn a_source_thread_is_defined_by_the_source() {
+        let thread =
+            Thread::source_thread("t1", &conversation(), "github", "owner/repo#12", 2).unwrap();
+        assert_eq!(thread.kind, ThreadKind::SourceThread);
+        assert_eq!(thread.root_trigger_id, None);
+        assert_eq!(thread.external_id.as_deref(), Some("owner/repo#12"));
+    }
+
+    #[test]
+    fn a_reply_chain_requires_a_root() {
+        let error = Thread::reply_chain("t1", &conversation(), "telegram", "", 2)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "reply-chain thread t1 must name a root trigger");
+    }
+
+    #[test]
+    fn touch_does_not_move_backwards() {
+        let mut thread =
+            Thread::reply_chain("t1", &conversation(), "telegram", "tr-1", 10).unwrap();
+        thread.touch(5);
+        assert_eq!(thread.last_at, 10);
+        thread.touch(20);
+        assert_eq!(thread.last_at, 20);
+    }
+
+    #[test]
+    fn thread_ids_are_deterministic() {
+        assert_eq!(reply_chain_id("tr-1"), "thread:reply:tr-1");
+        assert_eq!(
+            source_thread_id("c1", "owner/repo#12"),
+            "thread:source:c1:owner/repo#12"
+        );
+    }
+}

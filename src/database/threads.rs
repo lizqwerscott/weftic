@@ -1,4 +1,4 @@
-//! The `threads` table: one row per event stream, plus the delivery target
+//! The legacy `legacy_threads` table: one row per event stream, plus the delivery target
 //! needed to send back to it.
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,7 +12,7 @@ use crate::database::Database;
 use crate::event::Event;
 use crate::thread::{ThreadId, anchor_of, thread_of};
 
-/// One `threads` row plus the counters the webui lists it with.
+/// One legacy `legacy_threads` row plus the counters the webui lists it with.
 #[derive(Debug, Clone)]
 pub struct ThreadRow {
     pub thread_id: String,
@@ -32,7 +32,7 @@ impl Database {
     pub(crate) async fn init_threads_schema(&self) -> Result<()> {
         self.write(|conn| {
             conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS threads (
+                "CREATE TABLE IF NOT EXISTS legacy_threads (
                      thread_id   TEXT PRIMARY KEY,
                      platform    TEXT NOT NULL,
                      container   TEXT NOT NULL,
@@ -69,7 +69,7 @@ impl Database {
 
         self.write(move |conn| {
             conn.execute(
-                "INSERT OR IGNORE INTO threads
+                "INSERT OR IGNORE INTO legacy_threads
                      (thread_id, platform, container, anchor, target_json, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
@@ -107,7 +107,7 @@ impl Database {
 
         self.write(move |conn| {
             conn.execute(
-                "INSERT OR IGNORE INTO threads
+                "INSERT OR IGNORE INTO legacy_threads
                      (thread_id, platform, container, anchor, target_json, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
@@ -130,7 +130,7 @@ impl Database {
         self.read(move |conn| {
             let target_json: Option<String> = conn
                 .query_row(
-                    "SELECT target_json FROM threads WHERE thread_id = ?1",
+                    "SELECT target_json FROM legacy_threads WHERE thread_id = ?1",
                     params![thread_id],
                     |row| row.get(0),
                 )
@@ -151,14 +151,14 @@ impl Database {
     pub async fn list_threads(&self, limit: usize) -> Result<(usize, Vec<ThreadRow>)> {
         self.read(move |conn| {
             let total: i64 =
-                conn.query_row("SELECT COUNT(*) FROM threads", [], |row| row.get(0))?;
+                conn.query_row("SELECT COUNT(*) FROM legacy_threads", [], |row| row.get(0))?;
             let mut stmt = conn.prepare(
                 "SELECT t.thread_id, t.platform, t.container, t.anchor, t.target_json, t.created_at,
                         (SELECT COUNT(*) FROM events e WHERE e.thread_id = t.thread_id),
                         (SELECT MAX(e.created_at) FROM events e WHERE e.thread_id = t.thread_id),
                         (SELECT COUNT(*) FROM worker_state w WHERE w.thread_id = t.thread_id),
                         (SELECT COUNT(*) FROM worker_reports r WHERE r.thread_id = t.thread_id)
-                   FROM threads t
+                   FROM legacy_threads t
                   ORDER BY COALESCE((SELECT MAX(e.created_at) FROM events e
                                       WHERE e.thread_id = t.thread_id), t.created_at) DESC,
                            t.thread_id LIMIT ?1",
