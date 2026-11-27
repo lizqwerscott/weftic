@@ -107,6 +107,44 @@ impl Database {
         let id = id.to_string();
         self.read(move |conn| load_ticket(conn, &id)).await
     }
+
+    /// Member subscriptions on a Thread, including Tickets that have ended;
+    /// the fanout service decides whether a Ticket can still receive input.
+    /// Context subscriptions do not receive fanout.
+    pub async fn member_subscriptions(&self, thread_id: &str) -> Result<Vec<Subscription>> {
+        let thread_id = thread_id.to_string();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT s.ticket_id, s.thread_id, s.mode, s.input_policy, s.created_at
+                   FROM subscriptions s
+                   JOIN tickets t ON t.id = s.ticket_id
+                  WHERE s.thread_id = ?1 AND s.mode = 'member'
+                  ORDER BY s.created_at, s.ticket_id",
+            )?;
+            let rows = stmt.query_map([thread_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?;
+            let mut subscriptions = Vec::new();
+            for row in rows {
+                let (ticket_id, thread_id, mode, input_policy, created_at) = row?;
+                subscriptions.push(Subscription {
+                    ticket_id,
+                    thread_id,
+                    mode: parse_subscription_mode(&mode)?,
+                    input_policy: parse_input_policy(&input_policy)?,
+                    created_at,
+                });
+            }
+            Ok(subscriptions)
+        })
+        .await
+    }
 }
 
 fn validate_ticket(ticket: &Ticket) -> Result<()> {

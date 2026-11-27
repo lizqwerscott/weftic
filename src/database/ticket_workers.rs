@@ -107,6 +107,29 @@ impl Database {
         self.read(move |conn| load_assignment(conn, &id)).await
     }
 
+    /// The running Assignment for a Ticket whose Worker is still active.
+    /// A running Assignment on a dormant or closed Worker is not deliverable.
+    pub async fn live_assignment_for_ticket(&self, ticket_id: &str) -> Result<Option<Assignment>> {
+        let ticket_id = ticket_id.to_string();
+        self.read(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT a.id, a.ticket_id, a.worker_id, a.state, a.created_at,
+                            a.started_at, a.ended_at, a.ended_reason, a.idle_at
+                       FROM assignments a
+                       JOIN workers w ON w.id = a.worker_id
+                      WHERE a.ticket_id = ?1 AND a.state = 'running'
+                        AND w.lifecycle = 'active'
+                      ORDER BY a.created_at DESC, a.id DESC LIMIT 1",
+                    [ticket_id],
+                    assignment_from_row,
+                )
+                .optional()?;
+            row.map(assignment_from_raw).transpose()
+        })
+        .await
+    }
+
     /// Insert or update a Report. Relay state is part of the row, so a
     /// successful delivery is recorded by saving the same Report again.
     pub async fn save_report(&self, report: &Report) -> Result<()> {

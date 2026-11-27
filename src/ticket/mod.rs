@@ -1,9 +1,12 @@
 //! Ticket-architecture domain types.
 //!
-//! The in-memory core of the new model: a Ticket owns work, a Worker owns an
-//! execution identity, and an Assignment connects them for a period of time.
-//! Persistence and the Router are not wired up yet.
+//! The core of the new model: a Ticket owns work, a Worker owns an execution
+//! identity, and an Assignment connects them for a period of time. Persistence
+//! lives in `src/database/tickets.rs`, `ticket_workers.rs`, and
+//! `ticket_inputs.rs`; the Fast Path fanout lives here. Router wiring is still
+//! pending.
 
+pub mod fanout;
 pub mod input;
 pub mod report;
 pub mod subscription;
