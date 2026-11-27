@@ -54,6 +54,7 @@ pub mod system_prompt;
 pub mod thread;
 pub mod thread_judge;
 pub mod thread_owner;
+pub mod ticket;
 pub mod tools;
 pub mod webui;
 pub mod worker;
