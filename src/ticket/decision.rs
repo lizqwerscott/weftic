@@ -204,8 +204,8 @@ impl RouterDecision {
                 if !self.report_ids.is_empty() {
                     bail!("read_ticket decision cannot carry report_ids");
                 }
-                if self.text.is_some() {
-                    bail!("read_ticket decision cannot carry text");
+                if self.text.is_none() {
+                    bail!("read_ticket decision needs text");
                 }
                 if self.target_id.is_some() {
                     bail!("read_ticket decision cannot carry target_id");
@@ -478,6 +478,22 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "dispatch decision needs a mandate");
+    }
+
+    #[test]
+    fn a_read_ticket_decision_carries_the_reply_text() {
+        let set = DecisionSet::parse(
+            r#"{"decisions":[{"action":"read_ticket","ticket_id":"t1","event_ids":["m1"],"text":"it is running"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(set.decisions[0].action, RouterAction::ReadTicket);
+        assert_eq!(set.decisions[0].text.as_deref(), Some("it is running"));
+
+        let error = DecisionSet::parse(
+            r#"{"decisions":[{"action":"read_ticket","ticket_id":"t1","event_ids":["m1"]}]}"#,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "read_ticket decision needs text");
     }
 
     #[test]
