@@ -127,6 +127,57 @@ impl Database {
         self.read(move |conn| load_assignment(conn, &id)).await
     }
 
+    pub async fn ticket_worker_by_session(&self, session_key: &str) -> Result<Option<Worker>> {
+        let session_key = session_key.to_string();
+        let id = self
+            .read(move |conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT id FROM workers WHERE session_key = ?1",
+                        [session_key],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?)
+            })
+            .await?;
+        match id {
+            Some(id) => self.load_worker(&id).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Assignments that have work to do: a pending claim, or a running claim
+    /// with at least one undelivered TicketInput. Tickets that already ended and
+    /// Workers that are dormant or closed are not runnable.
+    pub async fn assignments_ready_for_turn(&self, limit: usize) -> Result<Vec<Assignment>> {
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT a.id, a.ticket_id, a.worker_id, a.state, a.created_at,
+                        a.started_at, a.ended_at, a.ended_reason, a.idle_at
+                   FROM assignments a
+                   JOIN tickets t ON t.id = a.ticket_id
+                   JOIN workers w ON w.id = a.worker_id
+                  WHERE t.ended_at IS NULL
+                    AND w.lifecycle = 'active'
+                    AND a.state IN ('pending', 'running')
+                    AND EXISTS (
+                        SELECT 1 FROM ticket_inputs i
+                         WHERE i.ticket_id = a.ticket_id
+                           AND i.delivered_at IS NULL
+                    )
+                  ORDER BY a.created_at, a.id
+                  LIMIT ?1",
+            )?;
+            let rows = stmt.query_map([limit as i64], assignment_from_row)?;
+            let mut assignments = Vec::new();
+            for row in rows {
+                assignments.push(assignment_from_raw(row?)?);
+            }
+            Ok(assignments)
+        })
+        .await
+    }
+
     /// The running Assignment for a Ticket whose Worker is still active.
     /// A running Assignment on a dormant or closed Worker is not deliverable.
     pub async fn live_assignment_for_ticket(&self, ticket_id: &str) -> Result<Option<Assignment>> {
@@ -766,6 +817,52 @@ mod tests {
                 .unwrap()
                 .pending_reports,
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn ready_assignments_need_an_undelivered_input() {
+        let db = db_with_ticket().await;
+        let mut worker = worker();
+        let assignment = worker.claim("a1", "t1", 11).unwrap();
+        db.save_worker(&worker).await.unwrap();
+        db.save_assignment(&assignment).await.unwrap();
+        assert!(db.assignments_ready_for_turn(10).await.unwrap().is_empty());
+
+        db.save_ticket_input(
+            &crate::ticket::TicketInput::trigger("i1", "t1", "tr1", "f1", "work", 12).unwrap(),
+        )
+        .await
+        .unwrap();
+        let ready = db.assignments_ready_for_turn(10).await.unwrap();
+        assert_eq!(ready, vec![assignment.clone()]);
+
+        db.mark_ticket_input_delivered("i1", "a1", 13)
+            .await
+            .unwrap();
+        assert!(db.assignments_ready_for_turn(10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_ticket_worker_is_found_by_its_session_key() {
+        let db = db_with_ticket().await;
+        let mut worker = worker();
+        let assignment = worker.claim("a1", "t1", 11).unwrap();
+        db.save_worker(&worker).await.unwrap();
+        db.save_assignment(&assignment).await.unwrap();
+
+        let loaded = db
+            .ticket_worker_by_session("session-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.id, "w1");
+        assert_eq!(loaded.active_assignment(), Some(&assignment));
+        assert!(
+            db.ticket_worker_by_session("missing")
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 

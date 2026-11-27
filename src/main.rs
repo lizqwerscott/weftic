@@ -144,7 +144,8 @@ async fn main() -> Result<()> {
         tool_router.register(DispatchTool::new(workers.clone(), config.web.enabled))?;
         tool_router.register(AttachTool::new(workers.clone()))?;
         tool_router.register(JoinThreadTool::new(workers.clone()))?;
-        tool_router.register(ReportTool::new(workers.clone()))?;
+        tool_router
+            .register(ReportTool::new(workers.clone()).with_ticket_database(database.clone()))?;
         tool_router.register(HandbackTool::new(workers.clone()))?;
         tool_router.register(DeclineTool::new(workers.clone()))?;
         tool_router.register(ResumeTaskTool::new(workers.clone()))?;

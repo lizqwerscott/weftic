@@ -31,6 +31,7 @@ pub mod thread;
 pub mod ticket_model;
 pub mod trigger;
 pub mod worker;
+pub mod worker_service;
 
 pub use batch::RouterBatch;
 pub use conversation::{Conversation, ConversationKind};
@@ -56,3 +57,4 @@ pub use ticket_model::{
 };
 pub use trigger::{MessageDirection, MessageRef, Trigger, TriggerDraft, TriggerKind};
 pub use worker::{Assignment, AssignmentState, Worker, WorkerKind, WorkerLifecycle};
+pub use worker_service::{AgentWorkerRunner, TicketWorkerService, WorkerRunner, WorkerTurnFuture};

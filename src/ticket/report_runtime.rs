@@ -10,7 +10,7 @@ use crate::database::Database;
 use crate::database::router_pending::enqueue_router_item;
 use crate::database::ticket_workers::{load_assignment, save_report};
 use crate::database::tickets::save_ticket_graph;
-use crate::ticket::{Report, TicketEnd, TicketService};
+use crate::ticket::{Report, ReportState, TicketEnd, TicketService};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportSubmission {
@@ -67,6 +67,52 @@ impl Database {
             })
         })
         .await
+    }
+
+    /// Submit a Report from the Worker session that owns an active
+    /// Assignment. The session key is the only handle the `report` tool has.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn report_from_session(
+        &self,
+        session_key: &str,
+        state: ReportState,
+        summary: &str,
+        question: Option<&str>,
+        answers: Option<&str>,
+        meta: &str,
+        now: i64,
+    ) -> Result<String> {
+        let worker = self
+            .ticket_worker_by_session(session_key)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("session {session_key} is not a ticket worker"))?;
+        let assignment = worker
+            .active_assignment()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("worker {} has no active assignment", worker.id))?;
+        let ticket = self
+            .load_ticket(&assignment.ticket_id)
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "assignment {} names ticket {} which does not exist",
+                    assignment.id,
+                    assignment.ticket_id
+                )
+            })?;
+        let mut report = Report::new(
+            format!("report:{}:{now}", assignment.id),
+            ticket.id.clone(),
+            assignment.id,
+            state,
+            summary.to_string(),
+            now,
+        );
+        report.question = question.map(str::to_string);
+        report.answers = answers.map(str::to_string);
+        report.meta = meta.to_string();
+        let submission = self.submit_report(report, now).await?;
+        Ok(submission.report.id)
     }
 }
 
@@ -179,6 +225,47 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_session_reports_through_its_active_assignment() {
+        let (db, _) = fixture().await;
+        let id = db
+            .report_from_session(
+                "agent:worker:1",
+                ReportState::Ready,
+                "done",
+                None,
+                None,
+                "{}",
+                50,
+            )
+            .await
+            .unwrap();
+        assert_eq!(id, "report:a1:50");
+        assert!(db.load_ticket("t1").await.unwrap().unwrap().is_ended());
+        assert!(db.load_report(&id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_session_cannot_report() {
+        let (db, _) = fixture().await;
+        let error = db
+            .report_from_session(
+                "agent:main:worker:missing",
+                ReportState::Ready,
+                "done",
+                None,
+                None,
+                "{}",
+                50,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "session agent:main:worker:missing is not a ticket worker"
         );
     }
 

@@ -6,17 +6,32 @@ use anyhow::{Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::database::Database;
+use crate::event::Timestamp;
 use crate::permissions::ToolGroup;
+use crate::ticket::ReportState;
 use crate::tools::{BoxedFuture, Tool, ToolContext};
 use crate::worker::WorkerManager;
 
 pub struct ReportTool {
     workers: Arc<WorkerManager>,
+    tickets: Option<Arc<Database>>,
 }
 
 impl ReportTool {
     pub fn new(workers: Arc<WorkerManager>) -> Self {
-        Self { workers }
+        Self {
+            workers,
+            tickets: None,
+        }
+    }
+
+    /// Let Workers that live in the Ticket model report through their active
+    /// Assignment. The legacy `WorkerManager` remains the fallback for the
+    /// threads runtime that is still serving production traffic.
+    pub fn with_ticket_database(mut self, database: Arc<Database>) -> Self {
+        self.tickets = Some(database);
+        self
     }
 }
 
@@ -76,6 +91,31 @@ impl Tool for ReportTool {
         Box::pin(async move {
             if !matches!(args.intent.as_str(), "done" | "blocked" | "progress") {
                 bail!("intent must be \"done\", \"blocked\" or \"progress\"");
+            }
+            if let Some(database) = &self.tickets
+                && database
+                    .ticket_worker_by_session(ctx.session_key.as_str())
+                    .await?
+                    .is_some()
+            {
+                let state = match args.intent.as_str() {
+                    "done" => ReportState::Ready,
+                    "blocked" => ReportState::Blocked,
+                    _ => ReportState::Progress,
+                };
+                let meta = json!({ "refs": args.refs }).to_string();
+                let id = database
+                    .report_from_session(
+                        ctx.session_key.as_str(),
+                        state,
+                        &args.digest,
+                        None,
+                        None,
+                        &meta,
+                        Timestamp::now().as_millis(),
+                    )
+                    .await?;
+                return Ok(format!("report recorded for {id}"));
             }
             let id = self
                 .workers
