@@ -171,6 +171,39 @@ impl Database {
             .await
     }
 
+    /// Whether this Thread has an open member Ticket that accepts a Trigger
+    /// of this kind. Ingest uses this to promote a non-human service message
+    /// from context to Work; `fanout_trigger` then applies the same policy
+    /// again when it writes TicketInputs.
+    pub async fn thread_accepts_input(
+        &self,
+        thread_id: &str,
+        scope: &str,
+        human: bool,
+    ) -> Result<bool> {
+        let thread_id = thread_id.to_string();
+        let scope = scope.to_string();
+        let policy = if human { "human" } else { "service" };
+        self.read(move |conn| {
+            let accepted: i64 = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1
+                      FROM subscriptions s
+                      JOIN tickets t ON t.id = s.ticket_id
+                     WHERE s.thread_id = ?1
+                       AND s.mode = 'member'
+                       AND t.scope = ?2
+                       AND t.ended_at IS NULL
+                       AND (s.input_policy = 'all' OR s.input_policy = ?3)
+                 )",
+                params![thread_id, scope, policy],
+                |row| row.get(0),
+            )?;
+            Ok(accepted != 0)
+        })
+        .await
+    }
+
     /// Member subscriptions on a Thread in one scope, including Tickets that
     /// have ended; the fanout service decides whether a Ticket can still
     /// receive input. Context subscriptions and other scopes do not receive

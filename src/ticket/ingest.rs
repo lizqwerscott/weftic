@@ -12,8 +12,8 @@ use serde_json::json;
 use crate::database::Database;
 use crate::event::{Event, EventId, EventOrigin, PlatformEvent, PlatformKind};
 use crate::ticket::{
-    Conversation, ConversationKind, MessageDirection, MessageRef, RouteOutcome, RoutePath, Trigger,
-    TriggerDraft, TriggerKind,
+    Conversation, ConversationKind, MessageDirection, MessageRef, RouteOutcome, RoutePath,
+    ThreadResolution, Trigger, TriggerDraft, TriggerKind,
 };
 
 const CONVERSATION_FIELD_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -47,7 +47,7 @@ impl Database {
         }
 
         let conversation = conversation_for(platform, scope)?;
-        let trigger = trigger_for(
+        let mut trigger = trigger_for(
             platform,
             event_id,
             &conversation.id,
@@ -55,7 +55,27 @@ impl Database {
             addressed,
             route,
         )?;
-        let reference = message_ref_for(platform, event_id, &conversation.id)?;
+        let mut reference = message_ref_for(platform, event_id, &conversation.id)?;
+
+        // A bot/service message is context by default. It becomes Work only
+        // when it resolves to a Thread with an open member Ticket whose
+        // Subscription explicitly accepts service input. Resolve first so the
+        // message ref joins that Thread even when it stays context-only.
+        if !trigger.human
+            && platform.kind == PlatformKind::Message
+            && let ThreadResolution::Known { thread_id } = self.resolve_thread(&trigger).await?
+        {
+            trigger.resolve_to(&thread_id)?;
+            if self.thread_accepts_input(&thread_id, scope, false).await? {
+                trigger.kind = TriggerKind::Work;
+            }
+        }
+
+        if let Some(thread_id) = trigger.thread_id.as_deref()
+            && let Some(current) = reference.as_mut()
+        {
+            *current = current.clone().in_thread(thread_id);
+        }
 
         self.save_ingested(&conversation, &trigger, reference.as_ref())
             .await?;
@@ -224,7 +244,11 @@ fn platform_text(platform: &PlatformEvent) -> String {
 mod tests {
     use super::*;
     use crate::channel::{Channel, DeliveryTarget};
-    use crate::event::{ActorRef, EventOrigin, Part, Timestamp};
+    use crate::event::{ActorRef, BotRef, EventOrigin, Part, Timestamp};
+    use crate::ticket::{
+        InputPolicy, Mandate, MandateStrength, Ticket, TicketDraft, TicketKind, TicketService,
+        TicketTargetDraft,
+    };
 
     fn target() -> DeliveryTarget {
         DeliveryTarget::group(Channel::Telegram, "bot", "-100")
@@ -264,6 +288,86 @@ mod tests {
         }
     }
 
+    fn bot_reply(text: &str, message_id: &str, parent: &str) -> Event {
+        let mut event = platform_event(text, message_id);
+        if let EventOrigin::Platform(platform) = &mut event.origin {
+            platform.envelope.bot = Some(BotRef {
+                actor: ActorRef::new("service_bot"),
+                platform_id: "900".to_string(),
+                username: Some("deploybot".to_string()),
+            });
+            platform.envelope.reply_to = Some(crate::event::ReplyRef {
+                message_id: parent.to_string(),
+                sender: ActorRef::new("member_1"),
+                sender_name: "member".to_string(),
+                sender_platform_id: "1".to_string(),
+                snippet: None,
+            });
+        }
+        event
+    }
+
+    async fn conversation_with_thread(db: &Database) -> crate::ticket::Conversation {
+        let root = platform_event("root", "42");
+        db.record_ingested_event(&root, EventId(1), "chat:-100", false, false)
+            .await
+            .unwrap();
+        let conversation = db
+            .find_conversation("telegram", "bot", "-100")
+            .await
+            .unwrap()
+            .unwrap();
+        let thread = crate::ticket::Thread::reply_chain(
+            "thread:test",
+            &conversation,
+            "telegram",
+            "trig:1",
+            11,
+        )
+        .unwrap();
+        db.save_thread(&thread).await.unwrap();
+        let root_ref = db
+            .lookup_message_ref(&conversation.id, "42")
+            .await
+            .unwrap()
+            .unwrap();
+        db.save_message_ref(&root_ref.in_thread("thread:test"))
+            .await
+            .unwrap();
+        conversation
+    }
+
+    fn ticket_with_policy(
+        conversation: &crate::ticket::Conversation,
+        policy: InputPolicy,
+    ) -> Ticket {
+        let mut draft = TicketDraft::new("t1", "work", TicketKind::Conversation, "chat:-100");
+        draft.initial_thread_id = Some("thread:test".to_string());
+        let mut ticket = TicketService::create(
+            draft,
+            Mandate {
+                id: "m1".to_string(),
+                ticket_id: "t1".to_string(),
+                actor: "owner".to_string(),
+                source: "telegram".to_string(),
+                basis_trigger_id: Some("trig:1".to_string()),
+                scope: "chat:-100".to_string(),
+                strength: MandateStrength::Explicit,
+                policy_version: "v1".to_string(),
+                created_at: 10,
+                expires_at: None,
+            },
+            TicketTargetDraft {
+                id: "tt1".to_string(),
+                conversation_id: conversation.id.clone(),
+                platform_thread_id: None,
+            },
+            20,
+        )
+        .unwrap();
+        ticket.subscriptions[0].input_policy = policy;
+        ticket
+    }
     #[tokio::test]
     async fn a_platform_message_becomes_a_conversation_and_trigger() {
         let db = Database::in_memory().await.unwrap();
@@ -423,5 +527,104 @@ mod tests {
                 .event_ids(),
             vec!["trig:10"]
         );
+    }
+    #[tokio::test]
+    async fn a_service_message_with_a_service_subscription_becomes_work() {
+        let db = Database::in_memory().await.unwrap();
+        let conversation = conversation_with_thread(&db).await;
+        db.save_ticket(&ticket_with_policy(&conversation, InputPolicy::Service))
+            .await
+            .unwrap();
+
+        let event = bot_reply("deploy finished", "43", "42");
+        let outcome = db
+            .record_ingested_event(&event, EventId(2), "chat:-100", false, false)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let trigger = db.load_trigger("trig:2").await.unwrap().unwrap();
+        assert_eq!(trigger.kind, TriggerKind::Work);
+        assert!(!trigger.human);
+        assert_eq!(trigger.thread_id.as_deref(), Some("thread:test"));
+        assert_eq!(outcome.thread_id.as_deref(), Some("thread:test"));
+        assert!(
+            outcome.needs_router(),
+            "no live assignment, so the Ticket needs re-arming"
+        );
+        assert_eq!(
+            db.pending_router_batch("chat:-100", 10)
+                .await
+                .unwrap()
+                .event_ids(),
+            vec!["trig:2"]
+        );
+
+        let reference = db
+            .lookup_message_ref(&conversation.id, "43")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reference.thread_id.as_deref(), Some("thread:test"));
+        assert_eq!(reference.direction, MessageDirection::Inbound);
+    }
+
+    #[tokio::test]
+    async fn a_service_message_without_a_service_subscription_stays_context() {
+        let db = Database::in_memory().await.unwrap();
+        let conversation = conversation_with_thread(&db).await;
+        db.save_ticket(&ticket_with_policy(&conversation, InputPolicy::Human))
+            .await
+            .unwrap();
+
+        let event = bot_reply("deploy finished", "43", "42");
+        let outcome = db
+            .record_ingested_event(&event, EventId(2), "chat:-100", false, false)
+            .await
+            .unwrap();
+
+        assert!(outcome.is_none());
+        let trigger = db.load_trigger("trig:2").await.unwrap().unwrap();
+        assert_eq!(trigger.kind, TriggerKind::Observe);
+        assert_eq!(trigger.thread_id.as_deref(), Some("thread:test"));
+        assert!(
+            db.pending_router_batch("chat:-100", 10)
+                .await
+                .unwrap()
+                .event_ids()
+                .is_empty()
+        );
+
+        let reference = db
+            .lookup_message_ref(&conversation.id, "43")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reference.thread_id.as_deref(), Some("thread:test"));
+    }
+
+    #[tokio::test]
+    async fn an_ended_service_ticket_does_not_promote_a_service_message() {
+        let db = Database::in_memory().await.unwrap();
+        let conversation = conversation_with_thread(&db).await;
+        let mut ticket = ticket_with_policy(&conversation, InputPolicy::Service);
+        TicketService::end(
+            &mut ticket,
+            crate::ticket::TicketOutcome::Completed,
+            None,
+            30,
+        )
+        .unwrap();
+        db.save_ticket(&ticket).await.unwrap();
+
+        let event = bot_reply("deploy finished", "43", "42");
+        let outcome = db
+            .record_ingested_event(&event, EventId(2), "chat:-100", false, false)
+            .await
+            .unwrap();
+
+        assert!(outcome.is_none());
+        let trigger = db.load_trigger("trig:2").await.unwrap().unwrap();
+        assert_eq!(trigger.kind, TriggerKind::Observe);
     }
 }
