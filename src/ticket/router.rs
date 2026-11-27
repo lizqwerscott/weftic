@@ -85,7 +85,12 @@ impl Database {
             .await?;
 
         let path = if !fanout.delivered.is_empty() {
-            if fanout.failed.is_empty() {
+            if fanout.failed.is_empty()
+                && !fanout
+                    .skipped
+                    .iter()
+                    .any(|row| row.reason == FanoutSkip::NoLiveAssignment)
+            {
                 RoutePath::Direct
             } else {
                 RoutePath::SlowPath(SlowPathReason::PartialFailure)
@@ -269,6 +274,54 @@ mod tests {
             outcome.path,
             RoutePath::SlowPath(SlowPathReason::NoMemberSubscription)
         );
+    }
+
+    #[tokio::test]
+    async fn a_partial_fanout_goes_to_the_router() {
+        let db = Database::in_memory().await.unwrap();
+        conversation(&db).await;
+        let thread = thread(&db).await;
+        ticket(&db, &thread).await;
+        live_worker(&db).await;
+
+        let mut draft = TicketDraft::new("t2", "Other", TicketKind::Conversation, "chat:1");
+        draft.initial_thread_id = Some(thread.id.clone());
+        let other = TicketService::create(
+            draft,
+            Mandate {
+                id: "m2".to_string(),
+                ticket_id: "t2".to_string(),
+                actor: "owner".to_string(),
+                source: "telegram".to_string(),
+                basis_trigger_id: None,
+                scope: "chat:1".to_string(),
+                strength: MandateStrength::Explicit,
+                policy_version: "v1".to_string(),
+                created_at: 10,
+                expires_at: None,
+            },
+            TicketTargetDraft {
+                id: "tt2".to_string(),
+                conversation_id: "c-1".to_string(),
+                platform_thread_id: None,
+            },
+            20,
+        )
+        .unwrap();
+        db.save_ticket(&other).await.unwrap();
+
+        trigger(&db, "tr-1", None).await;
+        db.set_trigger_thread("tr-1", &thread.id).await.unwrap();
+
+        let outcome = db.route_trigger("tr-1", 50).await.unwrap();
+
+        assert_eq!(
+            outcome.path,
+            RoutePath::SlowPath(SlowPathReason::PartialFailure)
+        );
+        let fanout = outcome.fanout.unwrap();
+        assert_eq!(fanout.delivered.len(), 1);
+        assert_eq!(fanout.skipped[0].reason, FanoutSkip::NoLiveAssignment);
     }
 
     #[tokio::test]

@@ -107,6 +107,7 @@ async fn attach(
 
     let events = events_of(decision, batch)?;
     let thread = thread_for(database, batch, decision, &events, now).await?;
+    database.ensure_ticket_assignment(&ticket.id, now).await?;
 
     for trigger in events {
         if database
@@ -717,6 +718,12 @@ mod tests {
                 .len(),
             2
         );
+        let assignment = db
+            .load_assignment("assignment:t1:30")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(assignment.state, crate::ticket::AssignmentState::Pending);
     }
 
     #[tokio::test]

@@ -60,7 +60,12 @@ pub struct FanoutOutcome {
 
 impl FanoutOutcome {
     pub fn needs_router(&self) -> bool {
-        self.delivered.is_empty() || !self.failed.is_empty()
+        self.delivered.is_empty()
+            || !self.failed.is_empty()
+            || self
+                .skipped
+                .iter()
+                .any(|row| row.reason == FanoutSkip::NoLiveAssignment)
     }
 }
 

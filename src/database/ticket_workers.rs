@@ -178,6 +178,86 @@ impl Database {
         .await
     }
 
+    /// The most recent Assignment for a Ticket, ended or not. Attach uses it
+    /// to give the Ticket another turn without inventing a fresh Worker when
+    /// the previous one is still usable.
+    pub async fn last_assignment_for_ticket(&self, ticket_id: &str) -> Result<Option<Assignment>> {
+        let ticket_id = ticket_id.to_string();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, ticket_id, worker_id, state, created_at, started_at,
+                        ended_at, ended_reason, idle_at
+                   FROM assignments
+                  WHERE ticket_id = ?1
+                  ORDER BY created_at DESC, id DESC
+                  LIMIT 1",
+            )?;
+            let mut rows = stmt.query_map([ticket_id], assignment_from_row)?;
+            match rows.next() {
+                Some(row) => Ok(Some(assignment_from_raw(row?)?)),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    /// Give an open Ticket a live Assignment before new input is attached.
+    /// A still-active Assignment is reused; otherwise the last Worker is
+    /// woken or a new one is created. This is deliberately application-level:
+    /// the partial unique indexes still reject a duplicate active claim.
+    pub async fn ensure_ticket_assignment(
+        &self,
+        ticket_id: &str,
+        now: i64,
+    ) -> Result<Option<Assignment>> {
+        let ticket = self
+            .load_ticket(ticket_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("ticket {ticket_id} does not exist"))?;
+        if ticket.ended.is_some() {
+            return Ok(None);
+        }
+        if let Some(assignment) = self.live_assignment_for_ticket(ticket_id).await? {
+            return Ok(Some(assignment));
+        }
+        let previous = self.last_assignment_for_ticket(ticket_id).await?;
+        let mut worker = match previous {
+            Some(assignment) => self.load_worker(&assignment.worker_id).await?,
+            None => None,
+        }
+        .filter(|worker| worker.lifecycle != WorkerLifecycle::Closed);
+        if let Some(candidate) = &worker
+            && let Some(active) = candidate.active_assignment()
+            && active.ticket_id != ticket_id
+        {
+            worker = None;
+        }
+        if let Some(worker) = &mut worker {
+            if worker.lifecycle == WorkerLifecycle::Dormant {
+                worker.wake(now)?;
+            }
+            if let Some(active) = worker.active_assignment() {
+                return Ok(Some(active.clone()));
+            }
+        }
+        let mut worker = match worker {
+            Some(worker) => worker,
+            None => Worker::new(
+                format!("worker:{ticket_id}:{now}"),
+                ticket.scope.clone(),
+                WorkerKind::Task,
+                "worker",
+                "Weft",
+                format!("agent:main:worker:worker:{ticket_id}:{now}"),
+                now,
+            ),
+        };
+        let assignment = worker.claim(format!("assignment:{ticket_id}:{now}"), ticket_id, now)?;
+        self.save_worker(&worker).await?;
+        self.save_assignment(&assignment).await?;
+        Ok(Some(assignment))
+    }
+
     /// The running Assignment for a Ticket whose Worker is still active.
     /// A running Assignment on a dormant or closed Worker is not deliverable.
     pub async fn live_assignment_for_ticket(&self, ticket_id: &str) -> Result<Option<Assignment>> {
@@ -841,6 +921,43 @@ mod tests {
             .await
             .unwrap();
         assert!(db.assignments_ready_for_turn(10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ensure_assignment_reuses_the_worker_after_a_turn_ends() {
+        let db = db_with_ticket().await;
+        let mut worker = worker();
+        worker.claim("a1", "t1", 11).unwrap();
+        worker.start("a1", 12).unwrap();
+        let first = worker.active_assignment().unwrap().clone();
+        db.save_worker(&worker).await.unwrap();
+        db.save_assignment(&first).await.unwrap();
+
+        assert_eq!(
+            db.ensure_ticket_assignment("t1", 13).await.unwrap(),
+            Some(first.clone())
+        );
+
+        let ended = worker.end_assignment("a1", "turn_finished", 14).unwrap();
+        db.save_assignment(&ended).await.unwrap();
+        db.save_worker(&worker).await.unwrap();
+
+        let next = db
+            .ensure_ticket_assignment("t1", 15)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.id, "assignment:t1:15");
+        assert_eq!(next.worker_id, "w1");
+        assert_eq!(next.state, AssignmentState::Pending);
+        assert_eq!(
+            db.load_worker("w1")
+                .await
+                .unwrap()
+                .unwrap()
+                .active_assignment(),
+            Some(&next)
+        );
     }
 
     #[tokio::test]
