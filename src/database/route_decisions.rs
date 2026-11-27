@@ -1,0 +1,407 @@
+//! The Router's decision audit.
+//!
+//! Applying a decision also resolves its queued event/report in the same
+//! transaction that writes the audit row. A failed decision is recorded too,
+//! but its queue entries stay put for the next Router turn.
+
+use anyhow::{Result, bail};
+use rusqlite::{Connection, params};
+use serde_json::json;
+
+use crate::database::Database;
+use crate::ticket::{RouterDecision, ThreadChoice};
+
+/// One decision to audit. The caller owns the batch identity; the decision
+/// itself is borrowed so the executor can keep using it after the write.
+pub struct RouteDecisionWrite<'a> {
+    pub batch_id: &'a str,
+    pub decision_index: usize,
+    pub scope: &'a str,
+    pub decision: &'a RouterDecision,
+    pub error: Option<&'a str>,
+    pub applied: bool,
+    pub now: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteDecisionRecord {
+    pub id: i64,
+    pub batch_id: String,
+    pub decision_index: i64,
+    pub scope: String,
+    pub action: String,
+    pub status: String,
+    pub event_ids: Vec<String>,
+    pub report_ids: Vec<String>,
+    pub ticket_id: Option<String>,
+    pub thread: Option<String>,
+    pub target_id: Option<String>,
+    pub text: Option<String>,
+    pub reason: Option<String>,
+    pub error: Option<String>,
+    pub created_at: i64,
+}
+
+struct StoredDecision {
+    batch_id: String,
+    decision_index: usize,
+    scope: String,
+    action: &'static str,
+    status: &'static str,
+    event_ids: Vec<String>,
+    report_ids: Vec<String>,
+    ticket_id: Option<String>,
+    thread: Option<String>,
+    target_id: Option<String>,
+    text: Option<String>,
+    reason: Option<String>,
+    error: Option<String>,
+    applied: bool,
+    now: i64,
+}
+
+impl StoredDecision {
+    fn from_write(write: RouteDecisionWrite<'_>) -> Self {
+        let decision = write.decision;
+        Self {
+            batch_id: write.batch_id.to_string(),
+            decision_index: write.decision_index,
+            scope: write.scope.to_string(),
+            action: decision.action.as_str(),
+            status: if write.applied { "applied" } else { "failed" },
+            event_ids: decision.event_ids.clone(),
+            report_ids: decision.report_ids.clone(),
+            ticket_id: decision.ticket_id.clone(),
+            thread: thread_json(decision.thread.as_ref()),
+            target_id: decision.target_id.clone(),
+            text: decision.text.clone(),
+            reason: decision
+                .reason
+                .clone()
+                .or_else(|| decision.mandate.as_ref().and_then(|m| m.reason.clone())),
+            error: write.error.map(str::to_owned),
+            applied: write.applied,
+            now: write.now,
+        }
+    }
+}
+
+impl Database {
+    pub(crate) async fn init_route_decision_schema(&self) -> Result<()> {
+        self.write(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS route_decisions (
+                     id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                     batch_id       TEXT NOT NULL,
+                     decision_index INTEGER NOT NULL,
+                     scope          TEXT NOT NULL,
+                     action         TEXT NOT NULL,
+                     status         TEXT NOT NULL CHECK(status IN ('applied','failed')),
+                     event_ids      TEXT NOT NULL DEFAULT '[]',
+                     report_ids     TEXT NOT NULL DEFAULT '[]',
+                     ticket_id      TEXT,
+                     thread         TEXT,
+                     target_id      TEXT,
+                     text           TEXT,
+                     reason         TEXT,
+                     error          TEXT,
+                     created_at     INTEGER NOT NULL,
+                     UNIQUE(batch_id, decision_index)
+                 );
+                 CREATE INDEX IF NOT EXISTS route_decisions_scope_at
+                     ON route_decisions(scope, created_at);",
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Record one decision. When `applied`, the queued event/report rows are
+    /// removed in the same transaction as the audit insert.
+    pub async fn record_route_decision(&self, write: RouteDecisionWrite<'_>) -> Result<()> {
+        if write.batch_id.is_empty() {
+            bail!("route decision has no batch id");
+        }
+        if write.scope.is_empty() {
+            bail!("route decision {} has no scope", write.decision_index);
+        }
+        let stored = StoredDecision::from_write(write);
+        self.write(move |conn| {
+            save_route_decision(conn, &stored)?;
+            if stored.applied {
+                resolve_decided(conn, &stored)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn route_decisions_for_batch(
+        &self,
+        batch_id: &str,
+    ) -> Result<Vec<RouteDecisionRecord>> {
+        let batch_id = batch_id.to_string();
+        self.read(move |conn| load_route_decisions(conn, "WHERE batch_id = ?1", &[batch_id], None))
+            .await
+    }
+
+    pub async fn last_route_decisions(
+        &self,
+        scope: &str,
+        limit: usize,
+    ) -> Result<Vec<RouteDecisionRecord>> {
+        let scope = scope.to_string();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.read(move |conn| {
+            load_route_decisions(
+                conn,
+                "WHERE scope = ?1 ORDER BY id DESC LIMIT ?2",
+                &[scope],
+                Some(limit),
+            )
+        })
+        .await
+    }
+}
+
+fn save_route_decision(conn: &Connection, stored: &StoredDecision) -> Result<()> {
+    let index = i64::try_from(stored.decision_index)?;
+    let event_ids = serde_json::to_string(&stored.event_ids)?;
+    let report_ids = serde_json::to_string(&stored.report_ids)?;
+    conn.execute(
+        "INSERT INTO route_decisions
+             (batch_id, decision_index, scope, action, status, event_ids,
+              report_ids, ticket_id, thread, target_id, text, reason, error,
+              created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+         ON CONFLICT(batch_id, decision_index) DO UPDATE SET
+             scope = excluded.scope,
+             action = excluded.action,
+             status = excluded.status,
+             event_ids = excluded.event_ids,
+             report_ids = excluded.report_ids,
+             ticket_id = excluded.ticket_id,
+             thread = excluded.thread,
+             target_id = excluded.target_id,
+             text = excluded.text,
+             reason = excluded.reason,
+             error = excluded.error,
+             created_at = excluded.created_at",
+        params![
+            stored.batch_id,
+            index,
+            stored.scope,
+            stored.action,
+            stored.status,
+            event_ids,
+            report_ids,
+            stored.ticket_id,
+            stored.thread,
+            stored.target_id,
+            stored.text,
+            stored.reason,
+            stored.error,
+            stored.now,
+        ],
+    )?;
+    Ok(())
+}
+
+fn thread_json(thread: Option<&ThreadChoice>) -> Option<String> {
+    let value = match thread? {
+        ThreadChoice::New { root_trigger_id } => json!({
+            "kind": "new",
+            "root_trigger_id": root_trigger_id,
+        }),
+        ThreadChoice::Existing(id) => json!({
+            "kind": "existing",
+            "thread_id": id,
+        }),
+    };
+    Some(value.to_string())
+}
+
+fn resolve_decided(conn: &Connection, stored: &StoredDecision) -> Result<()> {
+    for id in &stored.event_ids {
+        conn.execute(
+            "DELETE FROM router_pending WHERE scope = ?1 AND kind = 'event' AND item_id = ?2",
+            params![stored.scope, id],
+        )?;
+    }
+    for id in &stored.report_ids {
+        conn.execute(
+            "DELETE FROM router_pending WHERE scope = ?1 AND kind = 'report' AND item_id = ?2",
+            params![stored.scope, id],
+        )?;
+    }
+    Ok(())
+}
+
+fn load_route_decisions(
+    conn: &Connection,
+    filter: &str,
+    params: &[String],
+    limit: Option<i64>,
+) -> Result<Vec<RouteDecisionRecord>> {
+    let sql = format!(
+        "SELECT id, batch_id, decision_index, scope, action, status,
+                event_ids, report_ids, ticket_id, thread, target_id,
+                text, reason, error, created_at
+           FROM route_decisions {filter}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let map = |row: &rusqlite::Row<'_>| {
+        Ok(RouteDecisionRecord {
+            id: row.get(0)?,
+            batch_id: row.get(1)?,
+            decision_index: row.get(2)?,
+            scope: row.get(3)?,
+            action: row.get(4)?,
+            status: row.get(5)?,
+            event_ids: serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or_default(),
+            report_ids: serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default(),
+            ticket_id: row.get(8)?,
+            thread: row.get(9)?,
+            target_id: row.get(10)?,
+            text: row.get(11)?,
+            reason: row.get(12)?,
+            error: row.get(13)?,
+            created_at: row.get(14)?,
+        })
+    };
+    let rows = match limit {
+        Some(limit) => stmt.query_map(params![params[0], limit], map)?,
+        None => stmt.query_map(params![params[0]], map)?,
+    };
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ticket::{
+        Conversation, ConversationKind, RouterAction, Trigger, TriggerDraft, TriggerKind,
+    };
+
+    async fn db_with_event() -> Database {
+        let db = Database::in_memory().await.unwrap();
+        db.save_conversation(
+            &Conversation::new(
+                "conv:1",
+                "telegram",
+                "bot",
+                "-100",
+                ConversationKind::Group,
+                "chat:-100",
+                1,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let trigger = Trigger::new(TriggerDraft::new(
+            "m1",
+            "conv:1",
+            "chat:-100",
+            "telegram",
+            TriggerKind::Work,
+            10,
+        ))
+        .unwrap();
+        db.save_trigger(&trigger).await.unwrap();
+        db.enqueue_router_event("chat:-100", "m1", 10)
+            .await
+            .unwrap();
+        db
+    }
+
+    fn decision() -> RouterDecision {
+        RouterDecision {
+            action: RouterAction::Ignore,
+            thread: None,
+            ticket_id: None,
+            event_ids: vec!["m1".to_string()],
+            report_ids: vec![],
+            target_id: None,
+            text: None,
+            mandate: None,
+            reason: Some("chatter".to_string()),
+        }
+    }
+
+    fn write<'a>(
+        batch_id: &'a str,
+        decision: &'a RouterDecision,
+        applied: bool,
+        error: Option<&'a str>,
+    ) -> RouteDecisionWrite<'a> {
+        RouteDecisionWrite {
+            batch_id,
+            decision_index: 0,
+            scope: "chat:-100",
+            decision,
+            error,
+            applied,
+            now: 20,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_applied_decision_is_audited_and_leaves_the_queue() {
+        let db = db_with_event().await;
+        db.record_route_decision(write("route:1", &decision(), true, None))
+            .await
+            .unwrap();
+        let rows = db.route_decisions_for_batch("route:1").await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, "applied");
+        assert_eq!(rows[0].action, "ignore");
+        assert_eq!(rows[0].reason.as_deref(), Some("chatter"));
+        assert_eq!(rows[0].event_ids, vec!["m1".to_string()]);
+        assert!(
+            db.pending_router_batch("chat:-100", 10)
+                .await
+                .unwrap()
+                .events
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_decision_keeps_its_item_queued() {
+        let db = db_with_event().await;
+        db.record_route_decision(write(
+            "route:2",
+            &decision(),
+            false,
+            Some("platform is down"),
+        ))
+        .await
+        .unwrap();
+        let rows = db.route_decisions_for_batch("route:2").await.unwrap();
+        assert_eq!(rows[0].status, "failed");
+        assert_eq!(rows[0].error.as_deref(), Some("platform is down"));
+        assert_eq!(
+            db.pending_router_batch("chat:-100", 10)
+                .await
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_decision_can_be_replayed_without_duplicating_the_audit() {
+        let db = db_with_event().await;
+        for _ in 0..2 {
+            db.record_route_decision(write("route:3", &decision(), true, None))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            db.route_decisions_for_batch("route:3").await.unwrap().len(),
+            1
+        );
+    }
+}

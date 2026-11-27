@@ -21,6 +21,7 @@ pub mod memory;
 pub mod persons;
 pub mod quotes;
 pub mod replies;
+pub mod route_decisions;
 pub mod router_pending;
 pub mod scopes;
 pub mod threads;
@@ -106,6 +107,7 @@ impl Database {
         database.init_ticket_input_schema().await?;
         database.init_ticket_worker_schema().await?;
         database.init_ticket_cron_schema().await?;
+        database.init_route_decision_schema().await?;
         database
             .recover_orphaned_assignments(crate::event::Timestamp::now().as_millis())
             .await?;

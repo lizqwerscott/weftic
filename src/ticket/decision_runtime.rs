@@ -6,9 +6,12 @@
 //! the Ticket graph; outbound replies write a `message_ref` after the platform
 //! accepted the message.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use anyhow::{Result, bail};
 
 use crate::database::Database;
+use crate::database::route_decisions::RouteDecisionWrite;
 use crate::ticket::ingest::message_ref_id;
 use crate::ticket::{
     DecisionSet, DispatchRequest, DispatchThread, Mandate, MandateIntent, MandateStrength,
@@ -27,6 +30,7 @@ pub struct DecisionFailure {
 /// Result of one batch. Failures are per decision, not per batch.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct AppliedBatch {
+    pub batch_id: String,
     pub applied: usize,
     pub failures: Vec<DecisionFailure>,
 }
@@ -50,18 +54,46 @@ pub async fn apply_decisions(
     now: i64,
 ) -> Result<AppliedBatch> {
     batch.validate_decisions(decisions)?;
-    let mut applied = AppliedBatch::default();
+    let batch_id = next_batch_id(&batch.scope, now);
+    let mut applied = AppliedBatch {
+        batch_id: batch_id.clone(),
+        ..AppliedBatch::default()
+    };
     for (index, decision) in decisions.decisions.iter().enumerate() {
         match apply_one(database, batch, decision, outbound, now).await {
             Ok(()) => {
-                resolve_pending(database, batch, decision).await?;
+                database
+                    .record_route_decision(RouteDecisionWrite {
+                        batch_id: &batch_id,
+                        decision_index: index,
+                        scope: &batch.scope,
+                        decision,
+                        error: None,
+                        applied: true,
+                        now,
+                    })
+                    .await?;
                 applied.applied += 1;
             }
-            Err(error) => applied.failures.push(DecisionFailure {
-                index,
-                action: decision.action,
-                error: format!("{error:#}"),
-            }),
+            Err(error) => {
+                let error = format!("{error:#}");
+                database
+                    .record_route_decision(RouteDecisionWrite {
+                        batch_id: &batch_id,
+                        decision_index: index,
+                        scope: &batch.scope,
+                        decision,
+                        error: Some(&error),
+                        applied: false,
+                        now,
+                    })
+                    .await?;
+                applied.failures.push(DecisionFailure {
+                    index,
+                    action: decision.action,
+                    error,
+                });
+            }
         }
     }
     Ok(applied)
@@ -487,18 +519,10 @@ fn title_from(trigger: &Trigger) -> String {
     }
 }
 
-async fn resolve_pending(
-    database: &Database,
-    batch: &RouterBatch,
-    decision: &RouterDecision,
-) -> Result<()> {
-    for id in &decision.event_ids {
-        database.resolve_router_event(&batch.scope, id).await?;
-    }
-    for id in &decision.report_ids {
-        database.resolve_router_report(&batch.scope, id).await?;
-    }
-    Ok(())
+fn next_batch_id(scope: &str, now: i64) -> String {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("route:{scope}:{now}:{sequence}")
 }
 
 #[cfg(test)]
@@ -652,6 +676,14 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        let audit = db
+            .route_decisions_for_batch(&outcome.batch_id)
+            .await
+            .unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].action, "ignore");
+        assert_eq!(audit[0].status, "applied");
+        assert_eq!(audit[0].event_ids, vec!["m1".to_string()]);
     }
 
     #[tokio::test]
@@ -701,6 +733,19 @@ mod tests {
                 .unwrap()
                 .event_ids(),
             vec!["m1".to_string()]
+        );
+        let audit = db
+            .route_decisions_for_batch(&outcome.batch_id)
+            .await
+            .unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].status, "failed");
+        assert!(
+            audit[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("platform is down")
         );
     }
 
