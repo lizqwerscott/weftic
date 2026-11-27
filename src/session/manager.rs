@@ -3524,9 +3524,10 @@ mod tests {
                 max_scheduled_workers: 12,
                 max_scheduled_workers_per_scope: 6,
                 idle_timeout: std::time::Duration::from_secs(120),
-                // Long enough for the follow-up to join this turn instead of
-                // settling as a miss before the test sends it.
-                settle: std::time::Duration::from_millis(500),
+                // The test hands the events back explicitly once the worker
+                // has answered; a real wait point would otherwise race the
+                // follow-up under load and settle the first message alone.
+                settle: std::time::Duration::from_secs(30),
                 max_threads_per_chat: 10,
                 batch_window: std::time::Duration::ZERO,
                 max_batch: 10,
@@ -3651,6 +3652,23 @@ mod tests {
             .await
             .unwrap();
         assert!(reply_rx.await.unwrap().is_ok());
+
+        // Let the worker finish its answer before handing the events back. The
+        // settle window is long, so the wait point cannot race this test.
+        let mut answered = false;
+        for _ in 0..250 {
+            let history = database
+                .load_history(&SessionKey::from("agent:main:worker:w1"))
+                .await
+                .unwrap();
+            if format!("{:?}", history.to_chat_request()).contains("这个表情包好可爱") {
+                answered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(answered, "the worker never answered the follow-up");
+        workers.settle_turn("w1", &thread, "这个表情包好可爱").await;
 
         let mut said = Vec::new();
         for _ in 0..250 {

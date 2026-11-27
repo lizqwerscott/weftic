@@ -833,7 +833,7 @@ impl WorkerManager {
     /// handed back to the router: a worker that read a message and said
     /// nothing can no longer swallow it. `excerpt` is its last words, which
     /// tell the router whether the silence was an answer or an oversight.
-    async fn settle_turn(&self, id: &str, thread: &ThreadId, excerpt: &str) {
+    pub(crate) async fn settle_turn(&self, id: &str, thread: &ThreadId, excerpt: &str) {
         let events = match self.database.owned_worker_events(id).await {
             Ok(events) => events,
             Err(error) => {
