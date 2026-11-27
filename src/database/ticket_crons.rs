@@ -78,6 +78,25 @@ impl Database {
         .await
     }
 
+    /// A process that dies mid-run leaves `running` rows behind. They must not
+    /// be executed a second time on restart, so close them as failed; the due
+    /// job then sees an existing run, records the occurrence as skipped, and
+    /// advances instead of firing it again.
+    pub async fn recover_interrupted_ticket_cron_runs(&self, now: i64) -> Result<usize> {
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "UPDATE cron_runs
+                    SET status = 'failed',
+                        error = COALESCE(error, 'interrupted by restart'),
+                        finished_at = ?1
+                  WHERE status = 'running'",
+                [now],
+            )?;
+            Ok(changed)
+        })
+        .await
+    }
+
     pub async fn save_ticket_cron_job(&self, job: &TicketCronJob) -> Result<()> {
         job.validate()?;
         let job = job.clone();

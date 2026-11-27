@@ -598,6 +598,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_interrupted_run_is_not_repeated_after_restart() {
+        let db = db_with_conversation().await;
+        let mut reminder = job(CronJobKind::Remind);
+        reminder.prompt = Some("stand up".to_string());
+        db.save_ticket_cron_job(&reminder).await.unwrap();
+        assert!(matches!(
+            db.claim_ticket_cron_run("c1", 100, 100).await.unwrap(),
+            CronClaim::Started(_)
+        ));
+
+        assert_eq!(
+            db.recover_interrupted_ticket_cron_runs(150).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            db.recover_interrupted_ticket_cron_runs(151).await.unwrap(),
+            0
+        );
+
+        let service =
+            TicketCronService::new(db.clone(), base(), Clock::utc(), CronSettings::default());
+        assert_eq!(service.run_once(150).await.unwrap(), 0);
+        assert!(
+            db.pending_router_batch("dm:owner", 10)
+                .await
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        let loaded = db.load_ticket_cron_job("c1").await.unwrap().unwrap();
+        assert_eq!(loaded.runs, 1);
+        assert!(loaded.next_at > 150);
+    }
+
+    #[tokio::test]
     async fn an_overlap_is_skipped_and_rescheduled() {
         let db = db_with_conversation().await;
         let mut job = job(CronJobKind::Remind);

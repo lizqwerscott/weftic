@@ -108,9 +108,9 @@ impl Database {
         database.init_ticket_worker_schema().await?;
         database.init_ticket_cron_schema().await?;
         database.init_route_decision_schema().await?;
-        database
-            .recover_orphaned_assignments(crate::event::Timestamp::now().as_millis())
-            .await?;
+        let now = crate::event::Timestamp::now().as_millis();
+        database.recover_interrupted_ticket_cron_runs(now).await?;
+        database.recover_orphaned_assignments(now).await?;
         database.init_workers_schema().await?;
         database.init_traces_schema().await?;
         database.init_jobs_schema().await?;
