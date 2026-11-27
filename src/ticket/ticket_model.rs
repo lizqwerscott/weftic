@@ -6,6 +6,8 @@
 
 use anyhow::{Result, bail};
 
+use super::report::{Report, ReportState};
+
 /// What created a Ticket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TicketKind {
@@ -144,6 +146,63 @@ pub struct TicketTarget {
     pub created_at: i64,
 }
 
+/// The result of a followed Thread (for example a PR). Only conversation
+/// Tickets have Follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowOutcome {
+    Merged,
+    Closed,
+}
+
+impl FollowOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Merged => "merged",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+/// A Thread the Ticket must keep following before it can end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Follow {
+    pub ticket_id: String,
+    pub thread_id: String,
+    /// The Ticket opened this Thread itself (for example its own PR).
+    pub own: bool,
+    pub closed_at: Option<i64>,
+    pub outcome: Option<FollowOutcome>,
+}
+
+impl Follow {
+    pub fn new(ticket_id: impl Into<String>, thread_id: impl Into<String>, own: bool) -> Self {
+        Self {
+            ticket_id: ticket_id.into(),
+            thread_id: thread_id.into(),
+            own,
+            closed_at: None,
+            outcome: None,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.closed_at.is_none()
+    }
+
+    pub fn close(&mut self, outcome: FollowOutcome, at: i64) -> Result<()> {
+        if self.closed_at.is_some() {
+            bail!(
+                "follow {}:{} is already closed",
+                self.ticket_id,
+                self.thread_id
+            );
+        }
+        self.closed_at = Some(at);
+        self.outcome = Some(outcome);
+        Ok(())
+    }
+}
+
 /// A unit of work. It is not a Thread, and it does not store a `status`;
 /// `ended` plus Assignment / Report state are the only sources of truth.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +215,7 @@ pub struct Ticket {
     pub origin_thread_id: Option<String>,
     pub mandate: Mandate,
     pub targets: Vec<TicketTarget>,
+    pub follows: Vec<Follow>,
     pub created_at: i64,
     pub updated_at: i64,
     pub ended: Option<TicketEnd>,
@@ -174,6 +234,43 @@ impl Ticket {
     /// The target `message` uses when no explicit target is supplied.
     pub fn origin_target(&self) -> Option<&TicketTarget> {
         self.targets.iter().find(|target| target.is_origin)
+    }
+
+    /// Whether every required Follow is closed.
+    ///
+    /// If the Ticket has own Threads, only those own Threads gate completion;
+    /// otherwise all followed Threads must be closed. No Follows is vacuously
+    /// done.
+    pub fn follows_done(&self) -> bool {
+        if self.follows.iter().any(|follow| follow.own) {
+            self.follows
+                .iter()
+                .filter(|follow| follow.own)
+                .all(|follow| !follow.is_open())
+        } else {
+            self.follows.iter().all(|follow| !follow.is_open())
+        }
+    }
+
+    /// The outcome implied by closed Follows, when every Follow agrees or a
+    /// merge wins over a close. `completed` is used when no Follow decides.
+    pub fn follow_outcome(&self) -> Option<FollowOutcome> {
+        if self
+            .follows
+            .iter()
+            .any(|follow| follow.outcome == Some(FollowOutcome::Merged))
+        {
+            return Some(FollowOutcome::Merged);
+        }
+        if !self.follows.is_empty()
+            && self
+                .follows
+                .iter()
+                .all(|follow| follow.outcome == Some(FollowOutcome::Closed))
+        {
+            return Some(FollowOutcome::Closed);
+        }
+        None
     }
 }
 
@@ -259,6 +356,7 @@ impl TicketService {
             origin_thread_id: draft.initial_thread_id,
             mandate,
             targets: vec![target],
+            follows: Vec::new(),
             created_at: now,
             updated_at: now,
             ended: None,
@@ -286,6 +384,56 @@ impl TicketService {
         ticket.ended = Some(ended.clone());
         ticket.updated_at = now;
         Ok(ended)
+    }
+
+    /// Apply one Report to a Ticket and end it only when the model allows.
+    ///
+    /// A conversation Ticket ends on `dropped`, or on `ready` once all
+    /// Follows are done. A conversation `failed` report only ends its
+    /// Assignment; it never ends the Ticket. Automation Tickets end on
+    /// `ready`, `failed` or `dropped`.
+    pub fn end_for_report(
+        ticket: &mut Ticket,
+        report: &Report,
+        now: i64,
+    ) -> Result<Option<TicketEnd>> {
+        if report.ticket_id != ticket.id {
+            bail!(
+                "report {} belongs to ticket {}, not {}",
+                report.id,
+                report.ticket_id,
+                ticket.id
+            );
+        }
+        if ticket.is_ended() {
+            return Ok(None);
+        }
+
+        let outcome = match ticket.kind {
+            TicketKind::Conversation => match report.state {
+                ReportState::Dropped => Some(TicketOutcome::Dropped),
+                ReportState::Ready if ticket.follows_done() => {
+                    Some(match ticket.follow_outcome() {
+                        Some(FollowOutcome::Merged) => TicketOutcome::Merged,
+                        Some(FollowOutcome::Closed) => TicketOutcome::Closed,
+                        None => TicketOutcome::Completed,
+                    })
+                }
+                _ => None,
+            },
+            TicketKind::Automation => match report.state {
+                ReportState::Ready => Some(TicketOutcome::Completed),
+                ReportState::Failed => Some(TicketOutcome::Failed),
+                ReportState::Dropped => Some(TicketOutcome::Dropped),
+                _ => None,
+            },
+        };
+
+        let Some(outcome) = outcome else {
+            return Ok(None);
+        };
+        let ended = Self::end(ticket, outcome, Some(report.summary.clone()), now)?;
+        Ok(Some(ended))
     }
 
     /// Reopen only a `dropped` Ticket after a human message. There is no
@@ -339,6 +487,10 @@ mod tests {
         let mut draft = TicketDraft::new("t1", "Fix the build", TicketKind::Conversation, "chat:1");
         draft.initial_thread_id = Some("th-1".to_string());
         (draft, mandate("t1"), target())
+    }
+
+    fn make_report(state: ReportState) -> Report {
+        Report::new("r1", "t1", "a1", state, "summary", 15)
     }
 
     #[test]
@@ -460,5 +612,118 @@ mod tests {
         TicketService::resume(&mut dropped, 50).unwrap();
         assert!(dropped.is_open());
         assert_eq!(dropped.updated_at, 50);
+    }
+
+    #[test]
+    fn follows_done_is_vacuous_without_follows() {
+        let (draft, mandate, target) = conversation();
+        let ticket = TicketService::create(draft, mandate, target, 20).unwrap();
+        assert!(ticket.follows_done());
+        assert_eq!(ticket.follow_outcome(), None);
+    }
+
+    #[test]
+    fn own_follows_gate_completion() {
+        let (draft, mandate, target) = conversation();
+        let mut ticket = TicketService::create(draft, mandate, target, 20).unwrap();
+        ticket.follows.push(Follow::new("t1", "th-1", true));
+
+        assert!(!ticket.follows_done());
+        ticket.follows[0].close(FollowOutcome::Merged, 30).unwrap();
+        assert!(ticket.follows_done());
+        assert_eq!(ticket.follow_outcome(), Some(FollowOutcome::Merged));
+    }
+
+    #[test]
+    fn non_own_follows_all_must_close() {
+        let (draft, mandate, target) = conversation();
+        let mut ticket = TicketService::create(draft, mandate, target, 20).unwrap();
+        ticket.follows.push(Follow::new("t1", "th-1", false));
+        ticket.follows.push(Follow::new("t1", "th-2", false));
+        ticket.follows[0].close(FollowOutcome::Closed, 30).unwrap();
+        assert!(!ticket.follows_done());
+
+        ticket.follows[1].close(FollowOutcome::Closed, 40).unwrap();
+        assert!(ticket.follows_done());
+        assert_eq!(ticket.follow_outcome(), Some(FollowOutcome::Closed));
+    }
+
+    #[test]
+    fn conversation_ready_waits_for_an_open_own_follow() {
+        let (draft, mandate, target) = conversation();
+        let mut ticket = TicketService::create(draft, mandate, target, 20).unwrap();
+        ticket.follows.push(Follow::new("t1", "th-1", true));
+
+        let ready = make_report(ReportState::Ready);
+        assert!(
+            TicketService::end_for_report(&mut ticket, &ready, 30)
+                .unwrap()
+                .is_none()
+        );
+        assert!(ticket.is_open());
+
+        ticket.follows[0].close(FollowOutcome::Merged, 40).unwrap();
+        let ended = TicketService::end_for_report(&mut ticket, &ready, 50)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended.outcome, TicketOutcome::Merged);
+        assert_eq!(ended.reason.as_deref(), Some("summary"));
+    }
+
+    #[test]
+    fn conversation_failed_report_does_not_end_ticket() {
+        let (draft, mandate, target) = conversation();
+        let mut ticket = TicketService::create(draft, mandate, target, 20).unwrap();
+        let failed = make_report(ReportState::Failed);
+
+        assert!(
+            TicketService::end_for_report(&mut ticket, &failed, 30)
+                .unwrap()
+                .is_none()
+        );
+        assert!(ticket.is_open());
+    }
+
+    #[test]
+    fn conversation_dropped_ends_even_with_open_follows() {
+        let (draft, mandate, target) = conversation();
+        let mut ticket = TicketService::create(draft, mandate, target, 20).unwrap();
+        ticket.follows.push(Follow::new("t1", "th-1", true));
+        let dropped = make_report(ReportState::Dropped);
+
+        let ended = TicketService::end_for_report(&mut ticket, &dropped, 30)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended.outcome, TicketOutcome::Dropped);
+    }
+
+    #[test]
+    fn automation_ready_and_failed_end_tickets() {
+        let draft = TicketDraft::new("t2", "Nightly", TicketKind::Automation, "owner");
+        let mut ready = TicketService::create(draft, mandate("t2"), target(), 20).unwrap();
+        let ready_report = Report::new("r2", "t2", "a2", ReportState::Ready, "done", 30);
+        let ended = TicketService::end_for_report(&mut ready, &ready_report, 40)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended.outcome, TicketOutcome::Completed);
+
+        let draft = TicketDraft::new("t3", "Deploy", TicketKind::Automation, "owner");
+        let mut failed = TicketService::create(draft, mandate("t3"), target(), 20).unwrap();
+        let failed_report = Report::new("r3", "t3", "a3", ReportState::Failed, "boom", 30);
+        let ended = TicketService::end_for_report(&mut failed, &failed_report, 40)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended.outcome, TicketOutcome::Failed);
+    }
+
+    #[test]
+    fn end_for_report_rejects_a_report_for_another_ticket() {
+        let (draft, mandate, target) = conversation();
+        let mut ticket = TicketService::create(draft, mandate, target, 20).unwrap();
+        let report = Report::new("r2", "other", "a1", ReportState::Ready, "done", 30);
+        let error = TicketService::end_for_report(&mut ticket, &report, 40)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "report r2 belongs to ticket other, not t1");
     }
 }
