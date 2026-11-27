@@ -144,20 +144,26 @@ impl Database {
             .await
     }
 
-    /// Member subscriptions on a Thread, including Tickets that have ended;
-    /// the fanout service decides whether a Ticket can still receive input.
-    /// Context subscriptions do not receive fanout.
-    pub async fn member_subscriptions(&self, thread_id: &str) -> Result<Vec<Subscription>> {
+    /// Member subscriptions on a Thread in one scope, including Tickets that
+    /// have ended; the fanout service decides whether a Ticket can still
+    /// receive input. Context subscriptions and other scopes do not receive
+    /// fanout.
+    pub async fn member_subscriptions_in_scope(
+        &self,
+        thread_id: &str,
+        scope: &str,
+    ) -> Result<Vec<Subscription>> {
         let thread_id = thread_id.to_string();
+        let scope = scope.to_string();
         self.read(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT s.ticket_id, s.thread_id, s.mode, s.input_policy, s.created_at
                    FROM subscriptions s
                    JOIN tickets t ON t.id = s.ticket_id
-                  WHERE s.thread_id = ?1 AND s.mode = 'member'
+                  WHERE s.thread_id = ?1 AND s.mode = 'member' AND t.scope = ?2
                   ORDER BY s.created_at, s.ticket_id",
             )?;
-            let rows = stmt.query_map([thread_id], |row| {
+            let rows = stmt.query_map(params![thread_id, scope], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,

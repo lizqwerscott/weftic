@@ -60,7 +60,7 @@ pub struct FanoutOutcome {
 
 impl FanoutOutcome {
     pub fn needs_router(&self) -> bool {
-        self.delivered.is_empty()
+        self.delivered.is_empty() || !self.failed.is_empty()
     }
 }
 
@@ -70,12 +70,16 @@ impl Database {
     /// id, so it cannot enqueue the same work twice.
     pub async fn fanout_trigger(
         &self,
+        scope: &str,
         thread_id: &str,
         trigger_id: &str,
         fanout_id: &str,
         body: &str,
         now: i64,
     ) -> Result<FanoutOutcome> {
+        if scope.is_empty() {
+            bail!("fanout must name a scope");
+        }
         if trigger_id.is_empty() {
             bail!("fanout must name a trigger");
         }
@@ -83,7 +87,7 @@ impl Database {
             bail!("fanout must name a fanout id");
         }
 
-        let subscriptions = self.member_subscriptions(thread_id).await?;
+        let subscriptions = self.member_subscriptions_in_scope(thread_id, scope).await?;
         let mut outcome = FanoutOutcome::default();
 
         for subscription in subscriptions {
@@ -213,7 +217,7 @@ mod tests {
         live_worker(&db, "t1").await;
 
         let outcome = db
-            .fanout_trigger("th-1", "tr-1", "f-1", "hello", 40)
+            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "hello", 40)
             .await
             .unwrap();
 
@@ -240,7 +244,7 @@ mod tests {
         db.save_ticket(&ticket("t1", "th-1")).await.unwrap();
 
         let outcome = db
-            .fanout_trigger("th-1", "tr-1", "f-1", "hello", 40)
+            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "hello", 40)
             .await
             .unwrap();
 
@@ -270,7 +274,7 @@ mod tests {
         db.save_ticket(&ticket).await.unwrap();
 
         let outcome = db
-            .fanout_trigger("th-1", "tr-1", "f-1", "hello", 40)
+            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "hello", 40)
             .await
             .unwrap();
 
@@ -288,7 +292,7 @@ mod tests {
         db.save_ticket(&ticket).await.unwrap();
 
         let outcome = db
-            .fanout_trigger("th-context", "tr-1", "f-1", "hello", 40)
+            .fanout_trigger("chat:1", "th-context", "tr-1", "f-1", "hello", 40)
             .await
             .unwrap();
 
@@ -304,11 +308,11 @@ mod tests {
         live_worker(&db, "t1").await;
 
         let first = db
-            .fanout_trigger("th-1", "tr-1", "f-1", "hello", 40)
+            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "hello", 40)
             .await
             .unwrap();
         let second = db
-            .fanout_trigger("th-1", "tr-1", "f-1", "hello", 41)
+            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "hello", 41)
             .await
             .unwrap();
 
@@ -321,13 +325,13 @@ mod tests {
         let db = Database::in_memory().await.unwrap();
 
         let error = db
-            .fanout_trigger("th-1", "", "f-1", "hello", 40)
+            .fanout_trigger("chat:1", "th-1", "", "f-1", "hello", 40)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "fanout must name a trigger");
 
         let error = db
-            .fanout_trigger("th-1", "tr-1", "", "hello", 40)
+            .fanout_trigger("chat:1", "th-1", "tr-1", "", "hello", 40)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "fanout must name a fanout id");

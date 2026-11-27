@@ -17,6 +17,7 @@ pub mod recovery;
 pub mod relay;
 pub mod report;
 pub mod resolve;
+pub mod router;
 pub mod subscription;
 pub mod thread;
 pub mod ticket_model;
