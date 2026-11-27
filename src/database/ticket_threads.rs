@@ -177,30 +177,32 @@ impl Database {
     /// Insert or update a Conversation. Its scope is fixed after the first write.
     pub async fn save_conversation(&self, conversation: &Conversation) -> Result<()> {
         let conversation = conversation.clone();
-        let meta =
-            serde_json::to_string(&conversation.meta).context("serializing conversation meta")?;
+        self.write(move |conn| save_conversation_row(conn, &conversation))
+            .await
+    }
+
+    /// Write a Conversation, Trigger and (optional) message ref atomically.
+    ///
+    /// Ingest appends the event first, so a partial write here would leave a
+    /// durable event with no Trigger; one transaction makes the audit row and
+    /// the model row appear together or not at all.
+    pub async fn save_ingested(
+        &self,
+        conversation: &Conversation,
+        trigger: &Trigger,
+        reference: Option<&MessageRef>,
+    ) -> Result<()> {
+        let conversation = conversation.clone();
+        let trigger = trigger.clone();
+        let reference = reference.cloned();
         self.write(move |conn| {
-            conn.execute(
-                "INSERT INTO conversations
-                     (id, source, account, external_id, kind, scope, created_at, meta)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(id) DO UPDATE SET
-                     source = excluded.source,
-                     account = excluded.account,
-                     external_id = excluded.external_id,
-                     kind = excluded.kind,
-                     meta = excluded.meta",
-                params![
-                    conversation.id,
-                    conversation.source,
-                    conversation.account,
-                    conversation.external_id,
-                    conversation.kind.as_str(),
-                    conversation.scope,
-                    conversation.created_at,
-                    meta,
-                ],
-            )?;
+            let tx = conn.transaction()?;
+            save_conversation_row(&tx, &conversation)?;
+            save_trigger_row(&tx, &trigger)?;
+            if let Some(reference) = &reference {
+                save_message_ref_row(&tx, reference)?;
+            }
+            tx.commit()?;
             Ok(())
         })
         .await
@@ -290,49 +292,8 @@ impl Database {
 
     pub async fn save_trigger(&self, trigger: &Trigger) -> Result<()> {
         let trigger = trigger.clone();
-        let meta = serde_json::to_string(&trigger.meta).context("serializing trigger meta")?;
-        self.write(move |conn| {
-            conn.execute(
-                "INSERT INTO triggers
-                     (id, conversation_id, scope, thread_id, source, kind, actor_id, human,
-                      addressed, reply_to, quote_of, source_thread_id, at, text, meta)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-                 ON CONFLICT(id) DO UPDATE SET
-                     conversation_id = excluded.conversation_id,
-                     scope = excluded.scope,
-                     thread_id = excluded.thread_id,
-                     source = excluded.source,
-                     kind = excluded.kind,
-                     actor_id = excluded.actor_id,
-                     human = excluded.human,
-                     addressed = excluded.addressed,
-                     reply_to = excluded.reply_to,
-                     quote_of = excluded.quote_of,
-                     source_thread_id = excluded.source_thread_id,
-                     at = excluded.at,
-                     text = excluded.text,
-                     meta = excluded.meta",
-                params![
-                    trigger.id,
-                    trigger.conversation_id,
-                    trigger.scope,
-                    trigger.thread_id,
-                    trigger.source,
-                    trigger.kind.as_str(),
-                    trigger.actor_id,
-                    i64::from(trigger.human),
-                    i64::from(trigger.addressed),
-                    trigger.reply_to,
-                    trigger.quote_of,
-                    trigger.source_thread_id,
-                    trigger.at,
-                    trigger.text,
-                    meta,
-                ],
-            )?;
-            Ok(())
-        })
-        .await
+        self.write(move |conn| save_trigger_row(conn, &trigger))
+            .await
     }
 
     pub async fn load_trigger(&self, id: &str) -> Result<Option<Trigger>> {
@@ -365,26 +326,8 @@ impl Database {
     /// Record an inbound or outbound message and its reply edge.
     pub async fn save_message_ref(&self, reference: &MessageRef) -> Result<()> {
         let reference = reference.clone();
-        self.write(move |conn| {
-            conn.execute(
-                "INSERT INTO message_refs
-                     (conversation_id, external_message_id, thread_id, ticket_id, direction, at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(conversation_id, external_message_id) DO UPDATE SET
-                     thread_id = excluded.thread_id,
-                     ticket_id = excluded.ticket_id",
-                params![
-                    reference.conversation_id,
-                    reference.external_message_id,
-                    reference.thread_id,
-                    reference.ticket_id,
-                    reference.direction.as_str(),
-                    reference.at,
-                ],
-            )?;
-            Ok(())
-        })
-        .await
+        self.write(move |conn| save_message_ref_row(conn, &reference))
+            .await
     }
 
     pub async fn lookup_message_ref(
@@ -409,6 +352,96 @@ impl Database {
         })
         .await
     }
+}
+
+fn save_conversation_row(conn: &rusqlite::Connection, conversation: &Conversation) -> Result<()> {
+    let meta =
+        serde_json::to_string(&conversation.meta).context("serializing conversation meta")?;
+    conn.execute(
+        "INSERT INTO conversations
+             (id, source, account, external_id, kind, scope, created_at, meta)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET
+             source = excluded.source,
+             account = excluded.account,
+             external_id = excluded.external_id,
+             kind = excluded.kind,
+             meta = excluded.meta",
+        params![
+            conversation.id,
+            conversation.source,
+            conversation.account,
+            conversation.external_id,
+            conversation.kind.as_str(),
+            conversation.scope,
+            conversation.created_at,
+            meta,
+        ],
+    )?;
+    Ok(())
+}
+
+fn save_trigger_row(conn: &rusqlite::Connection, trigger: &Trigger) -> Result<()> {
+    let meta = serde_json::to_string(&trigger.meta).context("serializing trigger meta")?;
+    conn.execute(
+        "INSERT INTO triggers
+             (id, conversation_id, scope, thread_id, source, kind, actor_id, human,
+              addressed, reply_to, quote_of, source_thread_id, at, text, meta)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+         ON CONFLICT(id) DO UPDATE SET
+             conversation_id = excluded.conversation_id,
+             scope = excluded.scope,
+             thread_id = excluded.thread_id,
+             source = excluded.source,
+             kind = excluded.kind,
+             actor_id = excluded.actor_id,
+             human = excluded.human,
+             addressed = excluded.addressed,
+             reply_to = excluded.reply_to,
+             quote_of = excluded.quote_of,
+             source_thread_id = excluded.source_thread_id,
+             at = excluded.at,
+             text = excluded.text,
+             meta = excluded.meta",
+        params![
+            trigger.id,
+            trigger.conversation_id,
+            trigger.scope,
+            trigger.thread_id,
+            trigger.source,
+            trigger.kind.as_str(),
+            trigger.actor_id,
+            i64::from(trigger.human),
+            i64::from(trigger.addressed),
+            trigger.reply_to,
+            trigger.quote_of,
+            trigger.source_thread_id,
+            trigger.at,
+            trigger.text,
+            meta,
+        ],
+    )?;
+    Ok(())
+}
+
+fn save_message_ref_row(conn: &rusqlite::Connection, reference: &MessageRef) -> Result<()> {
+    conn.execute(
+        "INSERT INTO message_refs
+             (conversation_id, external_message_id, thread_id, ticket_id, direction, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(conversation_id, external_message_id) DO UPDATE SET
+             thread_id = excluded.thread_id,
+             ticket_id = excluded.ticket_id",
+        params![
+            reference.conversation_id,
+            reference.external_message_id,
+            reference.thread_id,
+            reference.ticket_id,
+            reference.direction.as_str(),
+            reference.at,
+        ],
+    )?;
+    Ok(())
 }
 
 struct RawConversation {

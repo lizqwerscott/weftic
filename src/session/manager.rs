@@ -325,6 +325,25 @@ impl SessionManager {
                     return Ok(outcome);
                 }
 
+                // Keep the new Ticket model in step with the event ledger.
+                // This is a bridge during the cutover: the legacy router and
+                // worker still run below, but every admitted event now has a
+                // Conversation, a Trigger and (when the platform gave one) a
+                // message ref. A failure here is logged, not fatal: the event
+                // itself is already durable.
+                if let Err(error) = self
+                    .database
+                    .record_ingested_event(
+                        &stored.event,
+                        event_id,
+                        &scope,
+                        admission == Admission::Granted,
+                    )
+                    .await
+                {
+                    warn!(target: "ticket", "recording the event in the ticket model failed: {error:#}");
+                }
+
                 // Record and start fetching attachments before anyone routes
                 // the event: the router and a live worker both see the handle.
                 self.enqueue_media(&stored).await;

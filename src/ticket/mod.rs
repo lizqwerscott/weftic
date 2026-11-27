@@ -11,6 +11,7 @@ pub mod attach;
 pub mod conversation;
 pub mod dispatch;
 pub mod fanout;
+pub mod ingest;
 pub mod input;
 pub mod message;
 pub mod recovery;
@@ -32,6 +33,7 @@ pub use message::MessageTarget;
 pub use relay::RelayBatch;
 pub use report::{Report, ReportState};
 pub use resolve::{ThreadResolution, UnresolvedReason};
+pub use router::{RouteOutcome, RoutePath, SlowPathReason};
 pub use subscription::{InputPolicy, Subscription, SubscriptionMode};
 pub use thread::{Thread, ThreadKind, reply_chain_id, source_thread_id};
 pub use ticket_model::{
