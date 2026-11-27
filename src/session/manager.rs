@@ -2348,7 +2348,8 @@ mod tests {
         let (first, _) = enqueue(&manager, event("USER_ONE")).await;
         let (second, _) = enqueue(&manager, event("USER_TWO")).await;
         assert!(first.await.unwrap().is_ok());
-        assert!(second.await.unwrap().is_ok());
+        let second = second.await.unwrap();
+        assert!(second.is_ok(), "{second:?}");
 
         assert_eq!(model.requests().len(), 2);
 
@@ -3661,14 +3662,25 @@ mod tests {
                 .load_history(&SessionKey::from("agent:main:worker:w1"))
                 .await
                 .unwrap();
-            if format!("{:?}", history.to_chat_request()).contains("这个表情包好可爱") {
+            let answered_already = history.turns.iter().any(|turn| {
+                turn.steps().iter().any(|step| {
+                    step.data().role.to_string() == "Assistant"
+                        && step
+                            .data()
+                            .content
+                            .texts()
+                            .join("")
+                            .contains("这个表情包好可爱")
+                })
+            });
+            if answered_already {
                 answered = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(answered, "the worker never answered the follow-up");
-        workers.settle_turn("w1", &thread, "这个表情包好可爱").await;
+        workers.settle_turn("w1", &thread).await;
 
         let mut said = Vec::new();
         for _ in 0..250 {

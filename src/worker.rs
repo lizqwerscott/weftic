@@ -32,6 +32,7 @@ use crate::event::{
 use crate::output::{NullSink, OutputSink};
 use crate::permissions::{Mode, Role, ToolGroup};
 use crate::router::{RouterHandle, RouterRegistry, UnresolvedBatch};
+#[cfg(test)]
 use crate::session::history::SessionTurn;
 use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::thread::ThreadId;
@@ -83,6 +84,15 @@ pub struct WorkerManager {
     max_turns_per_min: usize,
     /// The window the turn limit is measured over.
     turn_window: Duration,
+}
+
+/// The result of one settle window: an event that arrived inside it, a snapshot
+/// of what was owned when the window closed, or no ownership at all (so there
+/// is nothing to settle).
+enum QuietWait {
+    Input(WorkerInput),
+    Quiet(Vec<EventId>),
+    NoOwned,
 }
 
 /// What a worker's session may do. A worker is the session that actually does
@@ -729,32 +739,35 @@ impl WorkerManager {
         rx: &mut mpsc::Receiver<WorkerInput>,
         jobs: &mut tokio::sync::broadcast::Receiver<crate::jobs::JobEvent>,
         worker_session: &str,
-    ) -> Option<WorkerInput> {
+    ) -> QuietWait {
         let owned = match self.database.owned_worker_events(id).await {
             Ok(owned) => owned,
             Err(error) => {
                 warn!(target: "worker", "reading what worker {id} owns failed: {error:#}");
-                return None;
+                return QuietWait::NoOwned;
             }
         };
         if owned.is_empty() {
-            return None;
+            return QuietWait::NoOwned;
         }
 
         let window = tokio::time::sleep(self.settle);
         tokio::pin!(window);
         loop {
             tokio::select! {
-                maybe = rx.recv() => return maybe,
+                maybe = rx.recv() => match maybe {
+                    Some(input) => return QuietWait::Input(input),
+                    None => return QuietWait::Quiet(owned),
+                },
                 event = jobs.recv() => match event {
                     Ok(event) if event.session_key == worker_session => {
-                        return Some(WorkerInput { text: event.text });
+                        return QuietWait::Input(WorkerInput { text: event.text });
                     }
                     Ok(_) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => return None,
+                    Err(_) => return QuietWait::Quiet(owned),
                 },
-                _ = &mut window => return None,
+                _ = &mut window => return QuietWait::Quiet(owned),
             }
         }
     }
@@ -831,9 +844,11 @@ impl WorkerManager {
 
     /// The wait-point sweep. Whatever the worker still owns after its turn is
     /// handed back to the router: a worker that read a message and said
-    /// nothing can no longer swallow it. `excerpt` is its last words, which
-    /// tell the router whether the silence was an answer or an oversight.
-    pub(crate) async fn settle_turn(&self, id: &str, thread: &ThreadId, excerpt: &str) {
+    /// nothing can no longer swallow it. Its last words, read from the stored
+    /// transcript, tell the router whether the silence was an answer or an
+    /// oversight; deriving them here avoids a stale in-loop copy when another
+    /// turn has advanced the same worker's history.
+    pub(crate) async fn settle_turn(&self, id: &str, thread: &ThreadId) {
         let events = match self.database.owned_worker_events(id).await {
             Ok(events) => events,
             Err(error) => {
@@ -841,11 +856,19 @@ impl WorkerManager {
                 return;
             }
         };
+        self.settle_events(id, thread, &events).await;
+    }
+
+    /// Hand back exactly the events observed at the wait point. Events that
+    /// arrive after that observation belong to the worker's next turn, not to
+    /// this sweep, even if a settle races their delivery.
+    async fn settle_events(&self, id: &str, thread: &ThreadId, events: &[EventId]) {
         if events.is_empty() {
             return;
         }
+        let excerpt = self.last_words(id).await;
         let mut stored = Vec::new();
-        for event in &events {
+        for event in events {
             match self.database.get_event(*event).await {
                 Ok(Some(stored_event)) => stored.push(stored_event),
                 Ok(None) => {}
@@ -876,7 +899,7 @@ impl WorkerManager {
             .database
             .settle_worker_events(
                 id,
-                &events,
+                events,
                 "missed",
                 Some("turn ended without an exit"),
                 self.now(),
@@ -885,6 +908,26 @@ impl WorkerManager {
         {
             warn!(target: "worker", "settling worker {id} events failed: {error:#}");
         }
+    }
+
+    /// The worker's most recent assistant line, if the transcript has one.
+    async fn last_words(&self, id: &str) -> String {
+        let key = SessionKey::from(format!("agent:main:worker:{id}"));
+        let history = match self.database.load_history(&key).await {
+            Ok(history) => history,
+            Err(error) => {
+                warn!(target: "worker", "loading worker {id} history for settle failed: {error:#}");
+                return String::new();
+            }
+        };
+        history
+            .turns
+            .iter()
+            .rev()
+            .flat_map(|turn| turn.steps().iter().rev())
+            .find(|step| step.data().role.to_string() == "Assistant")
+            .map(|step| step.data().content.texts().join(""))
+            .unwrap_or_default()
     }
 
     /// A worker decides a thread event is outside its scope: it stops
@@ -1471,7 +1514,6 @@ impl WorkerManager {
         let mut jobs = crate::jobs::global().subscribe();
         let worker_session = key.as_str().to_owned();
         let mut status = "done";
-        let mut last_said = String::new();
         // When this worker last started a turn, for the turn limit.
         let mut spent: VecDeque<Instant> = VecDeque::new();
         loop {
@@ -1481,45 +1523,55 @@ impl WorkerManager {
                     // The settle window comes first: an event that arrives
                     // while the thread is still warm is this worker's next
                     // turn, not an event it dropped.
-                    if let Some(input) = self
+                    match self
                         .wait_for_quiet(&id, &mut rx, &mut jobs, &worker_session)
                         .await
                     {
-                        input
-                    } else {
-                        // The wait point: this worker is done for now, so
-                        // whatever it still owns after its last turn goes back
-                        // to the router. A worker with a live background job is
-                        // not waiting yet and may still answer on its own turn.
-                        if !crate::jobs::global().has_live(&worker_session) {
-                            self.settle_turn(&id, &thread, &last_said).await;
+                        QuietWait::Input(input) => {
+                            next = Some(input);
+                            continue;
                         }
-                        let wait = async {
-                            loop {
-                                tokio::select! {
-                                    maybe = rx.recv() => return maybe,
-                                    event = jobs.recv() => match event {
-                                        Ok(event) if event.session_key == worker_session => {
-                                            return Some(WorkerInput { text: event.text });
-                                        }
-                                        Ok(_) => continue,
-                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                                        Err(_) => return None,
-                                    },
-                                }
+                        QuietWait::NoOwned => {
+                            // Nothing was owned when the window opened. An
+                            // event that lands right after belongs to the next
+                            // turn; do not sweep it before that turn starts.
+                        }
+                        QuietWait::Quiet(owned) => {
+                            // The wait point: this worker is done for now, so
+                            // the events observed at the window's close go back
+                            // to the router. A worker with a live background
+                            // job is not waiting yet and may still answer on
+                            // its own turn.
+                            if !crate::jobs::global().has_live(&worker_session) {
+                                self.settle_events(&id, &thread, &owned).await;
                             }
-                        };
-                        match tokio::time::timeout(self.idle_timeout, wait).await {
-                            Ok(Some(input)) => input,
-                            Ok(None) => break,
-                            Err(_) => {
-                                if crate::jobs::global().has_live(&worker_session) {
-                                    continue;
-                                }
-                                info!(target: "worker", "worker {id} idle for {:?}, sleeping", self.idle_timeout);
-                                self.sleep(&id, &thread).await;
-                                return;
+                        }
+                    };
+                    let wait = async {
+                        loop {
+                            tokio::select! {
+                                maybe = rx.recv() => return maybe,
+                                event = jobs.recv() => match event {
+                                    Ok(event) if event.session_key == worker_session => {
+                                        return Some(WorkerInput { text: event.text });
+                                    }
+                                    Ok(_) => continue,
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                    Err(_) => return None,
+                                },
                             }
+                        }
+                    };
+                    match tokio::time::timeout(self.idle_timeout, wait).await {
+                        Ok(Some(input)) => input,
+                        Ok(None) => break,
+                        Err(_) => {
+                            if crate::jobs::global().has_live(&worker_session) {
+                                continue;
+                            }
+                            info!(target: "worker", "worker {id} idle for {:?}, sleeping", self.idle_timeout);
+                            self.sleep(&id, &thread).await;
+                            return;
                         }
                     }
                 }
@@ -1577,7 +1629,6 @@ impl WorkerManager {
                     if let Err(error) = queue.commit().await {
                         warn!(target: "worker", "committing worker {id} inbox failed: {error:#}");
                     }
-                    last_said = last_assistant_text(&turn);
                     session.append_turn(turn);
                     if let Err(error) = self.database.touch_worker(&id, now).await {
                         warn!(target: "worker", "marking worker {id} active failed: {error:#}");
@@ -1623,7 +1674,7 @@ impl WorkerManager {
 
         // The last wait point: a worker that ends with events it never
         // answered hands them back rather than taking them to its grave.
-        self.settle_turn(&id, &thread, &last_said).await;
+        self.settle_turn(&id, &thread).await;
 
         // Flip the status before dropping the inbox: a delivery that races us
         // must see `done` and fall back to the router, not into a dead channel.
@@ -1652,6 +1703,7 @@ fn short_name(name: &str, brief: &str) -> String {
     one.chars().take(40).collect()
 }
 /// The words the worker ended its turn with, which are what it meant to say.
+#[cfg(test)]
 fn last_assistant_text(turn: &SessionTurn) -> String {
     turn.steps()
         .iter()
@@ -1879,10 +1931,10 @@ mod tests {
         let next = workers
             .wait_for_quiet("w1", &mut rx, &mut jobs, "agent:main:worker:w1")
             .await;
-        assert_eq!(
-            next.map(|input| input.text),
-            Some("梭哈中国航天".to_string())
-        );
+        assert!(matches!(
+            next,
+            QuietWait::Input(input) if input.text == "梭哈中国航天"
+        ));
         assert_eq!(
             workers.database.owned_worker_events("w1").await.unwrap(),
             vec![EventId(152), EventId(153)],
@@ -1893,7 +1945,10 @@ mod tests {
         let quiet = workers
             .wait_for_quiet("w1", &mut rx, &mut jobs, "agent:main:worker:w1")
             .await;
-        assert!(quiet.is_none());
+        assert!(matches!(
+            quiet,
+            QuietWait::Quiet(owned) if owned == vec![EventId(152), EventId(153)]
+        ));
         assert_eq!(
             workers.database.owned_worker_events("w1").await.unwrap(),
             vec![EventId(152), EventId(153)]
@@ -1910,7 +1965,7 @@ mod tests {
         let next = workers
             .wait_for_quiet("w1", &mut rx, &mut jobs, "agent:main:worker:w1")
             .await;
-        assert!(next.is_none());
+        assert!(matches!(next, QuietWait::NoOwned));
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "a worker with a clean ledger must not sit out the settle window: {:?}",
@@ -2648,7 +2703,7 @@ mod tests {
             .await
             .unwrap();
 
-        workers.settle_turn("w1", &thread, "……").await;
+        workers.settle_turn("w1", &thread).await;
         assert_eq!(
             workers.database.owned_worker_events("w1").await.unwrap(),
             vec![EventId(152)],
