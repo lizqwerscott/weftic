@@ -13,6 +13,7 @@ pub mod dispatch;
 pub mod fanout;
 pub mod input;
 pub mod message;
+pub mod recovery;
 pub mod relay;
 pub mod report;
 pub mod resolve;

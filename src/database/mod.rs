@@ -103,6 +103,9 @@ impl Database {
         database.init_ticket_thread_schema().await?;
         database.init_ticket_input_schema().await?;
         database.init_ticket_worker_schema().await?;
+        database
+            .recover_orphaned_assignments(crate::event::Timestamp::now().as_millis())
+            .await?;
         database.init_workers_schema().await?;
         database.init_traces_schema().await?;
         database.init_jobs_schema().await?;
