@@ -21,6 +21,7 @@ pub mod memory;
 pub mod persons;
 pub mod quotes;
 pub mod replies;
+pub mod router_pending;
 pub mod scopes;
 pub mod threads;
 pub mod ticket_inputs;

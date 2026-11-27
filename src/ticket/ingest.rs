@@ -12,7 +12,7 @@ use serde_json::json;
 use crate::database::Database;
 use crate::event::{Event, EventId, EventOrigin, PlatformEvent, PlatformKind};
 use crate::ticket::{
-    Conversation, ConversationKind, MessageDirection, MessageRef, RouteOutcome, Trigger,
+    Conversation, ConversationKind, MessageDirection, MessageRef, RouteOutcome, RoutePath, Trigger,
     TriggerDraft, TriggerKind,
 };
 
@@ -63,6 +63,12 @@ impl Database {
         {
             let reference = reference.clone().in_thread(thread_id);
             self.save_message_ref(&reference).await?;
+        }
+        // Fast Path could not settle this trigger; make it durable for the
+        // Router instead of relying on the in-memory call site to retry.
+        if matches!(outcome.path, RoutePath::SlowPath(_)) {
+            self.enqueue_router_event(scope, &trigger.id, trigger.at)
+                .await?;
         }
         Ok(Some(outcome))
     }
@@ -264,6 +270,13 @@ mod tests {
         assert_eq!(reference.direction, MessageDirection::Inbound);
         assert_eq!(reference.thread_id, None);
         assert!(outcome.needs_router());
+        assert_eq!(
+            db.pending_router_batch("chat:-100", 10)
+                .await
+                .unwrap()
+                .event_ids(),
+            vec!["trig:7"]
+        );
     }
 
     #[tokio::test]
@@ -288,6 +301,9 @@ mod tests {
         let db = Database::in_memory().await.unwrap();
         let first = platform_event("root", "42");
         db.record_ingested_event(&first, EventId(9), "chat:-100", true)
+            .await
+            .unwrap();
+        db.resolve_router_event("chat:-100", "trig:9")
             .await
             .unwrap();
 
@@ -341,5 +357,14 @@ mod tests {
             .unwrap();
         assert_eq!(reference.thread_id.as_deref(), Some("thread:test"));
         assert_eq!(reference.direction, MessageDirection::Inbound);
+        // The Thread resolved, but it has no member Subscription, so Fast Path
+        // hands the trigger to the Router.
+        assert_eq!(
+            db.pending_router_batch("chat:-100", 10)
+                .await
+                .unwrap()
+                .event_ids(),
+            vec!["trig:10"]
+        );
     }
 }

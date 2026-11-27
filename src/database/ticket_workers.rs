@@ -87,7 +87,17 @@ impl Database {
                      meta            TEXT NOT NULL DEFAULT '{}'
                  );
                  CREATE INDEX IF NOT EXISTS reports_ticket_at ON reports(ticket_id, at);
-                 CREATE INDEX IF NOT EXISTS reports_unrelayed ON reports(at) WHERE relayed_at IS NULL;"
+                 CREATE INDEX IF NOT EXISTS reports_unrelayed ON reports(at) WHERE relayed_at IS NULL;
+
+                 CREATE TABLE IF NOT EXISTS router_pending (
+                     scope       TEXT NOT NULL,
+                     kind        TEXT NOT NULL CHECK(kind IN ('event', 'report')),
+                     item_id     TEXT NOT NULL,
+                     enqueued_at INTEGER NOT NULL,
+                     PRIMARY KEY(scope, kind, item_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS router_pending_scope_at
+                     ON router_pending(scope, enqueued_at);"
             )?;
             Ok(())
         })
@@ -486,7 +496,7 @@ struct RawReport {
     meta: String,
 }
 
-fn load_report(conn: &Connection, id: &str) -> Result<Option<Report>> {
+pub(crate) fn load_report(conn: &Connection, id: &str) -> Result<Option<Report>> {
     let row = conn
         .query_row(
             "SELECT id, ticket_id, assignment_id, trigger_id, fanout_id, state,

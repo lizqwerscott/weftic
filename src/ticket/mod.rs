@@ -8,6 +8,7 @@
 
 pub mod assignment_runtime;
 pub mod attach;
+pub mod batch;
 pub mod conversation;
 pub mod decision;
 pub mod dispatch;
@@ -27,6 +28,7 @@ pub mod ticket_model;
 pub mod trigger;
 pub mod worker;
 
+pub use batch::RouterBatch;
 pub use conversation::{Conversation, ConversationKind};
 pub use decision::{DecisionSet, MandateIntent, RouterAction, RouterDecision, ThreadChoice};
 pub use dispatch::{DispatchRequest, DispatchThread};

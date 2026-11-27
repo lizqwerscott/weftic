@@ -7,6 +7,7 @@
 use anyhow::{Result, bail};
 
 use crate::database::Database;
+use crate::database::router_pending::enqueue_router_item;
 use crate::database::ticket_workers::{load_assignment, save_report};
 use crate::database::tickets::save_ticket_graph;
 use crate::ticket::{Report, TicketEnd, TicketService};
@@ -54,6 +55,11 @@ impl Database {
                 save_ticket_graph(&tx, &ticket)?;
             }
             save_report(&tx, &report)?;
+            // Visible reports wait for the Router in the same transaction, so a
+            // crash cannot leave a Report that nobody will ever relay.
+            if report.should_relay() {
+                enqueue_router_item(&tx, &ticket.scope, "report", &report.id, now)?;
+            }
             tx.commit()?;
             Ok(ReportSubmission {
                 report,
@@ -133,6 +139,13 @@ mod tests {
         );
         assert!(db.load_report("r1").await.unwrap().is_some());
         assert!(db.load_ticket("t1").await.unwrap().unwrap().is_ended());
+        assert_eq!(
+            db.pending_router_batch("chat:1", 10)
+                .await
+                .unwrap()
+                .report_ids(),
+            vec!["r1"]
+        );
     }
 
     #[tokio::test]
@@ -149,6 +162,24 @@ mod tests {
         assert!(submission.ticket_ended.is_none());
         assert!(db.load_report("r1").await.unwrap().is_some());
         assert!(!db.load_ticket("t1").await.unwrap().unwrap().is_ended());
+    }
+
+    #[tokio::test]
+    async fn a_silent_progress_report_does_not_wake_the_router() {
+        let (db, assignment) = fixture().await;
+        db.submit_report(
+            Report::new("r1", "t1", assignment, ReportState::Progress, "working", 40),
+            41,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            db.pending_router_batch("chat:1", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
