@@ -124,7 +124,7 @@ impl Database {
     }
 
     /// Run a closure on the single writer connection, returning its result.
-    async fn write<F, T>(&self, f: F) -> Result<T>
+    pub(crate) async fn write<F, T>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
         T: Send + 'static,

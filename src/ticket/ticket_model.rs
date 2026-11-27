@@ -444,6 +444,32 @@ impl TicketService {
         Ok(Some(ended))
     }
 
+    /// Attach an existing conversation Ticket to one more Thread. Attaching
+    /// is idempotent for a Thread that is already a member; automation
+    /// Tickets have no Threads and ended Tickets do not take new work.
+    pub fn attach(ticket: &mut Ticket, thread_id: &str, now: i64) -> Result<()> {
+        if ticket.kind != TicketKind::Conversation {
+            bail!("automation ticket {} cannot attach a thread", ticket.id);
+        }
+        if ticket.is_ended() {
+            bail!("ticket {} has ended and cannot attach a thread", ticket.id);
+        }
+        if thread_id.is_empty() {
+            bail!("ticket {} cannot attach an empty thread", ticket.id);
+        }
+        if !ticket
+            .subscriptions
+            .iter()
+            .any(|subscription| subscription.thread_id == thread_id && subscription.is_member())
+        {
+            ticket
+                .subscriptions
+                .push(Subscription::member(ticket.id.clone(), thread_id, now)?);
+        }
+        ticket.updated_at = now;
+        Ok(())
+    }
+
     /// Reopen only a `dropped` Ticket after a human message. There is no
     /// `/resume` / `/reopen` command; this is called by the message path.
     pub fn resume(ticket: &mut Ticket, now: i64) -> Result<()> {

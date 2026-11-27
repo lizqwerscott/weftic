@@ -6,6 +6,7 @@
 //! `ticket_inputs.rs`; deterministic Thread resolution and Fast Path fanout live
 //! here. Router wiring is still pending.
 
+pub mod attach;
 pub mod conversation;
 pub mod fanout;
 pub mod input;

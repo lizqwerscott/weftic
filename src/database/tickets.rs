@@ -222,6 +222,13 @@ fn validate_ticket(ticket: &Ticket) -> Result<()> {
 
 fn save_ticket_tx(conn: &mut Connection, ticket: &Ticket) -> Result<()> {
     let tx = conn.transaction()?;
+    save_ticket_graph(&tx, ticket)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Write the whole Ticket graph on an existing transaction.
+pub(crate) fn save_ticket_graph(conn: &Connection, ticket: &Ticket) -> Result<()> {
     let ended_at = ticket.ended.as_ref().map(|ended| ended.at);
     let ended_by = ticket.ended.as_ref().map(|_| "executor");
     let outcome = ticket.ended.as_ref().map(|ended| ended.outcome.as_str());
@@ -230,7 +237,7 @@ fn save_ticket_tx(conn: &mut Connection, ticket: &Ticket) -> Result<()> {
         .as_ref()
         .and_then(|ended| ended.reason.as_deref());
 
-    tx.execute(
+    conn.execute(
         "INSERT INTO tickets
              (id, title, kind, scope, origin_trigger_id, origin_thread_id,
               created_at, updated_at, ended_at, ended_by, outcome, end_reason, meta)
@@ -264,12 +271,12 @@ fn save_ticket_tx(conn: &mut Connection, ticket: &Ticket) -> Result<()> {
         ],
     )?;
 
-    tx.execute(
+    conn.execute(
         "DELETE FROM ticket_targets WHERE ticket_id = ?1",
         [&ticket.id],
     )?;
     for target in &ticket.targets {
-        tx.execute(
+        conn.execute(
             "INSERT INTO ticket_targets
                  (id, ticket_id, conversation_id, platform_thread_id, is_origin, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -284,12 +291,12 @@ fn save_ticket_tx(conn: &mut Connection, ticket: &Ticket) -> Result<()> {
         )?;
     }
 
-    tx.execute(
+    conn.execute(
         "DELETE FROM subscriptions WHERE ticket_id = ?1",
         [&ticket.id],
     )?;
     for subscription in &ticket.subscriptions {
-        tx.execute(
+        conn.execute(
             "INSERT INTO subscriptions (ticket_id, thread_id, mode, input_policy, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
@@ -302,9 +309,9 @@ fn save_ticket_tx(conn: &mut Connection, ticket: &Ticket) -> Result<()> {
         )?;
     }
 
-    tx.execute("DELETE FROM follows WHERE ticket_id = ?1", [&ticket.id])?;
+    conn.execute("DELETE FROM follows WHERE ticket_id = ?1", [&ticket.id])?;
     for follow in &ticket.follows {
-        tx.execute(
+        conn.execute(
             "INSERT INTO follows (ticket_id, thread_id, own, closed_at, outcome)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
@@ -317,7 +324,7 @@ fn save_ticket_tx(conn: &mut Connection, ticket: &Ticket) -> Result<()> {
         )?;
     }
 
-    tx.execute(
+    conn.execute(
         "INSERT INTO mandates
              (id, ticket_id, actor, source, basis_trigger_id, scope, strength,
               policy_version, created_at, expires_at)
@@ -345,7 +352,6 @@ fn save_ticket_tx(conn: &mut Connection, ticket: &Ticket) -> Result<()> {
         ],
     )?;
 
-    tx.commit()?;
     Ok(())
 }
 
@@ -364,7 +370,7 @@ struct TicketRow {
     meta: String,
 }
 
-fn load_ticket(conn: &Connection, id: &str) -> Result<Option<Ticket>> {
+pub(crate) fn load_ticket(conn: &Connection, id: &str) -> Result<Option<Ticket>> {
     let row = conn
         .query_row(
             "SELECT id, title, kind, scope, origin_trigger_id, origin_thread_id,

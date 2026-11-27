@@ -43,33 +43,7 @@ impl Database {
     pub async fn save_ticket_input(&self, input: &TicketInput) -> Result<()> {
         validate_input(input)?;
         let input = input.clone();
-        self.write(move |conn| {
-            conn.execute(
-                "INSERT INTO ticket_inputs
-                     (id, ticket_id, kind, trigger_id, fanout_id, body, at,
-                      read_at, delivered_to, delivered_at, meta)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                 ON CONFLICT(id) DO UPDATE SET
-                     read_at = excluded.read_at,
-                     delivered_to = excluded.delivered_to,
-                     delivered_at = excluded.delivered_at",
-                params![
-                    input.id,
-                    input.ticket_id,
-                    input.kind.as_str(),
-                    input.trigger_id,
-                    input.fanout_id,
-                    input.body,
-                    input.at,
-                    input.read_at,
-                    input.delivered_to,
-                    input.delivered_at,
-                    input.meta,
-                ],
-            )?;
-            Ok(())
-        })
-        .await
+        self.write(move |conn| save_input(conn, &input)).await
     }
 
     pub async fn load_ticket_input(&self, id: &str) -> Result<Option<TicketInput>> {
@@ -129,6 +103,34 @@ impl Database {
         })
         .await
     }
+}
+
+/// Insert or update an input on an existing transaction.
+pub(crate) fn save_input(conn: &rusqlite::Connection, input: &TicketInput) -> Result<()> {
+    conn.execute(
+        "INSERT INTO ticket_inputs
+             (id, ticket_id, kind, trigger_id, fanout_id, body, at,
+              read_at, delivered_to, delivered_at, meta)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(id) DO UPDATE SET
+             read_at = excluded.read_at,
+             delivered_to = excluded.delivered_to,
+             delivered_at = excluded.delivered_at",
+        params![
+            input.id,
+            input.ticket_id,
+            input.kind.as_str(),
+            input.trigger_id,
+            input.fanout_id,
+            input.body,
+            input.at,
+            input.read_at,
+            input.delivered_to,
+            input.delivered_at,
+            input.meta,
+        ],
+    )?;
+    Ok(())
 }
 
 fn validate_input(input: &TicketInput) -> Result<()> {
