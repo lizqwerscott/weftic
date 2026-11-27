@@ -648,6 +648,13 @@ impl SessionManager {
                 None
             }
         };
+        let total_usage = match self.database.total_usage().await {
+            Ok(usage) => Some(usage),
+            Err(error) => {
+                warn!(target: "command", "reading total usage failed: {error:#}");
+                None
+            }
+        };
         let workers = match self.database.running_task_count_in_scope(scope).await {
             Ok(workers) => Some(workers),
             Err(error) => {
@@ -667,6 +674,15 @@ impl SessionManager {
                 calls: usage.calls,
                 prompt_tokens: usage.prompt_tokens,
                 completion_tokens: usage.completion_tokens,
+                cached_tokens: usage.cached_tokens,
+                reasoning_tokens: usage.reasoning_tokens,
+            }),
+            total_usage: total_usage.map(|usage| command::Usage {
+                calls: usage.calls,
+                prompt_tokens: usage.prompt_tokens,
+                completion_tokens: usage.completion_tokens,
+                cached_tokens: usage.cached_tokens,
+                reasoning_tokens: usage.reasoning_tokens,
             }),
             workers,
             now: Some(Timestamp::now()),
@@ -2039,7 +2055,7 @@ mod tests {
         assert_eq!(sent.len(), 1, "one direct answer");
         let text = &sent[0].text;
         let lines = text.lines().collect::<Vec<_>>();
-        assert_eq!(lines.len(), 9, "reply: {text}");
+        assert_eq!(lines.len(), 10, "reply: {text}");
         assert_eq!(lines[0], "session: agent:main:telegram:default:direct:42");
         assert_eq!(lines[1], "channel: telegram direct");
         assert_eq!(lines[2], "sender: (unknown)");
@@ -2048,7 +2064,8 @@ mod tests {
         assert_eq!(lines[5], "workspace: (unbound)");
         assert_eq!(lines[6], "history: 0 turns · no activity yet");
         assert_eq!(lines[7], "usage: no calls yet");
-        assert_eq!(lines[8], "workers: none running");
+        assert_eq!(lines[8], "total usage: no calls yet");
+        assert_eq!(lines[9], "workers: none running");
 
         assert!(
             model.requests().is_empty(),
@@ -2161,7 +2178,7 @@ mod tests {
         assert_eq!(sent.len(), 1, "one direct answer");
         assert_eq!(
             sent[0].text,
-            "Commands:\n  /help    list the commands this chat can run\n  /status  this session: identity, workspace, history, usage and workers (owner only)"
+            "Commands:\n  /help    list the commands this chat can run\n  /status  session and total: identity, workspace, history, token usage and workers (owner only)"
         );
         assert!(
             model.requests().is_empty(),

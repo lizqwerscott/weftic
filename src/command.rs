@@ -47,7 +47,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "status",
         visibility: Visibility::Owner,
-        summary: "this session: identity, workspace, history, usage and workers (owner only)",
+        summary: "session and total: identity, workspace, history, token usage and workers (owner only)",
         needs_facts: true,
         run: status,
     },
@@ -68,6 +68,8 @@ pub struct Usage {
     pub calls: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub reasoning_tokens: u64,
 }
 
 /// Read-only facts `/status` reports, all best effort: a failed read drops its
@@ -80,7 +82,10 @@ pub struct StatusFacts {
     /// The topic (thread) the event landed in, for group chats.
     pub thread: Option<String>,
     pub history: Option<History>,
+    /// Usage of this session only.
     pub usage: Option<Usage>,
+    /// Usage of every recorded model call.
+    pub total_usage: Option<Usage>,
     /// Workers running in this event's scope.
     pub workers: Option<usize>,
     /// "Now" for relative times; tests pin it.
@@ -194,16 +199,10 @@ fn status(request: &Request<'_>) -> String {
         ));
     }
     if let Some(usage) = &facts.usage {
-        if usage.calls == 0 {
-            lines.push("usage: no calls yet".to_string());
-        } else {
-            lines.push(format!(
-                "usage: {} calls · {} in / {} out",
-                usage.calls,
-                grouped(usage.prompt_tokens),
-                grouped(usage.completion_tokens),
-            ));
-        }
+        lines.push(usage_line("usage", usage));
+    }
+    if let Some(usage) = &facts.total_usage {
+        lines.push(usage_line("total usage", usage));
     }
     if let Some(workers) = facts.workers {
         lines.push(if workers == 0 {
@@ -214,6 +213,26 @@ fn status(request: &Request<'_>) -> String {
     }
 
     lines.join("\n")
+}
+
+fn usage_line(label: &str, usage: &Usage) -> String {
+    if usage.calls == 0 {
+        return format!("{label}: no calls yet");
+    }
+
+    let mut line = format!(
+        "{label}: {} calls · {} in / {} out",
+        usage.calls,
+        grouped(usage.prompt_tokens),
+        grouped(usage.completion_tokens),
+    );
+    if usage.cached_tokens > 0 {
+        line.push_str(&format!(" · {} cached", grouped(usage.cached_tokens)));
+    }
+    if usage.reasoning_tokens > 0 {
+        line.push_str(&format!(" · {} reasoning", grouped(usage.reasoning_tokens)));
+    }
+    line
 }
 
 /// A past instant as an owner would say it: `just now`, `3m ago`, `2h ago`.
@@ -257,7 +276,7 @@ mod tests {
     use super::*;
     use crate::channel::{Channel, DeliveryTarget};
 
-    const OWNER_HELP: &str = "Commands:\n  /help    list the commands this chat can run\n  /status  this session: identity, workspace, history, usage and workers (owner only)";
+    const OWNER_HELP: &str = "Commands:\n  /help    list the commands this chat can run\n  /status  session and total: identity, workspace, history, token usage and workers (owner only)";
 
     struct Fixture {
         target: DeliveryTarget,
@@ -366,6 +385,15 @@ mod tests {
                 calls: 48,
                 prompt_tokens: 1_203_411,
                 completion_tokens: 34_522,
+                cached_tokens: 900_000,
+                reasoning_tokens: 2_000,
+            }),
+            total_usage: Some(Usage {
+                calls: 50,
+                prompt_tokens: 1_300_000,
+                completion_tokens: 35_000,
+                cached_tokens: 1_000_000,
+                reasoning_tokens: 2_500,
             }),
             workers: Some(2),
             now: Some(Timestamp::from_millis(now)),
@@ -373,7 +401,7 @@ mod tests {
 
         assert_eq!(
             fixture.answer("/status", Role::Owner, facts),
-            "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: /srv/weftic/work/group\nthread: telegram:group:default:-100:topic%3A42\nhistory: 12 turns · last active 3m ago\nusage: 48 calls · 1,203,411 in / 34,522 out\nworkers: 2 running"
+            "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: /srv/weftic/work/group\nthread: telegram:group:default:-100:topic%3A42\nhistory: 12 turns · last active 3m ago\nusage: 48 calls · 1,203,411 in / 34,522 out · 900,000 cached · 2,000 reasoning\ntotal usage: 50 calls · 1,300,000 in / 35,000 out · 1,000,000 cached · 2,500 reasoning\nworkers: 2 running"
         );
     }
 
@@ -389,6 +417,8 @@ mod tests {
                 calls: 0,
                 prompt_tokens: 0,
                 completion_tokens: 0,
+                cached_tokens: 0,
+                reasoning_tokens: 0,
             }),
             workers: Some(0),
             now: Some(Timestamp::from_millis(1_700_000_000_000)),
