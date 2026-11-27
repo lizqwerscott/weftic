@@ -8,6 +8,7 @@
 
 pub mod attach;
 pub mod conversation;
+pub mod dispatch;
 pub mod fanout;
 pub mod input;
 pub mod message;
@@ -21,13 +22,14 @@ pub mod trigger;
 pub mod worker;
 
 pub use conversation::{Conversation, ConversationKind};
+pub use dispatch::{DispatchRequest, DispatchThread};
 pub use input::{TicketInput, TicketInputKind};
 pub use message::MessageTarget;
 pub use relay::RelayBatch;
 pub use report::{Report, ReportState};
 pub use resolve::{ThreadResolution, UnresolvedReason};
 pub use subscription::{InputPolicy, Subscription, SubscriptionMode};
-pub use thread::{Thread, ThreadKind, source_thread_id};
+pub use thread::{Thread, ThreadKind, reply_chain_id, source_thread_id};
 pub use ticket_model::{
     Follow, FollowOutcome, Mandate, MandateStrength, Ticket, TicketDraft, TicketEnd, TicketKind,
     TicketOutcome, TicketService, TicketTarget, TicketTargetDraft,

@@ -14,6 +14,87 @@ use crate::ticket::{
     TriggerKind,
 };
 
+pub(crate) fn load_conversation(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> Result<Option<Conversation>> {
+    let raw = conn
+        .query_row(
+            "SELECT id, source, account, external_id, kind, scope, created_at, meta
+               FROM conversations WHERE id = ?1",
+            params![id],
+            RawConversation::read,
+        )
+        .optional()?;
+    raw.map(conversation_from_raw).transpose()
+}
+
+pub(crate) fn save_thread(conn: &rusqlite::Connection, thread: &Thread) -> Result<()> {
+    let meta = serde_json::to_string(&thread.meta).context("serializing thread meta")?;
+    conn.execute(
+        "INSERT INTO threads
+             (id, conversation_id, source, kind, root_trigger_id, external_id, title,
+              created_at, last_at, meta)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(id) DO UPDATE SET
+             source = excluded.source,
+             title = excluded.title,
+             last_at = excluded.last_at,
+             meta = excluded.meta",
+        params![
+            thread.id,
+            thread.conversation_id,
+            thread.source,
+            thread.kind.as_str(),
+            thread.root_trigger_id,
+            thread.external_id,
+            thread.title,
+            thread.created_at,
+            thread.last_at,
+            meta,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn load_thread(conn: &rusqlite::Connection, id: &str) -> Result<Option<Thread>> {
+    let raw = conn
+        .query_row(
+            "SELECT id, conversation_id, source, kind, root_trigger_id, external_id,
+                    title, created_at, last_at, meta
+               FROM threads WHERE id = ?1",
+            params![id],
+            RawThread::read,
+        )
+        .optional()?;
+    raw.map(thread_from_raw).transpose()
+}
+
+pub(crate) fn load_trigger(conn: &rusqlite::Connection, id: &str) -> Result<Option<Trigger>> {
+    let raw = conn
+        .query_row(
+            "SELECT id, conversation_id, scope, thread_id, source, kind, actor_id,
+                    human, addressed, reply_to, quote_of, source_thread_id, at, text, meta
+               FROM triggers WHERE id = ?1",
+            params![id],
+            RawTrigger::read,
+        )
+        .optional()?;
+    raw.map(trigger_from_raw).transpose()
+}
+
+pub(crate) fn set_trigger_thread(
+    conn: &rusqlite::Connection,
+    id: &str,
+    thread_id: &str,
+) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE triggers SET thread_id = ?2 WHERE id = ?1",
+        params![id, thread_id],
+    )?;
+    Ok(changed > 0)
+}
+
 impl Database {
     pub(crate) async fn init_ticket_thread_schema(&self) -> Result<()> {
         self.write(|conn| {
@@ -127,18 +208,7 @@ impl Database {
 
     pub async fn load_conversation(&self, id: &str) -> Result<Option<Conversation>> {
         let id = id.to_string();
-        self.read(move |conn| {
-            let raw = conn
-                .query_row(
-                    "SELECT id, source, account, external_id, kind, scope, created_at, meta
-                       FROM conversations WHERE id = ?1",
-                    params![id],
-                    RawConversation::read,
-                )
-                .optional()?;
-            raw.map(conversation_from_raw).transpose()
-        })
-        .await
+        self.read(move |conn| load_conversation(conn, &id)).await
     }
 
     pub async fn find_conversation(
@@ -168,51 +238,12 @@ impl Database {
     /// Insert a Thread or update its mutable fields. Its identity is immutable.
     pub async fn save_thread(&self, thread: &Thread) -> Result<()> {
         let thread = thread.clone();
-        let meta = serde_json::to_string(&thread.meta).context("serializing thread meta")?;
-        self.write(move |conn| {
-            conn.execute(
-                "INSERT INTO threads
-                     (id, conversation_id, source, kind, root_trigger_id, external_id, title,
-                      created_at, last_at, meta)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(id) DO UPDATE SET
-                     source = excluded.source,
-                     title = excluded.title,
-                     last_at = excluded.last_at,
-                     meta = excluded.meta",
-                params![
-                    thread.id,
-                    thread.conversation_id,
-                    thread.source,
-                    thread.kind.as_str(),
-                    thread.root_trigger_id,
-                    thread.external_id,
-                    thread.title,
-                    thread.created_at,
-                    thread.last_at,
-                    meta,
-                ],
-            )?;
-            Ok(())
-        })
-        .await
+        self.write(move |conn| save_thread(conn, &thread)).await
     }
 
     pub async fn load_thread(&self, id: &str) -> Result<Option<Thread>> {
         let id = id.to_string();
-        self.read(move |conn| {
-            let raw = conn
-                .query_row(
-                    "SELECT id, conversation_id, source, kind, root_trigger_id, external_id,
-                            title, created_at, last_at, meta
-                       FROM threads WHERE id = ?1",
-                    params![id],
-                    RawThread::read,
-                )
-                .optional()?;
-            raw.map(thread_from_raw).transpose()
-        })
-        .await
+        self.read(move |conn| load_thread(conn, &id)).await
     }
 
     pub async fn thread_by_root_trigger(&self, root_trigger_id: &str) -> Result<Option<Thread>> {
@@ -306,33 +337,15 @@ impl Database {
 
     pub async fn load_trigger(&self, id: &str) -> Result<Option<Trigger>> {
         let id = id.to_string();
-        self.read(move |conn| {
-            let raw = conn
-                .query_row(
-                    "SELECT id, conversation_id, scope, thread_id, source, kind, actor_id,
-                            human, addressed, reply_to, quote_of, source_thread_id, at, text, meta
-                       FROM triggers WHERE id = ?1",
-                    params![id],
-                    RawTrigger::read,
-                )
-                .optional()?;
-            raw.map(trigger_from_raw).transpose()
-        })
-        .await
+        self.read(move |conn| load_trigger(conn, &id)).await
     }
 
     /// Resolve an unresolved Trigger. Returns false when the Trigger is unknown.
     pub async fn set_trigger_thread(&self, id: &str, thread_id: &str) -> Result<bool> {
         let id = id.to_string();
         let thread_id = thread_id.to_string();
-        self.write(move |conn| {
-            let changed = conn.execute(
-                "UPDATE triggers SET thread_id = ?2 WHERE id = ?1",
-                params![id, thread_id],
-            )?;
-            Ok(changed > 0)
-        })
-        .await
+        self.write(move |conn| set_trigger_thread(conn, &id, &thread_id))
+            .await
     }
 
     pub async fn triggers_for_thread(&self, thread_id: &str) -> Result<Vec<Trigger>> {

@@ -238,7 +238,7 @@ impl Database {
     }
 }
 
-fn save_worker(conn: &Connection, worker: &Worker) -> Result<()> {
+pub(crate) fn save_worker(conn: &Connection, worker: &Worker) -> Result<()> {
     conn.execute(
         "INSERT INTO workers
              (id, scope, kind, role, name, session_key, lifecycle, created_at,
@@ -273,7 +273,7 @@ fn save_worker(conn: &Connection, worker: &Worker) -> Result<()> {
     Ok(())
 }
 
-fn load_worker(conn: &Connection, id: &str) -> Result<Option<Worker>> {
+pub(crate) fn load_worker(conn: &Connection, id: &str) -> Result<Option<Worker>> {
     let row = conn
         .query_row(
             "SELECT id, scope, kind, role, name, session_key, lifecycle, created_at,
@@ -342,7 +342,7 @@ fn load_worker(conn: &Connection, id: &str) -> Result<Option<Worker>> {
     Ok(Some(worker))
 }
 
-fn save_assignment(conn: &Connection, assignment: &Assignment) -> Result<()> {
+pub(crate) fn save_assignment(conn: &Connection, assignment: &Assignment) -> Result<()> {
     conn.execute(
         "INSERT INTO assignments
              (id, ticket_id, worker_id, state, created_at, started_at, ended_at, ended_reason, idle_at)

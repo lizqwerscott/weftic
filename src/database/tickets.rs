@@ -140,21 +140,8 @@ impl Database {
     /// dispatch idempotency check.
     pub async fn ticket_by_origin_trigger(&self, trigger_id: &str) -> Result<Option<Ticket>> {
         let trigger_id = trigger_id.to_string();
-        self.read(move |conn| {
-            let id = conn
-                .query_row(
-                    "SELECT id FROM tickets WHERE origin_trigger_id = ?1
-                      ORDER BY created_at, id LIMIT 1",
-                    [trigger_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            match id {
-                Some(id) => load_ticket(conn, &id),
-                None => Ok(None),
-            }
-        })
-        .await
+        self.read(move |conn| ticket_by_origin_trigger(conn, &trigger_id))
+            .await
     }
 
     /// Member subscriptions on a Thread, including Tickets that have ended;
@@ -218,6 +205,24 @@ fn validate_ticket(ticket: &Ticket) -> Result<()> {
         );
     }
     Ok(())
+}
+
+pub(crate) fn ticket_by_origin_trigger(
+    conn: &Connection,
+    trigger_id: &str,
+) -> Result<Option<Ticket>> {
+    let id = conn
+        .query_row(
+            "SELECT id FROM tickets WHERE origin_trigger_id = ?1
+              ORDER BY created_at, id LIMIT 1",
+            [trigger_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    match id {
+        Some(id) => load_ticket(conn, &id),
+        None => Ok(None),
+    }
 }
 
 fn save_ticket_tx(conn: &mut Connection, ticket: &Ticket) -> Result<()> {
