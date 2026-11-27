@@ -9,6 +9,7 @@
 pub mod assignment_runtime;
 pub mod attach;
 pub mod conversation;
+pub mod decision;
 pub mod dispatch;
 pub mod fanout;
 pub mod ingest;
@@ -27,6 +28,7 @@ pub mod trigger;
 pub mod worker;
 
 pub use conversation::{Conversation, ConversationKind};
+pub use decision::{DecisionSet, MandateIntent, RouterAction, RouterDecision, ThreadChoice};
 pub use dispatch::{DispatchRequest, DispatchThread};
 pub use input::{TicketInput, TicketInputKind};
 pub use message::MessageTarget;
