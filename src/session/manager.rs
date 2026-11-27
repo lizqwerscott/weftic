@@ -662,6 +662,17 @@ impl SessionManager {
                 None
             }
         };
+        let tasks = match self.database.task_counts_in_scope(scope).await {
+            Ok(counts) => Some(command::Tasks {
+                open_tickets: counts.open_tickets,
+                running_assignments: counts.running_assignments,
+                live_workers: counts.live_workers,
+            }),
+            Err(error) => {
+                warn!(target: "command", "counting the open tasks failed: {error:#}");
+                None
+            }
+        };
 
         command::StatusFacts {
             workspace,
@@ -685,6 +696,7 @@ impl SessionManager {
                 reasoning_tokens: usage.reasoning_tokens,
             }),
             workers,
+            tasks,
             now: Some(Timestamp::now()),
         }
     }
@@ -2055,7 +2067,7 @@ mod tests {
         assert_eq!(sent.len(), 1, "one direct answer");
         let text = &sent[0].text;
         let lines = text.lines().collect::<Vec<_>>();
-        assert_eq!(lines.len(), 10, "reply: {text}");
+        assert_eq!(lines.len(), 11, "reply: {text}");
         assert_eq!(lines[0], "session: agent:main:telegram:default:direct:42");
         assert_eq!(lines[1], "channel: telegram direct");
         assert_eq!(lines[2], "sender: (unknown)");
@@ -2066,6 +2078,7 @@ mod tests {
         assert_eq!(lines[7], "usage: no calls yet");
         assert_eq!(lines[8], "total usage: no calls yet");
         assert_eq!(lines[9], "workers: none running");
+        assert_eq!(lines[10], "tasks: none");
 
         assert!(
             model.requests().is_empty(),
@@ -2178,7 +2191,7 @@ mod tests {
         assert_eq!(sent.len(), 1, "one direct answer");
         assert_eq!(
             sent[0].text,
-            "Commands:\n  /help    list the commands this chat can run\n  /status  session and total: identity, workspace, history, token usage and workers (owner only)"
+            "Commands:\n  /help    list the commands this chat can run\n  /status  session and gateway: identity, workspace, history, token usage and tasks (owner only)"
         );
         assert!(
             model.requests().is_empty(),

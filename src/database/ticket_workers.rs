@@ -13,6 +13,15 @@ use crate::ticket::{
     Assignment, AssignmentState, Report, ReportState, Worker, WorkerKind, WorkerLifecycle,
 };
 
+/// The work a scope holds right now: open Tickets, running Assignments, and
+/// Workers that are still available for a claim.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TaskCounts {
+    pub open_tickets: usize,
+    pub running_assignments: usize,
+    pub live_workers: usize,
+}
+
 impl Database {
     pub(crate) async fn init_ticket_worker_schema(&self) -> Result<()> {
         self.write(|conn| {
@@ -126,6 +135,34 @@ impl Database {
                 )
                 .optional()?;
             row.map(assignment_from_raw).transpose()
+        })
+        .await
+    }
+
+    /// Count the open Tickets, running Assignments, and active Workers in
+    /// one scope. This is the `/status` view of the Ticket model; legacy
+    /// `worker_state` counts stay separate.
+    pub async fn task_counts_in_scope(&self, scope: &str) -> Result<TaskCounts> {
+        let scope = scope.to_string();
+        self.read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT
+                     (SELECT COUNT(*) FROM tickets
+                       WHERE scope = ?1 AND ended_at IS NULL),
+                     (SELECT COUNT(*) FROM assignments a
+                        JOIN tickets t ON t.id = a.ticket_id
+                       WHERE t.scope = ?1 AND a.state = 'running'),
+                     (SELECT COUNT(*) FROM workers
+                       WHERE scope = ?1 AND lifecycle = 'active')",
+                [scope],
+                |row| {
+                    Ok(TaskCounts {
+                        open_tickets: row.get::<_, i64>(0)? as usize,
+                        running_assignments: row.get::<_, i64>(1)? as usize,
+                        live_workers: row.get::<_, i64>(2)? as usize,
+                    })
+                },
+            )?)
         })
         .await
     }
@@ -541,6 +578,30 @@ mod tests {
         let loaded = db.load_worker("w1").await.unwrap().unwrap();
         assert_eq!(loaded.id, "w1");
         assert_eq!(loaded.active_assignment(), Some(&assignment));
+    }
+
+    #[tokio::test]
+    async fn task_counts_track_open_tickets_running_assignments_and_live_workers() {
+        let db = db_with_ticket().await;
+        let mut worker = worker();
+        worker.claim("a1", "t1", 11).unwrap();
+        worker.start("a1", 12).unwrap();
+        let assignment = worker.active_assignment().unwrap().clone();
+        db.save_worker(&worker).await.unwrap();
+        db.save_assignment(&assignment).await.unwrap();
+
+        assert_eq!(
+            db.task_counts_in_scope("chat:1").await.unwrap(),
+            TaskCounts {
+                open_tickets: 1,
+                running_assignments: 1,
+                live_workers: 1,
+            }
+        );
+        assert_eq!(
+            db.task_counts_in_scope("chat:2").await.unwrap(),
+            TaskCounts::default()
+        );
     }
 
     #[tokio::test]

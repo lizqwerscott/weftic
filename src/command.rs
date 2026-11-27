@@ -47,7 +47,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "status",
         visibility: Visibility::Owner,
-        summary: "session and total: identity, workspace, history, token usage and workers (owner only)",
+        summary: "session and gateway: identity, workspace, history, token usage and tasks (owner only)",
         needs_facts: true,
         run: status,
     },
@@ -60,6 +60,15 @@ pub struct History {
     pub turns: usize,
     /// Last recorded activity.
     pub last_active: Option<Timestamp>,
+}
+
+/// Ticket-model work in this event's scope: open Tickets, running
+/// Assignments, and Workers still available for a claim.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tasks {
+    pub open_tickets: usize,
+    pub running_assignments: usize,
+    pub live_workers: usize,
 }
 
 /// What the session's model calls have cost so far.
@@ -86,8 +95,10 @@ pub struct StatusFacts {
     pub usage: Option<Usage>,
     /// Usage of every recorded model call.
     pub total_usage: Option<Usage>,
-    /// Workers running in this event's scope.
+    /// Workers running in this event's scope (legacy `worker_state`).
     pub workers: Option<usize>,
+    /// Ticket-model work in this event's scope.
+    pub tasks: Option<Tasks>,
     /// "Now" for relative times; tests pin it.
     pub now: Option<Timestamp>,
 }
@@ -211,8 +222,31 @@ fn status(request: &Request<'_>) -> String {
             format!("workers: {workers} running")
         });
     }
+    if let Some(tasks) = &facts.tasks {
+        lines.push(tasks_line(tasks));
+    }
 
     lines.join("\n")
+}
+
+fn tasks_line(tasks: &Tasks) -> String {
+    if tasks.open_tickets == 0 && tasks.running_assignments == 0 && tasks.live_workers == 0 {
+        return "tasks: none".to_string();
+    }
+    format!(
+        "tasks: {} · {} · {}",
+        count_label(tasks.open_tickets, "open ticket", "open tickets"),
+        count_label(
+            tasks.running_assignments,
+            "running assignment",
+            "running assignments"
+        ),
+        count_label(tasks.live_workers, "live worker", "live workers"),
+    )
+}
+
+fn count_label(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
 }
 
 fn usage_line(label: &str, usage: &Usage) -> String {
@@ -276,7 +310,7 @@ mod tests {
     use super::*;
     use crate::channel::{Channel, DeliveryTarget};
 
-    const OWNER_HELP: &str = "Commands:\n  /help    list the commands this chat can run\n  /status  session and total: identity, workspace, history, token usage and workers (owner only)";
+    const OWNER_HELP: &str = "Commands:\n  /help    list the commands this chat can run\n  /status  session and gateway: identity, workspace, history, token usage and tasks (owner only)";
 
     struct Fixture {
         target: DeliveryTarget,
@@ -396,12 +430,17 @@ mod tests {
                 reasoning_tokens: 2_500,
             }),
             workers: Some(2),
+            tasks: Some(Tasks {
+                open_tickets: 3,
+                running_assignments: 2,
+                live_workers: 1,
+            }),
             now: Some(Timestamp::from_millis(now)),
         };
 
         assert_eq!(
             fixture.answer("/status", Role::Owner, facts),
-            "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: /srv/weftic/work/group\nthread: telegram:group:default:-100:topic%3A42\nhistory: 12 turns · last active 3m ago\nusage: 48 calls · 1,203,411 in / 34,522 out · 900,000 cached · 2,000 reasoning\ntotal usage: 50 calls · 1,300,000 in / 35,000 out · 1,000,000 cached · 2,500 reasoning\nworkers: 2 running"
+            "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: /srv/weftic/work/group\nthread: telegram:group:default:-100:topic%3A42\nhistory: 12 turns · last active 3m ago\nusage: 48 calls · 1,203,411 in / 34,522 out · 900,000 cached · 2,000 reasoning\ntotal usage: 50 calls · 1,300,000 in / 35,000 out · 1,000,000 cached · 2,500 reasoning\nworkers: 2 running\ntasks: 3 open tickets · 2 running assignments · 1 live worker"
         );
     }
 
@@ -421,13 +460,14 @@ mod tests {
                 reasoning_tokens: 0,
             }),
             workers: Some(0),
+            tasks: Some(Tasks::default()),
             now: Some(Timestamp::from_millis(1_700_000_000_000)),
             ..StatusFacts::default()
         };
 
         assert_eq!(
             fixture.answer("/status", Role::Owner, facts),
-            "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: (unbound)\nhistory: 0 turns · no activity yet\nusage: no calls yet\nworkers: none running"
+            "session: agent:main:telegram:default:group:-100\nchannel: telegram group\nsender: Alice\nrole: owner\nscope: chat:telegram:group:default:-100\nworkspace: (unbound)\nhistory: 0 turns · no activity yet\nusage: no calls yet\nworkers: none running\ntasks: none"
         );
     }
 
