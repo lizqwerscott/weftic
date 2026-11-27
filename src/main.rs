@@ -28,6 +28,7 @@ use weftic::tools::memory::MemoryRecallTool;
 use weftic::tools::read::{ReadThreadTool, ReadTriggerTool, ReadWorkerTool};
 use weftic::tools::report::ReportTool;
 use weftic::tools::resume::ResumeTaskTool;
+use weftic::tools::ticket_cron::TicketCronTool;
 use weftic::tools::watch::WatchTool;
 use weftic::tools::web::{WebClient, WebFetchTool, WebSearchTool};
 use weftic::worker::{WorkerManager, WorkerSettings};
@@ -153,11 +154,15 @@ async fn main() -> Result<()> {
         tool_router.register(DeclineTool::new(workers.clone()))?;
         tool_router.register(ResumeTaskTool::new(workers.clone()))?;
         tool_router.register(CloseTaskTool::new(workers.clone()))?;
-        tool_router.register(CronTool::with_wake(
-            database.clone(),
-            config.clock,
-            cron_wake.clone(),
-        ))?;
+        if config.ticket.enabled {
+            tool_router.register(TicketCronTool::new(database.clone(), config.clock))?;
+        } else {
+            tool_router.register(CronTool::with_wake(
+                database.clone(),
+                config.clock,
+                cron_wake.clone(),
+            ))?;
+        }
     }
     if config.super_agent.enabled {
         tool_router.register(ReadTriggerTool::new(database.clone()))?;
@@ -298,6 +303,19 @@ async fn main() -> Result<()> {
             "ticket: router every {}s, workers every {}s",
             config.ticket.router_interval_secs, config.ticket.worker_interval_secs
         );
+
+        if config.cron.enabled {
+            let crons = Arc::new(weftic::ticket::TicketCronService::new(
+                database.clone(),
+                config.workspace.base.clone(),
+                config.clock,
+                weftic::ticket::CronSettings::from(&config.cron),
+            ));
+            tokio::spawn(crons.run());
+            info!("ticket: cron every {}s", config.cron.tick_secs);
+        } else {
+            info!("ticket: cron is disabled by [cron].enabled");
+        }
     }
 
     let resolver = SessionResolver::with_access_store(
@@ -348,10 +366,10 @@ async fn main() -> Result<()> {
             cron_wake.clone(),
         ));
         tokio::spawn(crons.run());
-    } else if !config.super_agent.enabled {
-        tracing::info!("cron: no ticker, [super_agent] is disabled");
+    } else if !config.super_agent.enabled && !config.ticket.enabled {
+        tracing::info!("cron: no ticker, no runtime is enabled");
     } else if config.ticket.enabled {
-        tracing::warn!("cron: no ticker, the Ticket runtime has no cron scheduler yet");
+        tracing::info!("cron: the Ticket runtime starts its own scheduler");
     }
 
     let mut manager = SessionManager::new(

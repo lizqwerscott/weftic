@@ -213,6 +213,23 @@ impl Database {
         self.read(move |conn| load_conversation(conn, &id)).await
     }
 
+    pub async fn conversations_for_scope(&self, scope: &str) -> Result<Vec<Conversation>> {
+        let scope = scope.to_string();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, source, account, external_id, kind, scope, created_at, meta
+                   FROM conversations WHERE scope = ?1 ORDER BY id",
+            )?;
+            let rows = stmt.query_map([scope], RawConversation::read)?;
+            let mut conversations = Vec::new();
+            for row in rows {
+                conversations.push(conversation_from_raw(row?)?);
+            }
+            Ok(conversations)
+        })
+        .await
+    }
+
     pub async fn find_conversation(
         &self,
         source: &str,

@@ -10,6 +10,8 @@ pub mod assignment_runtime;
 pub mod attach;
 pub mod batch;
 pub mod conversation;
+pub mod cron;
+pub mod cron_service;
 pub mod decision;
 pub mod decision_runtime;
 pub mod dispatch;
@@ -35,6 +37,8 @@ pub mod worker_service;
 
 pub use batch::RouterBatch;
 pub use conversation::{Conversation, ConversationKind};
+pub use cron::{CronJobKind, CronNotify, CronOverlap, CronRunStatus, TicketCronJob, TicketCronRun};
+pub use cron_service::{CronSettings, TicketCronService};
 pub use decision::{DecisionSet, MandateIntent, RouterAction, RouterDecision, ThreadChoice};
 pub use decision_runtime::{AppliedBatch, DecisionFailure, apply_decisions};
 pub use dispatch::{DispatchRequest, DispatchThread};

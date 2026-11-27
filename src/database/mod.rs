@@ -24,6 +24,7 @@ pub mod replies;
 pub mod router_pending;
 pub mod scopes;
 pub mod threads;
+pub mod ticket_crons;
 pub mod ticket_inputs;
 pub mod ticket_threads;
 pub mod ticket_workers;
@@ -104,6 +105,7 @@ impl Database {
         database.init_ticket_thread_schema().await?;
         database.init_ticket_input_schema().await?;
         database.init_ticket_worker_schema().await?;
+        database.init_ticket_cron_schema().await?;
         database
             .recover_orphaned_assignments(crate::event::Timestamp::now().as_millis())
             .await?;
