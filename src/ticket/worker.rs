@@ -135,6 +135,12 @@ impl Worker {
         self.active_assignment.as_ref()
     }
 
+    /// Reattach an Assignment loaded from persistence. The caller is
+    /// responsible for loading only a pending or running row.
+    pub(crate) fn attach_active_assignment(&mut self, assignment: Assignment) {
+        self.active_assignment = Some(assignment);
+    }
+
     /// Claim a Ticket for this Worker. The Worker must be active and must not
     /// already hold an active Assignment.
     pub fn claim(

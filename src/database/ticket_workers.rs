@@ -1,0 +1,577 @@
+//! Persistence for Workers, Assignments and Reports.
+//!
+//! These tables are separate from the legacy `worker_state` table. The old
+//! table conflated worker identity, assignment and thread state; the new model
+//! keeps the execution identity (`workers`) apart from the claim
+//! (`assignments`) and the output (`reports`).
+
+use anyhow::{Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::database::Database;
+use crate::ticket::{
+    Assignment, AssignmentState, Report, ReportState, Worker, WorkerKind, WorkerLifecycle,
+};
+
+impl Database {
+    pub(crate) async fn init_ticket_worker_schema(&self) -> Result<()> {
+        self.write(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS workers (
+                     id             TEXT PRIMARY KEY,
+                     scope          TEXT NOT NULL,
+                     kind           TEXT NOT NULL DEFAULT 'task' CHECK(kind IN ('task', 'resident')),
+                     role           TEXT NOT NULL,
+                     name           TEXT NOT NULL DEFAULT '',
+                     session_key    TEXT NOT NULL UNIQUE,
+                     lifecycle      TEXT NOT NULL DEFAULT 'active' CHECK(lifecycle IN ('active', 'dormant', 'closed')),
+                     created_at     INTEGER NOT NULL,
+                     last_active_at INTEGER NOT NULL,
+                     dormant_at     INTEGER,
+                     closed_at      INTEGER,
+                     resume_count   INTEGER NOT NULL DEFAULT 0,
+                     meta           TEXT NOT NULL DEFAULT '{}',
+                     CHECK (
+                         (lifecycle = 'active' AND dormant_at IS NULL AND closed_at IS NULL) OR
+                         (lifecycle = 'dormant' AND dormant_at IS NOT NULL AND closed_at IS NULL) OR
+                         (lifecycle = 'closed' AND closed_at IS NOT NULL)
+                     )
+                 );
+                 CREATE INDEX IF NOT EXISTS workers_scope_lifecycle ON workers(scope, lifecycle);
+
+                 CREATE TABLE IF NOT EXISTS assignments (
+                     id            TEXT PRIMARY KEY,
+                     ticket_id     TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+                     worker_id     TEXT NOT NULL REFERENCES workers(id) ON DELETE CASCADE,
+                     state         TEXT NOT NULL CHECK(state IN ('pending', 'running', 'ended')),
+                     created_at    INTEGER NOT NULL,
+                     started_at    INTEGER,
+                     ended_at      INTEGER,
+                     ended_reason  TEXT,
+                     idle_at       INTEGER,
+                     meta          TEXT NOT NULL DEFAULT '{}',
+                     CHECK (
+                         (state = 'pending' AND started_at IS NULL AND ended_at IS NULL AND ended_reason IS NULL) OR
+                         (state = 'running' AND started_at IS NOT NULL AND ended_at IS NULL AND ended_reason IS NULL) OR
+                         (state = 'ended' AND ended_at IS NOT NULL AND ended_reason IS NOT NULL)
+                     )
+                 );
+                 CREATE UNIQUE INDEX IF NOT EXISTS assignments_one_active ON assignments(ticket_id)
+                     WHERE state IN ('pending', 'running');
+                 CREATE UNIQUE INDEX IF NOT EXISTS assignments_one_active_per_worker ON assignments(worker_id)
+                     WHERE state IN ('pending', 'running');
+
+                 CREATE TABLE IF NOT EXISTS reports (
+                     id              TEXT PRIMARY KEY,
+                     ticket_id       TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+                     assignment_id   TEXT NOT NULL REFERENCES assignments(id) ON DELETE CASCADE,
+                     trigger_id      TEXT,
+                     fanout_id       TEXT,
+                     state           TEXT NOT NULL CHECK(state IN ('progress', 'waiting', 'ready', 'blocked', 'failed', 'dropped')),
+                     summary         TEXT NOT NULL,
+                     question        TEXT,
+                     answers         TEXT,
+                     at              INTEGER NOT NULL,
+                     relayed_at      INTEGER,
+                     user_message_id TEXT,
+                     meta            TEXT NOT NULL DEFAULT '{}'
+                 );
+                 CREATE INDEX IF NOT EXISTS reports_ticket_at ON reports(ticket_id, at);
+                 CREATE INDEX IF NOT EXISTS reports_unrelayed ON reports(at) WHERE relayed_at IS NULL;"
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Insert or update a Worker. The active Assignment is stored separately.
+    pub async fn save_worker(&self, worker: &Worker) -> Result<()> {
+        let worker = worker.clone();
+        self.write(move |conn| save_worker(conn, &worker)).await
+    }
+
+    pub async fn load_worker(&self, id: &str) -> Result<Option<Worker>> {
+        let id = id.to_string();
+        self.read(move |conn| load_worker(conn, &id)).await
+    }
+
+    /// Insert or update the state of an Assignment.
+    pub async fn save_assignment(&self, assignment: &Assignment) -> Result<()> {
+        let assignment = assignment.clone();
+        self.write(move |conn| save_assignment(conn, &assignment))
+            .await
+    }
+
+    pub async fn load_assignment(&self, id: &str) -> Result<Option<Assignment>> {
+        let id = id.to_string();
+        self.read(move |conn| load_assignment(conn, &id)).await
+    }
+
+    /// Insert or update a Report. Relay state is part of the row, so a
+    /// successful delivery is recorded by saving the same Report again.
+    pub async fn save_report(&self, report: &Report) -> Result<()> {
+        let report = report.clone();
+        self.write(move |conn| save_report(conn, &report)).await
+    }
+
+    pub async fn load_report(&self, id: &str) -> Result<Option<Report>> {
+        let id = id.to_string();
+        self.read(move |conn| load_report(conn, &id)).await
+    }
+}
+
+fn save_worker(conn: &Connection, worker: &Worker) -> Result<()> {
+    conn.execute(
+        "INSERT INTO workers
+             (id, scope, kind, role, name, session_key, lifecycle, created_at,
+              last_active_at, dormant_at, closed_at, resume_count, meta)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '{}')
+         ON CONFLICT(id) DO UPDATE SET
+             scope = excluded.scope,
+             kind = excluded.kind,
+             role = excluded.role,
+             name = excluded.name,
+             session_key = excluded.session_key,
+             lifecycle = excluded.lifecycle,
+             last_active_at = excluded.last_active_at,
+             dormant_at = excluded.dormant_at,
+             closed_at = excluded.closed_at,
+             resume_count = excluded.resume_count",
+        params![
+            worker.id,
+            worker.scope,
+            worker.kind.as_str(),
+            worker.role,
+            worker.name,
+            worker.session_key,
+            worker.lifecycle.as_str(),
+            worker.created_at,
+            worker.last_active_at,
+            worker.dormant_at,
+            worker.closed_at,
+            worker.resume_count as i64,
+        ],
+    )?;
+    Ok(())
+}
+
+fn load_worker(conn: &Connection, id: &str) -> Result<Option<Worker>> {
+    let row = conn
+        .query_row(
+            "SELECT id, scope, kind, role, name, session_key, lifecycle, created_at,
+                    last_active_at, dormant_at, closed_at, resume_count
+             FROM workers WHERE id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, Option<i64>>(10)?,
+                    row.get::<_, i64>(11)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        id,
+        scope,
+        kind,
+        role,
+        name,
+        session_key,
+        lifecycle,
+        created_at,
+        last_active_at,
+        dormant_at,
+        closed_at,
+        resume_count,
+    )) = row
+    else {
+        return Ok(None);
+    };
+
+    let mut worker = Worker::new(
+        id,
+        scope,
+        parse_worker_kind(&kind)?,
+        role,
+        name,
+        session_key,
+        created_at,
+    );
+    worker.lifecycle = parse_worker_lifecycle(&lifecycle)?;
+    worker.last_active_at = last_active_at;
+    worker.dormant_at = dormant_at;
+    worker.closed_at = closed_at;
+    worker.resume_count = u32::try_from(resume_count).map_err(|_| {
+        anyhow::anyhow!(
+            "worker {} has invalid resume_count {resume_count}",
+            worker.id
+        )
+    })?;
+
+    if let Some(assignment) = active_assignment_for_worker(conn, &worker.id)? {
+        worker.attach_active_assignment(assignment);
+    }
+    Ok(Some(worker))
+}
+
+fn save_assignment(conn: &Connection, assignment: &Assignment) -> Result<()> {
+    conn.execute(
+        "INSERT INTO assignments
+             (id, ticket_id, worker_id, state, created_at, started_at, ended_at, ended_reason, idle_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(id) DO UPDATE SET
+             state = excluded.state,
+             started_at = excluded.started_at,
+             ended_at = excluded.ended_at,
+             ended_reason = excluded.ended_reason,
+             idle_at = excluded.idle_at",
+        params![
+            assignment.id,
+            assignment.ticket_id,
+            assignment.worker_id,
+            assignment.state.as_str(),
+            assignment.created_at,
+            assignment.started_at,
+            assignment.ended_at,
+            assignment.ended_reason,
+            assignment.idle_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn load_assignment(conn: &Connection, id: &str) -> Result<Option<Assignment>> {
+    let row = conn
+        .query_row(
+            "SELECT id, ticket_id, worker_id, state, created_at, started_at,
+                    ended_at, ended_reason, idle_at
+             FROM assignments WHERE id = ?1",
+            [id],
+            assignment_from_row,
+        )
+        .optional()?;
+    row.map(assignment_from_raw).transpose()
+}
+
+fn active_assignment_for_worker(conn: &Connection, worker_id: &str) -> Result<Option<Assignment>> {
+    let row = conn
+        .query_row(
+            "SELECT id, ticket_id, worker_id, state, created_at, started_at,
+                    ended_at, ended_reason, idle_at
+             FROM assignments
+             WHERE worker_id = ?1 AND state IN ('pending', 'running')
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            [worker_id],
+            assignment_from_row,
+        )
+        .optional()?;
+    row.map(assignment_from_raw).transpose()
+}
+
+struct RawAssignment {
+    id: String,
+    ticket_id: String,
+    worker_id: String,
+    state: String,
+    created_at: i64,
+    started_at: Option<i64>,
+    ended_at: Option<i64>,
+    ended_reason: Option<String>,
+    idle_at: Option<i64>,
+}
+
+fn assignment_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawAssignment> {
+    Ok(RawAssignment {
+        id: row.get(0)?,
+        ticket_id: row.get(1)?,
+        worker_id: row.get(2)?,
+        state: row.get(3)?,
+        created_at: row.get(4)?,
+        started_at: row.get(5)?,
+        ended_at: row.get(6)?,
+        ended_reason: row.get(7)?,
+        idle_at: row.get(8)?,
+    })
+}
+
+fn assignment_from_raw(raw: RawAssignment) -> Result<Assignment> {
+    Ok(Assignment {
+        id: raw.id,
+        ticket_id: raw.ticket_id,
+        worker_id: raw.worker_id,
+        state: parse_assignment_state(&raw.state)?,
+        created_at: raw.created_at,
+        started_at: raw.started_at,
+        ended_at: raw.ended_at,
+        ended_reason: raw.ended_reason,
+        idle_at: raw.idle_at,
+    })
+}
+
+fn save_report(conn: &Connection, report: &Report) -> Result<()> {
+    conn.execute(
+        "INSERT INTO reports
+             (id, ticket_id, assignment_id, trigger_id, fanout_id, state, summary,
+              question, answers, at, relayed_at, user_message_id, meta)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(id) DO UPDATE SET
+             state = excluded.state,
+             summary = excluded.summary,
+             question = excluded.question,
+             answers = excluded.answers,
+             at = excluded.at,
+             relayed_at = excluded.relayed_at,
+             user_message_id = excluded.user_message_id,
+             meta = excluded.meta",
+        params![
+            report.id,
+            report.ticket_id,
+            report.assignment_id,
+            report.trigger_id,
+            report.fanout_id,
+            report.state.as_str(),
+            report.summary,
+            report.question,
+            report.answers,
+            report.at,
+            report.relayed_at,
+            report.user_message_id,
+            report.meta,
+        ],
+    )?;
+    Ok(())
+}
+
+struct RawReport {
+    id: String,
+    ticket_id: String,
+    assignment_id: String,
+    trigger_id: Option<String>,
+    fanout_id: Option<String>,
+    state: String,
+    summary: String,
+    question: Option<String>,
+    answers: Option<String>,
+    at: i64,
+    relayed_at: Option<i64>,
+    user_message_id: Option<String>,
+    meta: String,
+}
+
+fn load_report(conn: &Connection, id: &str) -> Result<Option<Report>> {
+    let row = conn
+        .query_row(
+            "SELECT id, ticket_id, assignment_id, trigger_id, fanout_id, state,
+                    summary, question, answers, at, relayed_at, user_message_id, meta
+             FROM reports WHERE id = ?1",
+            [id],
+            report_from_row,
+        )
+        .optional()?;
+    row.map(report_from_raw).transpose()
+}
+
+fn report_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawReport> {
+    Ok(RawReport {
+        id: row.get(0)?,
+        ticket_id: row.get(1)?,
+        assignment_id: row.get(2)?,
+        trigger_id: row.get(3)?,
+        fanout_id: row.get(4)?,
+        state: row.get(5)?,
+        summary: row.get(6)?,
+        question: row.get(7)?,
+        answers: row.get(8)?,
+        at: row.get(9)?,
+        relayed_at: row.get(10)?,
+        user_message_id: row.get(11)?,
+        meta: row.get(12)?,
+    })
+}
+
+fn report_from_raw(raw: RawReport) -> Result<Report> {
+    Ok(Report {
+        id: raw.id,
+        ticket_id: raw.ticket_id,
+        assignment_id: raw.assignment_id,
+        trigger_id: raw.trigger_id,
+        fanout_id: raw.fanout_id,
+        state: parse_report_state(&raw.state)?,
+        summary: raw.summary,
+        question: raw.question,
+        answers: raw.answers,
+        at: raw.at,
+        relayed_at: raw.relayed_at,
+        user_message_id: raw.user_message_id,
+        meta: raw.meta,
+    })
+}
+
+fn parse_worker_kind(raw: &str) -> Result<WorkerKind> {
+    match raw {
+        "task" => Ok(WorkerKind::Task),
+        "resident" => Ok(WorkerKind::Resident),
+        other => bail!("unknown worker kind {other}"),
+    }
+}
+
+fn parse_worker_lifecycle(raw: &str) -> Result<WorkerLifecycle> {
+    match raw {
+        "active" => Ok(WorkerLifecycle::Active),
+        "dormant" => Ok(WorkerLifecycle::Dormant),
+        "closed" => Ok(WorkerLifecycle::Closed),
+        other => bail!("unknown worker lifecycle {other}"),
+    }
+}
+
+fn parse_assignment_state(raw: &str) -> Result<AssignmentState> {
+    match raw {
+        "pending" => Ok(AssignmentState::Pending),
+        "running" => Ok(AssignmentState::Running),
+        "ended" => Ok(AssignmentState::Ended),
+        other => bail!("unknown assignment state {other}"),
+    }
+}
+
+fn parse_report_state(raw: &str) -> Result<ReportState> {
+    match raw {
+        "progress" => Ok(ReportState::Progress),
+        "waiting" => Ok(ReportState::Waiting),
+        "ready" => Ok(ReportState::Ready),
+        "blocked" => Ok(ReportState::Blocked),
+        "failed" => Ok(ReportState::Failed),
+        "dropped" => Ok(ReportState::Dropped),
+        other => bail!("unknown report state {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ticket::{
+        Mandate, MandateStrength, Ticket, TicketDraft, TicketKind, TicketService, TicketTargetDraft,
+    };
+
+    async fn db_with_ticket() -> Database {
+        let db = Database::in_memory().await.unwrap();
+        db.save_ticket(&ticket()).await.unwrap();
+        db
+    }
+
+    fn ticket() -> Ticket {
+        let mut draft = TicketDraft::new("t1", "Fix", TicketKind::Conversation, "chat:1");
+        draft.initial_thread_id = Some("th-1".to_string());
+        TicketService::create(
+            draft,
+            Mandate {
+                id: "m-t1".to_string(),
+                ticket_id: "t1".to_string(),
+                actor: "owner".to_string(),
+                source: "telegram".to_string(),
+                basis_trigger_id: None,
+                scope: "chat:1".to_string(),
+                strength: MandateStrength::Explicit,
+                policy_version: "v1".to_string(),
+                created_at: 10,
+                expires_at: None,
+            },
+            TicketTargetDraft {
+                id: "tt-1".to_string(),
+                conversation_id: "c-1".to_string(),
+                platform_thread_id: None,
+            },
+            20,
+        )
+        .unwrap()
+    }
+
+    fn worker() -> Worker {
+        Worker::new(
+            "w1",
+            "chat:1",
+            WorkerKind::Task,
+            "ops",
+            "Weft",
+            "session-1",
+            10,
+        )
+    }
+
+    #[tokio::test]
+    async fn worker_round_trips_with_active_assignment() {
+        let db = db_with_ticket().await;
+        let mut worker = worker();
+        let assignment = worker.claim("a1", "t1", 11).unwrap();
+        db.save_worker(&worker).await.unwrap();
+        db.save_assignment(&assignment).await.unwrap();
+
+        let loaded = db.load_worker("w1").await.unwrap().unwrap();
+        assert_eq!(loaded.id, "w1");
+        assert_eq!(loaded.active_assignment(), Some(&assignment));
+    }
+
+    #[tokio::test]
+    async fn starting_and_ending_an_assignment_round_trips() {
+        let db = db_with_ticket().await;
+        let mut worker = worker();
+        worker.claim("a1", "t1", 11).unwrap();
+        db.save_worker(&worker).await.unwrap();
+        db.save_assignment(worker.active_assignment().unwrap())
+            .await
+            .unwrap();
+
+        worker.start("a1", 12).unwrap();
+        db.save_assignment(worker.active_assignment().unwrap())
+            .await
+            .unwrap();
+        let loaded = db.load_assignment("a1").await.unwrap().unwrap();
+        assert_eq!(loaded.state, AssignmentState::Running);
+        assert_eq!(loaded.started_at, Some(12));
+
+        let ended = worker.end_assignment("a1", "done", 13).unwrap();
+        db.save_assignment(&ended).await.unwrap();
+        let loaded = db.load_worker("w1").await.unwrap().unwrap();
+        assert!(loaded.active_assignment().is_none());
+    }
+
+    #[tokio::test]
+    async fn report_round_trips_and_records_relay() {
+        let db = db_with_ticket().await;
+        let mut worker = worker();
+        worker.claim("a1", "t1", 11).unwrap();
+        db.save_worker(&worker).await.unwrap();
+        db.save_assignment(worker.active_assignment().unwrap())
+            .await
+            .unwrap();
+
+        let mut report = Report::new("r1", "t1", "a1", ReportState::Ready, "done", 14);
+        db.save_report(&report).await.unwrap();
+        let loaded = db.load_report("r1").await.unwrap().unwrap();
+        assert_eq!(loaded, report);
+
+        report.relayed_at = Some(15);
+        report.user_message_id = Some("m-1".to_string());
+        db.save_report(&report).await.unwrap();
+        let loaded = db.load_report("r1").await.unwrap().unwrap();
+        assert_eq!(loaded.relayed_at, Some(15));
+        assert_eq!(loaded.user_message_id.as_deref(), Some("m-1"));
+    }
+
+    #[tokio::test]
+    async fn load_missing_rows_are_none() {
+        let db = db_with_ticket().await;
+        assert!(db.load_worker("missing").await.unwrap().is_none());
+        assert!(db.load_assignment("missing").await.unwrap().is_none());
+        assert!(db.load_report("missing").await.unwrap().is_none());
+    }
+}

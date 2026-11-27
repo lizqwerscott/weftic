@@ -23,6 +23,7 @@ pub mod quotes;
 pub mod replies;
 pub mod scopes;
 pub mod threads;
+pub mod ticket_workers;
 pub mod tickets;
 pub mod traces;
 pub mod transcript;
@@ -97,6 +98,7 @@ impl Database {
         database.init_call_metrics_schema().await?;
         database.init_threads_schema().await?;
         database.init_ticket_schema().await?;
+        database.init_ticket_worker_schema().await?;
         database.init_workers_schema().await?;
         database.init_traces_schema().await?;
         database.init_jobs_schema().await?;
