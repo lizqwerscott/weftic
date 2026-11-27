@@ -133,7 +133,7 @@ impl Database {
                      refs       TEXT NOT NULL,
                      created_at INTEGER NOT NULL
                  );
-                 CREATE TABLE IF NOT EXISTS subscriptions (
+                 CREATE TABLE IF NOT EXISTS thread_subscriptions (
                      thread_id      TEXT NOT NULL,
                      subscriber_key TEXT NOT NULL,
                      kind           TEXT NOT NULL,
@@ -379,7 +379,7 @@ impl Database {
         let thread_id = thread.as_str().to_owned();
         self.read(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT s.subscriber_key FROM subscriptions s
+                "SELECT s.subscriber_key FROM thread_subscriptions s
                    JOIN worker_state w ON w.id = s.subscriber_key
                   WHERE s.thread_id = ?1 AND w.status IN ('running', 'idle')
                   ORDER BY s.created_at, s.subscriber_key",
@@ -914,7 +914,7 @@ impl Database {
         let created_at = Timestamp::now().as_millis();
         self.write(move |conn| {
             conn.execute(
-                "INSERT OR REPLACE INTO subscriptions
+                "INSERT OR REPLACE INTO thread_subscriptions
                    (thread_id, subscriber_key, kind, created_at)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![thread, subscriber, kind, created_at],
@@ -931,7 +931,7 @@ impl Database {
         let subscriber = subscriber.to_string();
         self.write(move |conn| {
             Ok(conn.execute(
-                "DELETE FROM subscriptions WHERE subscriber_key = ?1",
+                "DELETE FROM thread_subscriptions WHERE subscriber_key = ?1",
                 params![subscriber],
             )?)
         })
@@ -943,7 +943,7 @@ impl Database {
         let subscriber = subscriber.to_owned();
         self.write(move |conn| {
             conn.execute(
-                "DELETE FROM subscriptions WHERE thread_id = ?1 AND subscriber_key = ?2",
+                "DELETE FROM thread_subscriptions WHERE thread_id = ?1 AND subscriber_key = ?2",
                 params![thread, subscriber],
             )?;
             Ok(())
@@ -956,7 +956,7 @@ impl Database {
         let thread = thread.as_str().to_owned();
         self.read(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT subscriber_key FROM subscriptions WHERE thread_id = ?1
+                "SELECT subscriber_key FROM thread_subscriptions WHERE thread_id = ?1
                   ORDER BY created_at, subscriber_key",
             )?;
             let rows = stmt.query_map(params![thread], |row| row.get::<_, String>(0))?;
@@ -972,7 +972,7 @@ impl Database {
         let subscriber = subscriber.to_owned();
         self.read(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT thread_id, kind FROM subscriptions WHERE subscriber_key = ?1
+                "SELECT thread_id, kind FROM thread_subscriptions WHERE subscriber_key = ?1
                   ORDER BY created_at, thread_id",
             )?;
             let rows = stmt.query_map(params![subscriber], |row| {

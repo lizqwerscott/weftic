@@ -181,7 +181,7 @@ impl Database {
             let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
             for row in &mut rows {
                 let mut subs = conn.prepare(
-                    "SELECT subscriber_key, kind FROM subscriptions
+                    "SELECT subscriber_key, kind FROM thread_subscriptions
                       WHERE thread_id = ?1 ORDER BY created_at, subscriber_key",
                 )?;
                 row.subscribers = subs

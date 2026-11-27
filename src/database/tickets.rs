@@ -1,6 +1,6 @@
 //! Persistence for the Ticket / Mandate / TicketTarget / Follow layer.
 //!
-//! The new tables coexist with the legacy `threads` / `subscriptions` schema
+//! The new tables coexist with the legacy `threads` / `thread_subscriptions` schema
 //! while the Router cutover is in progress. `origin_thread_id` therefore has
 //! no foreign key yet; the legacy table has a different shape.
 
@@ -9,8 +9,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::database::Database;
 use crate::ticket::{
-    Follow, FollowOutcome, Mandate, MandateStrength, Ticket, TicketEnd, TicketKind, TicketOutcome,
-    TicketTarget,
+    Follow, FollowOutcome, InputPolicy, Mandate, MandateStrength, Subscription, SubscriptionMode,
+    Ticket, TicketEnd, TicketKind, TicketOutcome, TicketTarget,
 };
 
 impl Database {
@@ -75,7 +75,18 @@ impl Database {
                      outcome   TEXT CHECK(outcome IS NULL OR outcome IN ('merged', 'closed')),
                      PRIMARY KEY(ticket_id, thread_id),
                      CHECK ((closed_at IS NULL AND outcome IS NULL) OR (closed_at IS NOT NULL AND outcome IS NOT NULL))
-                 );"
+                 );
+
+                 CREATE TABLE IF NOT EXISTS subscriptions (
+                     ticket_id    TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+                     thread_id    TEXT NOT NULL,
+                     mode         TEXT NOT NULL CHECK(mode IN ('member', 'context')),
+                     input_policy TEXT NOT NULL DEFAULT 'human'
+                                  CHECK(input_policy IN ('human', 'service', 'all')),
+                     created_at   INTEGER NOT NULL,
+                     PRIMARY KEY(ticket_id, thread_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS subscriptions_thread ON subscriptions(thread_id);"
             )?;
             Ok(())
         })
@@ -182,6 +193,24 @@ fn save_ticket_tx(conn: &mut Connection, ticket: &Ticket) -> Result<()> {
                 target.platform_thread_id,
                 target.is_origin as i64,
                 target.created_at,
+            ],
+        )?;
+    }
+
+    tx.execute(
+        "DELETE FROM subscriptions WHERE ticket_id = ?1",
+        [&ticket.id],
+    )?;
+    for subscription in &ticket.subscriptions {
+        tx.execute(
+            "INSERT INTO subscriptions (ticket_id, thread_id, mode, input_policy, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                subscription.ticket_id,
+                subscription.thread_id,
+                subscription.mode.as_str(),
+                subscription.input_policy.as_str(),
+                subscription.created_at,
             ],
         )?;
     }
@@ -356,6 +385,30 @@ fn load_ticket(conn: &Connection, id: &str) -> Result<Option<Ticket>> {
         targets.push(row?);
     }
 
+    let mut subscriptions = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT thread_id, mode, input_policy, created_at
+         FROM subscriptions WHERE ticket_id = ?1 ORDER BY created_at, thread_id",
+    )?;
+    let rows = stmt.query_map([id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (thread_id, mode, input_policy, created_at) = row?;
+        subscriptions.push(Subscription {
+            ticket_id: id.to_string(),
+            thread_id,
+            mode: parse_subscription_mode(&mode)?,
+            input_policy: parse_input_policy(&input_policy)?,
+            created_at,
+        });
+    }
+
     let mut follows = Vec::new();
     let mut stmt = conn.prepare(
         "SELECT thread_id, own, closed_at, outcome
@@ -390,12 +443,30 @@ fn load_ticket(conn: &Connection, id: &str) -> Result<Option<Ticket>> {
         origin_thread_id: row.origin_thread_id,
         mandate,
         targets,
+        subscriptions,
         follows,
         created_at: row.created_at,
         updated_at: row.updated_at,
         ended,
         meta: row.meta,
     }))
+}
+
+fn parse_subscription_mode(raw: &str) -> Result<SubscriptionMode> {
+    match raw {
+        "member" => Ok(SubscriptionMode::Member),
+        "context" => Ok(SubscriptionMode::Context),
+        other => bail!("unknown subscription mode {other}"),
+    }
+}
+
+fn parse_input_policy(raw: &str) -> Result<InputPolicy> {
+    match raw {
+        "human" => Ok(InputPolicy::Human),
+        "service" => Ok(InputPolicy::Service),
+        "all" => Ok(InputPolicy::All),
+        other => bail!("unknown input policy {other}"),
+    }
 }
 
 fn parse_ticket_kind(raw: &str) -> Result<TicketKind> {

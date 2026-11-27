@@ -7,6 +7,7 @@
 use anyhow::{Result, bail};
 
 use super::report::{Report, ReportState};
+use super::subscription::Subscription;
 
 /// What created a Ticket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +216,7 @@ pub struct Ticket {
     pub origin_thread_id: Option<String>,
     pub mandate: Mandate,
     pub targets: Vec<TicketTarget>,
+    pub subscriptions: Vec<Subscription>,
     pub follows: Vec<Follow>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -338,6 +340,11 @@ impl TicketService {
             _ => {}
         }
 
+        let subscriptions = match draft.initial_thread_id.as_deref() {
+            Some(thread) => vec![Subscription::member(draft.id.clone(), thread, now)?],
+            None => Vec::new(),
+        };
+
         let target = TicketTarget {
             id: origin_target.id,
             ticket_id: draft.id.clone(),
@@ -355,6 +362,7 @@ impl TicketService {
             origin_trigger_id: draft.origin_trigger_id,
             origin_thread_id: draft.initial_thread_id,
             mandate,
+            subscriptions,
             targets: vec![target],
             follows: Vec::new(),
             created_at: now,
