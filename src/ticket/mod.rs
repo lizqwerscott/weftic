@@ -16,6 +16,7 @@ pub mod message;
 pub mod recovery;
 pub mod relay;
 pub mod report;
+pub mod report_runtime;
 pub mod resolve;
 pub mod router;
 pub mod subscription;

@@ -436,7 +436,7 @@ fn assignment_from_raw(raw: RawAssignment) -> Result<Assignment> {
     })
 }
 
-fn save_report(conn: &Connection, report: &Report) -> Result<()> {
+pub(crate) fn save_report(conn: &Connection, report: &Report) -> Result<()> {
     conn.execute(
         "INSERT INTO reports
              (id, ticket_id, assignment_id, trigger_id, fanout_id, state, summary,

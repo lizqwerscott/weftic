@@ -1,0 +1,185 @@
+//! Persisting an Assignment Report and applying its Ticket effects.
+//!
+//! The Worker submits a Report; this service stores it and lets the domain
+//! rules decide whether the Ticket ends (`TicketService::end_for_report`).
+//! A Report never creates a TicketInput or writes a Thread.
+
+use anyhow::{Result, bail};
+
+use crate::database::Database;
+use crate::database::ticket_workers::{load_assignment, save_report};
+use crate::database::tickets::save_ticket_graph;
+use crate::ticket::{Report, TicketEnd, TicketService};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportSubmission {
+    pub report: Report,
+    pub ticket_ended: Option<TicketEnd>,
+}
+
+impl Database {
+    /// Store `report` and end its Ticket when the report rules say so.
+    pub async fn submit_report(&self, report: Report, now: i64) -> Result<ReportSubmission> {
+        if report.id.is_empty() {
+            bail!("report id must not be empty");
+        }
+        self.write(move |conn| {
+            let tx = conn.transaction()?;
+            let assignment = load_assignment(&tx, &report.assignment_id)?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "report {} names assignment {} which does not exist",
+                    report.id,
+                    report.assignment_id
+                )
+            })?;
+            if assignment.ticket_id != report.ticket_id {
+                bail!(
+                    "report {} names ticket {}, but assignment {} belongs to ticket {}",
+                    report.id,
+                    report.ticket_id,
+                    report.assignment_id,
+                    assignment.ticket_id
+                );
+            }
+            let mut ticket = crate::database::tickets::load_ticket(&tx, &report.ticket_id)?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "report {} names ticket {} which does not exist",
+                        report.id,
+                        report.ticket_id
+                    )
+                })?;
+            let ended = TicketService::end_for_report(&mut ticket, &report, now)?;
+            if ended.is_some() {
+                save_ticket_graph(&tx, &ticket)?;
+            }
+            save_report(&tx, &report)?;
+            tx.commit()?;
+            Ok(ReportSubmission {
+                report,
+                ticket_ended: ended,
+            })
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ticket::{
+        Mandate, MandateStrength, ReportState, TicketDraft, TicketKind, TicketService,
+        TicketTargetDraft, Worker, WorkerKind,
+    };
+
+    async fn fixture() -> (Database, String) {
+        let db = Database::in_memory().await.unwrap();
+        let mut draft = TicketDraft::new("t1", "Fix", TicketKind::Conversation, "chat:1");
+        draft.initial_thread_id = Some("th-1".to_string());
+        let ticket = TicketService::create(
+            draft,
+            Mandate {
+                id: "m1".to_string(),
+                ticket_id: "t1".to_string(),
+                actor: "owner".to_string(),
+                source: "telegram".to_string(),
+                basis_trigger_id: None,
+                scope: "chat:1".to_string(),
+                strength: MandateStrength::Explicit,
+                policy_version: "v1".to_string(),
+                created_at: 10,
+                expires_at: None,
+            },
+            TicketTargetDraft {
+                id: "tt1".to_string(),
+                conversation_id: "c-1".to_string(),
+                platform_thread_id: None,
+            },
+            20,
+        )
+        .unwrap();
+        db.save_ticket(&ticket).await.unwrap();
+        let mut worker = Worker::new(
+            "w1",
+            "chat:1",
+            WorkerKind::Task,
+            "worker",
+            "Worker",
+            "agent:worker:1",
+            30,
+        );
+        worker.claim("a1", "t1", 30).unwrap();
+        worker.start("a1", 31).unwrap();
+        let assignment = worker.active_assignment().unwrap().clone();
+        db.save_worker(&worker).await.unwrap();
+        db.save_assignment(&assignment).await.unwrap();
+        (db, "a1".to_string())
+    }
+
+    #[tokio::test]
+    async fn a_ready_report_ends_a_conversation_ticket() {
+        let (db, assignment) = fixture().await;
+        let submission = db
+            .submit_report(
+                Report::new("r1", "t1", assignment, ReportState::Ready, "done", 40),
+                41,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            submission.ticket_ended.as_ref().unwrap().outcome.as_str(),
+            "completed"
+        );
+        assert!(db.load_report("r1").await.unwrap().is_some());
+        assert!(db.load_ticket("t1").await.unwrap().unwrap().is_ended());
+    }
+
+    #[tokio::test]
+    async fn a_failed_report_keeps_a_conversation_ticket_open() {
+        let (db, assignment) = fixture().await;
+        let submission = db
+            .submit_report(
+                Report::new("r1", "t1", assignment, ReportState::Failed, "broke", 40),
+                41,
+            )
+            .await
+            .unwrap();
+
+        assert!(submission.ticket_ended.is_none());
+        assert!(db.load_report("r1").await.unwrap().is_some());
+        assert!(!db.load_ticket("t1").await.unwrap().unwrap().is_ended());
+    }
+
+    #[tokio::test]
+    async fn a_report_for_another_ticket_is_rejected() {
+        let (db, assignment) = fixture().await;
+        let error = db
+            .submit_report(
+                Report::new("r1", "t2", assignment, ReportState::Ready, "done", 40),
+                41,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "report r1 names ticket t2, but assignment a1 belongs to ticket t1"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_assignment_is_rejected() {
+        let (db, _) = fixture().await;
+        let error = db
+            .submit_report(
+                Report::new("r1", "t1", "nope", ReportState::Ready, "done", 40),
+                41,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "report r1 names assignment nope which does not exist"
+        );
+    }
+}
