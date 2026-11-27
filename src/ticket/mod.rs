@@ -9,6 +9,8 @@
 pub mod conversation;
 pub mod fanout;
 pub mod input;
+pub mod message;
+pub mod relay;
 pub mod report;
 pub mod resolve;
 pub mod subscription;
@@ -19,6 +21,8 @@ pub mod worker;
 
 pub use conversation::{Conversation, ConversationKind};
 pub use input::{TicketInput, TicketInputKind};
+pub use message::MessageTarget;
+pub use relay::RelayBatch;
 pub use report::{Report, ReportState};
 pub use resolve::{ThreadResolution, UnresolvedReason};
 pub use subscription::{InputPolicy, Subscription, SubscriptionMode};
