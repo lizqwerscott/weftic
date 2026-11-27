@@ -368,7 +368,7 @@ pub(crate) fn save_assignment(conn: &Connection, assignment: &Assignment) -> Res
     Ok(())
 }
 
-fn load_assignment(conn: &Connection, id: &str) -> Result<Option<Assignment>> {
+pub(crate) fn load_assignment(conn: &Connection, id: &str) -> Result<Option<Assignment>> {
     let row = conn
         .query_row(
             "SELECT id, ticket_id, worker_id, state, created_at, started_at,
