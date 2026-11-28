@@ -45,6 +45,85 @@ impl Database {
         .await
     }
 
+    /// Record that input was handed to the Assignment's Worker.
+    pub async fn mark_assignment_delivered(
+        &self,
+        assignment_id: &str,
+        now: i64,
+    ) -> Result<Assignment> {
+        let assignment_id = assignment_id.to_string();
+        self.write(move |conn| {
+            let tx = conn.transaction()?;
+            let assignment = load_assignment(&tx, &assignment_id)?
+                .ok_or_else(|| anyhow::anyhow!("assignment {assignment_id} does not exist"))?;
+            if assignment.state == AssignmentState::Ended {
+                bail!("assignment {assignment_id} has ended");
+            }
+            let mut worker = load_worker(&tx, &assignment.worker_id)?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "assignment {assignment_id} names worker {} which does not exist",
+                    assignment.worker_id
+                )
+            })?;
+            worker.mark_delivered(&assignment_id, now)?;
+            let delivered = worker
+                .active_assignment()
+                .cloned()
+                .expect("mark_delivered leaves the assignment attached");
+            save_worker(&tx, &worker)?;
+            save_assignment(&tx, &delivered)?;
+            tx.commit()?;
+            Ok(delivered)
+        })
+        .await
+    }
+
+    /// Record that the current turn ended with no pending input. Returns
+    /// `None` when a new input arrived while the turn was running, so a
+    /// concurrently queued message cannot be mistaken for an idle Worker.
+    pub async fn mark_assignment_idle(
+        &self,
+        assignment_id: &str,
+        now: i64,
+    ) -> Result<Option<Assignment>> {
+        let assignment_id = assignment_id.to_string();
+        self.write(move |conn| {
+            let tx = conn.transaction()?;
+            let assignment = load_assignment(&tx, &assignment_id)?
+                .ok_or_else(|| anyhow::anyhow!("assignment {assignment_id} does not exist"))?;
+            if assignment.state == AssignmentState::Ended {
+                bail!("assignment {assignment_id} has ended");
+            }
+            let pending: bool = tx.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM ticket_inputs
+                      WHERE ticket_id = ?1 AND delivered_at IS NULL
+                 )",
+                [&assignment.ticket_id],
+                |row| row.get(0),
+            )?;
+            if pending {
+                return Ok(None);
+            }
+            let mut worker = load_worker(&tx, &assignment.worker_id)?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "assignment {assignment_id} names worker {} which does not exist",
+                    assignment.worker_id
+                )
+            })?;
+            worker.mark_idle(&assignment_id, now)?;
+            let idle = worker
+                .active_assignment()
+                .cloned()
+                .expect("mark_idle leaves the assignment attached");
+            save_worker(&tx, &worker)?;
+            save_assignment(&tx, &idle)?;
+            tx.commit()?;
+            Ok(Some(idle))
+        })
+        .await
+    }
+
     /// End a running or pending Assignment and release its Worker.
     pub async fn end_assignment(
         &self,

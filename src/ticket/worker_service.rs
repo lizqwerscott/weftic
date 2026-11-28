@@ -196,8 +196,14 @@ impl TicketWorkerService {
             .ok_or_else(|| anyhow!("assignment {} names a missing worker", assignment.id))?;
         let inputs = self.database.undelivered_inputs(&ticket.id).await?;
         if inputs.is_empty() {
+            self.database
+                .mark_assignment_idle(&assignment.id, now)
+                .await?;
             return Ok(false);
         }
+        self.database
+            .mark_assignment_delivered(&assignment.id, now)
+            .await?;
         if let Err(error) = self.runner.run(&ticket, &worker, &inputs).await {
             self.record_failure(&assignment, &error.to_string(), now)
                 .await;
@@ -220,6 +226,10 @@ impl TicketWorkerService {
         if ticket.is_ended() {
             self.database
                 .end_assignment(&assignment.id, "ticket_ended", now)
+                .await?;
+        } else {
+            self.database
+                .mark_assignment_idle(&assignment.id, now)
                 .await?;
         }
         Ok(true)
@@ -390,6 +400,8 @@ mod tests {
 
         let assignment = db.load_assignment("a1").await.unwrap().unwrap();
         assert_eq!(assignment.state, crate::ticket::AssignmentState::Running);
+        assert_eq!(assignment.delivered_at, Some(100));
+        assert_eq!(assignment.idle_at, Some(100));
         let input = db.load_ticket_input("in1").await.unwrap().unwrap();
         assert_eq!(input.delivered_to.as_deref(), Some("a1"));
         assert_eq!(input.read_at, Some(100));

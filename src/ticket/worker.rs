@@ -73,7 +73,9 @@ pub struct Assignment {
     pub started_at: Option<i64>,
     pub ended_at: Option<i64>,
     pub ended_reason: Option<String>,
+    pub delivered_at: Option<i64>,
     pub idle_at: Option<i64>,
+    pub meta: String,
 }
 
 impl Assignment {
@@ -101,6 +103,7 @@ pub struct Worker {
     pub dormant_at: Option<i64>,
     pub closed_at: Option<i64>,
     pub resume_count: u32,
+    pub meta: String,
     active_assignment: Option<Assignment>,
 }
 
@@ -127,6 +130,7 @@ impl Worker {
             dormant_at: None,
             closed_at: None,
             resume_count: 0,
+            meta: "{}".to_string(),
             active_assignment: None,
         }
     }
@@ -173,7 +177,9 @@ impl Worker {
             started_at: None,
             ended_at: None,
             ended_reason: None,
+            delivered_at: None,
             idle_at: None,
+            meta: "{}".to_string(),
         };
         self.last_active_at = now;
         self.active_assignment = Some(assignment.clone());
@@ -192,6 +198,24 @@ impl Worker {
         }
         assignment.state = AssignmentState::Running;
         assignment.started_at = Some(now);
+        self.last_active_at = now;
+        Ok(())
+    }
+
+    /// Record that input was handed to this Worker. The Assignment stays
+    /// running; a later `mark_idle` records that the turn ended with no
+    /// pending input, and new delivery clears that idle marker again.
+    pub fn mark_delivered(&mut self, assignment_id: &str, now: i64) -> Result<()> {
+        let assignment = self.active_mut(assignment_id)?;
+        if assignment.state != AssignmentState::Running {
+            bail!(
+                "assignment {} is not running (state: {})",
+                assignment_id,
+                assignment.state.as_str()
+            );
+        }
+        assignment.delivered_at = Some(now);
+        assignment.idle_at = None;
         self.last_active_at = now;
         Ok(())
     }
@@ -352,6 +376,26 @@ mod tests {
         assert_eq!(assignment.state, AssignmentState::Running);
         assert_eq!(assignment.started_at, Some(12));
         assert_eq!(assignment.idle_at, Some(13));
+    }
+
+    #[test]
+    fn delivery_clears_idle_until_the_next_turn_finishes() {
+        let mut w = worker();
+        w.claim("a1", "t1", 11).unwrap();
+        w.start("a1", 12).unwrap();
+        w.mark_idle("a1", 13).unwrap();
+        w.mark_delivered("a1", 14).unwrap();
+
+        let assignment = w.active_assignment().unwrap();
+        assert_eq!(assignment.delivered_at, Some(14));
+        assert_eq!(assignment.idle_at, None);
+
+        let error = {
+            let mut pending = worker();
+            pending.claim("a1", "t1", 11).unwrap();
+            pending.mark_delivered("a1", 12).unwrap_err().to_string()
+        };
+        assert_eq!(error, "assignment a1 is not running (state: pending)");
     }
 
     #[test]

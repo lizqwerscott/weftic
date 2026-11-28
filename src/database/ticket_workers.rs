@@ -58,6 +58,7 @@ impl Database {
                      started_at    INTEGER,
                      ended_at      INTEGER,
                      ended_reason  TEXT,
+                     delivered_at  INTEGER,
                      idle_at       INTEGER,
                      meta          TEXT NOT NULL DEFAULT '{}',
                      CHECK (
@@ -99,6 +100,7 @@ impl Database {
                  CREATE INDEX IF NOT EXISTS router_pending_scope_at
                      ON router_pending(scope, enqueued_at);"
             )?;
+            ensure_column(conn, "assignments", "delivered_at", "INTEGER")?;
             Ok(())
         })
         .await
@@ -153,7 +155,7 @@ impl Database {
         self.read(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT a.id, a.ticket_id, a.worker_id, a.state, a.created_at,
-                        a.started_at, a.ended_at, a.ended_reason, a.idle_at
+                        a.started_at, a.ended_at, a.ended_reason, a.delivered_at, a.idle_at, a.meta
                    FROM assignments a
                    JOIN tickets t ON t.id = a.ticket_id
                    JOIN workers w ON w.id = a.worker_id
@@ -187,7 +189,7 @@ impl Database {
         self.read(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, ticket_id, worker_id, state, created_at, started_at,
-                        ended_at, ended_reason, idle_at
+                        ended_at, ended_reason, delivered_at, idle_at, meta
                    FROM assignments
                   WHERE ticket_id = ?1
                   ORDER BY created_at DESC, id DESC
@@ -269,7 +271,7 @@ impl Database {
             let row = conn
                 .query_row(
                     "SELECT a.id, a.ticket_id, a.worker_id, a.state, a.created_at,
-                            a.started_at, a.ended_at, a.ended_reason, a.idle_at
+                            a.started_at, a.ended_at, a.ended_reason, a.delivered_at, a.idle_at, a.meta
                        FROM assignments a
                        JOIN workers w ON w.id = a.worker_id
                       WHERE a.ticket_id = ?1 AND a.state = 'running'
@@ -400,12 +402,24 @@ impl Database {
     }
 }
 
+fn ensure_column(conn: &Connection, table: &str, name: &str, ddl: &str) -> rusqlite::Result<()> {
+    let exists: bool = conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)"),
+        [name],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {name} {ddl}"), [])?;
+    }
+    Ok(())
+}
+
 pub(crate) fn save_worker(conn: &Connection, worker: &Worker) -> Result<()> {
     conn.execute(
         "INSERT INTO workers
              (id, scope, kind, role, name, session_key, lifecycle, created_at,
               last_active_at, dormant_at, closed_at, resume_count, meta)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '{}')
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(id) DO UPDATE SET
              scope = excluded.scope,
              kind = excluded.kind,
@@ -416,7 +430,8 @@ pub(crate) fn save_worker(conn: &Connection, worker: &Worker) -> Result<()> {
              last_active_at = excluded.last_active_at,
              dormant_at = excluded.dormant_at,
              closed_at = excluded.closed_at,
-             resume_count = excluded.resume_count",
+             resume_count = excluded.resume_count,
+             meta = excluded.meta",
         params![
             worker.id,
             worker.scope,
@@ -430,6 +445,7 @@ pub(crate) fn save_worker(conn: &Connection, worker: &Worker) -> Result<()> {
             worker.dormant_at,
             worker.closed_at,
             worker.resume_count as i64,
+            worker.meta,
         ],
     )?;
     Ok(())
@@ -439,7 +455,7 @@ pub(crate) fn load_worker(conn: &Connection, id: &str) -> Result<Option<Worker>>
     let row = conn
         .query_row(
             "SELECT id, scope, kind, role, name, session_key, lifecycle, created_at,
-                    last_active_at, dormant_at, closed_at, resume_count
+                    last_active_at, dormant_at, closed_at, resume_count, meta
              FROM workers WHERE id = ?1",
             [id],
             |row| {
@@ -456,6 +472,7 @@ pub(crate) fn load_worker(conn: &Connection, id: &str) -> Result<Option<Worker>>
                     row.get::<_, Option<i64>>(9)?,
                     row.get::<_, Option<i64>>(10)?,
                     row.get::<_, i64>(11)?,
+                    row.get::<_, String>(12)?,
                 ))
             },
         )
@@ -473,6 +490,7 @@ pub(crate) fn load_worker(conn: &Connection, id: &str) -> Result<Option<Worker>>
         dormant_at,
         closed_at,
         resume_count,
+        meta,
     )) = row
     else {
         return Ok(None);
@@ -491,6 +509,7 @@ pub(crate) fn load_worker(conn: &Connection, id: &str) -> Result<Option<Worker>>
     worker.last_active_at = last_active_at;
     worker.dormant_at = dormant_at;
     worker.closed_at = closed_at;
+    worker.meta = meta;
     worker.resume_count = u32::try_from(resume_count).map_err(|_| {
         anyhow::anyhow!(
             "worker {} has invalid resume_count {resume_count}",
@@ -532,14 +551,16 @@ pub(crate) fn end_assignment_in_conn(
 pub(crate) fn save_assignment(conn: &Connection, assignment: &Assignment) -> Result<()> {
     conn.execute(
         "INSERT INTO assignments
-             (id, ticket_id, worker_id, state, created_at, started_at, ended_at, ended_reason, idle_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             (id, ticket_id, worker_id, state, created_at, started_at, ended_at, ended_reason, delivered_at, idle_at, meta)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(id) DO UPDATE SET
              state = excluded.state,
              started_at = excluded.started_at,
              ended_at = excluded.ended_at,
              ended_reason = excluded.ended_reason,
-             idle_at = excluded.idle_at",
+             delivered_at = excluded.delivered_at,
+             idle_at = excluded.idle_at,
+             meta = excluded.meta",
         params![
             assignment.id,
             assignment.ticket_id,
@@ -549,7 +570,9 @@ pub(crate) fn save_assignment(conn: &Connection, assignment: &Assignment) -> Res
             assignment.started_at,
             assignment.ended_at,
             assignment.ended_reason,
+            assignment.delivered_at,
             assignment.idle_at,
+            assignment.meta,
         ],
     )?;
     Ok(())
@@ -559,7 +582,7 @@ pub(crate) fn load_assignment(conn: &Connection, id: &str) -> Result<Option<Assi
     let row = conn
         .query_row(
             "SELECT id, ticket_id, worker_id, state, created_at, started_at,
-                    ended_at, ended_reason, idle_at
+                    ended_at, ended_reason, delivered_at, idle_at, meta
              FROM assignments WHERE id = ?1",
             [id],
             assignment_from_row,
@@ -572,7 +595,7 @@ fn active_assignment_for_worker(conn: &Connection, worker_id: &str) -> Result<Op
     let row = conn
         .query_row(
             "SELECT id, ticket_id, worker_id, state, created_at, started_at,
-                    ended_at, ended_reason, idle_at
+                    ended_at, ended_reason, delivered_at, idle_at, meta
              FROM assignments
              WHERE worker_id = ?1 AND state IN ('pending', 'running')
              ORDER BY created_at DESC, id DESC LIMIT 1",
@@ -592,7 +615,9 @@ struct RawAssignment {
     started_at: Option<i64>,
     ended_at: Option<i64>,
     ended_reason: Option<String>,
+    delivered_at: Option<i64>,
     idle_at: Option<i64>,
+    meta: String,
 }
 
 fn assignment_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawAssignment> {
@@ -605,7 +630,9 @@ fn assignment_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawAssignmen
         started_at: row.get(5)?,
         ended_at: row.get(6)?,
         ended_reason: row.get(7)?,
-        idle_at: row.get(8)?,
+        delivered_at: row.get(8)?,
+        idle_at: row.get(9)?,
+        meta: row.get(10)?,
     })
 }
 
@@ -619,7 +646,9 @@ fn assignment_from_raw(raw: RawAssignment) -> Result<Assignment> {
         started_at: raw.started_at,
         ended_at: raw.ended_at,
         ended_reason: raw.ended_reason,
+        delivered_at: raw.delivered_at,
         idle_at: raw.idle_at,
+        meta: raw.meta,
     })
 }
 
@@ -823,6 +852,36 @@ mod tests {
         let loaded = db.load_worker("w1").await.unwrap().unwrap();
         assert_eq!(loaded.id, "w1");
         assert_eq!(loaded.active_assignment(), Some(&assignment));
+    }
+
+    #[tokio::test]
+    async fn assignment_round_trips_delivery_idle_and_meta() {
+        let db = db_with_ticket().await;
+        let mut worker = worker();
+        worker.claim("a1", "t1", 11).unwrap();
+        worker.start("a1", 12).unwrap();
+        worker.mark_delivered("a1", 13).unwrap();
+        worker.meta = r#"{"branch":"fix"}"#.to_string();
+        db.save_worker(&worker).await.unwrap();
+        db.save_assignment(worker.active_assignment().unwrap())
+            .await
+            .unwrap();
+
+        let loaded = db.load_assignment("a1").await.unwrap().unwrap();
+        assert_eq!(loaded.delivered_at, Some(13));
+        assert_eq!(loaded.idle_at, None);
+        assert_eq!(loaded.meta, "{}");
+        let loaded_worker = db.load_worker("w1").await.unwrap().unwrap();
+        assert_eq!(loaded_worker.meta, r#"{"branch":"fix"}"#);
+
+        worker.mark_idle("a1", 14).unwrap();
+        db.save_worker(&worker).await.unwrap();
+        db.save_assignment(worker.active_assignment().unwrap())
+            .await
+            .unwrap();
+        let loaded = db.load_assignment("a1").await.unwrap().unwrap();
+        assert_eq!(loaded.delivered_at, Some(13));
+        assert_eq!(loaded.idle_at, Some(14));
     }
 
     #[tokio::test]
