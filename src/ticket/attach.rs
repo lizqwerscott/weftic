@@ -4,10 +4,11 @@
 //! failure must not leave a Ticket subscribed to a Thread without receiving
 //! the message that caused the attach.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::database::Database;
-use crate::database::ticket_inputs::save_input;
+use crate::database::ticket_inputs::{input_for_trigger, save_input};
+use crate::database::ticket_threads::{load_conversation, load_thread, load_trigger};
 use crate::database::tickets::{load_ticket, save_ticket_graph};
 use crate::ticket::{Ticket, TicketInput, TicketService};
 
@@ -36,11 +37,49 @@ impl Database {
             let mut ticket = load_ticket(&tx, &ticket_id)?.ok_or_else(|| {
                 anyhow::anyhow!("attach names ticket {ticket_id} which does not exist")
             })?;
+            let trigger = load_trigger(&tx, &trigger_id)?.ok_or_else(|| {
+                anyhow::anyhow!("attach names trigger {trigger_id} which does not exist")
+            })?;
+            let thread = load_thread(&tx, &thread_id)?.ok_or_else(|| {
+                anyhow::anyhow!("attach names thread {thread_id} which does not exist")
+            })?;
+            let conversation =
+                load_conversation(&tx, &thread.conversation_id)?.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "attach thread {} names conversation {} which does not exist",
+                        thread.id,
+                        thread.conversation_id
+                    )
+                })?;
+            if thread.conversation_id != trigger.conversation_id {
+                bail!(
+                    "attach thread {} belongs to conversation {}, not {}",
+                    thread.id,
+                    thread.conversation_id,
+                    trigger.conversation_id
+                );
+            }
+            if conversation.scope != ticket.scope || trigger.scope != ticket.scope {
+                bail!(
+                    "attach ticket {} is in scope {}, but thread {} is in scope {} and trigger {} is in scope {}",
+                    ticket.id,
+                    ticket.scope,
+                    thread.id,
+                    conversation.scope,
+                    trigger.id,
+                    trigger.scope
+                );
+            }
             TicketService::attach(&mut ticket, &thread_id, now)?;
-            let input =
-                TicketInput::trigger(input_id, &ticket.id, trigger_id, fanout_id, body, now)?;
             save_ticket_graph(&tx, &ticket)?;
-            save_input(&tx, &input)?;
+            // A fanout may already have delivered this Trigger to the Ticket
+            // under its own input id. Keep that input rather than creating a
+            // second copy under the Router's input id.
+            if input_for_trigger(&tx, &ticket.id, &trigger_id)?.is_none() {
+                let input =
+                    TicketInput::trigger(input_id, &ticket.id, trigger_id, fanout_id, body, now)?;
+                save_input(&tx, &input)?;
+            }
             tx.commit()?;
             Ok(ticket)
         })
@@ -58,20 +97,35 @@ mod tests {
 
     async fn setup() -> (Database, Ticket) {
         let db = Database::in_memory().await.unwrap();
-        db.save_conversation(
-            &Conversation::new(
-                "c-1",
-                "telegram",
-                "bot",
-                "-1",
-                ConversationKind::Group,
-                "chat:1",
-                1,
-            )
-            .unwrap(),
+        let conversation = Conversation::new(
+            "c-1",
+            "telegram",
+            "bot",
+            "-1",
+            ConversationKind::Group,
+            "chat:1",
+            1,
+        )
+        .unwrap();
+        db.save_conversation(&conversation).await.unwrap();
+        db.save_thread(
+            &crate::ticket::Thread::reply_chain("th-2", &conversation, "telegram", "tr-1", 2)
+                .unwrap(),
         )
         .await
         .unwrap();
+        for (id, at) in [("tr-1", 2), ("tr-2", 3)] {
+            let trigger = crate::ticket::Trigger::new(crate::ticket::TriggerDraft::new(
+                id,
+                "c-1",
+                "chat:1",
+                "telegram",
+                crate::ticket::TriggerKind::Work,
+                at,
+            ))
+            .unwrap();
+            db.save_trigger(&trigger).await.unwrap();
+        }
         let mut draft = TicketDraft::new("t1", "Fix", TicketKind::Conversation, "chat:1");
         draft.initial_thread_id = Some("th-1".to_string());
         let ticket = TicketService::create(
@@ -145,6 +199,49 @@ mod tests {
             error.to_string()
         );
         assert!(db.load_ticket_input("i1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn attach_rejects_a_thread_from_another_scope() {
+        let (db, _) = setup().await;
+        let other = Conversation::new(
+            "c-2",
+            "telegram",
+            "bot",
+            "-2",
+            ConversationKind::Group,
+            "chat:2",
+            1,
+        )
+        .unwrap();
+        db.save_conversation(&other).await.unwrap();
+        db.save_thread(
+            &crate::ticket::Thread::reply_chain("th-3", &other, "telegram", "tr-3", 2).unwrap(),
+        )
+        .await
+        .unwrap();
+        let trigger = crate::ticket::Trigger::new(crate::ticket::TriggerDraft::new(
+            "tr-3",
+            "c-2",
+            "chat:2",
+            "telegram",
+            crate::ticket::TriggerKind::Work,
+            3,
+        ))
+        .unwrap();
+        db.save_trigger(&trigger).await.unwrap();
+
+        let error = db
+            .attach_trigger("t1", "th-3", "i-cross", "tr-3", "f-cross", "hello", 30)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            "attach ticket t1 is in scope chat:1, but thread th-3 is in scope chat:2 and trigger tr-3 is in scope chat:2",
+            error.to_string()
+        );
+        assert!(db.load_ticket_input("i-cross").await.unwrap().is_none());
+        let ticket = db.load_ticket("t1").await.unwrap().unwrap();
+        assert_eq!(ticket.subscriptions.len(), 1);
     }
 
     #[tokio::test]

@@ -83,6 +83,15 @@ impl Database {
                         trigger.conversation_id
                     )
                 })?;
+            if conversation.scope != trigger.scope {
+                bail!(
+                    "dispatch trigger {} belongs to scope {}, but conversation {} belongs to scope {}",
+                    trigger.id,
+                    trigger.scope,
+                    conversation.id,
+                    conversation.scope
+                );
+            }
 
             let thread = match &request.thread {
                 DispatchThread::New => {
@@ -118,12 +127,12 @@ impl Database {
                     request.worker_id
                 )
             })?;
-            if worker.scope != trigger.scope {
+            if worker.scope != conversation.scope {
                 bail!(
                     "dispatch worker {} belongs to scope {}, not {}",
                     worker.id,
                     worker.scope,
-                    trigger.scope
+                    conversation.scope
                 );
             }
 
@@ -131,7 +140,7 @@ impl Database {
                 request.ticket_id.clone(),
                 request.title.clone(),
                 TicketKind::Conversation,
-                trigger.scope.clone(),
+                conversation.scope.clone(),
             );
             draft.origin_trigger_id = Some(trigger.id.clone());
             draft.initial_thread_id = Some(thread.id.clone());

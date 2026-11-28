@@ -46,6 +46,10 @@ pub struct ScopeChat {
 pub struct Relabelled {
     pub events: usize,
     pub segments: usize,
+    pub conversations: usize,
+    pub triggers: usize,
+    pub tickets: usize,
+    pub workers: usize,
 }
 
 /// What re-deriving the scope of a person's private chats moved.
@@ -72,6 +76,53 @@ fn relabel(tx: &rusqlite::Transaction<'_>, from: &str, into: &str) -> Result<Rel
     // router's sleeping-task index keeps finding it.
     tx.execute(
         "UPDATE worker_state SET scope = ?1 WHERE scope = ?2",
+        params![into, from],
+    )?;
+
+    // The Ticket model keeps its own scope on every row. A scope merge is not
+    // just an alias for new events: the old audience's conversations, triggers,
+    // Tickets, Workers and cron jobs have to answer to the merged scope too.
+    // Otherwise the next trigger resolves under the new name while its
+    // conversation and Tickets stay behind, and the Router cannot see the work
+    // it is supposed to continue.
+    let conversations = tx.execute(
+        "UPDATE conversations SET scope = ?1 WHERE scope = ?2",
+        params![into, from],
+    )?;
+    let triggers = tx.execute(
+        "UPDATE triggers SET scope = ?1 WHERE scope = ?2",
+        params![into, from],
+    )?;
+    let tickets = tx.execute(
+        "UPDATE tickets SET scope = ?1 WHERE scope = ?2",
+        params![into, from],
+    )?;
+    tx.execute(
+        "UPDATE mandates SET scope = ?1 WHERE scope = ?2",
+        params![into, from],
+    )?;
+    let workers = tx.execute(
+        "UPDATE workers SET scope = ?1 WHERE scope = ?2",
+        params![into, from],
+    )?;
+    tx.execute(
+        "UPDATE cron_jobs SET scope = ?1 WHERE scope = ?2",
+        params![into, from],
+    )?;
+
+    // Pending Router work is keyed by (scope, kind, item_id). The same item may
+    // already be queued in the target scope, so move what can be moved and drop
+    // the now-duplicate old row rather than failing the whole merge on the
+    // primary key.
+    tx.execute(
+        "INSERT OR IGNORE INTO router_pending (scope, kind, item_id, enqueued_at)
+         SELECT ?1, kind, item_id, enqueued_at
+           FROM router_pending WHERE scope = ?2",
+        params![into, from],
+    )?;
+    tx.execute("DELETE FROM router_pending WHERE scope = ?1", params![from])?;
+    tx.execute(
+        "UPDATE route_decisions SET scope = ?1 WHERE scope = ?2",
         params![into, from],
     )?;
 
@@ -112,7 +163,14 @@ fn relabel(tx: &rusqlite::Transaction<'_>, from: &str, into: &str) -> Result<Rel
         tx.execute("DELETE FROM memory_cursors WHERE scope = ?1", params![from])?;
     }
 
-    Ok(Relabelled { events, segments })
+    Ok(Relabelled {
+        events,
+        segments,
+        conversations,
+        triggers,
+        tickets,
+        workers,
+    })
 }
 
 /// How many alias hops a scope may take before the chain is treated as broken.
@@ -260,8 +318,11 @@ impl Database {
     /// `events.scope` is bookkeeping — the platform payload still holds the real
     /// chat id — so moving it keeps the log auditable while letting a merged
     /// scope behave like one audience. Segments and the fold cursor move too:
-    /// otherwise merging would hide the memory the merge was meant to join.
-    /// Undo only removes the alias; history stays where the merge put it.
+    /// otherwise merging would hide the memory the merge was meant to join. The
+    /// Ticket model moves with them: the old audience's Conversations,
+    /// Triggers, Tickets, Workers, cron jobs and Router queues cannot stay
+    /// behind under a name the Router no longer reads. Undo only removes the
+    /// alias; history stays where the merge put it.
     pub async fn merge_scope(&self, from: &str, into: &str) -> Result<Relabelled> {
         let from = from.trim();
         let into = into.trim();
@@ -685,6 +746,11 @@ mod tests {
     use crate::database::memory::{NewSegment, STATUS_OK};
     use crate::event::{ActorRef, Event};
     use crate::thread::{ChatDescriptor, thread_of};
+    use crate::ticket::{
+        Conversation, ConversationKind, CronJobKind, CronNotify, Mandate, MandateStrength,
+        TicketCronJob, TicketDraft, TicketKind, TicketService, TicketTargetDraft, Trigger,
+        TriggerDraft, TriggerKind, Worker, WorkerKind,
+    };
 
     async fn memory_database() -> Database {
         Database::in_memory().await.unwrap()
@@ -1013,6 +1079,141 @@ mod tests {
         assert!(
             database
                 .events_in_scope("dm:person_a", 1, 10, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_merge_moves_the_ticket_model_and_pending_router_work() {
+        let database = memory_database().await;
+        let scope = "dm:person_a";
+        let conversation = Conversation::new(
+            "conv:1",
+            "telegram",
+            "default",
+            "42",
+            ConversationKind::Dm,
+            scope,
+            1,
+        )
+        .unwrap();
+        database.save_conversation(&conversation).await.unwrap();
+        let trigger = Trigger::new(TriggerDraft::new(
+            "trig:1",
+            "conv:1",
+            scope,
+            "telegram",
+            TriggerKind::Work,
+            1,
+        ))
+        .unwrap();
+        database.save_trigger(&trigger).await.unwrap();
+        let ticket = TicketService::create(
+            TicketDraft::new("ticket:1", "Fix the bug", TicketKind::Automation, scope),
+            Mandate {
+                id: "mandate:1".to_string(),
+                ticket_id: "ticket:1".to_string(),
+                actor: "owner".to_string(),
+                source: "telegram".to_string(),
+                basis_trigger_id: Some("trig:1".to_string()),
+                scope: scope.to_string(),
+                strength: MandateStrength::Explicit,
+                policy_version: "v1".to_string(),
+                created_at: 1,
+                expires_at: None,
+            },
+            TicketTargetDraft {
+                id: "target:1".to_string(),
+                conversation_id: "conv:1".to_string(),
+                platform_thread_id: None,
+            },
+            1,
+        )
+        .unwrap();
+        database.save_ticket(&ticket).await.unwrap();
+        let worker = Worker::new(
+            "worker:1",
+            scope,
+            WorkerKind::Task,
+            "worker",
+            "Worker",
+            "agent:worker:1",
+            1,
+        );
+        database.save_worker(&worker).await.unwrap();
+        let mut job = TicketCronJob::new(
+            "cron:1",
+            "conv:1",
+            scope,
+            CronJobKind::Remind,
+            CronNotify::Always,
+            "0 9 * * *",
+            100,
+        );
+        job.prompt = Some("stand up".to_string());
+        database.save_ticket_cron_job(&job).await.unwrap();
+        database
+            .enqueue_router_event(scope, "trig:1", 1)
+            .await
+            .unwrap();
+        database
+            .enqueue_router_event("owner", "trig:1", 2)
+            .await
+            .unwrap();
+
+        let moved = database.merge_scope(scope, "owner").await.unwrap();
+        assert_eq!(moved.conversations, 1);
+        assert_eq!(moved.triggers, 1);
+        assert_eq!(moved.tickets, 1);
+        assert_eq!(moved.workers, 1);
+
+        assert_eq!(
+            database
+                .load_conversation("conv:1")
+                .await
+                .unwrap()
+                .unwrap()
+                .scope,
+            "owner"
+        );
+        assert_eq!(
+            database
+                .load_trigger("trig:1")
+                .await
+                .unwrap()
+                .unwrap()
+                .scope,
+            "owner"
+        );
+        let stored = database.load_ticket("ticket:1").await.unwrap().unwrap();
+        assert_eq!(stored.scope, "owner");
+        assert_eq!(stored.mandate.scope, "owner");
+        assert_eq!(
+            database
+                .load_worker("worker:1")
+                .await
+                .unwrap()
+                .unwrap()
+                .scope,
+            "owner"
+        );
+        assert_eq!(
+            database
+                .load_ticket_cron_job("cron:1")
+                .await
+                .unwrap()
+                .unwrap()
+                .scope,
+            "owner"
+        );
+
+        let batch = database.pending_router_batch("owner", 10).await.unwrap();
+        assert_eq!(batch.event_ids(), vec!["trig:1".to_string()]);
+        assert!(
+            database
+                .pending_router_batch(scope, 10)
                 .await
                 .unwrap()
                 .is_empty()

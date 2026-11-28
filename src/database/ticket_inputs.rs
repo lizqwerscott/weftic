@@ -33,7 +33,9 @@ impl Database {
                  CREATE INDEX IF NOT EXISTS ticket_inputs_ticket_at
                      ON ticket_inputs(ticket_id, at, id);
                  CREATE INDEX IF NOT EXISTS ticket_inputs_undelivered
-                     ON ticket_inputs(ticket_id, at, id) WHERE delivered_at IS NULL;"
+                     ON ticket_inputs(ticket_id, at, id) WHERE delivered_at IS NULL;
+                 CREATE UNIQUE INDEX IF NOT EXISTS ticket_inputs_trigger_once
+                     ON ticket_inputs(ticket_id, trigger_id) WHERE kind = 'trigger';"
             )?;
             Ok(())
         })
@@ -49,6 +51,32 @@ impl Database {
     pub async fn load_ticket_input(&self, id: &str) -> Result<Option<TicketInput>> {
         let id = id.to_string();
         self.read(move |conn| load_input(conn, &id)).await
+    }
+
+    /// The Trigger input already written for this Ticket. Attach is idempotent
+    /// even when its caller derives a different input id from fanout.
+    pub async fn ticket_input_for_trigger(
+        &self,
+        ticket_id: &str,
+        trigger_id: &str,
+    ) -> Result<Option<TicketInput>> {
+        let ticket_id = ticket_id.to_string();
+        let trigger_id = trigger_id.to_string();
+        self.read(move |conn| {
+            let raw = conn
+                .query_row(
+                    "SELECT id, ticket_id, kind, trigger_id, fanout_id, body, at,
+                            read_at, delivered_to, delivered_at, meta
+                       FROM ticket_inputs
+                      WHERE ticket_id = ?1 AND trigger_id = ?2 AND kind = 'trigger'
+                      ORDER BY at, id LIMIT 1",
+                    params![ticket_id, trigger_id],
+                    input_from_row,
+                )
+                .optional()?;
+            raw.map(input_from_raw).transpose()
+        })
+        .await
     }
 
     /// Inputs that have not been handed to an Assignment, oldest first.
@@ -103,6 +131,23 @@ impl Database {
         })
         .await
     }
+}
+
+/// The first Trigger input for this Ticket, if one was already written.
+pub(crate) fn input_for_trigger(
+    conn: &rusqlite::Connection,
+    ticket_id: &str,
+    trigger_id: &str,
+) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM ticket_inputs
+              WHERE ticket_id = ?1 AND trigger_id = ?2 AND kind = 'trigger'
+              ORDER BY at, id LIMIT 1",
+            params![ticket_id, trigger_id],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 /// Insert or update an input on an existing transaction.

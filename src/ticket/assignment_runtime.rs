@@ -7,7 +7,9 @@
 use anyhow::{Result, bail};
 
 use crate::database::Database;
-use crate::database::ticket_workers::{load_assignment, load_worker, save_assignment, save_worker};
+use crate::database::ticket_workers::{
+    end_assignment_in_conn, load_assignment, load_worker, save_assignment, save_worker,
+};
 use crate::ticket::{Assignment, AssignmentState};
 
 impl Database {
@@ -54,20 +56,7 @@ impl Database {
         let reason = reason.to_string();
         self.write(move |conn| {
             let tx = conn.transaction()?;
-            let assignment = load_assignment(&tx, &assignment_id)?
-                .ok_or_else(|| anyhow::anyhow!("assignment {assignment_id} does not exist"))?;
-            if assignment.state == AssignmentState::Ended {
-                return Ok(assignment);
-            }
-            let mut worker = load_worker(&tx, &assignment.worker_id)?.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "assignment {assignment_id} names worker {} which does not exist",
-                    assignment.worker_id
-                )
-            })?;
-            let ended = worker.end_assignment(&assignment_id, reason, now)?;
-            save_worker(&tx, &worker)?;
-            save_assignment(&tx, &ended)?;
+            let ended = end_assignment_in_conn(&tx, &assignment_id, &reason, now)?;
             tx.commit()?;
             Ok(ended)
         })

@@ -8,6 +8,7 @@
 use anyhow::{Result, bail};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::json;
+use tracing::warn;
 
 use crate::database::Database;
 use crate::event::{Event, EventId, EventOrigin, PlatformEvent, PlatformKind};
@@ -46,12 +47,35 @@ impl Database {
             bail!("event {event_id:?} has no scope");
         }
 
-        let conversation = conversation_for(platform, scope)?;
+        let mut conversation = conversation_for(platform, scope)?;
+        // A Conversation's scope is fixed when it is created. If admission now
+        // derives a different scope, the existing Conversation wins so its
+        // Threads, Tickets and outbound targets cannot split across scopes.
+        if let Some(existing) = self
+            .find_conversation(
+                &conversation.source,
+                &conversation.account,
+                &conversation.external_id,
+            )
+            .await?
+        {
+            if existing.scope != scope {
+                warn!(
+                    target: "ticket_ingest",
+                    "conversation {} is in scope {}, incoming event {} derived {}; using the conversation scope",
+                    existing.id,
+                    existing.scope,
+                    event_id.0,
+                    scope
+                );
+            }
+            conversation = existing;
+        }
         let mut trigger = trigger_for(
             platform,
             event_id,
             &conversation.id,
-            scope,
+            &conversation.scope,
             addressed,
             route,
         )?;
@@ -66,7 +90,10 @@ impl Database {
             && let ThreadResolution::Known { thread_id } = self.resolve_thread(&trigger).await?
         {
             trigger.resolve_to(&thread_id)?;
-            if self.thread_accepts_input(&thread_id, scope, false).await? {
+            if self
+                .thread_accepts_input(&thread_id, &conversation.scope, false)
+                .await?
+            {
                 trigger.kind = TriggerKind::Work;
             }
         }
@@ -97,7 +124,7 @@ impl Database {
         // Fast Path could not settle this trigger; make it durable for the
         // Router instead of relying on the in-memory call site to retry.
         if matches!(outcome.path, RoutePath::SlowPath(_)) {
-            self.enqueue_router_event(scope, &trigger.id, trigger.at)
+            self.enqueue_router_event(&conversation.scope, &trigger.id, trigger.at)
                 .await?;
         }
         Ok(Some(outcome))
@@ -418,6 +445,44 @@ mod tests {
                 .unwrap()
                 .event_ids(),
             vec!["trig:7"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_existing_conversation_keeps_its_scope() {
+        let db = Database::in_memory().await.unwrap();
+        let first = platform_event("hello", "42");
+        db.record_ingested_event(&first, EventId(1), "chat:-100", true, true)
+            .await
+            .unwrap();
+
+        let second = platform_event("again", "43");
+        let outcome = db
+            .record_ingested_event(&second, EventId(2), "owner", true, true)
+            .await
+            .unwrap();
+        assert!(outcome.is_some(), "a work trigger still routes");
+
+        let conversation = db
+            .find_conversation("telegram", "bot", "-100")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(conversation.scope, "chat:-100");
+        let trigger = db.load_trigger("trig:2").await.unwrap().unwrap();
+        assert_eq!(trigger.scope, "chat:-100");
+        assert_eq!(
+            db.pending_router_batch("chat:-100", 10)
+                .await
+                .unwrap()
+                .event_ids(),
+            vec!["trig:1".to_string(), "trig:2".to_string()]
+        );
+        assert!(
+            db.pending_router_batch("owner", 10)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 

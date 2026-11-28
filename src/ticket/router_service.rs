@@ -114,6 +114,14 @@ impl DecisionMaker for AgentDecisionMaker {
     }
 }
 
+/// How many decisions in one batch applied and how many failed. A partial
+/// failure still leaves work queued, so the scope must back off.
+#[derive(Clone, Copy, Debug, Default)]
+struct BatchProgress {
+    applied: usize,
+    failed: usize,
+}
+
 /// How a scope that failed a batch is retried.
 #[derive(Clone, Copy, Debug)]
 struct ScopeRetry {
@@ -176,9 +184,20 @@ impl TicketRouterService {
                 continue;
             }
             match self.route_scope(&scope, now).await {
-                Ok(count) => {
-                    applied += count;
-                    self.retries.lock().unwrap().remove(&scope);
+                Ok(progress) => {
+                    applied += progress.applied;
+                    if progress.failed == 0 {
+                        self.retries.lock().unwrap().remove(&scope);
+                    } else {
+                        let retry = self.record_failure(&scope, now);
+                        warn!(
+                            target: "ticket_router",
+                            "scope {scope} left {} decision(s) queued after {} failure(s), next retry in {}s",
+                            progress.failed,
+                            retry.failures,
+                            (retry.retry_at - now) / 1000
+                        );
+                    }
                 }
                 Err(error) => {
                     let retry = self.record_failure(&scope, now);
@@ -231,13 +250,13 @@ impl TicketRouterService {
         }
     }
 
-    async fn route_scope(&self, scope: &str, now: i64) -> Result<usize> {
+    async fn route_scope(&self, scope: &str, now: i64) -> Result<BatchProgress> {
         let batch = self
             .database
             .pending_router_batch(scope, self.batch_limit)
             .await?;
         if batch.is_empty() {
-            return Ok(0);
+            return Ok(BatchProgress::default());
         }
         let tickets = self
             .database
@@ -263,7 +282,10 @@ impl TicketRouterService {
                 failure.error
             );
         }
-        Ok(outcome.applied)
+        Ok(BatchProgress {
+            applied: outcome.applied,
+            failed: outcome.failures.len(),
+        })
     }
 }
 
@@ -501,6 +523,27 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_decision_backs_off_instead_of_hot_looping() {
+        let db = Arc::new(queued().await);
+        let maker = Arc::new(SequenceMaker::new(vec![
+            Ok(r#"{"decisions":[{"action":"attach","ticket_id":"missing","thread":{"mode":"new"},"event_ids":["m1"]}]}"#.to_string()),
+            Ok(r#"{"decisions":[{"action":"ignore","event_ids":["m1"]}]}"#.to_string()),
+        ]));
+        let router = service(&db, maker.clone())
+            .with_scope_retry(Duration::from_secs(1), Duration::from_secs(10));
+
+        assert_eq!(router.run_once_at(1_000).await.unwrap(), 0);
+        assert_eq!(maker.calls(), 1);
+        // The model call succeeded but its only decision failed. The scope
+        // must wait for the backoff window, not call the model again at 1 Hz.
+        assert_eq!(router.run_once_at(1_500).await.unwrap(), 0);
+        assert_eq!(maker.calls(), 1);
+
+        assert_eq!(router.run_once_at(2_000).await.unwrap(), 1);
+        assert_eq!(maker.calls(), 2);
     }
 
     #[test]

@@ -89,7 +89,8 @@ pub(crate) fn set_trigger_thread(
     thread_id: &str,
 ) -> Result<bool> {
     let changed = conn.execute(
-        "UPDATE triggers SET thread_id = ?2 WHERE id = ?1",
+        "UPDATE triggers SET thread_id = ?2
+          WHERE id = ?1 AND (thread_id IS NULL OR thread_id = ?2)",
         params![id, thread_id],
     )?;
     Ok(changed > 0)
@@ -447,8 +448,8 @@ fn save_message_ref_row(conn: &rusqlite::Connection, reference: &MessageRef) -> 
              (conversation_id, external_message_id, thread_id, ticket_id, direction, at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(conversation_id, external_message_id) DO UPDATE SET
-             thread_id = excluded.thread_id,
-             ticket_id = excluded.ticket_id",
+             thread_id = COALESCE(excluded.thread_id, message_refs.thread_id),
+             ticket_id = COALESCE(excluded.ticket_id, message_refs.ticket_id)",
         params![
             reference.conversation_id,
             reference.external_message_id,

@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 
 use crate::database::Database;
 use crate::database::router_pending::enqueue_router_item;
-use crate::database::ticket_workers::{load_assignment, save_report};
+use crate::database::ticket_workers::{end_assignment_in_conn, load_assignment, save_report};
 use crate::database::tickets::save_ticket_graph;
 use crate::ticket::{Report, ReportState, TicketEnd, TicketService};
 
@@ -55,6 +55,9 @@ impl Database {
                 save_ticket_graph(&tx, &ticket)?;
             }
             save_report(&tx, &report)?;
+            if ended.is_some() {
+                end_assignment_in_conn(&tx, &report.assignment_id, "ticket_ended", now)?;
+            }
             // Visible reports wait for the Router in the same transaction, so a
             // crash cannot leave a Report that nobody will ever relay.
             if report.should_relay() {
@@ -185,6 +188,10 @@ mod tests {
         );
         assert!(db.load_report("r1").await.unwrap().is_some());
         assert!(db.load_ticket("t1").await.unwrap().unwrap().is_ended());
+        assert_eq!(
+            db.load_assignment("a1").await.unwrap().unwrap().state,
+            crate::ticket::AssignmentState::Ended
+        );
         assert_eq!(
             db.pending_router_batch("chat:1", 10)
                 .await

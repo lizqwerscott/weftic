@@ -45,6 +45,23 @@ impl Database {
                     trigger.scope
                 );
             }
+            let conversation = self
+                .load_conversation(&trigger.conversation_id)
+                .await?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "message trigger {} names conversation {} which does not exist",
+                        trigger.id,
+                        trigger.conversation_id
+                    )
+                })?;
+            if conversation.scope != scope {
+                bail!(
+                    "message conversation {} belongs to scope {}, not {scope}",
+                    conversation.id,
+                    conversation.scope
+                );
+            }
             match &conversation_id {
                 Some(existing) if existing != &trigger.conversation_id => bail!(
                     "message events span conversations {existing} and {}",
@@ -123,46 +140,64 @@ impl Database {
             }
         }
 
-        let shared_trigger = reports
-            .iter()
-            .filter_map(|report| report.trigger_id.as_deref())
-            .collect::<std::collections::BTreeSet<_>>();
-        let shared_trigger = if reports.iter().all(|report| report.trigger_id.is_some())
-            && shared_trigger.len() == 1
-        {
-            shared_trigger.iter().next().copied()
-        } else {
-            None
-        };
-
-        let (conversation_id, platform_thread_id) = if let Some(target_id) = target_id {
-            let ticket = tickets.values().next().expect("reports have a ticket");
-            let target = ticket
-                .targets
-                .iter()
-                .find(|target| target.id == target_id)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "message target {target_id} is not a target of ticket {}",
-                        ticket.id
-                    )
-                })?;
-            (
-                target.conversation_id.clone(),
-                target.platform_thread_id.clone(),
-            )
-        } else if let Some(trigger_id) = shared_trigger {
-            match triggers.get(trigger_id) {
-                Some(trigger) => (trigger.conversation_id.clone(), None),
-                None => origin_target(tickets.values().next().expect("reports have a ticket"))?,
+        // Resolve each Report's own destination first. Reports in one
+        // decision must converge on one Conversation; falling back to the
+        // first Ticket's origin would silently send a cross-conversation
+        // Report to the wrong chat.
+        let mut destinations: Vec<(String, Option<String>)> = Vec::new();
+        for report in &reports {
+            let destination = if let Some(target_id) = target_id {
+                let ticket = tickets.values().next().expect("reports have a ticket");
+                let target = ticket
+                    .targets
+                    .iter()
+                    .find(|target| target.id == target_id)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "message target {target_id} is not a target of ticket {}",
+                            ticket.id
+                        )
+                    })?;
+                (
+                    target.conversation_id.clone(),
+                    target.platform_thread_id.clone(),
+                )
+            } else if let Some(trigger) = report
+                .trigger_id
+                .as_deref()
+                .and_then(|trigger_id| triggers.get(trigger_id))
+            {
+                (trigger.conversation_id.clone(), None)
+            } else {
+                let ticket = tickets.get(&report.ticket_id).expect("report has a ticket");
+                origin_target(ticket)?
+            };
+            if !destinations.contains(&destination) {
+                destinations.push(destination);
             }
-        } else if tickets.len() == 1 {
-            origin_target(tickets.values().next().expect("reports have a ticket"))?
-        } else {
-            bail!(
-                "message reports span tickets and have no shared trigger; give target_id or split the decision"
-            );
+        }
+        let (conversation_id, platform_thread_id) = match destinations.as_slice() {
+            [destination] => destination.clone(),
+            [first, second, ..] => bail!(
+                "message reports span conversations {} and {}; split the decision or give target_id",
+                first.0,
+                second.0
+            ),
+            [] => bail!("message decision must name at least one report"),
         };
+        let conversation = self
+            .load_conversation(&conversation_id)
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!("message target conversation {conversation_id} does not exist")
+            })?;
+        if conversation.scope != scope {
+            bail!(
+                "message target conversation {} belongs to scope {}, not {scope}",
+                conversation.id,
+                conversation.scope
+            );
+        }
 
         let thread_id = self
             .report_thread(&triggers, &conversation_id, target_id, &tickets)
@@ -192,7 +227,7 @@ impl Database {
                 .thread_in_conversation(&thread_id, conversation_id)
                 .await;
         }
-        if target_id.is_some() {
+        if target_id.is_some() || tickets.len() > 1 {
             return Ok(None);
         }
         let Some(ticket) = tickets.values().next() else {
@@ -516,7 +551,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(
-            "message reports span tickets and have no shared trigger; give target_id or split the decision",
+            "message reports span conversations c-1 and c-2; split the decision or give target_id",
             error.to_string()
         );
     }

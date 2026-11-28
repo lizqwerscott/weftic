@@ -159,6 +159,7 @@ impl Database {
                    JOIN workers w ON w.id = a.worker_id
                   WHERE t.ended_at IS NULL
                     AND w.lifecycle = 'active'
+                    AND w.scope = t.scope
                     AND a.state IN ('pending', 'running')
                     AND EXISTS (
                         SELECT 1 FROM ticket_inputs i
@@ -225,7 +226,9 @@ impl Database {
             Some(assignment) => self.load_worker(&assignment.worker_id).await?,
             None => None,
         }
-        .filter(|worker| worker.lifecycle != WorkerLifecycle::Closed);
+        .filter(|worker| {
+            worker.lifecycle != WorkerLifecycle::Closed && worker.scope == ticket.scope
+        });
         if let Some(candidate) = &worker
             && let Some(active) = candidate.active_assignment()
             && active.ticket_id != ticket_id
@@ -481,6 +484,31 @@ pub(crate) fn load_worker(conn: &Connection, id: &str) -> Result<Option<Worker>>
         worker.attach_active_assignment(assignment);
     }
     Ok(Some(worker))
+}
+
+/// End an Assignment and release its Worker inside an existing transaction.
+/// Returns the already-ended Assignment unchanged.
+pub(crate) fn end_assignment_in_conn(
+    conn: &Connection,
+    assignment_id: &str,
+    reason: &str,
+    now: i64,
+) -> Result<Assignment> {
+    let assignment = load_assignment(conn, assignment_id)?
+        .ok_or_else(|| anyhow::anyhow!("assignment {assignment_id} does not exist"))?;
+    if assignment.state == AssignmentState::Ended {
+        return Ok(assignment);
+    }
+    let mut worker = load_worker(conn, &assignment.worker_id)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "assignment {assignment_id} names worker {} which does not exist",
+            assignment.worker_id
+        )
+    })?;
+    let ended = worker.end_assignment(assignment_id, reason, now)?;
+    save_worker(conn, &worker)?;
+    save_assignment(conn, &ended)?;
+    Ok(ended)
 }
 
 pub(crate) fn save_assignment(conn: &Connection, assignment: &Assignment) -> Result<()> {

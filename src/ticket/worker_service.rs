@@ -198,17 +198,18 @@ impl TicketWorkerService {
         if inputs.is_empty() {
             return Ok(false);
         }
-        for input in &inputs {
-            self.database
-                .mark_ticket_input_delivered(&input.id, &assignment.id, now)
-                .await?;
-        }
         if let Err(error) = self.runner.run(&ticket, &worker, &inputs).await {
             self.record_failure(&assignment, &error.to_string(), now)
                 .await;
             return Err(error);
         }
+        // Mark only after a successful turn: a crash between delivery and the
+        // report leaves the input undelivered, so the next claim retries it
+        // instead of losing it forever.
         for input in &inputs {
+            self.database
+                .mark_ticket_input_delivered(&input.id, &assignment.id, now)
+                .await?;
             self.database.mark_ticket_input_read(&input.id, now).await?;
         }
         let ticket = self
