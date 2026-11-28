@@ -1,7 +1,8 @@
 //! The Slow Path decision contract.
 //!
-//! The host's internal decision contract: the Router stages action tool calls,
-//! the host serializes them as `decisions[]`. Parsing and
+//! The internal decision contract shared by action tools, replay and tests.
+//! The live Router executes each action immediately; this type validates one
+//! decision and the optional batch coverage used by `apply_decisions`. Parsing and
 //! validation live here, away from the database and the model, so a malformed
 //! answer is rejected before any write. Coverage is checked separately against
 //! the exact set of events and reports in the batch.
@@ -259,7 +260,7 @@ fn reject_text_and_target(decision: &RouterDecision) -> Result<()> {
     Ok(())
 }
 
-/// A parsed internal `decisions[]` set.
+/// A parsed internal decision set (used by replay and the legacy test maker).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionSet {
     pub decisions: Vec<RouterDecision>,

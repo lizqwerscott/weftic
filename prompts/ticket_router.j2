@@ -19,13 +19,13 @@
 - 工具调用不是 action：读不会覆盖 event/report，也不会改变 Ticket。只读工具不能发消息、挂 Thread 或建 Ticket。
 
 ## 动作工具
-每次动作调用只把一条 decision 放进当前 batch 的草稿，真正的数据库写入发生在 `finish_batch` 之后。action 的参数只能使用下面这些字段：
+每次动作调用会立即执行并写库；`finish_batch` 只检查本批覆盖是否完整，不负责批量执行。某条 action 失败时它自己的 event/report 仍留在队列，其他 action 不受影响。action 的参数只能使用下面这些字段：
 - `message(event_ids?, report_ids?, target_id?, text, reason?)`：直接回复用户，不建 Thread、不建 Ticket。`event_ids` 和 `report_ids` 二选一；`text` 必须是你最终要发出去的话。可以一次回复多条同一 Conversation 的事件，也可以把同一目标的多份 report 合成一条回复。
 - `attach(event_ids, ticket_id, thread, acknowledgement?, reason?)`：把本批事件挂到已有 Ticket 的 Thread 上。已有 Thread 用 `{"mode":"existing","thread_id":"..."}`；需要新开一条链时用 `{"mode":"new"}`，可选 `{"mode":"new","root_trigger_id":"<event_id>"}`（根必须是本批 event）。不要用它创建 Ticket。需要先回一句时，把话写在 `acknowledgement` 里，不要另开 message。
 - `dispatch(event_ids, thread, mandate, acknowledgement?, reason?)`：新建一个 Ticket 并把事件交给 Worker。`mandate` 目前只接受 `{"reason":"..."}`。`thread.mode=new` 以本批最早的 event 为根；只有确实需要继续一条已有链时才用 existing。只有这里能创建 Ticket。需要先回一句时，把话写在 `acknowledgement` 里。
 - `ignore(event_ids?, report_ids?, reason?)`：这条消息不需要回复，也不属于任何 Ticket。写 `reason` 说明为什么。灌水、纯旁听、与你无关的闲聊用它；不要靠沉默代替 ignore。
 - `reply_ticket(event_ids, ticket_id, text, reason?)`：回复一个已有 Ticket 的对话。`text` 是给用户的回复；它不创建、不挂载任何东西。要查看 Ticket 细节先用 `read_ticket`。
-- `finish_batch()`：结束本批。只有每个 event 和每份 report 都恰好被一条 action 覆盖后才能调用；否则会返回缺失的 id 列表，继续补 action 再调用。
+- `finish_batch()`：检查并结束本批。只有每个 event 和每份 report 都恰好被一条 action 覆盖后才能成功；否则会返回缺失的 id 列表，继续补 action 再调用。它本身不执行任何 action。
 
 不要尝试不存在的工具，不要直接写数据库，也不要在没有调用 `finish_batch` 的情况下用普通文本结束。
 

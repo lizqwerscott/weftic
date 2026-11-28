@@ -37,7 +37,7 @@ pub mod trigger;
 pub mod worker;
 pub mod worker_service;
 
-pub use action_tools::{RouterDraft, action_tools};
+pub use action_tools::{RouterTurn, action_tools};
 pub use attach::AttachRequest;
 pub use batch::RouterBatch;
 pub use context::{ContextRole, ContextTurn, ConversationContext};
@@ -56,8 +56,8 @@ pub use report::{Report, ReportState};
 pub use resolve::{ThreadResolution, UnresolvedReason};
 pub use router::{RouteOutcome, RoutePath, SlowPathReason};
 pub use router_service::{
-    AgentDecisionMaker, DecisionFuture, DecisionMaker, TicketRouterService, clean_decision_json,
-    ticket_router_scope, ticket_router_session_key,
+    AgentDecisionMaker, DecisionFuture, DecisionMaker, DecisionResult, TicketRouterService,
+    clean_decision_json, ticket_router_scope, ticket_router_session_key,
 };
 pub use subscription::{InputPolicy, Subscription, SubscriptionMode};
 pub use thread::{Thread, ThreadKind, reply_chain_id, source_thread_id};

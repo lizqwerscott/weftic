@@ -59,43 +59,46 @@ pub async fn apply_decisions(
         ..AppliedBatch::default()
     };
     for (index, decision) in decisions.decisions.iter().enumerate() {
-        match apply_one(database, batch, decision, outbound, now).await {
-            Ok(()) => {
-                database
-                    .record_route_decision(RouteDecisionWrite {
-                        batch_id: &batch_id,
-                        decision_index: index,
-                        scope: &batch.scope,
-                        decision,
-                        error: None,
-                        applied: true,
-                        now,
-                    })
-                    .await?;
-                applied.applied += 1;
-            }
-            Err(error) => {
-                let error = format!("{error:#}");
-                database
-                    .record_route_decision(RouteDecisionWrite {
-                        batch_id: &batch_id,
-                        decision_index: index,
-                        scope: &batch.scope,
-                        decision,
-                        error: Some(&error),
-                        applied: false,
-                        now,
-                    })
-                    .await?;
-                applied.failures.push(DecisionFailure {
-                    index,
-                    action: decision.action,
-                    error,
-                });
-            }
+        match apply_decision(database, batch, decision, outbound, &batch_id, index, now).await {
+            Ok(()) => applied.applied += 1,
+            Err(error) => applied.failures.push(DecisionFailure {
+                index,
+                action: decision.action,
+                error: format!("{error:#}"),
+            }),
         }
     }
     Ok(applied)
+}
+
+/// Apply and audit one decision without a batch-level coverage precheck.
+///
+/// Used by the action tools: each tool call is its own decision and its own
+/// transaction. A failure is recorded as a failed route decision and leaves
+/// the covered event/report queued for a later attempt.
+pub async fn apply_decision(
+    database: &Database,
+    batch: &RouterBatch,
+    decision: &RouterDecision,
+    outbound: &dyn RouterOutbound,
+    batch_id: &str,
+    index: usize,
+    now: i64,
+) -> Result<()> {
+    let result = apply_one(database, batch, decision, outbound, now).await;
+    let error = result.as_ref().err().map(|error| format!("{error:#}"));
+    database
+        .record_route_decision(RouteDecisionWrite {
+            batch_id,
+            decision_index: index,
+            scope: &batch.scope,
+            decision,
+            error: error.as_deref(),
+            applied: error.is_none(),
+            now,
+        })
+        .await?;
+    result
 }
 
 async fn apply_one(
@@ -548,7 +551,7 @@ fn title_from(trigger: &Trigger) -> String {
     }
 }
 
-fn next_batch_id(scope: &str, now: i64) -> String {
+pub(crate) fn next_batch_id(scope: &str, now: i64) -> String {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     format!("route:{scope}:{now}:{sequence}")

@@ -1,48 +1,72 @@
 //! Session-only action tools for the Ticket Router.
 //!
-//! A Router turn is a tool-calling session. These tools do not write the
-//! database: they stage one `RouterDecision` at a time and mark its events /
-//! reports covered. `finish_batch` is the only way to end the turn, and it
-//! refuses to finish while anything is uncovered. The staged decisions are
-//! then handed to the normal `apply_decisions` path, so audit, idempotency and
-//! per-decision transactions stay in one place.
+//! A Router turn is a normal tool-calling session. Each action tool applies one
+//! `RouterDecision` immediately through `apply_decision`, which records the
+//! audit row and removes the covered items from `router_pending`; the tool then
+//! marks its events / reports covered. `finish_batch` only checks that the
+//! batch is complete. A model that stops early leaves applied work applied and
+//! the rest queued, like any other tool loop.
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
 
+use crate::database::Database;
 use crate::permissions::ToolGroup;
 use crate::ticket::{
-    MandateIntent, RouterBatch, RouterDecision, ThreadChoice, decision::RouterAction,
+    AppliedBatch, DecisionFailure, MandateIntent, RouterBatch, RouterDecision, RouterOutbound,
+    ThreadChoice,
+    decision::RouterAction,
+    decision_runtime::{apply_decision, next_batch_id},
 };
 use crate::tools::{BoxedFuture, DynTool, Tool, ToolContext};
 
-/// Decisions staged by the current Router turn, plus the batch ids they cover.
-#[derive(Debug)]
-pub struct RouterDraft {
+/// The current Router turn. Action tools apply their decision immediately and
+/// only then mark its events/reports covered; finish_batch checks that the
+/// batch is complete. A model that stops early leaves already-applied items
+/// applied and the rest queued, which matches a normal tool loop.
+pub struct RouterTurn {
     batch: RouterBatch,
     batch_events: BTreeSet<String>,
     batch_reports: BTreeSet<String>,
+    batch_id: String,
+    database: Arc<Database>,
+    outbound: Arc<dyn RouterOutbound>,
+    now: i64,
     inner: Mutex<DraftInner>,
 }
 
 #[derive(Debug, Default)]
 struct DraftInner {
-    decisions: Vec<RouterDecision>,
     covered_events: BTreeSet<String>,
     covered_reports: BTreeSet<String>,
+    reserved_events: BTreeSet<String>,
+    reserved_reports: BTreeSet<String>,
+    failures: Vec<DecisionFailure>,
+    applied: usize,
+    next_index: usize,
     finished: bool,
 }
 
-impl RouterDraft {
-    pub fn new(batch: RouterBatch) -> Self {
+impl RouterTurn {
+    pub fn new(
+        batch: RouterBatch,
+        database: Arc<Database>,
+        outbound: Arc<dyn RouterOutbound>,
+        now: i64,
+    ) -> Self {
         Self {
             batch_events: batch.event_ids().into_iter().collect(),
             batch_reports: batch.report_ids().into_iter().collect(),
+            batch_id: next_batch_id(&batch.scope, now),
             batch,
+            database,
+            outbound,
+            now,
             inner: Mutex::new(DraftInner::default()),
         }
     }
@@ -51,50 +75,96 @@ impl RouterDraft {
         &self.batch
     }
 
-    /// Stage one decision, checking batch membership and coverage first.
-    pub fn stage(&self, decision: RouterDecision) -> Result<usize> {
+    /// Apply one decision and mark its ids covered on success.
+    pub async fn apply(&self, decision: RouterDecision) -> Result<usize> {
         decision.validate()?;
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| anyhow::anyhow!("router draft lock poisoned"))?;
-        if inner.finished {
-            bail!("the batch is already finished");
-        }
-        for id in &decision.event_ids {
-            if !self.batch_events.contains(id) {
-                bail!("event {id} is not in this batch");
+        let index = {
+            let mut inner = self.inner.lock().await;
+            if inner.finished {
+                bail!("the batch is already finished");
             }
-            if inner.covered_events.contains(id) {
-                bail!("event {id} is already covered");
+            for id in &decision.event_ids {
+                if !self.batch_events.contains(id) {
+                    bail!("event {id} is not in this batch");
+                }
+                if inner.covered_events.contains(id) {
+                    bail!("event {id} is already covered");
+                }
+                if inner.reserved_events.contains(id) {
+                    bail!("event {id} is being applied");
+                }
             }
-        }
-        for id in &decision.report_ids {
-            if !self.batch_reports.contains(id) {
-                bail!("report {id} is not in this batch");
+            for id in &decision.report_ids {
+                if !self.batch_reports.contains(id) {
+                    bail!("report {id} is not in this batch");
+                }
+                if inner.covered_reports.contains(id) {
+                    bail!("report {id} is already covered");
+                }
+                if inner.reserved_reports.contains(id) {
+                    bail!("report {id} is being applied");
+                }
             }
-            if inner.covered_reports.contains(id) {
-                bail!("report {id} is already covered");
-            }
-        }
+            inner
+                .reserved_events
+                .extend(decision.event_ids.iter().cloned());
+            inner
+                .reserved_reports
+                .extend(decision.report_ids.iter().cloned());
+            let index = inner.next_index;
+            inner.next_index += 1;
+            index
+        };
+
+        let result = apply_decision(
+            &self.database,
+            &self.batch,
+            &decision,
+            self.outbound.as_ref(),
+            &self.batch_id,
+            index,
+            self.now,
+        )
+        .await;
+
+        let mut inner = self.inner.lock().await;
         inner
-            .covered_events
-            .extend(decision.event_ids.iter().cloned());
+            .reserved_events
+            .retain(|id| !decision.event_ids.contains(id));
         inner
-            .covered_reports
-            .extend(decision.report_ids.iter().cloned());
-        inner.decisions.push(decision);
-        Ok(inner.decisions.len())
+            .reserved_reports
+            .retain(|id| !decision.report_ids.contains(id));
+        match result {
+            Ok(()) => {
+                inner
+                    .covered_events
+                    .extend(decision.event_ids.iter().cloned());
+                inner
+                    .covered_reports
+                    .extend(decision.report_ids.iter().cloned());
+                inner.applied += 1;
+                Ok(inner.applied)
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                inner.failures.push(DecisionFailure {
+                    index,
+                    action: decision.action,
+                    error: message,
+                });
+                Err(error)
+            }
+        }
     }
 
-    /// Finish the batch. Every event and report must be covered exactly once.
-    pub fn finish(&self) -> Result<usize> {
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| anyhow::anyhow!("router draft lock poisoned"))?;
+    /// Finish the turn. Every event and report must be covered exactly once.
+    pub async fn finish(&self) -> Result<usize> {
+        let mut inner = self.inner.lock().await;
         if inner.finished {
-            return Ok(inner.decisions.len());
+            return Ok(inner.applied);
+        }
+        if !inner.reserved_events.is_empty() || !inner.reserved_reports.is_empty() {
+            bail!("actions are still being applied; finish after they return");
         }
         let missing_events: Vec<&String> = self
             .batch_events
@@ -118,67 +188,29 @@ impl RouterDraft {
             bail!("batch is not covered: missing events [{events}], missing reports [{reports}]");
         }
         inner.finished = true;
-        Ok(inner.decisions.len())
+        Ok(inner.applied)
     }
 
-    /// The JSON contract consumed by `DecisionSet::parse`.
-    pub fn finished_json(&self) -> Result<String> {
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|_| anyhow::anyhow!("router draft lock poisoned"))?;
-        if !inner.finished {
-            bail!("finish_batch was not called");
-        }
-        let decisions: Vec<Value> = inner.decisions.iter().map(decision_json).collect();
-        Ok(json!({"decisions": decisions}).to_string())
-    }
-}
-
-fn decision_json(decision: &RouterDecision) -> Value {
-    let mut object = Map::new();
-    object.insert("action".into(), json!(decision.action.as_str()));
-    if !decision.event_ids.is_empty() {
-        object.insert("event_ids".into(), json!(decision.event_ids));
-    }
-    if !decision.report_ids.is_empty() {
-        object.insert("report_ids".into(), json!(decision.report_ids));
-    }
-    if let Some(ticket_id) = &decision.ticket_id {
-        object.insert("ticket_id".into(), json!(ticket_id));
-    }
-    if let Some(thread) = &decision.thread {
-        let thread = match thread {
-            ThreadChoice::New { root_trigger_id } => match root_trigger_id {
-                Some(root) => json!({"mode": "new", "root_trigger_id": root}),
-                None => json!({"mode": "new"}),
+    /// The applied/failed summary for the service and the transcript.
+    pub async fn outcome(&self) -> (AppliedBatch, bool) {
+        let inner = self.inner.lock().await;
+        (
+            AppliedBatch {
+                batch_id: self.batch_id.clone(),
+                applied: inner.applied,
+                failures: if inner.finished {
+                    Vec::new()
+                } else {
+                    inner.failures.clone()
+                },
             },
-            ThreadChoice::Existing(thread_id) => {
-                json!({"mode": "existing", "thread_id": thread_id})
-            }
-        };
-        object.insert("thread".into(), thread);
+            inner.finished,
+        )
     }
-    if let Some(target_id) = &decision.target_id {
-        object.insert("target_id".into(), json!(target_id));
-    }
-    if let Some(text) = &decision.text {
-        object.insert("text".into(), json!(text));
-    }
-    if let Some(acknowledgement) = &decision.acknowledgement {
-        object.insert("acknowledgement".into(), json!(acknowledgement));
-    }
-    if let Some(mandate) = &decision.mandate {
-        object.insert("mandate".into(), json!({"reason": mandate.reason}));
-    }
-    if let Some(reason) = &decision.reason {
-        object.insert("reason".into(), json!(reason));
-    }
-    Value::Object(object)
 }
 
 /// Build the per-turn action tools. All share the same draft.
-pub fn action_tools(draft: Arc<RouterDraft>) -> Vec<Arc<dyn DynTool>> {
+pub fn action_tools(draft: Arc<RouterTurn>) -> Vec<Arc<dyn DynTool>> {
     vec![
         Arc::new(MessageAction {
             draft: draft.clone(),
@@ -199,7 +231,7 @@ pub fn action_tools(draft: Arc<RouterDraft>) -> Vec<Arc<dyn DynTool>> {
     ]
 }
 
-fn check_scope(draft: &RouterDraft, ctx: &ToolContext) -> Result<()> {
+fn check_scope(draft: &RouterTurn, ctx: &ToolContext) -> Result<()> {
     if ctx.scope != draft.batch.scope {
         bail!(
             "this batch belongs to scope {}, not {}",
@@ -210,9 +242,9 @@ fn check_scope(draft: &RouterDraft, ctx: &ToolContext) -> Result<()> {
     Ok(())
 }
 
-fn staged(draft: &RouterDraft, decision: RouterDecision) -> Result<String> {
-    let count = draft.stage(decision)?;
-    Ok(json!({"ok": true, "decisions": count}).to_string())
+async fn applied(draft: &RouterTurn, decision: RouterDecision) -> Result<String> {
+    let count = draft.apply(decision).await?;
+    Ok(json!({"ok": true, "applied": count}).to_string())
 }
 
 #[derive(Deserialize)]
@@ -273,7 +305,7 @@ struct MessageArgs {
 }
 
 struct MessageAction {
-    draft: Arc<RouterDraft>,
+    draft: Arc<RouterTurn>,
 }
 
 impl Tool for MessageAction {
@@ -307,7 +339,7 @@ impl Tool for MessageAction {
     fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
             check_scope(&self.draft, &ctx)?;
-            staged(
+            applied(
                 &self.draft,
                 RouterDecision {
                     action: RouterAction::Message,
@@ -322,6 +354,7 @@ impl Tool for MessageAction {
                     reason: args.reason,
                 },
             )
+            .await
         })
     }
 }
@@ -339,7 +372,7 @@ struct AttachArgs {
 }
 
 struct AttachAction {
-    draft: Arc<RouterDraft>,
+    draft: Arc<RouterTurn>,
 }
 
 impl Tool for AttachAction {
@@ -382,7 +415,7 @@ impl Tool for AttachAction {
     fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
             check_scope(&self.draft, &ctx)?;
-            staged(
+            applied(
                 &self.draft,
                 RouterDecision {
                     action: RouterAction::Attach,
@@ -397,6 +430,7 @@ impl Tool for AttachAction {
                     reason: args.reason,
                 },
             )
+            .await
         })
     }
 }
@@ -414,7 +448,7 @@ struct DispatchArgs {
 }
 
 struct DispatchAction {
-    draft: Arc<RouterDraft>,
+    draft: Arc<RouterTurn>,
 }
 
 impl Tool for DispatchAction {
@@ -461,7 +495,7 @@ impl Tool for DispatchAction {
     fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
             check_scope(&self.draft, &ctx)?;
-            staged(
+            applied(
                 &self.draft,
                 RouterDecision {
                     action: RouterAction::Dispatch,
@@ -478,6 +512,7 @@ impl Tool for DispatchAction {
                     reason: args.reason,
                 },
             )
+            .await
         })
     }
 }
@@ -494,7 +529,7 @@ struct IgnoreArgs {
 }
 
 struct IgnoreAction {
-    draft: Arc<RouterDraft>,
+    draft: Arc<RouterTurn>,
 }
 
 impl Tool for IgnoreAction {
@@ -525,7 +560,7 @@ impl Tool for IgnoreAction {
     fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
             check_scope(&self.draft, &ctx)?;
-            staged(
+            applied(
                 &self.draft,
                 RouterDecision {
                     action: RouterAction::Ignore,
@@ -540,6 +575,7 @@ impl Tool for IgnoreAction {
                     reason: args.reason,
                 },
             )
+            .await
         })
     }
 }
@@ -555,7 +591,7 @@ struct ReplyTicketArgs {
 }
 
 struct ReplyTicketAction {
-    draft: Arc<RouterDraft>,
+    draft: Arc<RouterTurn>,
 }
 
 impl Tool for ReplyTicketAction {
@@ -588,7 +624,7 @@ impl Tool for ReplyTicketAction {
     fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
             check_scope(&self.draft, &ctx)?;
-            staged(
+            applied(
                 &self.draft,
                 RouterDecision {
                     action: RouterAction::ReplyTicket,
@@ -603,6 +639,7 @@ impl Tool for ReplyTicketAction {
                     reason: args.reason,
                 },
             )
+            .await
         })
     }
 }
@@ -612,7 +649,7 @@ impl Tool for ReplyTicketAction {
 struct FinishArgs {}
 
 struct FinishAction {
-    draft: Arc<RouterDraft>,
+    draft: Arc<RouterTurn>,
 }
 
 impl Tool for FinishAction {
@@ -625,7 +662,7 @@ impl Tool for FinishAction {
     }
 
     fn system_description(&self) -> &str {
-        "Call finish_batch once every event and report has exactly one action. It is the only way to end the turn."
+        "Call finish_batch when every event and report has exactly one action. It checks coverage; it does not execute actions."
     }
 
     fn parameters(&self) -> Value {
@@ -639,8 +676,8 @@ impl Tool for FinishAction {
     fn call<'a>(&'a self, _args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
             check_scope(&self.draft, &ctx)?;
-            let count = self.draft.finish()?;
-            Ok(json!({"ok": true, "finished": true, "decisions": count}).to_string())
+            let count = self.draft.finish().await?;
+            Ok(json!({"ok": true, "finished": true, "applied": count}).to_string())
         })
     }
 }
@@ -650,8 +687,22 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    use crate::ticket::{DecisionSet, RouterBatch, Trigger, TriggerDraft, TriggerKind};
+    use crate::channel::sender::SentMessage;
+    use crate::ticket::outbound::OutboundFuture;
+    use crate::ticket::{RouterBatch, Trigger, TriggerDraft, TriggerKind};
     use crate::tools::test_context;
+
+    struct FakeOutbound;
+
+    impl RouterOutbound for FakeOutbound {
+        fn send<'a>(
+            &'a self,
+            _conversation_id: &'a str,
+            _text: &'a str,
+        ) -> OutboundFuture<'a, anyhow::Result<SentMessage>> {
+            Box::pin(async move { Ok(SentMessage::new("sent")) })
+        }
+    }
 
     fn batch(scope: &str, events: &[&str]) -> RouterBatch {
         let events = events
@@ -670,6 +721,11 @@ mod tests {
             events,
             reports: Vec::new(),
         }
+    }
+
+    async fn draft(batch: RouterBatch) -> Arc<RouterTurn> {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        Arc::new(RouterTurn::new(batch, database, Arc::new(FakeOutbound), 10))
     }
 
     fn ctx(scope: &str) -> ToolContext {
@@ -691,7 +747,7 @@ mod tests {
 
     #[tokio::test]
     async fn finish_reports_every_uncovered_id() {
-        let draft = Arc::new(RouterDraft::new(batch("chat:1", &["m1", "m2"])));
+        let draft = draft(batch("chat:1", &["m1", "m2"])).await;
         let tools = action_tools(draft.clone());
         let error = tool(&tools, "finish_batch")
             .call_json(json!({}), ctx("chat:1"))
@@ -705,82 +761,113 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn actions_cover_the_batch_before_finishing() {
-        let draft = Arc::new(RouterDraft::new(batch("chat:1", &["m1", "m2"])));
+    async fn actions_apply_immediately_and_then_finish() {
+        let draft = draft(batch("chat:1", &["m1", "m2"])).await;
         let tools = action_tools(draft.clone());
 
-        let message = tool(&tools, "message")
-            .call_json(json!({"event_ids": ["m1"], "text": "hi"}), ctx("chat:1"))
+        let first = tool(&tools, "ignore")
+            .call_json(
+                json!({"event_ids": ["m1"], "reason": "noise"}),
+                ctx("chat:1"),
+            )
             .await
             .unwrap();
-        assert_eq!(message, r#"{"decisions":1,"ok":true}"#);
+        assert_eq!(first, r#"{"applied":1,"ok":true}"#);
+        let (outcome, finished) = draft.outcome().await;
+        assert_eq!(outcome.applied, 1);
+        assert!(!finished);
 
-        let ignore = tool(&tools, "ignore")
+        let second = tool(&tools, "ignore")
             .call_json(
                 json!({"event_ids": ["m2"], "reason": "noise"}),
                 ctx("chat:1"),
             )
             .await
             .unwrap();
-        assert_eq!(ignore, r#"{"decisions":2,"ok":true}"#);
+        assert_eq!(second, r#"{"applied":2,"ok":true}"#);
 
         let finish = tool(&tools, "finish_batch")
             .call_json(json!({}), ctx("chat:1"))
             .await
             .unwrap();
-        assert_eq!(finish, r#"{"decisions":2,"finished":true,"ok":true}"#);
-
-        let raw = draft.finished_json().unwrap();
-        let decisions = DecisionSet::parse(&raw).unwrap();
-        draft.batch().validate_decisions(&decisions).unwrap();
-        assert_eq!(decisions.decisions.len(), 2);
+        assert_eq!(finish, r#"{"applied":2,"finished":true,"ok":true}"#);
+        let (outcome, finished) = draft.outcome().await;
+        assert_eq!(outcome.applied, 2);
+        assert!(finished);
+        assert!(outcome.failures.is_empty());
     }
 
     #[tokio::test]
-    async fn a_dispatch_round_trips_through_the_json_contract() {
-        let draft = Arc::new(RouterDraft::new(batch("chat:1", &["m1"])));
+    async fn an_action_is_audited_as_soon_as_it_runs() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let draft = Arc::new(RouterTurn::new(
+            batch("chat:1", &["m1"]),
+            database.clone(),
+            Arc::new(FakeOutbound),
+            10,
+        ));
         let tools = action_tools(draft.clone());
-        tool(&tools, "dispatch")
-            .call_json(
-                json!({
-                    "event_ids": ["m1"],
-                    "thread": {"mode": "new"},
-                    "mandate": {"reason": "build is broken"},
-                    "acknowledgement": "I will check the build."
-                }),
-                ctx("chat:1"),
-            )
-            .await
-            .unwrap();
-        tool(&tools, "finish_batch")
-            .call_json(json!({}), ctx("chat:1"))
+        tool(&tools, "ignore")
+            .call_json(json!({"event_ids": ["m1"]}), ctx("chat:1"))
             .await
             .unwrap();
 
-        let decisions = DecisionSet::parse(&draft.finished_json().unwrap()).unwrap();
-        draft.batch().validate_decisions(&decisions).unwrap();
-        let decision = &decisions.decisions[0];
-        assert_eq!(decision.action.as_str(), "dispatch");
-        assert_eq!(decision.event_ids, vec!["m1"]);
-        assert_eq!(
-            decision.thread,
-            Some(ThreadChoice::New {
-                root_trigger_id: None
-            })
+        let rows = database.last_route_decisions("chat:1", 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "ignore");
+        assert_eq!(rows[0].status, "applied");
+        assert_eq!(rows[0].event_ids, vec!["m1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_action_does_not_cover_its_event() {
+        let draft = draft(batch("chat:1", &["m1"])).await;
+        let tools = action_tools(draft.clone());
+        let error = tool(&tools, "message")
+            .call_json(json!({"event_ids": ["m1"], "text": "hi"}), ctx("chat:1"))
+            .await
+            .map_err(failure)
+            .unwrap_err();
+        assert!(
+            error.contains("message names trigger m1 which does not exist"),
+            "{error}"
         );
-        assert_eq!(
-            decision.mandate.as_ref().and_then(|m| m.reason.as_deref()),
-            Some("build is broken")
-        );
-        assert_eq!(
-            decision.acknowledgement.as_deref(),
-            Some("I will check the build.")
-        );
+
+        let (outcome, finished) = draft.outcome().await;
+        assert_eq!(outcome.applied, 0);
+        assert_eq!(outcome.failures.len(), 1);
+        assert!(!finished);
+        let error = tool(&tools, "finish_batch")
+            .call_json(json!({}), ctx("chat:1"))
+            .await
+            .map_err(failure)
+            .unwrap_err();
+        assert!(error.contains("missing events [m1]"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_partial_batch_stays_queued_for_the_next_turn() {
+        let draft = draft(batch("chat:1", &["m1", "m2"])).await;
+        let tools = action_tools(draft.clone());
+        tool(&tools, "ignore")
+            .call_json(json!({"event_ids": ["m1"]}), ctx("chat:1"))
+            .await
+            .unwrap();
+
+        let (outcome, finished) = draft.outcome().await;
+        assert_eq!(outcome.applied, 1);
+        assert!(!finished);
+        let error = tool(&tools, "finish_batch")
+            .call_json(json!({}), ctx("chat:1"))
+            .await
+            .map_err(failure)
+            .unwrap_err();
+        assert!(error.contains("missing events [m2]"), "{error}");
     }
 
     #[tokio::test]
     async fn a_second_action_for_the_same_event_is_rejected() {
-        let draft = Arc::new(RouterDraft::new(batch("chat:1", &["m1"])));
+        let draft = draft(batch("chat:1", &["m1"])).await;
         let tools = action_tools(draft.clone());
         tool(&tools, "ignore")
             .call_json(json!({"event_ids": ["m1"]}), ctx("chat:1"))
@@ -796,7 +883,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_action_outside_the_batch_is_rejected() {
-        let draft = Arc::new(RouterDraft::new(batch("chat:1", &["m1"])));
+        let draft = draft(batch("chat:1", &["m1"])).await;
         let tools = action_tools(draft.clone());
         let error = tool(&tools, "ignore")
             .call_json(json!({"event_ids": ["m9"]}), ctx("chat:1"))
@@ -808,7 +895,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_action_for_another_scope_is_rejected() {
-        let draft = Arc::new(RouterDraft::new(batch("chat:1", &["m1"])));
+        let draft = draft(batch("chat:1", &["m1"])).await;
         let tools = action_tools(draft.clone());
         let error = tool(&tools, "ignore")
             .call_json(json!({"event_ids": ["m1"]}), ctx("chat:2"))
@@ -821,9 +908,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn every_action_is_in_the_router_group() {
-        let draft = Arc::new(RouterDraft::new(batch("chat:1", &[])));
+    #[tokio::test]
+    async fn every_action_is_in_the_router_group() {
+        let draft = draft(batch("chat:1", &[])).await;
         let tools = action_tools(draft);
         let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
         assert_eq!(

@@ -2,8 +2,8 @@
 //!
 //! `router_pending` is the durable queue written by ingest and report relay.
 //! This service drains it: it reads one batch for a scope, renders the batch
-//! for the model, lets the model stage decisions through action tools, and
-//! applies the finished decision set. A scope that fails stays queued and is
+//! for the model, lets each action tool apply its decision immediately, and
+//! checks batch coverage at finish. A scope that fails stays queued and is
 //! retried with exponential backoff.
 
 use std::collections::{BTreeSet, HashMap};
@@ -26,8 +26,8 @@ use crate::permissions::{Mode, Role, ToolGroup};
 use crate::session::history::{SessionStep, SessionTurn};
 use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::ticket::{
-    ConversationContext, DecisionSet, RouterBatch, RouterDraft, RouterOutbound, action_tools,
-    apply_decisions, render_router_batch_with_context,
+    AppliedBatch, ConversationContext, DecisionSet, RouterBatch, RouterOutbound, RouterTurn,
+    action_tools, apply_decisions, render_router_batch_with_context,
 };
 use crate::workspace::{Room, WorkspaceResolver};
 
@@ -41,14 +41,25 @@ const MAX_STORED_TOOL_RESULT: usize = 4_000;
 /// How many earlier turns of each Conversation the Router sees.
 const CONTEXT_TURNS: usize = 12;
 
-pub type DecisionFuture<'a> = Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>>;
+pub type DecisionFuture<'a> = Pin<Box<dyn Future<Output = Result<DecisionResult>> + Send + 'a>>;
 
-/// Turns one rendered batch into the Router's staged decision set.
+/// What a Router turn produced. Test makers still return decisions for the
+/// service to apply; the production maker applies them through action tools.
+pub enum DecisionResult {
+    Decisions(String),
+    Applied {
+        outcome: AppliedBatch,
+        finished: bool,
+    },
+}
+
+/// Turns one rendered batch into applied Router decisions.
 pub trait DecisionMaker: Send + Sync {
     fn decide<'a>(
         &'a self,
         batch: &'a RouterBatch,
         prompt: &'a str,
+        outbound: Arc<dyn RouterOutbound>,
         now: i64,
     ) -> DecisionFuture<'a>;
 }
@@ -66,8 +77,8 @@ pub fn ticket_router_scope(key: &str) -> Option<&str> {
 }
 
 /// The production decision maker: one persistent Router transcript per scope.
-/// The model acts through the batch's action tools and must call
-/// `finish_batch`; the maker then returns the host's internal JSON contract.
+/// The model acts through the batch's action tools; the maker returns the
+/// applied/failed summary and whether `finish_batch` was called.
 pub struct AgentDecisionMaker {
     engine: Arc<AgentEngine>,
     workspaces: WorkspaceResolver,
@@ -100,11 +111,17 @@ impl DecisionMaker for AgentDecisionMaker {
         &'a self,
         batch: &'a RouterBatch,
         prompt: &'a str,
-        _now: i64,
+        outbound: Arc<dyn RouterOutbound>,
+        now: i64,
     ) -> DecisionFuture<'a> {
         Box::pin(async move {
             let scope = batch.scope.as_str();
-            let draft = Arc::new(RouterDraft::new(batch.clone()));
+            let draft = Arc::new(RouterTurn::new(
+                batch.clone(),
+                self.database.clone(),
+                outbound,
+                now,
+            ));
             let extra_tools = action_tools(draft.clone());
             let view = self
                 .workspaces
@@ -159,13 +176,6 @@ impl DecisionMaker for AgentDecisionMaker {
             if batch.is_empty() && text.trim().is_empty() {
                 bail!("ticket router returned no text for scope {scope}");
             }
-            let answer = if batch.is_empty() {
-                text
-            } else {
-                draft.finished_json().map_err(|error| {
-                    anyhow!("ticket router did not finish the batch for scope {scope}: {error}")
-                })?
-            };
             // Persist the real tool-call turn: the next batch sees the calls and
             // their results, not a JSON re-rendering of the decisions. Long tool
             // results are capped here; the trace keeps the full payload.
@@ -184,7 +194,11 @@ impl DecisionMaker for AgentDecisionMaker {
             {
                 warn!(target: "ticket_router", "persisting router usage for scope {scope} failed: {error:#}");
             }
-            Ok(answer)
+            if batch.is_empty() {
+                return Ok(DecisionResult::Decisions(text));
+            }
+            let (outcome, finished) = draft.outcome().await;
+            Ok(DecisionResult::Applied { outcome, finished })
         })
     }
 }
@@ -372,16 +386,31 @@ impl TicketRouterService {
             .await?;
         let contexts = self.conversation_context(&batch, now).await;
         let prompt = render_router_batch_with_context(&batch, &tickets, &contexts);
-        let raw = self.maker.decide(&batch, &prompt, now).await?;
-        let decisions = DecisionSet::parse(&clean_decision_json(&raw))?;
-        let outcome = apply_decisions(
-            &self.database,
-            &batch,
-            &decisions,
-            self.outbound.as_ref(),
-            now,
-        )
-        .await?;
+        let result = self
+            .maker
+            .decide(&batch, &prompt, self.outbound.clone(), now)
+            .await?;
+        let outcome = match result {
+            DecisionResult::Decisions(raw) => {
+                let decisions = DecisionSet::parse(&clean_decision_json(&raw))?;
+                apply_decisions(
+                    &self.database,
+                    &batch,
+                    &decisions,
+                    self.outbound.as_ref(),
+                    now,
+                )
+                .await?
+            }
+            DecisionResult::Applied { outcome, finished } => {
+                if !finished && outcome.applied == 0 {
+                    bail!(
+                        "ticket router applied no decision and did not finish the batch for scope {scope}"
+                    );
+                }
+                outcome
+            }
+        };
         for failure in &outcome.failures {
             warn!(
                 target: "ticket_router",
@@ -523,14 +552,16 @@ mod tests {
             &'a self,
             batch: &'a RouterBatch,
             prompt: &'a str,
+            _outbound: Arc<dyn RouterOutbound>,
             _now: i64,
         ) -> DecisionFuture<'a> {
+            let reply = self.reply.clone();
             Box::pin(async move {
                 self.seen
                     .lock()
                     .unwrap()
                     .push((batch.scope.clone(), prompt.to_string()));
-                Ok(self.reply.clone())
+                Ok(DecisionResult::Decisions(reply))
             })
         }
     }
@@ -558,12 +589,13 @@ mod tests {
             &'a self,
             _batch: &'a RouterBatch,
             _prompt: &'a str,
+            _outbound: Arc<dyn RouterOutbound>,
             _now: i64,
         ) -> DecisionFuture<'a> {
             Box::pin(async move {
                 *self.calls.lock().unwrap() += 1;
                 match self.replies.lock().unwrap().pop_front() {
-                    Some(Ok(reply)) => Ok(reply),
+                    Some(Ok(reply)) => Ok(DecisionResult::Decisions(reply)),
                     Some(Err(error)) => Err(anyhow!(error)),
                     None => Err(anyhow!("no scripted reply left")),
                 }
@@ -665,7 +697,10 @@ mod tests {
             events: Vec::new(),
             reports: Vec::new(),
         };
-        maker.decide(&batch, "first prompt", 0).await.unwrap();
+        maker
+            .decide(&batch, "first prompt", Arc::new(FakeOutbound), 0)
+            .await
+            .unwrap();
         let key = ticket_router_session_key("owner");
         let history = database.load_history(&key).await.unwrap();
         assert_eq!(history.turns.len(), 1);
@@ -677,7 +712,10 @@ mod tests {
             "the first prompt must be in the transcript"
         );
 
-        maker.decide(&batch, "second prompt", 0).await.unwrap();
+        maker
+            .decide(&batch, "second prompt", Arc::new(FakeOutbound), 0)
+            .await
+            .unwrap();
         let requests = model.requests();
         let second = requests.last().expect("second request");
         assert!(
@@ -725,6 +763,17 @@ mod tests {
             BudgetConfig::default(),
         ));
         let database = Arc::new(Database::in_memory().await.unwrap());
+        let conversation = Conversation::new(
+            "conv:1",
+            "telegram",
+            "bot",
+            "42",
+            ConversationKind::Dm,
+            "owner",
+            1,
+        )
+        .unwrap();
+        database.save_conversation(&conversation).await.unwrap();
         let maker = AgentDecisionMaker::new(
             engine,
             crate::workspace::temp_base("router-tools-workspace"),
@@ -735,21 +784,27 @@ mod tests {
         event.human = true;
         event.addressed = true;
         event.text = Some("hello".to_string());
+        let trigger = Trigger::new(event).unwrap();
+        database.save_trigger(&trigger).await.unwrap();
         let batch = RouterBatch {
             scope: "owner".to_string(),
-            events: vec![Trigger::new(event).unwrap()],
+            events: vec![trigger],
             reports: Vec::new(),
         };
 
-        let raw = maker.decide(&batch, "hello", 0).await.unwrap();
-        let decisions = DecisionSet::parse(&raw).unwrap();
-        batch.validate_decisions(&decisions).unwrap();
-        assert_eq!(decisions.decisions.len(), 1);
-        assert_eq!(decisions.decisions[0].action.as_str(), "message");
-        assert_eq!(
-            decisions.decisions[0].text.as_deref(),
-            Some("收到，我来处理。")
-        );
+        let result = maker
+            .decide(&batch, "hello", Arc::new(FakeOutbound), 0)
+            .await
+            .unwrap();
+        let DecisionResult::Applied { outcome, finished } = result else {
+            panic!("the agent must apply through action tools");
+        };
+        assert_eq!(outcome.applied, 1);
+        assert!(outcome.failures.is_empty());
+        assert!(finished);
+        let decisions = database.last_route_decisions("owner", 1).await.unwrap();
+        assert_eq!(decisions[0].action, "message");
+        assert_eq!(decisions[0].text.as_deref(), Some("收到，我来处理。"));
 
         let history = database
             .load_history(&ticket_router_session_key("owner"))
