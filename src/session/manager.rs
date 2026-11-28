@@ -2742,7 +2742,14 @@ mod tests {
 
     #[tokio::test]
     async fn ingest_records_a_quote_handle_and_resolves_a_later_quote() {
-        let model = ScriptedModel::new(vec![text_events("ok"), text_events("ok")]);
+        // Leave slack: a loaded runner may retry a model step, and the
+        // second turn must still get a reply.
+        let model = ScriptedModel::new(vec![
+            text_events("ok"),
+            text_events("ok"),
+            text_events("ok"),
+            text_events("ok"),
+        ]);
         let manager = session_manager(model).await;
 
         let mut quoted = event("原文");

@@ -115,7 +115,7 @@ async fn apply_one(
             acknowledge(database, batch, decision, outbound, now).await
         }
         RouterAction::Message => message(database, batch, decision, outbound, now).await,
-        RouterAction::ReadTicket => read_ticket(database, batch, decision, outbound, now).await,
+        RouterAction::ReplyTicket => reply_ticket(database, batch, decision, outbound, now).await,
         RouterAction::Ignore => ignore(database, decision, now).await,
     }
 }
@@ -346,7 +346,7 @@ async fn message(
     Ok(())
 }
 
-async fn read_ticket(
+async fn reply_ticket(
     database: &Database,
     batch: &RouterBatch,
     decision: &RouterDecision,
@@ -356,13 +356,13 @@ async fn read_ticket(
     let ticket_id = decision
         .ticket_id
         .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("read_ticket decision needs a ticket_id"))?;
+        .ok_or_else(|| anyhow::anyhow!("reply_ticket decision needs a ticket_id"))?;
     let ticket = database.load_ticket(ticket_id).await?.ok_or_else(|| {
-        anyhow::anyhow!("read_ticket names ticket {ticket_id} which does not exist")
+        anyhow::anyhow!("reply_ticket names ticket {ticket_id} which does not exist")
     })?;
     if ticket.scope != batch.scope {
         bail!(
-            "read_ticket ticket {} belongs to scope {}, not {}",
+            "reply_ticket ticket {} belongs to scope {}, not {}",
             ticket.id,
             ticket.scope,
             batch.scope
@@ -371,7 +371,7 @@ async fn read_ticket(
     let text = decision
         .text
         .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("read_ticket decision needs text"))?;
+        .ok_or_else(|| anyhow::anyhow!("reply_ticket decision needs text"))?;
     let target = database
         .plan_event_message(&batch.scope, &decision.event_ids)
         .await?;
@@ -985,11 +985,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_ticket_replies_to_the_events_conversation() {
+    async fn reply_ticket_replies_to_the_events_conversation() {
         let db = seeded_database().await;
         ticket(&db, "t1").await;
         let decisions = DecisionSet::parse(
-            r#"{"decisions":[{"action":"read_ticket","ticket_id":"t1","event_ids":["m1"],"text":"it is running"}]}"#,
+            r#"{"decisions":[{"action":"reply_ticket","ticket_id":"t1","event_ids":["m1"],"text":"it is running"}]}"#,
         )
         .unwrap();
         let outbound = FakeOutbound::working();

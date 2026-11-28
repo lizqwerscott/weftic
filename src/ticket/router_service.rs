@@ -21,7 +21,7 @@ use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode};
 use crate::database::Database;
 use crate::event::Timestamp;
 use crate::output::{NullSink, OutputSink};
-use crate::permissions::{Mode, Role};
+use crate::permissions::{Mode, Role, ToolGroup};
 use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::ticket::{
     ConversationContext, DecisionSet, RouterOutbound, apply_decisions,
@@ -101,7 +101,7 @@ impl DecisionMaker for AgentDecisionMaker {
                     capabilities: ChannelCapabilities::new(StreamMode::Off, ReplyMode::Automatic),
                     sender: None,
                 },
-                groups: Vec::new(),
+                groups: vec![ToolGroup::Router],
                 speaker: false,
                 outbound: None,
             };
@@ -627,11 +627,7 @@ mod tests {
             assert_eq!(seen.len(), 1);
             assert_eq!(seen[0].0, "chat:-100");
             assert!(seen[0].1.contains("event_id: m1"), "{}", seen[0].1);
-            assert!(
-                seen[0].1.contains("[conversation context]"),
-                "{}",
-                seen[0].1
-            );
+            assert!(seen[0].1.contains("[observable]"), "{}", seen[0].1);
             assert!(seen[0].1.contains("earlier context"), "{}", seen[0].1);
         }
         assert!(

@@ -13,6 +13,10 @@ pub struct ContextTurn {
     pub role: ContextRole,
     pub text: String,
     pub at: i64,
+    /// The Thread this message belongs to, when it has one. It is a read
+    /// handle for the Router's `read_thread` tool; the prompt only carries a
+    /// summary, not the full body.
+    pub thread_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

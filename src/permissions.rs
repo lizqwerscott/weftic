@@ -23,6 +23,8 @@ pub enum ToolGroup {
     Exec,
     /// Router-only orchestration: dispatch, route, recall.
     Supervisor,
+    /// The Ticket Router's read-only context tools.
+    Router,
     /// Worker-only reporting back to the router.
     Report,
     /// Attachment bytes on demand: `read_media` hands an image to the model.

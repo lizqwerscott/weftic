@@ -27,7 +27,7 @@ pub enum RouterAction {
     Dispatch,
     Message,
     Ignore,
-    ReadTicket,
+    ReplyTicket,
 }
 
 impl RouterAction {
@@ -37,7 +37,7 @@ impl RouterAction {
             Self::Dispatch => "dispatch",
             Self::Message => "message",
             Self::Ignore => "ignore",
-            Self::ReadTicket => "read_ticket",
+            Self::ReplyTicket => "reply_ticket",
         }
     }
 }
@@ -96,9 +96,9 @@ impl RouterDecision {
             "dispatch" => RouterAction::Dispatch,
             "message" => RouterAction::Message,
             "ignore" => RouterAction::Ignore,
-            "read_ticket" => RouterAction::ReadTicket,
+            "reply_ticket" => RouterAction::ReplyTicket,
             other => bail!(
-                "decision.action must be attach, dispatch, message, ignore, or read_ticket, not {other}"
+                "decision.action must be attach, dispatch, message, ignore, or reply_ticket, not {other}"
             ),
         };
 
@@ -200,24 +200,24 @@ impl RouterDecision {
                     bail!("ignore decision cannot carry a mandate");
                 }
             }
-            RouterAction::ReadTicket => {
+            RouterAction::ReplyTicket => {
                 if self.thread.is_some() {
-                    bail!("read_ticket decision cannot carry a thread");
+                    bail!("reply_ticket decision cannot carry a thread");
                 }
                 if self.ticket_id.is_none() {
-                    bail!("read_ticket decision needs a ticket_id");
+                    bail!("reply_ticket decision needs a ticket_id");
                 }
                 if !self.report_ids.is_empty() {
-                    bail!("read_ticket decision cannot carry report_ids");
+                    bail!("reply_ticket decision cannot carry report_ids");
                 }
                 if self.text.is_none() {
-                    bail!("read_ticket decision needs text");
+                    bail!("reply_ticket decision needs text");
                 }
                 if self.target_id.is_some() {
-                    bail!("read_ticket decision cannot carry target_id");
+                    bail!("reply_ticket decision cannot carry target_id");
                 }
                 if self.mandate.is_some() {
-                    bail!("read_ticket decision cannot carry a mandate");
+                    bail!("reply_ticket decision cannot carry a mandate");
                 }
             }
         }
@@ -529,19 +529,19 @@ mod tests {
     }
 
     #[test]
-    fn a_read_ticket_decision_carries_the_reply_text() {
+    fn a_reply_ticket_decision_carries_the_reply_text() {
         let set = DecisionSet::parse(
-            r#"{"decisions":[{"action":"read_ticket","ticket_id":"t1","event_ids":["m1"],"text":"it is running"}]}"#,
+            r#"{"decisions":[{"action":"reply_ticket","ticket_id":"t1","event_ids":["m1"],"text":"it is running"}]}"#,
         )
         .unwrap();
-        assert_eq!(set.decisions[0].action, RouterAction::ReadTicket);
+        assert_eq!(set.decisions[0].action, RouterAction::ReplyTicket);
         assert_eq!(set.decisions[0].text.as_deref(), Some("it is running"));
 
         let error = DecisionSet::parse(
-            r#"{"decisions":[{"action":"read_ticket","ticket_id":"t1","event_ids":["m1"]}]}"#,
+            r#"{"decisions":[{"action":"reply_ticket","ticket_id":"t1","event_ids":["m1"]}]}"#,
         )
         .unwrap_err();
-        assert_eq!(error.to_string(), "read_ticket decision needs text");
+        assert_eq!(error.to_string(), "reply_ticket decision needs text");
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub mod read;
 pub mod read_media;
 pub mod report;
 pub mod resume;
+pub mod router_read;
 pub mod scope_access;
 pub mod send_file;
 pub mod ticket_cron;
@@ -47,6 +48,7 @@ use crate::tools::{
     media::MediaTool,
     message::MessageTool,
     read_media::ReadMediaTool,
+    router_read::{ReadThreadTool, ReadTicketTool},
     send_file::SendFileTool,
 };
 use crate::workspace::Workspace;
@@ -296,6 +298,8 @@ impl ToolRouter {
         self.register(JobKillTool)?;
         self.register(MediaTool)?;
         self.register(ReadMediaTool)?;
+        self.register(ReadThreadTool)?;
+        self.register(ReadTicketTool)?;
 
         Ok(())
     }
@@ -446,6 +450,28 @@ mod tests {
                 "media"
             ]
         );
+    }
+
+    #[test]
+    fn only_the_router_group_gets_the_observable_reads() {
+        let plain = catalog().for_session(
+            &[ToolGroup::File, ToolGroup::Exec, ToolGroup::Outbound],
+            ReplyMode::Automatic,
+            None,
+            true,
+            None,
+        );
+        assert!(!plain.names().contains(&"read_thread"));
+        assert!(!plain.names().contains(&"read_ticket"));
+
+        let router = catalog().for_session(
+            &[ToolGroup::Router],
+            ReplyMode::Automatic,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(router.names(), vec!["read_thread", "read_ticket"]);
     }
 
     #[test]

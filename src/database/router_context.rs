@@ -43,7 +43,7 @@ impl Database {
                 let mut turns = Vec::new();
                 {
                     let mut stmt = conn.prepare(
-                        "SELECT text, at, human FROM triggers
+                        "SELECT text, at, human, thread_id FROM triggers
                           WHERE conversation_id = ?1
                             AND text IS NOT NULL
                             AND trim(text) <> ''
@@ -61,6 +61,7 @@ impl Database {
                             },
                             text: row.get(0)?,
                             at: row.get(1)?,
+                            thread_id: row.get(3)?,
                         })
                     })?;
                     for row in rows {
@@ -102,6 +103,7 @@ impl Database {
                                 role: ContextRole::Assistant,
                                 text: row.get(0)?,
                                 at: row.get(1)?,
+                                thread_id: None,
                             })
                         })?;
                     for row in rows {
@@ -118,6 +120,67 @@ impl Database {
                 });
             }
             Ok(contexts)
+        })
+        .await
+    }
+    /// Read one Thread's recent messages for the Router's on-demand
+    /// `read_thread` tool. Returns the Conversation id with the messages,
+    /// oldest first; `None` when the Thread is unknown or belongs to another
+    /// scope. Only inbound Triggers have bodies here; the applied Router
+    /// decisions stay in the transcript.
+    pub async fn router_thread_messages(
+        &self,
+        scope: &str,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<Option<(String, Vec<ContextTurn>)>> {
+        if limit == 0 {
+            return Ok(None);
+        }
+        let scope = scope.to_string();
+        let thread_id = thread_id.to_string();
+        self.read(move |conn| {
+            let conversation_id: Option<String> = conn
+                .query_row(
+                    "SELECT th.conversation_id
+                       FROM threads th
+                       JOIN conversations c ON c.id = th.conversation_id
+                      WHERE th.id = ?1 AND c.scope = ?2",
+                    params![thread_id, scope],
+                    |row| row.get(0),
+                )
+                .ok();
+            let Some(conversation_id) = conversation_id else {
+                return Ok(None);
+            };
+
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let mut stmt = conn.prepare(
+                "SELECT text, at, human, thread_id
+                   FROM triggers
+                  WHERE thread_id = ?1
+                    AND scope = ?2
+                    AND text IS NOT NULL
+                    AND trim(text) <> ''
+                  ORDER BY at DESC, id DESC
+                  LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![thread_id, scope, limit], |row| {
+                let human: bool = row.get(2)?;
+                Ok(ContextTurn {
+                    role: if human {
+                        ContextRole::User
+                    } else {
+                        ContextRole::Service
+                    },
+                    text: row.get(0)?,
+                    at: row.get(1)?,
+                    thread_id: row.get(3)?,
+                })
+            })?;
+            let mut turns = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            turns.reverse();
+            Ok(Some((conversation_id, turns)))
         })
         .await
     }
@@ -230,6 +293,53 @@ mod tests {
             .map(|turn| turn.text.as_str())
             .collect();
         assert_eq!(texts, vec!["消息 5", "消息 6", "消息 7"]);
+    }
+
+    #[tokio::test]
+    async fn reads_one_thread_without_crossing_scopes() {
+        use crate::ticket::Thread;
+
+        let db = Database::in_memory().await.unwrap();
+        let conversation = Conversation::new(
+            "conv:1",
+            "telegram",
+            "bot",
+            "1",
+            ConversationKind::Dm,
+            "dm:owner",
+            1,
+        )
+        .unwrap();
+        db.save_conversation(&conversation).await.unwrap();
+        let thread = Thread::reply_chain("th-1", &conversation, "telegram", "t1", 1).unwrap();
+        db.save_thread(&thread).await.unwrap();
+        trigger(&db, "t1", "conv:1", "第一句", 5).await;
+        trigger(&db, "t2", "conv:1", "第二句", 6).await;
+        db.set_trigger_thread("t1", "th-1").await.unwrap();
+        db.set_trigger_thread("t2", "th-1").await.unwrap();
+
+        let (conversation_id, turns) = db
+            .router_thread_messages("dm:owner", "th-1", 10)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(conversation_id, "conv:1");
+        assert_eq!(
+            turns
+                .iter()
+                .map(|turn| (turn.role, turn.text.as_str(), turn.thread_id.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                (ContextRole::User, "第一句", Some("th-1")),
+                (ContextRole::User, "第二句", Some("th-1")),
+            ]
+        );
+        assert!(
+            db.router_thread_messages("dm:other", "th-1", 10)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

@@ -11,8 +11,13 @@ use crate::ticket::{ConversationContext, RouterBatch, SubscriptionMode, Ticket};
 /// stored; the Router can read the Ticket or ask for the rest later.
 const MAX_TEXT: usize = 4_000;
 
-/// Earlier turns are background, not decisions: keep them short.
-const MAX_CONTEXT_TEXT: usize = 1_000;
+/// Observable history is a summary, not the transcript. The Router can call
+/// `read_thread` for the full body when a reference is genuinely ambiguous.
+const MAX_CONTEXT_TEXT: usize = 240;
+
+/// Cap the whole observable section, not each Conversation: a busy batch may
+/// touch many conversations and the budget must not grow with their count.
+const MAX_CONTEXT_CHARS: usize = 8_000;
 
 pub fn render_router_batch(batch: &RouterBatch, tickets: &[Ticket]) -> String {
     render_router_batch_with_context(batch, tickets, &[])
@@ -95,10 +100,11 @@ pub fn render_router_batch_with_context(
         out.push('\n');
     }
 
-    out.push_str("\n[conversation context]\n");
+    out.push_str("\n[observable]\n");
     if contexts.is_empty() {
         out.push_str("(none)\n");
     }
+    let mut remaining = MAX_CONTEXT_CHARS;
     for context in contexts {
         out.push_str("- conversation_id: ");
         out.push_str(&context.conversation_id);
@@ -108,16 +114,34 @@ pub fn render_router_batch_with_context(
             continue;
         }
         for turn in &context.turns {
+            if remaining == 0 {
+                out.push_str("  … (observable budget exhausted; use read_thread or read_ticket)\n");
+                break;
+            }
+            let limit = MAX_CONTEXT_TEXT.min(remaining);
             out.push_str("  [");
             out.push_str(turn.role.as_str());
             out.push_str("] at ");
             out.push_str(&turn.at.to_string());
+            if let Some(thread) = &turn.thread_id {
+                out.push_str(" thread=");
+                out.push_str(thread);
+            }
             out.push_str(": ");
-            out.push_str(&quote_with_limit(&turn.text, MAX_CONTEXT_TEXT));
+            out.push_str(&quote_with_limit(&turn.text, limit));
             out.push('\n');
+            remaining = remaining.saturating_sub(turn.text.chars().count().min(limit));
+            if let Some(thread) = &turn.thread_id {
+                out.push_str("    read: read_thread(\"");
+                out.push_str(thread);
+                out.push_str("\")\n");
+            }
+        }
+        if remaining == 0 {
+            break;
         }
     }
-    out.push_str("(Earlier messages are context for references and follow-ups; do not emit decisions for them.)\n");
+    out.push_str("(Observable is a summary for references and follow-ups; it is not a batch item and gets no decision. Read more only when needed.)\n");
 
     out.push_str("\n[reports]\n");
     if batch.reports.is_empty() {
@@ -293,7 +317,7 @@ mod tests {
         assert!(text.contains(r#"text: "line one\nline two""#), "{text}");
     }
     #[test]
-    fn renders_earlier_turns_as_context_without_asking_for_decisions() {
+    fn renders_observable_summaries_without_asking_for_decisions() {
         use crate::ticket::{ContextRole, ContextTurn, ConversationContext};
 
         let batch = RouterBatch {
@@ -308,19 +332,22 @@ mod tests {
                     role: ContextRole::User,
                     text: "第一个问题".to_string(),
                     at: 5,
+                    thread_id: Some("th-1".to_string()),
                 },
                 ContextTurn {
                     role: ContextRole::Assistant,
                     text: "第一个回答".to_string(),
                     at: 6,
+                    thread_id: None,
                 },
             ],
         }];
         let text = render_router_batch_with_context(&batch, &[], &contexts);
-        assert!(text.contains("[conversation context]"), "{text}");
-        assert!(text.contains("[user] at 5"), "{text}");
+        assert!(text.contains("[observable]"), "{text}");
+        assert!(text.contains("[user] at 5 thread=th-1"), "{text}");
+        assert!(text.contains("read: read_thread(\"th-1\")"), "{text}");
         assert!(text.contains("[assistant] at 6"), "{text}");
         assert!(text.contains("第一个回答"), "{text}");
-        assert!(text.contains("do not emit decisions for them"), "{text}");
+        assert!(text.contains("gets no decision"), "{text}");
     }
 }
