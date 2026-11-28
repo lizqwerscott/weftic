@@ -96,6 +96,23 @@ pub(crate) fn set_trigger_thread(
     Ok(changed > 0)
 }
 
+/// Point the inbound message ref at the Thread the Router resolved it into.
+/// The ref row is written with the Trigger, so this is the same transaction as
+/// the rest of the Ticket graph rather than a second best-effort write.
+pub(crate) fn set_message_ref_thread(
+    conn: &rusqlite::Connection,
+    conversation_id: &str,
+    external_message_id: &str,
+    thread_id: &str,
+) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE message_refs SET thread_id = ?3
+          WHERE conversation_id = ?1 AND external_message_id = ?2",
+        params![conversation_id, external_message_id, thread_id],
+    )?;
+    Ok(changed > 0)
+}
+
 impl Database {
     pub(crate) async fn init_ticket_thread_schema(&self) -> Result<()> {
         self.write(|conn| {

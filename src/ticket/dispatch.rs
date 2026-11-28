@@ -10,13 +10,15 @@ use anyhow::{Result, bail};
 use crate::database::Database;
 use crate::database::ticket_inputs::save_input;
 use crate::database::ticket_threads::{
-    load_conversation, load_thread, load_trigger, save_thread, set_trigger_thread,
+    load_conversation, load_thread, load_trigger, save_thread, set_message_ref_thread,
+    set_trigger_thread,
 };
 use crate::database::ticket_workers::{load_worker, save_assignment, save_worker};
 use crate::database::tickets::{save_ticket_graph, ticket_by_origin_trigger};
+use crate::ticket::ingest::message_ref_id;
 use crate::ticket::{
     Mandate, Thread, Ticket, TicketDraft, TicketInput, TicketKind, TicketService,
-    TicketTargetDraft, reply_chain_id,
+    TicketTargetDraft, Worker, reply_chain_id,
 };
 
 /// Whether `dispatch` starts a new Thread or attaches to an existing one.
@@ -48,139 +50,172 @@ impl Database {
     pub async fn dispatch_trigger(&self, request: DispatchRequest) -> Result<Ticket> {
         self.write(move |conn| {
             let tx = conn.transaction()?;
-            let trigger = load_trigger(&tx, &request.trigger_id)?.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "dispatch names trigger {} which does not exist",
-                    request.trigger_id
-                )
-            })?;
-            if trigger.scope != request.mandate.scope {
-                bail!(
-                    "dispatch trigger {} belongs to scope {}, not {}",
-                    trigger.id,
-                    trigger.scope,
-                    request.mandate.scope
-                );
-            }
-            if request.mandate.ticket_id != request.ticket_id {
-                bail!(
-                    "dispatch mandate {} names ticket {}, not {}",
-                    request.mandate.id,
-                    request.mandate.ticket_id,
-                    request.ticket_id
-                );
-            }
-
-            if let Some(existing) = ticket_by_origin_trigger(&tx, &trigger.id)? {
-                return Ok(existing);
-            }
-
-            let conversation =
-                load_conversation(&tx, &trigger.conversation_id)?.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "dispatch trigger {} names conversation {} which does not exist",
-                        trigger.id,
-                        trigger.conversation_id
-                    )
-                })?;
-            if conversation.scope != trigger.scope {
-                bail!(
-                    "dispatch trigger {} belongs to scope {}, but conversation {} belongs to scope {}",
-                    trigger.id,
-                    trigger.scope,
-                    conversation.id,
-                    conversation.scope
-                );
-            }
-
-            let thread = match &request.thread {
-                DispatchThread::New => {
-                    let thread = Thread::reply_chain(
-                        reply_chain_id(&trigger.id),
-                        &conversation,
-                        &trigger.source,
-                        &trigger.id,
-                        request.now,
-                    )?;
-                    save_thread(&tx, &thread)?;
-                    thread
-                }
-                DispatchThread::Existing(thread_id) => {
-                    let thread = load_thread(&tx, thread_id)?.ok_or_else(|| {
-                        anyhow::anyhow!("dispatch names thread {thread_id} which does not exist")
-                    })?;
-                    if thread.conversation_id != trigger.conversation_id {
-                        bail!(
-                            "dispatch thread {} belongs to conversation {}, not {}",
-                            thread.id,
-                            thread.conversation_id,
-                            trigger.conversation_id
-                        );
-                    }
-                    thread
-                }
-            };
-
-            let mut worker = load_worker(&tx, &request.worker_id)?.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "dispatch names worker {} which does not exist",
-                    request.worker_id
-                )
-            })?;
-            if worker.scope != conversation.scope {
-                bail!(
-                    "dispatch worker {} belongs to scope {}, not {}",
-                    worker.id,
-                    worker.scope,
-                    conversation.scope
-                );
-            }
-
-            let mut draft = TicketDraft::new(
-                request.ticket_id.clone(),
-                request.title.clone(),
-                TicketKind::Conversation,
-                conversation.scope.clone(),
-            );
-            draft.origin_trigger_id = Some(trigger.id.clone());
-            draft.initial_thread_id = Some(thread.id.clone());
-            let ticket = TicketService::create(
-                draft,
-                request.mandate.clone(),
-                TicketTargetDraft {
-                    id: format!("target:{}", request.ticket_id),
-                    conversation_id: trigger.conversation_id.clone(),
-                    platform_thread_id: None,
-                },
-                request.now,
-            )?;
-
-            let assignment = worker.claim(
-                request.assignment_id.clone(),
-                request.ticket_id.clone(),
-                request.now,
-            )?;
-            let input = TicketInput::trigger(
-                request.input_id.clone(),
-                &request.ticket_id,
-                request.trigger_id.clone(),
-                request.fanout_id.clone(),
-                request.body.clone(),
-                request.now,
-            )?;
-
-            save_ticket_graph(&tx, &ticket)?;
-            save_worker(&tx, &worker)?;
-            save_assignment(&tx, &assignment)?;
-            save_input(&tx, &input)?;
-            if !set_trigger_thread(&tx, &trigger.id, &thread.id)? {
-                bail!("dispatch trigger {} disappeared", trigger.id);
-            }
+            let ticket = dispatch_in_tx(&tx, request, None)?;
             tx.commit()?;
             Ok(ticket)
         })
         .await
     }
+
+    /// Same as `dispatch_trigger`, but the Worker row is inserted in the same
+    /// transaction. The Router creates a Worker just for this Ticket; writing
+    /// it first would leave an orphan when the Ticket graph fails to land.
+    pub async fn dispatch_trigger_with_worker(
+        &self,
+        request: DispatchRequest,
+        worker: Worker,
+    ) -> Result<Ticket> {
+        self.write(move |conn| {
+            let tx = conn.transaction()?;
+            let ticket = dispatch_in_tx(&tx, request, Some(&worker))?;
+            tx.commit()?;
+            Ok(ticket)
+        })
+        .await
+    }
+}
+
+fn dispatch_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    request: DispatchRequest,
+    worker: Option<&Worker>,
+) -> Result<Ticket> {
+    let trigger = load_trigger(tx, &request.trigger_id)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "dispatch names trigger {} which does not exist",
+            request.trigger_id
+        )
+    })?;
+    if trigger.scope != request.mandate.scope {
+        bail!(
+            "dispatch trigger {} belongs to scope {}, not {}",
+            trigger.id,
+            trigger.scope,
+            request.mandate.scope
+        );
+    }
+    if request.mandate.ticket_id != request.ticket_id {
+        bail!(
+            "dispatch mandate {} names ticket {}, not {}",
+            request.mandate.id,
+            request.mandate.ticket_id,
+            request.ticket_id
+        );
+    }
+
+    if let Some(existing) = ticket_by_origin_trigger(tx, &trigger.id)? {
+        return Ok(existing);
+    }
+    if let Some(worker) = worker
+        && load_worker(tx, &worker.id)?.is_none()
+    {
+        save_worker(tx, worker)?;
+    }
+
+    let conversation = load_conversation(tx, &trigger.conversation_id)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "dispatch trigger {} names conversation {} which does not exist",
+            trigger.id,
+            trigger.conversation_id
+        )
+    })?;
+    if conversation.scope != trigger.scope {
+        bail!(
+            "dispatch trigger {} belongs to scope {}, but conversation {} belongs to scope {}",
+            trigger.id,
+            trigger.scope,
+            conversation.id,
+            conversation.scope
+        );
+    }
+
+    let thread = match &request.thread {
+        DispatchThread::New => {
+            let thread = Thread::reply_chain(
+                reply_chain_id(&trigger.id),
+                &conversation,
+                &trigger.source,
+                &trigger.id,
+                request.now,
+            )?;
+            save_thread(tx, &thread)?;
+            thread
+        }
+        DispatchThread::Existing(thread_id) => {
+            let thread = load_thread(tx, thread_id)?.ok_or_else(|| {
+                anyhow::anyhow!("dispatch names thread {thread_id} which does not exist")
+            })?;
+            if thread.conversation_id != trigger.conversation_id {
+                bail!(
+                    "dispatch thread {} belongs to conversation {}, not {}",
+                    thread.id,
+                    thread.conversation_id,
+                    trigger.conversation_id
+                );
+            }
+            thread
+        }
+    };
+
+    let mut worker = load_worker(tx, &request.worker_id)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "dispatch names worker {} which does not exist",
+            request.worker_id
+        )
+    })?;
+    if worker.scope != conversation.scope {
+        bail!(
+            "dispatch worker {} belongs to scope {}, not {}",
+            worker.id,
+            worker.scope,
+            conversation.scope
+        );
+    }
+
+    let mut draft = TicketDraft::new(
+        request.ticket_id.clone(),
+        request.title.clone(),
+        TicketKind::Conversation,
+        conversation.scope.clone(),
+    );
+    draft.origin_trigger_id = Some(trigger.id.clone());
+    draft.initial_thread_id = Some(thread.id.clone());
+    let ticket = TicketService::create(
+        draft,
+        request.mandate.clone(),
+        TicketTargetDraft {
+            id: format!("target:{}", request.ticket_id),
+            conversation_id: trigger.conversation_id.clone(),
+            platform_thread_id: None,
+        },
+        request.now,
+    )?;
+
+    let assignment = worker.claim(
+        request.assignment_id.clone(),
+        request.ticket_id.clone(),
+        request.now,
+    )?;
+    let input = TicketInput::trigger(
+        request.input_id.clone(),
+        &request.ticket_id,
+        request.trigger_id.clone(),
+        request.fanout_id.clone(),
+        request.body.clone(),
+        request.now,
+    )?;
+
+    save_ticket_graph(tx, &ticket)?;
+    save_worker(tx, &worker)?;
+    save_assignment(tx, &assignment)?;
+    save_input(tx, &input)?;
+    if !set_trigger_thread(tx, &trigger.id, &thread.id)? {
+        bail!("dispatch trigger {} disappeared", trigger.id);
+    }
+    if let Some(external_id) = message_ref_id(&trigger) {
+        set_message_ref_thread(tx, &trigger.conversation_id, &external_id, &thread.id)?;
+    }
+    Ok(ticket)
 }
 #[cfg(test)]
 mod tests {
@@ -297,6 +332,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fresh_worker_rolls_back_with_a_failed_dispatch() {
+        let db = setup(false).await;
+        let worker = Worker::new(
+            "w1",
+            "chat:1",
+            WorkerKind::Task,
+            "worker",
+            "Worker",
+            "agent:worker:1",
+            1,
+        );
+        let error = db
+            .dispatch_trigger_with_worker(
+                request("t1", DispatchThread::Existing("missing".into())),
+                worker,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            "dispatch names thread missing which does not exist",
+            error.to_string()
+        );
+        assert!(db.load_worker("w1").await.unwrap().is_none());
+        assert!(db.load_ticket("t1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn dispatching_the_same_trigger_twice_returns_the_first_ticket() {
         let db = setup(true).await;
         let first = db
@@ -309,6 +371,30 @@ mod tests {
             .unwrap();
         assert_eq!(first.id, second.id);
         assert!(db.load_ticket("t2").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_replayed_dispatch_does_not_create_an_orphan_worker() {
+        let db = setup(true).await;
+        let first = db
+            .dispatch_trigger(request("t1", DispatchThread::New))
+            .await
+            .unwrap();
+        let worker = Worker::new(
+            "w2",
+            "chat:1",
+            WorkerKind::Task,
+            "worker",
+            "Worker",
+            "agent:worker:2",
+            1,
+        );
+        let second = db
+            .dispatch_trigger_with_worker(request("t2", DispatchThread::New), worker)
+            .await
+            .unwrap();
+        assert_eq!(first.id, second.id);
+        assert!(db.load_worker("w2").await.unwrap().is_none());
     }
 
     #[tokio::test]

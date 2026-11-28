@@ -12,7 +12,6 @@ use anyhow::{Result, bail};
 
 use crate::database::Database;
 use crate::database::route_decisions::RouteDecisionWrite;
-use crate::ticket::ingest::message_ref_id;
 use crate::ticket::{
     DecisionSet, DispatchRequest, DispatchThread, Mandate, MandateIntent, MandateStrength,
     RouterAction, RouterBatch, RouterDecision, RouterOutbound, Thread, ThreadChoice, Trigger,
@@ -153,7 +152,6 @@ async fn attach(
 
     let events = events_of(decision, batch)?;
     let thread = thread_for(database, batch, decision, &events, now).await?;
-    database.ensure_ticket_assignment(&ticket.id, now).await?;
 
     for trigger in events {
         if database
@@ -174,9 +172,10 @@ async fn attach(
                 now,
             )
             .await?;
-        database.set_trigger_thread(&trigger.id, &thread.id).await?;
-        move_message_ref(database, trigger, &thread.id).await?;
     }
+    // Only claim an executor after the Thread and inputs landed: a failed
+    // attach must not leave a Worker/Assignment on a Ticket with no input.
+    database.ensure_ticket_assignment(&ticket.id, now).await?;
     Ok(())
 }
 
@@ -206,29 +205,29 @@ async fn dispatch(
         format!("agent:main:worker:{worker_id}"),
         now,
     );
-    database.save_worker(&worker).await?;
-
     let title = title_from(root);
     let ticket = database
-        .dispatch_trigger(DispatchRequest {
-            trigger_id: root.id.clone(),
-            ticket_id: ticket_id.clone(),
-            title: title.clone(),
-            thread,
-            mandate,
-            worker_id,
-            assignment_id: format!("assignment:{}", root.id),
-            input_id: format!("input:{}", root.id),
-            fanout_id: format!("fanout:{}", root.id),
-            body: root.text.clone().unwrap_or_default(),
-            now,
-        })
+        .dispatch_trigger_with_worker(
+            DispatchRequest {
+                trigger_id: root.id.clone(),
+                ticket_id: ticket_id.clone(),
+                title: title.clone(),
+                thread,
+                mandate,
+                worker_id,
+                assignment_id: format!("assignment:{}", root.id),
+                input_id: format!("input:{}", root.id),
+                fanout_id: format!("fanout:{}", root.id),
+                body: root.text.clone().unwrap_or_default(),
+                now,
+            },
+            worker,
+        )
         .await?;
 
     let thread_id = ticket.origin_thread_id.as_deref().ok_or_else(|| {
         anyhow::anyhow!("ticket {} has no origin thread after dispatch", ticket.id)
     })?;
-    move_message_ref(database, root, thread_id).await?;
     for trigger in events.iter().filter(|trigger| trigger.id != root.id) {
         if database
             .load_ticket_input(&format!("input:{}", trigger.id))
@@ -248,27 +247,7 @@ async fn dispatch(
                 now,
             )
             .await?;
-        database.set_trigger_thread(&trigger.id, thread_id).await?;
-        move_message_ref(database, trigger, thread_id).await?;
     }
-    Ok(())
-}
-
-/// A Router decision resolved this Trigger into a Thread. The Trigger row is
-/// updated by `set_trigger_thread`; the message ref is the lookup table the
-/// next reply walks, so it must point at the same Thread.
-async fn move_message_ref(database: &Database, trigger: &Trigger, thread_id: &str) -> Result<()> {
-    let Some(external_id) = message_ref_id(trigger) else {
-        return Ok(());
-    };
-    let Some(mut reference) = database
-        .lookup_message_ref(&trigger.conversation_id, &external_id)
-        .await?
-    else {
-        return Ok(());
-    };
-    reference.thread_id = Some(thread_id.to_string());
-    database.save_message_ref(&reference).await?;
     Ok(())
 }
 
@@ -763,8 +742,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_decided_thread_moves_the_inbound_ref() {
+    async fn an_attach_moves_the_inbound_ref() {
         let db = seeded_database().await;
+        ticket(&db, "t1").await;
         let thread = crate::ticket::Thread::reply_chain(
             "th-9",
             &conversation("conv:1"),
@@ -787,7 +767,10 @@ mod tests {
         .unwrap();
         let mut trigger = trigger("m1");
         trigger.meta = serde_json::json!({"message_id": "m1"});
-        move_message_ref(&db, &trigger, "th-9").await.unwrap();
+        db.save_trigger(&trigger).await.unwrap();
+        db.attach_trigger("t1", "th-9", "i1", "m1", "f1", "body", 30)
+            .await
+            .unwrap();
         let reference = db
             .lookup_message_ref("conv:1", "m1")
             .await

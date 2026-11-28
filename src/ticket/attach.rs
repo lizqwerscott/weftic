@@ -8,8 +8,11 @@ use anyhow::{Result, bail};
 
 use crate::database::Database;
 use crate::database::ticket_inputs::{input_for_trigger, save_input};
-use crate::database::ticket_threads::{load_conversation, load_thread, load_trigger};
+use crate::database::ticket_threads::{
+    load_conversation, load_thread, load_trigger, set_message_ref_thread, set_trigger_thread,
+};
 use crate::database::tickets::{load_ticket, save_ticket_graph};
+use crate::ticket::ingest::message_ref_id;
 use crate::ticket::{Ticket, TicketInput, TicketService};
 
 impl Database {
@@ -79,6 +82,15 @@ impl Database {
                 let input =
                     TicketInput::trigger(input_id, &ticket.id, trigger_id, fanout_id, body, now)?;
                 save_input(&tx, &input)?;
+            }
+            if !set_trigger_thread(&tx, &trigger.id, &thread.id)? {
+                bail!(
+                    "attach trigger {} already belongs to another thread",
+                    trigger.id
+                );
+            }
+            if let Some(external_id) = message_ref_id(&trigger) {
+                set_message_ref_thread(&tx, &trigger.conversation_id, &external_id, &thread.id)?;
             }
             tx.commit()?;
             Ok(ticket)
@@ -169,6 +181,8 @@ mod tests {
         assert_eq!(input.trigger_id.as_deref(), Some("tr-1"));
         assert_eq!(input.fanout_id.as_deref(), Some("f-1"));
         assert_eq!(input.body, "hello");
+        let trigger = db.load_trigger("tr-1").await.unwrap().unwrap();
+        assert_eq!(trigger.thread_id.as_deref(), Some("th-2"));
     }
 
     #[tokio::test]
