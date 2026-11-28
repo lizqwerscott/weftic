@@ -129,6 +129,8 @@ pub struct SessionManager {
     downloads: Option<Arc<crate::media::download::MediaDownloads>>,
     /// Soft reply decision; `None` keeps the hard-trigger-only gate.
     reply_decision: Option<ReplyDecisionConfig>,
+    /// Names that count as an address when they open a group message.
+    bot_names: Vec<String>,
     judge: Option<ReplyJudge>,
     /// Chooses which live topic owns a message nothing structural claimed.
     thread_judge: Option<Arc<ThreadJudge>>,
@@ -171,6 +173,7 @@ impl SessionManager {
             ticket_mode: false,
             downloads: None,
             reply_decision: None,
+            bot_names: Vec::new(),
             judge: None,
             thread_judge: None,
             review_state: Arc::new(Mutex::new(ReviewState::default())),
@@ -205,6 +208,14 @@ impl SessionManager {
         downloads: Arc<crate::media::download::MediaDownloads>,
     ) -> Self {
         self.downloads = Some(downloads);
+        self
+    }
+
+    /// Names the bot answers to when a group message opens with one. The
+    /// platform username is always checked; this covers names that never
+    /// reach the envelope (for example a QQ bot with no bot identity).
+    pub fn with_bot_names(mut self, names: Vec<String>) -> Self {
+        self.bot_names = names;
         self
     }
 
@@ -323,7 +334,9 @@ impl SessionManager {
                 heuristic,
             });
         let in_thread = self.replies_in_known_thread(&event).await;
-        let admission = self.resolver.admit_with_thread(&event, soft, in_thread);
+        let admission =
+            self.resolver
+                .admit_with_thread_names(&event, soft, in_thread, &self.bot_names);
 
         match self.database.append_event(&event).await? {
             AppendOutcome::Duplicate(event_id) => Ok(IngestOutcome::Duplicate { event_id }),

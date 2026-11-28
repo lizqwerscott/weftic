@@ -93,6 +93,10 @@ worker_interval_secs = 1
 batch_limit = 20
 # Prompt template under prompts/ for task workers (no character, no message).
 worker_template = "worker_task"
+# Names a group message may open with to address the bot, followed by a space.
+# The platform bot username always works; add names the platform does not
+# expose (for example a QQ bot or a Chinese character name).
+bot_names = []
 
 [ticket.cron]
 # The host ticker that fires the jobs the Router stores with the cron tool.

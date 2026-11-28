@@ -105,6 +105,20 @@ impl AccessPolicy {
         soft: Option<SoftTrigger<'_>>,
         in_thread: bool,
     ) -> Admission {
+        let names = soft.map(|soft| soft.names).unwrap_or(&[]);
+        self.decide_with_thread_names(event, soft, in_thread, names)
+    }
+
+    /// Admission with additional names the bot answers to when a message opens
+    /// with them. The platform username is always checked; configured names
+    /// cover bots (and displays) that have no username in the event.
+    pub fn decide_with_thread_names(
+        &self,
+        event: &Event,
+        soft: Option<SoftTrigger<'_>>,
+        in_thread: bool,
+        names: &[String],
+    ) -> Admission {
         let EventOrigin::Platform(platform) = &event.origin else {
             // Runtime events are produced internally, not by an external principal.
             return Admission::Granted;
@@ -117,9 +131,14 @@ impl AccessPolicy {
             Channel::Webui => Admission::Granted,
             _ => match target.chat_type() {
                 ChannelChatType::Direct => self.decide_direct(target),
-                ChannelChatType::Group => {
-                    self.decide_group(target, &platform.envelope, &platform.parts, soft, in_thread)
-                }
+                ChannelChatType::Group => self.decide_group(
+                    target,
+                    &platform.envelope,
+                    &platform.parts,
+                    soft,
+                    in_thread,
+                    names,
+                ),
             },
         }
     }
@@ -186,12 +205,13 @@ impl AccessPolicy {
         parts: &[Part],
         soft: Option<SoftTrigger<'_>>,
         in_thread: bool,
+        names: &[String],
     ) -> Admission {
         if !self.group_admitted(target, envelope) {
             return Admission::Denied;
         }
 
-        if in_thread || triggers(envelope, parts) {
+        if in_thread || triggers(envelope, parts, names) {
             return Admission::Granted;
         }
 
@@ -264,9 +284,10 @@ fn principal(target: &DeliveryTarget) -> String {
     format!("{}:{}", target.channel(), target.target_id())
 }
 
-/// A group message wakes the bot only when it mentions the bot, replies to the
-/// bot, or is a `/command`; anything else is dropped without opening a turn.
-fn triggers(envelope: &Envelope, parts: &[Part]) -> bool {
+/// A group message wakes the bot when it mentions the bot, replies to the
+/// bot, starts with one of the bot's names, or is a `/command`; anything else
+/// is dropped without opening a turn.
+fn triggers(envelope: &Envelope, parts: &[Part], names: &[String]) -> bool {
     if envelope.mentions.iter().any(|mention| mention.is_self) {
         return true;
     }
@@ -279,7 +300,43 @@ fn triggers(envelope: &Envelope, parts: &[Part]) -> bool {
         return true;
     }
 
-    text_of(parts).is_some_and(|text| text.trim_start().starts_with('/'))
+    text_of(parts).is_some_and(|text| {
+        let text = text.trim_start();
+        text.starts_with('/') || starts_with_bot_name(text, envelope.bot.as_ref(), names)
+    })
+}
+
+/// Whether a message opens with a name the bot answers to, followed by
+/// whitespace. `@name` without a mention entity behaves the same as a plain
+/// `name`: the separator is what makes the name an address rather than the
+/// first word of an ordinary sentence.
+fn starts_with_bot_name(text: &str, bot: Option<&crate::event::BotRef>, names: &[String]) -> bool {
+    let text = text.strip_prefix('@').unwrap_or(text);
+    if names.iter().any(|name| starts_with_name(text, name)) {
+        return true;
+    }
+
+    bot.and_then(|bot| bot.username.as_deref())
+        .is_some_and(|name| starts_with_name(text, name))
+}
+
+fn starts_with_name(text: &str, name: &str) -> bool {
+    let name = name.trim().trim_start_matches('@');
+    if name.is_empty() {
+        return false;
+    }
+
+    let Some(head) = text.get(..name.len()) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case(name) {
+        return false;
+    }
+
+    text[name.len()..]
+        .chars()
+        .next()
+        .is_some_and(char::is_whitespace)
 }
 
 fn text_of(parts: &[Part]) -> Option<&str> {
@@ -498,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn a_name_in_a_listed_group_needs_review() {
+    fn a_name_prefix_triggers_a_listed_group() {
         let policy = policy(&[], &[("telegram:-100", &[])]);
         let event = platform_event(group("-100"), "铃喵 今天上线吗");
         let names = vec!["铃喵".to_string()];
@@ -513,8 +570,57 @@ mod tests {
                     heuristic: false
                 })
             ),
-            Admission::NeedsReview
+            Admission::Granted
         );
+    }
+
+    #[test]
+    fn a_configured_name_prefix_triggers_without_the_soft_layer() {
+        let policy = policy(&[], &[("telegram:-100", &[])]);
+        let event = platform_event(group("-100"), "铃喵 今天上线吗");
+        let names = vec!["铃喵".to_string()];
+
+        assert_eq!(
+            policy.decide_with_thread_names(&event, None, false, &names),
+            Admission::Granted
+        );
+        assert_eq!(policy.decide(&event), Admission::Denied);
+    }
+
+    #[test]
+    fn a_bot_username_prefix_triggers_a_listed_group() {
+        let policy = policy(&[], &[("telegram:-100", &[])]);
+        let mut event = platform_event(group("-100"), "weftic_bot hi");
+        envelope_mut(&mut event).bot = Some(bot());
+
+        assert_eq!(policy.decide(&event), Admission::Granted);
+    }
+
+    #[test]
+    fn a_bot_username_prefix_is_case_insensitive_and_accepts_at() {
+        let policy = policy(&[], &[("telegram:-100", &[])]);
+        let mut event = platform_event(group("-100"), "  @Weftic_Bot hi");
+        envelope_mut(&mut event).bot = Some(bot());
+
+        assert_eq!(policy.decide(&event), Admission::Granted);
+    }
+
+    #[test]
+    fn a_bot_username_without_a_separator_is_not_a_trigger() {
+        let policy = policy(&[], &[("telegram:-100", &[])]);
+        let mut event = platform_event(group("-100"), "weftic_botter hi");
+        envelope_mut(&mut event).bot = Some(bot());
+
+        assert_eq!(policy.decide(&event), Admission::Denied);
+    }
+
+    #[test]
+    fn a_bot_username_in_the_middle_is_not_a_trigger() {
+        let policy = policy(&[], &[("telegram:-100", &[])]);
+        let mut event = platform_event(group("-100"), "hi weftic_bot");
+        envelope_mut(&mut event).bot = Some(bot());
+
+        assert_eq!(policy.decide(&event), Admission::Denied);
     }
 
     #[test]

@@ -121,6 +121,21 @@ impl SessionResolver {
             .decide_with_thread(event, soft, in_thread)
     }
 
+    /// Admission with the configured bot names, so a group message that opens
+    /// with one of them passes even when the platform event carries no bot
+    /// username.
+    pub fn admit_with_thread_names(
+        &self,
+        event: &Event,
+        soft: Option<SoftTrigger<'_>>,
+        in_thread: bool,
+        names: &[String],
+    ) -> Admission {
+        self.access
+            .policy()
+            .decide_with_thread_names(event, soft, in_thread, names)
+    }
+
     /// Whether the chat is admitted at all, trigger ignored. A dropped message
     /// still belongs to an admitted chat's record, so its attachments are worth
     /// fetching even though the message itself opens no turn.

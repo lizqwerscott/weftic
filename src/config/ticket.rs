@@ -19,6 +19,11 @@ pub struct TicketConfig {
     /// Prompt template under prompts/ for task workers.
     #[serde(default = "default_worker_template")]
     pub worker_template: String,
+    /// Names a group message may open with to address the bot. The platform
+    /// bot username is always accepted; this list covers names the platform
+    /// does not expose (for example a QQ bot or a Chinese character name).
+    #[serde(default)]
+    pub bot_names: Vec<String>,
     /// The Ticket runtime's own scheduler.
     #[serde(default)]
     pub cron: TicketCronConfig,
@@ -91,6 +96,7 @@ impl Default for TicketConfig {
             worker_interval_secs: one_second(),
             batch_limit: default_batch_limit(),
             worker_template: default_worker_template(),
+            bot_names: Vec::new(),
             cron: TicketCronConfig::default(),
         }
     }
@@ -122,6 +128,9 @@ impl TicketConfig {
         }
         if self.worker_template.trim().is_empty() {
             bail!("ticket.worker_template must not be empty");
+        }
+        if self.bot_names.iter().any(|name| name.trim().is_empty()) {
+            bail!("ticket.bot_names entries must not be empty");
         }
         self.cron.validate()
     }
@@ -159,8 +168,21 @@ mod tests {
         assert_eq!(config.worker_interval_secs, 1);
         assert_eq!(config.batch_limit, 20);
         assert_eq!(config.worker_template, "worker_task");
+        assert!(config.bot_names.is_empty());
         assert!(config.cron.enabled);
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn an_empty_bot_name_is_refused() {
+        let config = TicketConfig {
+            bot_names: vec!["weftic_bot".to_string(), "  ".to_string()],
+            ..TicketConfig::default()
+        };
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "ticket.bot_names entries must not be empty"
+        );
     }
 
     #[test]

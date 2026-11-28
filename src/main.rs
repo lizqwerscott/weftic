@@ -256,7 +256,9 @@ async fn main() -> Result<()> {
         media,
         config.clock,
     );
-    manager = manager.with_downloads(downloads.clone());
+    manager = manager
+        .with_downloads(downloads.clone())
+        .with_bot_names(config.ticket.bot_names.clone());
     manager = manager.with_ticket_mode(true);
     let manager = Arc::new(manager);
 
