@@ -105,7 +105,20 @@ impl SessionResolver {
 
     /// Admission with the optional soft-trigger layer (names/watch).
     pub fn admit_with(&self, event: &Event, soft: Option<SoftTrigger<'_>>) -> Admission {
-        self.access.policy().decide_with(event, soft)
+        self.admit_with_thread(event, soft, false)
+    }
+
+    /// Admission where `in_thread` says the event replies to a message in a
+    /// known Thread. A group reply then passes without an @ or slash.
+    pub fn admit_with_thread(
+        &self,
+        event: &Event,
+        soft: Option<SoftTrigger<'_>>,
+        in_thread: bool,
+    ) -> Admission {
+        self.access
+            .policy()
+            .decide_with_thread(event, soft, in_thread)
     }
 
     /// Whether the chat is admitted at all, trigger ignored. A dropped message

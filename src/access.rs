@@ -90,6 +90,21 @@ impl AccessPolicy {
     /// Admission with the optional soft-trigger layer. `soft = None` is the
     /// plain hard-trigger policy (what tests and disabled configs see).
     pub fn decide_with(&self, event: &Event, soft: Option<SoftTrigger<'_>>) -> Admission {
+        self.decide_with_thread(event, soft, false)
+    }
+
+    /// Admission for a group message that answers a message in a known Thread.
+    ///
+    /// A reply is an explicit act of joining that conversation even when it
+    /// neither mentions the bot nor starts with a slash. The caller resolves
+    /// the parent through `message_refs` first; an unresolved parent is still
+    /// not a trigger, so an ordinary side reply stays denied.
+    pub fn decide_with_thread(
+        &self,
+        event: &Event,
+        soft: Option<SoftTrigger<'_>>,
+        in_thread: bool,
+    ) -> Admission {
         let EventOrigin::Platform(platform) = &event.origin else {
             // Runtime events are produced internally, not by an external principal.
             return Admission::Granted;
@@ -103,7 +118,7 @@ impl AccessPolicy {
             _ => match target.chat_type() {
                 ChannelChatType::Direct => self.decide_direct(target),
                 ChannelChatType::Group => {
-                    self.decide_group(target, &platform.envelope, &platform.parts, soft)
+                    self.decide_group(target, &platform.envelope, &platform.parts, soft, in_thread)
                 }
             },
         }
@@ -170,12 +185,13 @@ impl AccessPolicy {
         envelope: &Envelope,
         parts: &[Part],
         soft: Option<SoftTrigger<'_>>,
+        in_thread: bool,
     ) -> Admission {
         if !self.group_admitted(target, envelope) {
             return Admission::Denied;
         }
 
-        if triggers(envelope, parts) {
+        if in_thread || triggers(envelope, parts) {
             return Admission::Granted;
         }
 
@@ -449,6 +465,28 @@ mod tests {
         });
 
         assert_eq!(policy.decide(&event), Admission::Granted);
+    }
+
+    #[test]
+    fn a_reply_inside_a_known_thread_triggers_a_listed_group() {
+        let policy = policy(&[], &[("telegram:-100", &[])]);
+        let mut event = platform_event(group("-100"), "and then?");
+        let envelope = envelope_mut(&mut event);
+        envelope.reply_to = Some(ReplyRef {
+            message_id: "7".to_string(),
+            sender: ActorRef::new("member_alice"),
+            sender_name: "Alice".to_string(),
+            sender_platform_id: "111".to_string(),
+            snippet: None,
+        });
+
+        // Without the Thread resolution the reply is an ordinary side message;
+        // with it, answering a message in the Thread is an explicit trigger.
+        assert_eq!(policy.decide(&event), Admission::Denied);
+        assert_eq!(
+            policy.decide_with_thread(&event, None, true),
+            Admission::Granted
+        );
     }
 
     #[test]

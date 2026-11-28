@@ -224,6 +224,39 @@ impl SessionManager {
         self
     }
 
+    /// Whether a group reply points at a message that already belongs to a
+    /// Ticket Thread. The parent lookup is intentionally read-only: a missing
+    /// or unresolved parent stays an ordinary side message.
+    async fn replies_in_known_thread(&self, event: &Event) -> bool {
+        let EventOrigin::Platform(platform) = &event.origin else {
+            return false;
+        };
+        if platform.target.chat_type() != ChannelChatType::Group {
+            return false;
+        }
+        let reply_to = platform
+            .envelope
+            .reply_to
+            .as_ref()
+            .map(|reply| reply.message_id.as_str());
+        let quote_of = platform.quote_ref.as_deref();
+        if reply_to.is_none() && quote_of.is_none() {
+            return false;
+        }
+        let conversation_id = crate::ticket::ingest::conversation_id_for(platform);
+        match self
+            .database
+            .reply_thread(&conversation_id, reply_to, quote_of)
+            .await
+        {
+            Ok(thread) => thread.is_some(),
+            Err(error) => {
+                warn!(target: "access", "reading the reply Thread failed: {error:#}");
+                false
+            }
+        }
+    }
+
     /// Append an inbound event (deduping it), then route it to its session.
     pub async fn ingest(
         &self,
@@ -289,7 +322,8 @@ impl SessionManager {
                 followup,
                 heuristic,
             });
-        let admission = self.resolver.admit_with(&event, soft);
+        let in_thread = self.replies_in_known_thread(&event).await;
+        let admission = self.resolver.admit_with_thread(&event, soft, in_thread);
 
         match self.database.append_event(&event).await? {
             AppendOutcome::Duplicate(event_id) => Ok(IngestOutcome::Duplicate { event_id }),
@@ -635,6 +669,7 @@ impl SessionManager {
         // The answer is already delivered, so a failed bookkeeping write must
         // not report the command as failed. Recording the exchange keeps a
         // reply to the bot answer resolvable in the Ticket model.
+        let reference_id = sent.ref_key.as_deref().unwrap_or(&sent.id);
         if self.ticket_mode
             && let Err(error) = self
                 .database
@@ -642,7 +677,7 @@ impl SessionManager {
                     &stored.event,
                     stored.id,
                     scope,
-                    &sent.id,
+                    reference_id,
                     Timestamp::now().as_millis(),
                 )
                 .await
@@ -1640,7 +1675,9 @@ mod tests {
     use crate::media::{BoxedFetchFuture, MediaClass, MediaFetcher};
     use crate::permissions::{Permissions, ToolGroup};
     use crate::system_prompt::SystemPromptManager;
-    use crate::ticket::{MessageDirection, TriggerKind};
+    use crate::ticket::{
+        Conversation, ConversationKind, MessageDirection, MessageRef, Thread, TriggerKind,
+    };
     use crate::tools::{BoxedFuture, Tool, ToolContext, ToolRouter};
     use crate::worker::WorkerSettings;
 
@@ -2215,6 +2252,97 @@ mod tests {
         assert_eq!(outbound.direction, MessageDirection::Outbound);
         assert_eq!(outbound.thread_id, None);
         assert_eq!(outbound.ticket_id, None);
+    }
+
+    #[tokio::test]
+    async fn a_group_reply_in_a_known_thread_passes_the_gate() {
+        let model = ScriptedModel::text_reply("the model must not run");
+        let sender = MockChannelSender::new();
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Webui, MockRuntime::live());
+        registry.register(Channel::Telegram, MockRuntime::outbound(sender.clone()));
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let manager = assembled(
+            model.clone(),
+            database.clone(),
+            100,
+            false,
+            registry,
+            Permissions {
+                owner: vec!["telegram:42".to_string()],
+            },
+            AccessPolicy {
+                dm_allow: Vec::new(),
+                groups: vec![GroupAccess {
+                    id: "telegram:-100".to_string(),
+                    deny: Vec::new(),
+                }],
+            },
+        )
+        .await
+        .with_ticket_mode(true);
+
+        let conversation = Conversation::new(
+            "conv:telegram:default:-100",
+            "telegram",
+            "default",
+            "-100",
+            ConversationKind::Group,
+            "chat:telegram:group:default:-100",
+            1,
+        )
+        .unwrap();
+        database.save_conversation(&conversation).await.unwrap();
+        let thread = Thread::reply_chain(
+            "thread:reply:m-root",
+            &conversation,
+            "telegram",
+            "m-root",
+            2,
+        )
+        .unwrap();
+        database.save_thread(&thread).await.unwrap();
+        database
+            .save_message_ref(
+                &MessageRef::new(&conversation.id, "m10", MessageDirection::Inbound, 3)
+                    .unwrap()
+                    .in_thread(&thread.id),
+            )
+            .await
+            .unwrap();
+
+        let mut event = telegram_group("-100", "member_alice", "follow up");
+        let EventOrigin::Platform(platform) = &mut event.origin else {
+            panic!("expected a platform event");
+        };
+        platform.envelope.reply_to = Some(crate::event::ReplyRef {
+            message_id: "m10".to_string(),
+            sender: ActorRef::new("member_bob"),
+            sender_name: "Bob".to_string(),
+            sender_platform_id: "222".to_string(),
+            snippet: None,
+        });
+
+        let (reply, _reply_rx) = oneshot::channel();
+        let outcome = manager
+            .ingest(event, Arc::new(RecordingSink::default()), reply)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, IngestOutcome::Dispatched { .. }),
+            "a reply in a known Thread must not be denied: {outcome:?}"
+        );
+        let trigger = database
+            .load_trigger("trig:1")
+            .await
+            .unwrap()
+            .expect("the reply creates a Trigger");
+        assert_eq!(trigger.kind, TriggerKind::Work);
+        assert_eq!(trigger.thread_id.as_deref(), Some(thread.id.as_str()));
+        assert!(
+            model.requests().is_empty(),
+            "the gate admits without a turn"
+        );
     }
 
     #[tokio::test]

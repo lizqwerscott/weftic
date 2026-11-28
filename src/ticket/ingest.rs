@@ -154,7 +154,7 @@ impl Database {
     }
 }
 
-fn conversation_id_for(platform: &PlatformEvent) -> String {
+pub(crate) fn conversation_id_for(platform: &PlatformEvent) -> String {
     let target = &platform.target;
     let account = utf8_percent_encode(target.account_id(), CONVERSATION_FIELD_ENCODE_SET);
     let external_id = utf8_percent_encode(target.target_id(), CONVERSATION_FIELD_ENCODE_SET);
@@ -235,10 +235,13 @@ fn message_ref_for(
     event_id: EventId,
     conversation_id: &str,
 ) -> Result<Option<MessageRef>> {
+    // QQ identifies a quoted message by `msg_idx` (`platform_ref`), not by
+    // the passive-reply `d.id` in `message_id`. Prefer the quote handle so a
+    // later reply can resolve the parent; Telegram has no platform_ref.
     let Some(external_id) = platform
-        .message_id
+        .platform_ref
         .as_deref()
-        .or(platform.platform_ref.as_deref())
+        .or(platform.message_id.as_deref())
     else {
         return Ok(None);
     };
@@ -265,8 +268,10 @@ pub(crate) fn message_ref_id(trigger: &Trigger) -> Option<String> {
         .meta
         .get("platform_ref")
         .and_then(|value| value.as_str());
-    meta_id
-        .or(platform_ref)
+    // Match `message_ref_for`: the quote handle is the row's external id
+    // whenever the platform provided one.
+    platform_ref
+        .or(meta_id)
         .filter(|id| !id.is_empty())
         .map(str::to_string)
 }
@@ -474,6 +479,43 @@ mod tests {
                 .event_ids(),
             vec!["trig:7"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_qq_message_ref_uses_the_quote_handle() {
+        let db = Database::in_memory().await.unwrap();
+        let mut event = platform_event("hello", "robot-1");
+        let EventOrigin::Platform(platform) = &mut event.origin else {
+            panic!("expected a platform event");
+        };
+        platform.target = DeliveryTarget::group(Channel::QQ, "bot", "group-1");
+        platform.platform_ref = Some("REFIDX_1".to_string());
+
+        db.record_ingested_event(&event, EventId(7), "chat:qq:group:bot:group-1", true, true)
+            .await
+            .unwrap();
+
+        let conversation = db
+            .find_conversation("qq", "bot", "group-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            db.lookup_message_ref(&conversation.id, "REFIDX_1")
+                .await
+                .unwrap()
+                .is_some(),
+            "QQ quotes name the msg_idx handle"
+        );
+        assert!(
+            db.lookup_message_ref(&conversation.id, "robot-1")
+                .await
+                .unwrap()
+                .is_none(),
+            "the passive-reply id is not a quote handle"
+        );
+        let trigger = db.load_trigger("trig:7").await.unwrap().unwrap();
+        assert_eq!(message_ref_id(&trigger).as_deref(), Some("REFIDX_1"));
     }
 
     #[tokio::test]

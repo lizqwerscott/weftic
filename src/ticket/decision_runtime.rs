@@ -356,7 +356,10 @@ async fn send_and_record(
     now: i64,
 ) -> Result<String> {
     let sent = outbound.send(conversation_id, text).await?;
-    let reference = outbound_ref(conversation_id, &sent.id, thread_id, now)?;
+    // The platform's quote handle is what a later reply names; QQ returns it
+    // separately from the passive-reply message id.
+    let reference_id = sent.ref_key.clone().unwrap_or_else(|| sent.id.clone());
+    let reference = outbound_ref(conversation_id, &reference_id, thread_id, now)?;
     database.save_message_ref(&reference).await?;
     Ok(sent.id)
 }
@@ -560,6 +563,43 @@ mod tests {
                 Ok(SentMessage::new(format!("sent-{}", conversation_id)))
             })
         }
+    }
+
+    struct QuotingOutbound;
+
+    impl RouterOutbound for QuotingOutbound {
+        fn send<'a>(
+            &'a self,
+            _conversation_id: &'a str,
+            _text: &'a str,
+        ) -> crate::ticket::outbound::OutboundFuture<'a, Result<SentMessage>> {
+            Box::pin(async {
+                Ok(SentMessage::new("robot-1").with_ref_key(Some("REFIDX_1".to_string())))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_outbound_ref_uses_the_platform_quote_handle() {
+        let db = seeded_database().await;
+        let sent_id = send_and_record(&db, &QuotingOutbound, "conv:1", "hi", None, 30)
+            .await
+            .unwrap();
+
+        assert_eq!(sent_id, "robot-1");
+        assert!(
+            db.lookup_message_ref("conv:1", "REFIDX_1")
+                .await
+                .unwrap()
+                .is_some(),
+            "a reply names the quote handle, not the passive-reply id"
+        );
+        assert!(
+            db.lookup_message_ref("conv:1", "robot-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     async fn database() -> Database {

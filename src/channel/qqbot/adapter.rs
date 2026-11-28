@@ -133,7 +133,7 @@ impl QqbotAdapter {
                     sender,
                     sender_platform_id: sender_platform_id.to_string(),
                     sender_name: author_name(data),
-                    sender_is_bot: false,
+                    sender_is_bot: author_is_bot(data),
                     bot: None,
                     date: timestamp(data),
                     edit_date: None,
@@ -435,7 +435,15 @@ fn attachment_url(item: &Value, key: &str) -> Option<String> {
     }
 }
 
-/// Read a dotted path out of the dispatch body as a string.
+/// QQ marks bot authors with `author.bot` on both C2C and group events. An
+/// absent flag means a human; every inbound event type we consume is a user
+/// message, so the flag is the only authoritative signal.
+fn author_is_bot(data: &Value) -> bool {
+    data.pointer("/author/bot")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// The sender's display name. QQ carries two: `username` (account level,
 /// what the platform shows everywhere) and `member_nickname` (what the group
 /// shows, absent in direct messages). Prefer the group nickname, since that is
@@ -450,6 +458,7 @@ fn author_name(data: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Read a dotted path out of the dispatch body as a string.
 fn field<'a>(data: &'a Value, path: &str) -> Result<&'a str, AdapterError> {
     data.pointer(&format!("/{}", path.replace('.', "/")))
         .and_then(Value::as_str)
@@ -554,6 +563,48 @@ mod tests {
 
         assert_eq!(platform.envelope.sender_name, None);
     }
+    #[test]
+    fn a_bot_author_is_marked_as_a_bot() {
+        let mut payload = direct_payload();
+        payload["author"] = json!({"user_openid": "bot-1", "bot": true});
+
+        let events = adapter()
+            .normalize(&raw(C2C_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert!(platform.envelope.sender_is_bot);
+    }
+
+    #[test]
+    fn a_group_bot_author_is_marked_as_a_bot() {
+        let mut payload = group_payload();
+        payload["author"] = json!({"member_openid": "bot-1", "bot": true});
+
+        let events = adapter()
+            .normalize(&raw(GROUP_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert!(platform.envelope.sender_is_bot);
+    }
+
+    #[test]
+    fn a_missing_bot_flag_means_a_human_author() {
+        let events = adapter()
+            .normalize(&raw(GROUP_AT_MESSAGE_CREATE, group_payload()))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert!(!platform.envelope.sender_is_bot);
+    }
+
     #[test]
     fn a_c2c_message_becomes_a_direct_event() {
         let events = adapter()

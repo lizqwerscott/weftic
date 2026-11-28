@@ -92,6 +92,25 @@ impl Database {
         Ok(ThreadResolution::Unresolved { reason })
     }
 
+    /// The Thread a reply (or quote) points at, when the parent already belongs
+    /// to one. This is the gate's cheap question: it never creates a Thread and
+    /// never cares why a parent is unresolved.
+    pub async fn reply_thread(
+        &self,
+        conversation_id: &str,
+        reply_to: Option<&str>,
+        quote_of: Option<&str>,
+    ) -> Result<Option<String>> {
+        for parent in [reply_to, quote_of].into_iter().flatten() {
+            if let Some(reference) = self.lookup_message_ref(conversation_id, parent).await?
+                && let Some(thread_id) = reference.thread_id
+            {
+                return Ok(Some(thread_id));
+            }
+        }
+        Ok(None)
+    }
+
     async fn ensure_source_thread(
         &self,
         trigger: &Trigger,
@@ -184,6 +203,25 @@ mod tests {
             ThreadResolution::Known {
                 thread_id: "t1".to_string()
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_reports_the_parent_thread_without_creating_one() {
+        let db = setup().await;
+
+        assert_eq!(
+            db.reply_thread("c1", Some("10"), None).await.unwrap(),
+            Some("t1".to_string())
+        );
+        assert_eq!(db.reply_thread("c1", Some("11"), None).await.unwrap(), None);
+        assert_eq!(
+            db.reply_thread("c1", Some("missing"), None).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            db.reply_thread("c1", None, Some("10")).await.unwrap(),
+            Some("t1".to_string())
         );
     }
 
