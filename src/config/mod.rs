@@ -13,20 +13,15 @@ use crate::config::{
     budget::BudgetConfig,
     channel::{ChannelConfig, ChannelTemplates},
     clock::ClockConfig,
-    cron::CronConfig,
     engine::EngineConfig,
     memory::MemoryConfig,
     model_provider::{ModelRegister, load_model_config},
-    reply_decision::ReplyDecisionConfig,
     spill::SpillConfig,
     storage::StorageConfig,
-    super_agent::SuperAgentConfig,
     system_prompt::SystemPromptConfig,
-    thread_judge::ThreadJudgeConfig,
     ticket::TicketConfig,
     web::WebConfig,
     webui::WebuiConfig,
-    worker::WorkerConfig,
 };
 use crate::permissions::Permissions;
 use crate::{channel::Channel, config::workspace::WorkspaceConfig};
@@ -56,7 +51,6 @@ pub struct Config {
     pub system_prompt: SystemPromptConfig,
     pub channels: HashMap<String, ChannelConfig>,
     pub engine: EngineConfig,
-    pub cron: CronConfig,
     pub budget: BudgetConfig,
     pub storage: StorageConfig,
     pub spill: SpillConfig,
@@ -64,12 +58,8 @@ pub struct Config {
     pub access: AccessPolicy,
     pub workspace: WorkspaceConfig,
     pub clock: Clock,
-    pub super_agent: SuperAgentConfig,
     pub ticket: TicketConfig,
-    pub reply_decision: ReplyDecisionConfig,
-    pub thread_judge: ThreadJudgeConfig,
     pub memory: MemoryConfig,
-    pub worker: WorkerConfig,
     pub web: WebConfig,
     pub webui: WebuiConfig,
     pub admin: AdminConfig,
@@ -92,19 +82,33 @@ impl Config {
 
         let app_config = Figment::new().merge(Toml::file(config_path));
 
+        // The legacy router/worker settings are gone; failing loudly beats a
+        // silent fallback that ignores half of an old local config.
+        for section in [
+            "super_agent",
+            "reply_decision",
+            "thread_judge",
+            "worker",
+            "cron",
+        ] {
+            if app_config.contains(section) {
+                return Err(anyhow!(
+                    "[{section}] has been removed; the Ticket runtime is the only runtime (see configs/config.example.toml)"
+                ));
+            }
+        }
+        if app_config.contains("ticket.enabled") {
+            return Err(anyhow!(
+                "ticket.enabled has been removed; the Ticket runtime is always on"
+            ));
+        }
+
         let engine = if app_config.contains("engine") {
             app_config.extract_inner("engine")?
         } else {
             EngineConfig::default()
         };
         engine.validate()?;
-
-        let cron = if app_config.contains("cron") {
-            app_config.extract_inner("cron")?
-        } else {
-            CronConfig::default()
-        };
-        cron.validate()?;
 
         let budget = if app_config.contains("budget") {
             app_config.extract_inner("budget")?
@@ -113,13 +117,6 @@ impl Config {
         };
         budget.validate()?;
 
-        let super_agent = if app_config.contains("super_agent") {
-            app_config.extract_inner("super_agent")?
-        } else {
-            SuperAgentConfig::default()
-        };
-        super_agent.validate()?;
-
         let ticket = if app_config.contains("ticket") {
             app_config.extract_inner("ticket")?
         } else {
@@ -127,43 +124,12 @@ impl Config {
         };
         ticket.validate()?;
 
-        let reply_decision = if app_config.contains("reply_decision") {
-            app_config.extract_inner("reply_decision")?
-        } else {
-            ReplyDecisionConfig::default()
-        };
-        reply_decision.validate()?;
-        if reply_decision.enabled && !super_agent.enabled {
-            return Err(anyhow!(
-                "reply_decision.enabled requires super_agent.enabled (the judge wakes the router)"
-            ));
-        }
-
-        let thread_judge = if app_config.contains("thread_judge") {
-            app_config.extract_inner("thread_judge")?
-        } else {
-            ThreadJudgeConfig::default()
-        };
-        thread_judge.validate()?;
-        if thread_judge.enabled && !super_agent.enabled {
-            return Err(anyhow!(
-                "thread_judge.enabled requires super_agent.enabled (threads are workers)"
-            ));
-        }
-
         let memory = if app_config.contains("memory") {
             app_config.extract_inner("memory")?
         } else {
             MemoryConfig::default()
         };
         memory.validate()?;
-
-        let worker = if app_config.contains("worker") {
-            app_config.extract_inner("worker")?
-        } else {
-            WorkerConfig::default()
-        };
-        worker.validate()?;
 
         let mut web = if app_config.contains("web") {
             app_config.extract_inner("web")?
@@ -238,7 +204,6 @@ impl Config {
             system_prompt: app_config.extract_inner("system_prompt")?,
             channels: app_config.extract_inner("channels")?,
             engine,
-            cron,
             budget,
             storage,
             spill,
@@ -246,12 +211,8 @@ impl Config {
             access,
             workspace: app_config.extract_inner("workspace")?,
             clock,
-            super_agent,
             ticket,
-            reply_decision,
-            thread_judge,
             memory,
-            worker,
             web,
             webui,
             admin,
@@ -313,5 +274,23 @@ pub(crate) fn resolve_env(value: &str) -> Result<String> {
             std::env::var(name).map_err(|_| anyhow!("environment variable `{name}` is not set"))
         }
         None => Ok(value.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use figment::{Figment, providers::Serialized};
+
+    #[test]
+    fn nested_ticket_cron_is_not_the_removed_top_level_cron() {
+        let figment = Figment::new().merge(Serialized::defaults(serde_json::json!({
+            "ticket": {
+                "cron": {
+                    "enabled": true
+                }
+            }
+        })));
+        assert!(figment.contains("ticket.cron"));
+        assert!(!figment.contains("cron"));
     }
 }

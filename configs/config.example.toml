@@ -81,29 +81,39 @@ dm_allow = ["telegram:123456"]
 [system_prompt]
 character_path = "./characters/default.md"
 
-[super_agent]
-# v4: one global router session that is the only voice. When disabled the
-# gateway routes each event to its own chat session, as before.
-enabled = false
-# Debounce window: how long to wait for more events before flushing a batch.
-batch_window_ms = 800
-# A larger burst is split into several turns.
-max_batch = 20
-# Prompt template under prompts/.
-template = "router"
-
-# The Ticket runtime: platform events become Conversations/Triggers, the
-# Router consumes slow-path batches, and Workers execute Assignments.
-# Mutually exclusive with the legacy [super_agent] router; enabling both
-# starts only the Ticket runtime. Keep disabled until you intend to cut over.
+# The Ticket runtime is the only runtime: platform events become
+# Conversations/Triggers, the Router consumes slow-path batches, and Workers
+# execute Assignments. There is no legacy toggle.
 [ticket]
-enabled = false
 # How often the Router drains its pending queue.
 router_interval_secs = 1
 # How often the Worker scheduler looks for deliverable Assignments.
 worker_interval_secs = 1
 # Upper bound on one Router batch.
 batch_limit = 20
+# Prompt template under prompts/ for task workers (no character, no message).
+worker_template = "worker_task"
+
+[ticket.cron]
+# The host ticker that fires the jobs the Router stores with the cron tool.
+# Off means nothing fires; stored jobs stay stored and resume when you turn it
+# back on.
+enabled = true
+# The ticker sleeps until the next job is due; this is the longest it will
+# ever sleep, in seconds. It only matters after a clock jump or when the host
+# was suspended.
+tick_secs = 30
+# How long one scheduled command may run before it is killed, in seconds.
+shell_timeout_secs = 60
+# How much of a command's output travels to the Router, in characters.
+output_limit = 4096
+# Consecutive host failures after which a job is disabled and the Router told.
+# A command that exits non-zero is a result, not a failure.
+max_failures = 3
+# Scheduled commands that may run at the same time; further ones wait for a
+# slot instead of being skipped or started twice.
+max_concurrent_shells = 2
+
 [admin]
 # Host-level escape hatch. When true, owner sessions get admin_bash: a shell
 # that runs directly on the host, outside bubblewrap, with every call recorded
@@ -138,38 +148,6 @@ timeout_ms = 60000
 # A failed distill is retried after this long, so a broken model cannot spin.
 retry_secs = 300
 
-[reply_decision]
-# Soft trigger for groups: a message that names the bot (or matches a router
-# watch) goes through a cheap judge before it may wake the router. Hard
-# triggers (@bot, reply to bot, /command) always pass and never call the judge.
-enabled = false
-# Case-insensitive bot names; a message containing one is reviewed.
-names = ["铃喵"]
-# Recent thread messages handed to the judge, and its hard deadline.
-context_messages = 8
-timeout_ms = 4000
-# After the judge says "no" on a thread, wait this long before asking again.
-# A "yes" does not cool the thread down; the global cap below still applies.
-cooldown_secs = 30
-# After the router answered on a thread, messages without the bot name stay
-# reviewable for this long (0 disables the follow-up path).
-followup_secs = 120
-# Lexical pre-filter: a direct request or a question plus "you" can reach the
-# judge without naming the bot. Threshold 2 means a bare question alone
-# (score 1) does not; a request such as "能不能帮我看看" (score 3+) does.
-heuristic_enabled = true
-heuristic_threshold = 2
-# After repeated "no" verdicts on one thread the wait doubles, capped here
-# (0 = no extra cap beyond cooldown_secs).
-backoff_max_secs = 600
-# Score each reply the router actually sent (only judge-admitted turns).
-self_eval = true
-max_judge_per_10min = 20
-# Verdicts below this confidence are treated as "do not reply".
-min_confidence = 0.5
-# Default watch lifetime and the longest note the router may store.
-watch_ttl_secs = 7200
-watch_note_max_chars = 200
 
 [webui]
 # Read-only HTTP API for the webui (events, threads, sessions, trajectories,
@@ -234,96 +212,3 @@ enabled = true
 stream_dir = "stream"
 # Delete spilled files older than this many days; 0 disables pruning.
 cleanup_days = 7
-
-[cron]
-# The host ticker that fires the jobs the router stored with the `cron` tool.
-# Off means nothing fires; stored jobs stay stored and resume when you turn it
-# back on.
-enabled = true
-# The ticker sleeps until the next job is due; this is the longest it will
-# ever sleep, in seconds. It only matters after a clock jump or when the host
-# was suspended — storing a job wakes it at once.
-tick_secs = 30
-# How long one scheduled command may run before it is killed, in seconds.
-shell_timeout_secs = 60
-# How much of a command's output travels to the router, in characters.
-output_limit = 4096
-# Consecutive host failures after which a job is disabled and the router told.
-# A command that exits non-zero is a result, not a failure.
-max_failures = 3
-# Scheduled commands that may run at the same time; further ones wait for a
-# slot instead of being skipped or started twice.
-max_concurrent_shells = 2
-# While a run is still going, the ticker wakes at least this often, so a wedged
-# run is noticed instead of being waited on in silence.
-recheck_secs = 60
-# A run going longer than this is logged as stalled (it is not killed here:
-# shell_timeout_secs already bounds commands).
-stalled_after_secs = 300
-# Jobs scheduled on the hour ("0 9 * * *", "0 * * * *") are spread over this
-# many seconds, deterministically per job, so a dozen of them do not all start
-# in the same second. 0 fires them exactly on time.
-top_of_hour_stagger_secs = 300
-# After a restart, how many already-due jobs fire straight away; the rest are
-# spread out below, so a long outage does not fire everything at once.
-catchup_limit = 5
-catchup_stagger_ms = 5000
-# Extra delay before a caught-up job that starts a worker: a worker costs far
-# more than a reminder.
-catchup_agent_delay_secs = 120
-
-[worker]
-# Prompt template under prompts/ for task workers (no character, no message).
-template = "worker_task"
-# Concurrent task workers across the whole process: the global ceiling.
-max_task_workers = 12
-# Concurrent task workers inside one scope. Scopes are the fairness boundary
-# (a scope is an audience: the owner's DMs, one person's DMs, or one chat on
-# its own), so a busy group cannot use up the whole budget; dispatch fails
-# once a scope holds this many.
-max_task_workers_per_scope = 4
-# Scheduled work gets its own pools, so a cron that fires every ten minutes
-# cannot starve a person who is waiting for an answer. Same split: a global
-# ceiling and a per-scope one.
-max_scheduled_workers = 12
-max_scheduled_workers_per_scope = 6
-# Threads one chat may run at once (a thread is one worker plus the events it
-# owns). Dispatch fails once a chat holds this many, so the router has to
-# close or hand back one first.
-max_threads_per_chat = 10
-# A live worker keeps taking its thread's events (the fast path) and stops after
-# this many seconds without a follow-up.
-idle_timeout_secs = 900
-# An event that arrives within this many milliseconds after a worker's turn is
-# that worker's next turn, not an event it dropped: the events it still owns
-# are only handed back to the router once the thread stays quiet this long.
-settle_ms = 1000
-# A worker keeps collecting for this many milliseconds before starting a turn,
-# so a burst of group messages arrives as one turn instead of one turn each.
-# 0 starts every turn immediately.
-batch_window_ms = 300
-# The most messages one turn may merge.
-max_batch = 10
-# Turns one worker may start per turn_window_secs. A message over the limit is
-# not dropped: it waits for the window to roll and merges into the next turn.
-# 0 disables the limit.
-max_turns_per_min = 20
-turn_window_secs = 60
-
-[thread_judge]
-# A message that no structural rule claims (no reply chain, no clear sender)
-# but still reads like it is aimed at the bot may be placed into one of the
-# chat's live topics. One cheap model call answers "which topic is this",
-# picking only from the topics given; anything else goes to the router.
-# Needs super_agent.enabled; set enabled = false to keep the hop off and let
-# every loose message fall straight through to the router.
-enabled = true
-# Hard deadline for that one call; a timeout counts as "no topic".
-timeout_ms = 4000
-# A pick below this confidence is discarded and the router keeps the message.
-min_confidence = 0.6
-# One call per (chat, sender) at most this often; another sender in the same
-# chat is not blocked by this person's cooldown.
-cooldown_secs = 30
-# Hard cap for one chat regardless of senders; spam cannot spend more.
-max_per_10min = 20

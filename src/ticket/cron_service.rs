@@ -22,12 +22,13 @@ use crate::ticket::{
 };
 use crate::workspace::{Room, Workspace, WorkspaceResolver};
 
-/// Knobs copied from the legacy `[cron]` section.
+/// Knobs from `[ticket.cron]`.
 #[derive(Debug, Clone)]
 pub struct CronSettings {
     pub tick: Duration,
     pub shell_timeout: Duration,
     pub output_limit: usize,
+    pub max_failures: i64,
     pub max_concurrent_shells: usize,
 }
 
@@ -37,17 +38,19 @@ impl Default for CronSettings {
             tick: Duration::from_secs(30),
             shell_timeout: Duration::from_secs(60),
             output_limit: 4096,
+            max_failures: 3,
             max_concurrent_shells: 2,
         }
     }
 }
 
-impl From<&crate::config::cron::CronConfig> for CronSettings {
-    fn from(config: &crate::config::cron::CronConfig) -> Self {
+impl From<&crate::config::ticket::TicketCronConfig> for CronSettings {
+    fn from(config: &crate::config::ticket::TicketCronConfig) -> Self {
         Self {
             tick: Duration::from_secs(config.tick_secs),
             shell_timeout: Duration::from_secs(config.shell_timeout_secs),
             output_limit: config.output_limit,
+            max_failures: config.max_failures,
             max_concurrent_shells: config.max_concurrent_shells.max(1),
         }
     }
@@ -358,7 +361,7 @@ impl TicketCronService {
         } else {
             0
         };
-        let too_many_failures = fail_count >= 3;
+        let too_many_failures = fail_count >= self.settings.max_failures;
         let enabled =
             job.enabled && job.max_runs.is_none_or(|max| runs < max) && !too_many_failures;
         let next = if enabled {

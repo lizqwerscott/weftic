@@ -154,7 +154,10 @@ fn job_line(job: &TicketCronJob) -> String {
 impl Tool for TicketCronTool {
     type Args = CronArgs;
     const NAME: &'static str = "cron";
-    const GROUP: ToolGroup = ToolGroup::Supervisor;
+    // Workers are the only Ticket sessions with tools. Scheduling is a host
+    // action like bash, so it rides with Exec instead of the legacy Supervisor
+    // group (which the Ticket Router never exposes).
+    const GROUP: ToolGroup = ToolGroup::Exec;
 
     fn description(&self) -> &str {
         "Schedule work for a conversation: run a shell command, say a line, or start a Worker, either on a cron expression, once at a given time, or at a fixed interval. Jobs survive restarts; notifications come back through the Router."
@@ -336,6 +339,11 @@ mod tests {
 
     fn clock() -> Clock {
         Clock::parse("+08:00").unwrap()
+    }
+
+    #[test]
+    fn a_ticket_worker_can_schedule_cron_jobs() {
+        assert!(crate::worker::WORKER_TOOL_GROUPS.contains(&<TicketCronTool as Tool>::GROUP));
     }
 
     async fn tool() -> (TicketCronTool, Arc<Database>, crate::tools::ToolContext) {

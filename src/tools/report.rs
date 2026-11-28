@@ -14,21 +14,30 @@ use crate::tools::{BoxedFuture, Tool, ToolContext};
 use crate::worker::WorkerManager;
 
 pub struct ReportTool {
-    workers: Arc<WorkerManager>,
+    workers: Option<Arc<WorkerManager>>,
     tickets: Option<Arc<Database>>,
 }
 
 impl ReportTool {
     pub fn new(workers: Arc<WorkerManager>) -> Self {
         Self {
-            workers,
+            workers: Some(workers),
             tickets: None,
         }
     }
 
+    /// A report tool for the Ticket runtime: reports go through the caller's
+    /// active Assignment, with no legacy worker manager in the process.
+    pub fn for_tickets(database: Arc<Database>) -> Self {
+        Self {
+            workers: None,
+            tickets: Some(database),
+        }
+    }
+
     /// Let Workers that live in the Ticket model report through their active
-    /// Assignment. The legacy `WorkerManager` remains the fallback for the
-    /// threads runtime that is still serving production traffic.
+    /// Assignment. The legacy `WorkerManager` remains the fallback for tests
+    /// and the old threads runtime.
     pub fn with_ticket_database(mut self, database: Arc<Database>) -> Self {
         self.tickets = Some(database);
         self
@@ -117,8 +126,11 @@ impl Tool for ReportTool {
                     .await?;
                 return Ok(format!("report recorded for {id}"));
             }
-            let id = self
+            let workers = self
                 .workers
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("report is not available in this session"))?;
+            let id = workers
                 .report(&ctx.session_key, &args.intent, &args.digest, &args.refs)
                 .await?;
             Ok(format!("report recorded for {id}"))
