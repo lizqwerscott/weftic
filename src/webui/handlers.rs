@@ -748,14 +748,25 @@ pub async fn claim_person(
         .ok_or_else(|| ApiError::not_found(format!("person {id} not found")))?;
     // A claim changes who the peer of their private chats is, so those chats
     // have to move to their new scope now rather than at their next message.
+    // Merge may have folded several persons into this one: resync every ref the
+    // surviving person now owns, not only the refs named in this request.
+    let refs = state
+        .db
+        .person_refs(&id)
+        .await
+        .map_err(ApiError::internal)?;
+    let all: Vec<ActorRef> = refs
+        .iter()
+        .map(|reference| ActorRef::new(reference.clone()))
+        .collect();
     let merged = state
         .db
-        .resync_chats_of(&refs)
+        .resync_chats_of(&all)
         .await
         .map_err(ApiError::internal)?;
 
     Ok(Json(json!({
-        "person": person_json(&PersonRow { person, refs: body.refs }),
+        "person": person_json(&PersonRow { person, refs }),
         "merged": {
             "chats": merged.chats,
             "events": merged.events,

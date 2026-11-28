@@ -546,6 +546,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn merging_two_people_moves_every_private_chat() {
+        use crate::{
+            channel::{Channel, DeliveryTarget},
+            database::events::AppendOutcome,
+            event::ActorRef,
+        };
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let chats = [
+            (Channel::Telegram, "68", "member_a1"),
+            (Channel::QQ, "69", "member_a2"),
+            (Channel::Telegram, "70", "member_b1"),
+            (Channel::QQ, "71", "member_b2"),
+        ];
+        let mut chat_ids = Vec::new();
+        for (channel, target, reference) in chats {
+            let event = crate::event::Event::platform_text(
+                DeliveryTarget::direct(channel, "default", target),
+                ActorRef::new(reference),
+                format!("msg-{target}"),
+                "hi",
+            );
+            let chat = crate::thread::ChatDescriptor::from_event(&event).expect("chat");
+            let own = chat.id.as_str().to_string();
+            db.observe_chat(&chat).await.expect("chat ledger");
+            db.observe_membership(&chat.id, &ActorRef::new(reference), None)
+                .await
+                .expect("membership");
+            let AppendOutcome::Appended(id) = db.append_event(&event).await.expect("append") else {
+                panic!("the event should be new");
+            };
+            let scope = format!("chat:{own}");
+            db.set_event_scope(id, &scope)
+                .await
+                .expect("scope snapshot");
+            db.record_chat_scope(&own, &scope, "chat")
+                .await
+                .expect("chat scope");
+            chat_ids.push(own);
+        }
+
+        let app = router(
+            db.clone(),
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        );
+        for refs in [
+            r#"{"refs":["member_a1","member_a2"],"display_name":"Alice"}"#,
+            r#"{"refs":["member_b1","member_b2"],"display_name":"Bob"}"#,
+        ] {
+            let response = post_json(app.clone(), "/api/persons/claim", refs).await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        let response = post_json(
+            app,
+            "/api/persons/claim",
+            r#"{"refs":["member_a1","member_b1"],"display_name":"Alice"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        // Alice's two chats already sit in dm:Alice; Bob's two move now.
+        assert_eq!(body["merged"]["chats"], 2, "{body}");
+        assert_eq!(body["merged"]["events"], 2, "{body}");
+        assert_eq!(
+            body["person"]["refs"].as_array().expect("refs").len(),
+            4,
+            "{body}"
+        );
+        let id = body["person"]["id"].as_str().expect("person id");
+        for chat_id in chat_ids {
+            let scope = db
+                .chat_scope(&chat_id)
+                .await
+                .expect("chat scope")
+                .expect("scope");
+            assert_eq!(scope.scope, format!("dm:{id}"), "{chat_id}");
+        }
+    }
+
+    #[tokio::test]
     async fn the_memory_api_lists_scopes_segments_and_a_segments_events() {
         use crate::channel::{Channel, DeliveryTarget};
         use crate::database::events::AppendOutcome;
