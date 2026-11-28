@@ -25,6 +25,7 @@ pub mod route_decisions;
 pub mod router_pending;
 pub mod scopes;
 pub mod threads;
+pub mod ticket_console;
 pub mod ticket_crons;
 pub mod ticket_inputs;
 pub mod ticket_threads;

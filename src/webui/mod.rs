@@ -7,6 +7,7 @@
 
 pub mod handlers;
 pub mod media;
+pub mod ticket_api;
 pub mod views;
 
 use std::{path::PathBuf, sync::Arc};
@@ -151,6 +152,14 @@ pub fn router(
         .route("/api/crons", get(handlers::crons))
         .route("/api/crons/{id}/runs", get(handlers::cron_runs))
         .route("/api/reports", get(handlers::reports))
+        .route("/api/ticket/flow", get(ticket_api::flow))
+        .route(
+            "/api/ticket/conversations/{id}",
+            get(ticket_api::conversation_detail),
+        )
+        .route("/api/ticket/tickets", get(ticket_api::tickets))
+        .route("/api/ticket/tickets/{id}", get(ticket_api::ticket_detail))
+        .route("/api/ticket/router", get(ticket_api::router))
         .route("/api/media", get(media::list))
         .route("/api/media/prune", axum::routing::post(media::prune))
         .route("/api/media/{id}", axum::routing::delete(media::delete))
@@ -314,6 +323,34 @@ mod tests {
             .unwrap();
         let status = response.status();
         (status, body_json(response).await)
+    }
+
+    #[tokio::test]
+    async fn the_ticket_console_is_read_only_and_empty_by_default() {
+        let app = app().await;
+
+        let (status, flow) = get_json(app.clone(), "/api/ticket/flow").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(flow["counts"]["conversations"], 0);
+        assert_eq!(flow["conversations"], serde_json::json!([]));
+        assert_eq!(flow["tickets"], serde_json::json!([]));
+        assert_eq!(flow["router"], serde_json::json!([]));
+
+        let (status, tickets) = get_json(app.clone(), "/api/ticket/tickets").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(tickets["tickets"], serde_json::json!([]));
+
+        let (status, router) = get_json(app.clone(), "/api/ticket/router").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(router["scopes"], serde_json::json!([]));
+
+        let (status, missing) = get_json(app.clone(), "/api/ticket/conversations/nope").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(missing["error"], "not_found");
+
+        let (status, missing) = get_json(app, "/api/ticket/tickets/nope").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(missing["error"], "not_found");
     }
 
     #[tokio::test]

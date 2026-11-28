@@ -1,0 +1,583 @@
+//! Read-only queries for the Ticket console.
+//!
+//! The console answers a different question than the legacy pages: how one
+//! Conversation's messages became Router decisions and Tickets. These queries
+//! only read the new tables; the old `events` / `legacy_threads` views stay
+//! available for diagnostics.
+
+use anyhow::Result;
+use rusqlite::{Connection, params};
+
+use crate::database::Database;
+use crate::database::ticket_threads::load_conversation;
+use crate::ticket::Conversation;
+
+#[derive(Debug, Clone)]
+pub struct TicketConversationRow {
+    pub id: String,
+    pub source: String,
+    pub account: String,
+    pub external_id: String,
+    pub kind: String,
+    pub scope: String,
+    pub created_at: i64,
+    pub meta: String,
+    pub thread_count: i64,
+    pub trigger_count: i64,
+    pub ticket_count: i64,
+    pub open_ticket_count: i64,
+    pub pending_count: i64,
+    pub last_at: Option<i64>,
+    pub last_text: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TicketThreadRow {
+    pub id: String,
+    pub conversation_id: String,
+    pub kind: String,
+    pub title: Option<String>,
+    pub root_trigger_id: Option<String>,
+    pub external_id: Option<String>,
+    pub created_at: i64,
+    pub last_at: i64,
+    pub trigger_count: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TicketTriggerRow {
+    pub id: String,
+    pub conversation_id: String,
+    pub scope: String,
+    pub thread_id: Option<String>,
+    pub source: String,
+    pub kind: String,
+    pub actor_id: Option<String>,
+    pub human: bool,
+    pub addressed: bool,
+    pub reply_to: Option<String>,
+    pub quote_of: Option<String>,
+    pub at: i64,
+    pub text: Option<String>,
+    pub pending: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TicketLinkRow {
+    pub trigger_id: String,
+    pub ticket_id: String,
+    pub title: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TicketReportRow {
+    pub id: String,
+    pub ticket_id: String,
+    pub ticket_title: String,
+    pub assignment_id: String,
+    pub worker_id: Option<String>,
+    pub worker_name: Option<String>,
+    pub state: String,
+    pub summary: String,
+    pub question: Option<String>,
+    pub answers: Option<String>,
+    pub at: i64,
+    pub relayed_at: Option<i64>,
+    pub user_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TicketAssignmentRow {
+    pub id: String,
+    pub ticket_id: String,
+    pub worker_id: String,
+    pub worker_name: String,
+    pub worker_session_key: String,
+    pub worker_lifecycle: String,
+    pub state: String,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub ended_reason: Option<String>,
+    pub idle_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TicketListRow {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub scope: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub ended_at: Option<i64>,
+    pub outcome: Option<String>,
+    pub end_reason: Option<String>,
+    pub origin_conversation_id: Option<String>,
+    pub origin_source: Option<String>,
+    pub origin_external_id: Option<String>,
+    pub assignment_id: Option<String>,
+    pub assignment_state: Option<String>,
+    pub worker_id: Option<String>,
+    pub worker_name: Option<String>,
+    pub worker_session_key: Option<String>,
+    pub report_count: i64,
+    pub unrelayed_reports: i64,
+    pub last_report_at: Option<i64>,
+    pub subscription_count: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TicketRouterScopeRow {
+    pub scope: String,
+    pub events: i64,
+    pub reports: i64,
+    pub oldest_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TicketInputRow {
+    pub id: String,
+    pub ticket_id: String,
+    pub kind: String,
+    pub trigger_id: Option<String>,
+    pub body: String,
+    pub at: i64,
+    pub read_at: Option<i64>,
+    pub delivered_to: Option<String>,
+    pub delivered_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TicketConsoleCounts {
+    pub conversations: i64,
+    pub open_tickets: i64,
+    pub pending_events: i64,
+    pub pending_reports: i64,
+    pub running_assignments: i64,
+    pub active_workers: i64,
+}
+
+const CONVERSATION_SELECT: &str = "
+    SELECT c.id, c.source, c.account, c.external_id, c.kind, c.scope, c.created_at, c.meta,
+           (SELECT COUNT(*) FROM threads t WHERE t.conversation_id = c.id),
+           (SELECT COUNT(*) FROM triggers tr WHERE tr.conversation_id = c.id),
+           (SELECT COUNT(DISTINCT t.id) FROM tickets t
+              JOIN ticket_targets tt ON tt.ticket_id = t.id
+             WHERE tt.conversation_id = c.id),
+           (SELECT COUNT(DISTINCT t.id) FROM tickets t
+              JOIN ticket_targets tt ON tt.ticket_id = t.id
+             WHERE tt.conversation_id = c.id AND t.ended_at IS NULL),
+           (SELECT COUNT(*) FROM triggers tr
+             WHERE tr.conversation_id = c.id
+               AND EXISTS (SELECT 1 FROM router_pending rp
+                            WHERE rp.scope = tr.scope AND rp.kind = 'event'
+                              AND rp.item_id = tr.id)),
+           (SELECT MAX(at) FROM triggers WHERE conversation_id = c.id),
+           (SELECT text FROM triggers WHERE conversation_id = c.id
+             ORDER BY at DESC, id DESC LIMIT 1)
+      FROM conversations c
+";
+
+const TICKET_SELECT: &str = "
+    SELECT t.id, t.title, t.kind, t.scope, t.created_at, t.updated_at,
+           t.ended_at, t.outcome, t.end_reason,
+           tt.conversation_id, c.source, c.external_id,
+           a.id, a.state, w.id, w.name, w.session_key,
+           (SELECT COUNT(*) FROM reports r WHERE r.ticket_id = t.id),
+           (SELECT COUNT(*) FROM reports r WHERE r.ticket_id = t.id AND r.relayed_at IS NULL),
+           (SELECT MAX(at) FROM reports WHERE ticket_id = t.id),
+           (SELECT COUNT(*) FROM subscriptions s WHERE s.ticket_id = t.id)
+      FROM tickets t
+      LEFT JOIN ticket_targets tt ON tt.ticket_id = t.id AND tt.is_origin = 1
+      LEFT JOIN conversations c ON c.id = tt.conversation_id
+      LEFT JOIN assignments a ON a.ticket_id = t.id AND a.state IN ('pending', 'running')
+      LEFT JOIN workers w ON w.id = a.worker_id
+";
+
+fn conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TicketConversationRow> {
+    Ok(TicketConversationRow {
+        id: row.get(0)?,
+        source: row.get(1)?,
+        account: row.get(2)?,
+        external_id: row.get(3)?,
+        kind: row.get(4)?,
+        scope: row.get(5)?,
+        created_at: row.get(6)?,
+        meta: row.get(7)?,
+        thread_count: row.get(8)?,
+        trigger_count: row.get(9)?,
+        ticket_count: row.get(10)?,
+        open_ticket_count: row.get(11)?,
+        pending_count: row.get(12)?,
+        last_at: row.get(13)?,
+        last_text: row.get(14)?,
+    })
+}
+
+fn ticket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TicketListRow> {
+    Ok(TicketListRow {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        kind: row.get(2)?,
+        scope: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+        ended_at: row.get(6)?,
+        outcome: row.get(7)?,
+        end_reason: row.get(8)?,
+        origin_conversation_id: row.get(9)?,
+        origin_source: row.get(10)?,
+        origin_external_id: row.get(11)?,
+        assignment_id: row.get(12)?,
+        assignment_state: row.get(13)?,
+        worker_id: row.get(14)?,
+        worker_name: row.get(15)?,
+        worker_session_key: row.get(16)?,
+        report_count: row.get(17)?,
+        unrelayed_reports: row.get(18)?,
+        last_report_at: row.get(19)?,
+        subscription_count: row.get(20)?,
+    })
+}
+
+impl Database {
+    pub async fn ticket_conversations(&self, limit: usize) -> Result<Vec<TicketConversationRow>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.read(move |conn| {
+            let sql = format!(
+                "{CONVERSATION_SELECT} ORDER BY COALESCE(
+                 (SELECT MAX(at) FROM triggers WHERE conversation_id = c.id), c.created_at) DESC, c.id LIMIT ?1"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([limit], conversation_row)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    pub async fn ticket_conversation(
+        &self,
+        id: &str,
+    ) -> Result<
+        Option<(
+            Conversation,
+            Vec<TicketThreadRow>,
+            Vec<TicketTriggerRow>,
+            Vec<TicketLinkRow>,
+        )>,
+    > {
+        let id = id.to_string();
+        self.read(move |conn| {
+            let Some(conversation) = load_conversation(conn, &id)? else {
+                return Ok(None);
+            };
+            let threads = conversation_threads(conn, &id)?;
+            let triggers = conversation_triggers(conn, &id)?;
+            let links = conversation_ticket_links(conn, &id)?;
+            Ok(Some((conversation, threads, triggers, links)))
+        })
+        .await
+    }
+
+    pub async fn ticket_list(&self, limit: usize) -> Result<Vec<TicketListRow>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.read(move |conn| {
+            let sql = format!("{TICKET_SELECT} ORDER BY t.updated_at DESC, t.id LIMIT ?1");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([limit], ticket_row)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    pub async fn tickets_for_conversation(
+        &self,
+        conversation_id: &str,
+        limit: usize,
+    ) -> Result<Vec<TicketListRow>> {
+        let conversation_id = conversation_id.to_string();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.read(move |conn| {
+            let sql = format!(
+                "{TICKET_SELECT}
+                 WHERE EXISTS (SELECT 1 FROM ticket_targets x
+                                WHERE x.ticket_id = t.id AND x.conversation_id = ?1)
+                 ORDER BY t.updated_at DESC, t.id LIMIT ?2"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![conversation_id, limit], ticket_row)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    pub async fn ticket_reports_for_conversation(
+        &self,
+        conversation_id: &str,
+        limit: usize,
+    ) -> Result<Vec<TicketReportRow>> {
+        let conversation_id = conversation_id.to_string();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT r.id, r.ticket_id, t.title, r.assignment_id, w.id, w.name,
+                        r.state, r.summary, r.question, r.answers, r.at,
+                        r.relayed_at, r.user_message_id
+                   FROM reports r
+                   JOIN tickets t ON t.id = r.ticket_id
+                   JOIN (SELECT DISTINCT ticket_id FROM ticket_targets WHERE conversation_id = ?1) x
+                     ON x.ticket_id = r.ticket_id
+                   LEFT JOIN assignments a ON a.id = r.assignment_id
+                   LEFT JOIN workers w ON w.id = a.worker_id
+                  ORDER BY r.at DESC, r.id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![conversation_id, limit], |row| {
+                Ok(TicketReportRow {
+                    id: row.get(0)?,
+                    ticket_id: row.get(1)?,
+                    ticket_title: row.get(2)?,
+                    assignment_id: row.get(3)?,
+                    worker_id: row.get(4)?,
+                    worker_name: row.get(5)?,
+                    state: row.get(6)?,
+                    summary: row.get(7)?,
+                    question: row.get(8)?,
+                    answers: row.get(9)?,
+                    at: row.get(10)?,
+                    relayed_at: row.get(11)?,
+                    user_message_id: row.get(12)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    pub async fn ticket_assignments(&self, ticket_id: &str) -> Result<Vec<TicketAssignmentRow>> {
+        let ticket_id = ticket_id.to_string();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT a.id, a.ticket_id, a.worker_id, w.name, w.session_key, w.lifecycle,
+                        a.state, a.created_at, a.started_at, a.ended_at, a.ended_reason, a.idle_at
+                   FROM assignments a
+                   JOIN workers w ON w.id = a.worker_id
+                  WHERE a.ticket_id = ?1
+                  ORDER BY a.created_at DESC, a.id DESC",
+            )?;
+            let rows = stmt.query_map([ticket_id], |row| {
+                Ok(TicketAssignmentRow {
+                    id: row.get(0)?,
+                    ticket_id: row.get(1)?,
+                    worker_id: row.get(2)?,
+                    worker_name: row.get(3)?,
+                    worker_session_key: row.get(4)?,
+                    worker_lifecycle: row.get(5)?,
+                    state: row.get(6)?,
+                    created_at: row.get(7)?,
+                    started_at: row.get(8)?,
+                    ended_at: row.get(9)?,
+                    ended_reason: row.get(10)?,
+                    idle_at: row.get(11)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    pub async fn ticket_reports(&self, ticket_id: &str) -> Result<Vec<TicketReportRow>> {
+        let ticket_id = ticket_id.to_string();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT r.id, r.ticket_id, t.title, r.assignment_id, w.id, w.name,
+                        r.state, r.summary, r.question, r.answers, r.at,
+                        r.relayed_at, r.user_message_id
+                   FROM reports r
+                   JOIN tickets t ON t.id = r.ticket_id
+                   LEFT JOIN assignments a ON a.id = r.assignment_id
+                   LEFT JOIN workers w ON w.id = a.worker_id
+                  WHERE r.ticket_id = ?1
+                  ORDER BY r.at DESC, r.id DESC",
+            )?;
+            let rows = stmt.query_map([ticket_id], |row| {
+                Ok(TicketReportRow {
+                    id: row.get(0)?,
+                    ticket_id: row.get(1)?,
+                    ticket_title: row.get(2)?,
+                    assignment_id: row.get(3)?,
+                    worker_id: row.get(4)?,
+                    worker_name: row.get(5)?,
+                    state: row.get(6)?,
+                    summary: row.get(7)?,
+                    question: row.get(8)?,
+                    answers: row.get(9)?,
+                    at: row.get(10)?,
+                    relayed_at: row.get(11)?,
+                    user_message_id: row.get(12)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    pub async fn ticket_router_scopes(&self) -> Result<Vec<TicketRouterScopeRow>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT scope,
+                        SUM(CASE WHEN kind = 'event' THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN kind = 'report' THEN 1 ELSE 0 END),
+                        MIN(enqueued_at)
+                   FROM router_pending GROUP BY scope ORDER BY MIN(enqueued_at), scope",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(TicketRouterScopeRow {
+                    scope: row.get(0)?,
+                    events: row.get(1)?,
+                    reports: row.get(2)?,
+                    oldest_at: row.get(3)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    pub async fn ticket_inputs(
+        &self,
+        ticket_id: &str,
+        limit: usize,
+    ) -> Result<Vec<TicketInputRow>> {
+        let ticket_id = ticket_id.to_string();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, ticket_id, kind, trigger_id, body, at, read_at, delivered_to, delivered_at
+                   FROM ticket_inputs WHERE ticket_id = ?1
+                  ORDER BY at DESC, id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![ticket_id, limit], |row| {
+                Ok(TicketInputRow {
+                    id: row.get(0)?,
+                    ticket_id: row.get(1)?,
+                    kind: row.get(2)?,
+                    trigger_id: row.get(3)?,
+                    body: row.get(4)?,
+                    at: row.get(5)?,
+                    read_at: row.get(6)?,
+                    delivered_to: row.get(7)?,
+                    delivered_at: row.get(8)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    pub async fn ticket_console_counts(&self) -> Result<TicketConsoleCounts> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT
+                     (SELECT COUNT(*) FROM conversations),
+                     (SELECT COUNT(*) FROM tickets WHERE ended_at IS NULL),
+                     (SELECT COUNT(*) FROM router_pending WHERE kind = 'event'),
+                     (SELECT COUNT(*) FROM router_pending WHERE kind = 'report'),
+                     (SELECT COUNT(*) FROM assignments WHERE state IN ('pending', 'running')),
+                     (SELECT COUNT(*) FROM workers WHERE lifecycle = 'active')",
+            )?;
+            let counts = stmt.query_row([], |row| {
+                Ok(TicketConsoleCounts {
+                    conversations: row.get(0)?,
+                    open_tickets: row.get(1)?,
+                    pending_events: row.get(2)?,
+                    pending_reports: row.get(3)?,
+                    running_assignments: row.get(4)?,
+                    active_workers: row.get(5)?,
+                })
+            })?;
+            Ok(counts)
+        })
+        .await
+    }
+}
+
+fn conversation_threads(conn: &Connection, conversation_id: &str) -> Result<Vec<TicketThreadRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.id, t.conversation_id, t.kind, t.title, t.root_trigger_id,
+                t.external_id, t.created_at, t.last_at,
+                (SELECT COUNT(*) FROM triggers tr WHERE tr.thread_id = t.id)
+           FROM threads t WHERE t.conversation_id = ?1 ORDER BY t.last_at DESC, t.id",
+    )?;
+    let rows = stmt.query_map([conversation_id], |row| {
+        Ok(TicketThreadRow {
+            id: row.get(0)?,
+            conversation_id: row.get(1)?,
+            kind: row.get(2)?,
+            title: row.get(3)?,
+            root_trigger_id: row.get(4)?,
+            external_id: row.get(5)?,
+            created_at: row.get(6)?,
+            last_at: row.get(7)?,
+            trigger_count: row.get(8)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn conversation_triggers(
+    conn: &Connection,
+    conversation_id: &str,
+) -> Result<Vec<TicketTriggerRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT tr.id, tr.conversation_id, tr.scope, tr.thread_id, tr.source, tr.kind,
+                tr.actor_id, tr.human, tr.addressed, tr.reply_to, tr.quote_of, tr.at, tr.text,
+                EXISTS (SELECT 1 FROM router_pending rp
+                         WHERE rp.scope = tr.scope AND rp.kind = 'event' AND rp.item_id = tr.id)
+           FROM triggers tr WHERE tr.conversation_id = ?1 ORDER BY tr.at, tr.id",
+    )?;
+    let rows = stmt.query_map([conversation_id], |row| {
+        Ok(TicketTriggerRow {
+            id: row.get(0)?,
+            conversation_id: row.get(1)?,
+            scope: row.get(2)?,
+            thread_id: row.get(3)?,
+            source: row.get(4)?,
+            kind: row.get(5)?,
+            actor_id: row.get(6)?,
+            human: row.get(7)?,
+            addressed: row.get(8)?,
+            reply_to: row.get(9)?,
+            quote_of: row.get(10)?,
+            at: row.get(11)?,
+            text: row.get(12)?,
+            pending: row.get(13)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn conversation_ticket_links(
+    conn: &Connection,
+    conversation_id: &str,
+) -> Result<Vec<TicketLinkRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT ti.trigger_id, ti.ticket_id, t.title,
+                CASE WHEN t.ended_at IS NULL THEN 'open' ELSE 'ended' END
+           FROM ticket_inputs ti
+           JOIN tickets t ON t.id = ti.ticket_id
+           JOIN triggers tr ON tr.id = ti.trigger_id
+          WHERE tr.conversation_id = ?1 AND ti.trigger_id IS NOT NULL
+          ORDER BY ti.at, ti.id",
+    )?;
+    let rows = stmt.query_map([conversation_id], |row| {
+        Ok(TicketLinkRow {
+            trigger_id: row.get(0)?,
+            ticket_id: row.get(1)?,
+            title: row.get(2)?,
+            state: row.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
