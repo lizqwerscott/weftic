@@ -4,7 +4,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::database::Database;
-use crate::ticket::{DeliveredTo, EventRelations, TicketBrief, Trigger};
+use crate::ticket::{DeliveredTo, EventRelations, HandedBack, TicketBrief, Trigger};
 
 impl Database {
     /// Build the compact relations for a Router batch in one connection read.
@@ -18,10 +18,14 @@ impl Database {
         self.read(move |conn| {
             let mut cards = HashMap::new();
             for event in &events {
+                let related = related_tickets(conn, event)?;
+                let referenced = referenced_tickets(conn, event)?;
+                let handed_back = handed_back(related.iter().chain(referenced.iter()));
                 let relations = EventRelations {
-                    related: related_tickets(conn, event)?,
-                    referenced: referenced_tickets(conn, event)?,
+                    related,
+                    referenced,
                     delivered_to: delivered_to(conn, &event.id, &event.scope)?,
+                    handed_back,
                 };
                 if !relations.is_empty() {
                     cards.insert(event.id.clone(), relations);
@@ -51,6 +55,29 @@ const BRIEF_COLUMNS: &str = "t.id, t.title,
     (SELECT r.state FROM reports r
       WHERE r.ticket_id = t.id
       ORDER BY r.at DESC, r.id DESC LIMIT 1)";
+
+fn handed_back<'a>(briefs: impl Iterator<Item = &'a TicketBrief>) -> Vec<HandedBack> {
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for brief in briefs {
+        if !matches!(brief.last_report.as_deref(), Some("waiting" | "blocked")) {
+            continue;
+        }
+        if seen.iter().any(|id| id == &brief.id) {
+            continue;
+        }
+        seen.push(brief.id.clone());
+        out.push(HandedBack {
+            ticket_id: brief.id.clone(),
+            title: brief.title.clone(),
+            state: brief.last_report.clone().unwrap_or_default(),
+        });
+        if out.len() >= 3 {
+            break;
+        }
+    }
+    out
+}
 
 fn related_tickets(conn: &Connection, event: &Trigger) -> Result<Vec<TicketBrief>> {
     let sql = format!(
@@ -166,8 +193,8 @@ mod tests {
     use super::*;
     use crate::ticket::{
         Conversation, ConversationKind, Mandate, MandateStrength, MessageDirection, MessageRef,
-        Thread, TicketDraft, TicketInput, TicketKind, TicketService, TicketTargetDraft,
-        TriggerDraft, TriggerKind,
+        Report, ReportState, Thread, TicketDraft, TicketInput, TicketKind, TicketService,
+        TicketTargetDraft, TriggerDraft, TriggerKind, Worker, WorkerKind,
     };
 
     async fn setup() -> (Database, Trigger) {
@@ -254,6 +281,39 @@ mod tests {
         assert_eq!(relations.delivered_to.len(), 1, "{relations:?}");
         assert_eq!(relations.delivered_to[0].ticket_id, "t1");
         assert_eq!(relations.delivered_to[0].delivered_at, Some(21));
+    }
+
+    #[tokio::test]
+    async fn a_blocked_report_hands_the_ticket_back_to_the_router() {
+        let (db, trigger) = setup().await;
+        let mut worker = Worker::new(
+            "w1",
+            "chat:1",
+            WorkerKind::Task,
+            "worker",
+            "Worker",
+            "agent:main:worker:w1",
+            10,
+        );
+        let assignment = worker.claim("a1", "t1", 20).unwrap();
+        db.save_worker(&worker).await.unwrap();
+        db.save_assignment(&assignment).await.unwrap();
+        db.save_report(&Report::new(
+            "r1",
+            "t1",
+            "a1",
+            ReportState::Blocked,
+            "waiting for approval",
+            30,
+        ))
+        .await
+        .unwrap();
+
+        let cards = db.router_event_cards(&[trigger]).await.unwrap();
+        let relations = cards.get("evt-1").unwrap();
+        assert_eq!(relations.handed_back.len(), 1, "{relations:?}");
+        assert_eq!(relations.handed_back[0].ticket_id, "t1");
+        assert_eq!(relations.handed_back[0].state, "blocked");
     }
 
     #[tokio::test]

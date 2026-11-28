@@ -22,6 +22,16 @@ pub struct DeliveredTo {
     pub read_at: Option<i64>,
 }
 
+/// A related Ticket whose latest Report handed the work back to the Router.
+/// Today that means the Worker reported waiting or blocked; a dedicated
+/// trigger handback action can reuse this field later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandedBack {
+    pub ticket_id: String,
+    pub title: String,
+    pub state: String,
+}
+
 /// Per-event relations the Router can use before reading full text.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventRelations {
@@ -31,10 +41,15 @@ pub struct EventRelations {
     pub referenced: Vec<TicketBrief>,
     /// Fast Path targets that already got this Trigger.
     pub delivered_to: Vec<DeliveredTo>,
+    /// Related tickets whose Worker needs the Router again.
+    pub handed_back: Vec<HandedBack>,
 }
 
 impl EventRelations {
     pub fn is_empty(&self) -> bool {
-        self.related.is_empty() && self.referenced.is_empty() && self.delivered_to.is_empty()
+        self.related.is_empty()
+            && self.referenced.is_empty()
+            && self.delivered_to.is_empty()
+            && self.handed_back.is_empty()
     }
 }

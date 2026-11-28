@@ -43,7 +43,7 @@ pub use ack::flush_pending_acks;
 pub use action_tools::{RouterTurn, action_tools};
 pub use attach::AttachRequest;
 pub use batch::RouterBatch;
-pub use cards::{DeliveredTo, EventRelations, TicketBrief};
+pub use cards::{DeliveredTo, EventRelations, HandedBack, TicketBrief};
 pub use context::{ContextRole, ContextTurn, ConversationContext};
 pub use conversation::{Conversation, ConversationKind};
 pub use cron::{CronJobKind, CronNotify, CronOverlap, CronRunStatus, TicketCronJob, TicketCronRun};

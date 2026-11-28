@@ -115,6 +115,20 @@ fn render_event_relations(out: &mut String, relations: &EventRelations) {
             });
         }
     }
+    if !relations.handed_back.is_empty() {
+        out.push_str("  handed_back: ");
+        out.push_str(&relations.handed_back.len().to_string());
+        out.push('\n');
+        for handed in relations.handed_back.iter().take(3) {
+            out.push_str("    - ");
+            out.push_str(&handed.ticket_id);
+            out.push_str(" [");
+            out.push_str(&handed.state);
+            out.push_str("] title=\"");
+            out.push_str(&short_title(&handed.title));
+            out.push_str("\"\n");
+        }
+    }
 }
 
 pub fn render_router_batch(batch: &RouterBatch, tickets: &[Ticket]) -> String {
@@ -422,7 +436,7 @@ mod tests {
 
     #[test]
     fn renders_related_referenced_and_delivered_cards() {
-        use crate::ticket::{DeliveredTo, EventRelations, TicketBrief};
+        use crate::ticket::{DeliveredTo, EventRelations, HandedBack, TicketBrief};
 
         let batch = RouterBatch {
             scope: "chat:1".to_string(),
@@ -446,6 +460,11 @@ mod tests {
                     assignment: None,
                     last_report: None,
                 }],
+                handed_back: vec![HandedBack {
+                    ticket_id: "ticket:m1".to_string(),
+                    title: "a task".to_string(),
+                    state: "blocked".to_string(),
+                }],
                 delivered_to: vec![DeliveredTo {
                     ticket_id: "ticket:m1".to_string(),
                     title: "a task".to_string(),
@@ -458,6 +477,8 @@ mod tests {
         let text = render_router_batch_with_context_and_cards(&batch, &[], &[], &cards);
         assert!(text.contains("next_action: message or dispatch"), "{text}");
         assert!(text.contains("related_tickets: 1"), "{text}");
+        assert!(text.contains("handed_back: 1"), "{text}");
+        assert!(text.contains("ticket:m1 [blocked]"), "{text}");
         assert!(
             text.contains("ticket:m1 [open] assignment=running report=ready"),
             "{text}"

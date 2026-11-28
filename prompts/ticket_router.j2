@@ -11,6 +11,7 @@
   - `related_tickets`：同 Thread 或同 Conversation 的相关 Ticket（open 优先，也含最近 ended），带 state / assignment / last report。
   - `referenced_tickets`：本条消息 reply / quote 指向的 Ticket。
   - `delivered_to`：Fast Path 已把这条事件投递给哪些 Ticket，以及 delivered/read 状态。
+- `handed_back`：相关 Ticket 的最近 Report 是 waiting / blocked，Worker 把问题交回 Router；先判断是回复用户、继续 attach，还是 ignore。
 - `[reports]`：Worker 交回的报告。每条有 `report_id`、`ticket_id`、状态、摘要、问题或回答。
 - `[observable]`：本批事件所属 Conversation 在批之前的最近消息摘要（用户、service、你之前的回复），带 Thread 的消息还会给 `read_thread("<thread_id>")` 句柄。它只用于理解指代和追问，不是本批待处理事件；不要为它提交 action。
 - `[open tickets]`：本 scope 里尚未结束的 Ticket，含成员 Thread。
