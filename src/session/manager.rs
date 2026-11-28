@@ -623,14 +623,32 @@ impl SessionManager {
         let anchor = sender
             .reply_key(platform)
             .map(crate::channel::sender::ReplyAnchor::new);
-        if let Err(error) = sender.send_message(&answer, anchor.as_ref()).await {
-            // A failed answer must not eat the message: let it take the turn
-            // path and reach the model like any other text.
-            warn!(target: "command", "sending a command reply failed: {error:#}");
-            return Ok(None);
+        let sent = match sender.send_message(&answer, anchor.as_ref()).await {
+            Ok(sent) => sent,
+            Err(error) => {
+                // A failed answer must not eat the message: let it take the turn
+                // path and reach the model like any other text.
+                warn!(target: "command", "sending a command reply failed: {error:#}");
+                return Ok(None);
+            }
+        };
+        // The answer is already delivered, so a failed bookkeeping write must
+        // not report the command as failed. Recording the exchange keeps a
+        // reply to the bot answer resolvable in the Ticket model.
+        if self.ticket_mode
+            && let Err(error) = self
+                .database
+                .record_command_exchange(
+                    &stored.event,
+                    stored.id,
+                    scope,
+                    &sent.id,
+                    Timestamp::now().as_millis(),
+                )
+                .await
+        {
+            warn!(target: "command", "recording the command exchange failed: {error:#}");
         }
-        // The answer is already delivered, so a failed route write must not
-        // report the command as failed; it only costs the audit label.
         if let Err(error) = self.database.mark_event_route(stored.id, "command").await {
             warn!(target: "command", "recording the command route failed: {error:#}");
         }
@@ -1622,6 +1640,7 @@ mod tests {
     use crate::media::{BoxedFetchFuture, MediaClass, MediaFetcher};
     use crate::permissions::{Permissions, ToolGroup};
     use crate::system_prompt::SystemPromptManager;
+    use crate::ticket::{MessageDirection, TriggerKind};
     use crate::tools::{BoxedFuture, Tool, ToolContext, ToolRouter};
     use crate::worker::WorkerSettings;
 
@@ -2134,6 +2153,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(total, 1, "the command event keeps its own route");
+    }
+
+    #[tokio::test]
+    async fn a_command_exchange_is_recorded_in_the_ticket_model() {
+        let model = ScriptedModel::text_reply("the model must not run");
+        let sender = MockChannelSender::new();
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Webui, MockRuntime::live());
+        registry.register(Channel::Telegram, MockRuntime::outbound(sender.clone()));
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let manager = assembled(
+            model.clone(),
+            database.clone(),
+            100,
+            false,
+            registry,
+            Permissions {
+                owner: vec!["telegram:42".to_string()],
+            },
+            AccessPolicy {
+                dm_allow: vec!["telegram:42".to_string()],
+                groups: Vec::new(),
+            },
+        )
+        .await
+        .with_ticket_mode(true);
+
+        let (reply, _reply_rx) = oneshot::channel();
+        let outcome = manager
+            .ingest(
+                telegram_dm("42", "/help"),
+                Arc::new(RecordingSink::default()),
+                reply,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, IngestOutcome::Command { .. }),
+            "a command must not open a turn: {outcome:?}"
+        );
+
+        let conversation = database
+            .load_conversation("conv:telegram:default:42")
+            .await
+            .unwrap()
+            .expect("the command records its conversation");
+        assert_eq!(conversation.scope, "chat:telegram:direct:default:42");
+        let trigger = database
+            .load_trigger("trig:1")
+            .await
+            .unwrap()
+            .expect("the command records its trigger");
+        assert_eq!(trigger.kind, TriggerKind::Observe);
+        assert_eq!(trigger.conversation_id, conversation.id);
+        let outbound = database
+            .lookup_message_ref(&conversation.id, "msg_1")
+            .await
+            .unwrap()
+            .expect("the command reply keeps a message ref");
+        assert_eq!(outbound.direction, MessageDirection::Outbound);
+        assert_eq!(outbound.thread_id, None);
+        assert_eq!(outbound.ticket_id, None);
     }
 
     #[tokio::test]

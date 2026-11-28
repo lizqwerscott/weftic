@@ -129,14 +129,42 @@ impl Database {
         }
         Ok(Some(outcome))
     }
+
+    /// Record a command exchange: the inbound command is context (never routed)
+    /// and the command handler's reply is a bot message ref, so a later reply to
+    /// it can still resolve. Commands do not create Threads or Tickets.
+    pub async fn record_command_exchange(
+        &self,
+        event: &Event,
+        event_id: EventId,
+        scope: &str,
+        outbound_id: &str,
+        at: i64,
+    ) -> Result<()> {
+        self.record_ingested_event(event, event_id, scope, false, false)
+            .await?;
+        let EventOrigin::Platform(platform) = &event.origin else {
+            return Ok(());
+        };
+        let conversation_id = conversation_id_for(platform);
+        let reference =
+            MessageRef::new(conversation_id, outbound_id, MessageDirection::Outbound, at)?;
+        self.save_message_ref(&reference).await?;
+        Ok(())
+    }
+}
+
+fn conversation_id_for(platform: &PlatformEvent) -> String {
+    let target = &platform.target;
+    let account = utf8_percent_encode(target.account_id(), CONVERSATION_FIELD_ENCODE_SET);
+    let external_id = utf8_percent_encode(target.target_id(), CONVERSATION_FIELD_ENCODE_SET);
+    format!("conv:{}:{account}:{external_id}", target.channel())
 }
 
 fn conversation_for(platform: &PlatformEvent, scope: &str) -> Result<Conversation> {
     let target = &platform.target;
     let source = target.channel().to_string();
-    let account = utf8_percent_encode(target.account_id(), CONVERSATION_FIELD_ENCODE_SET);
-    let external_id = utf8_percent_encode(target.target_id(), CONVERSATION_FIELD_ENCODE_SET);
-    let id = format!("conv:{source}:{account}:{external_id}");
+    let id = conversation_id_for(platform);
     let kind = match target.chat_type() {
         crate::channel::ChannelChatType::Direct => ConversationKind::Dm,
         crate::channel::ChannelChatType::Group => ConversationKind::Group,
