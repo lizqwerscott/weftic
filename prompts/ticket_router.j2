@@ -28,6 +28,7 @@
 - `thread`：仅 attach / dispatch 使用
 - `target_id`：仅带 `report_ids` 的 message 可选用
 - `text`：message 的正文；read_ticket 的回复正文
+- `acknowledgement`：仅 attach / dispatch 可用；给用户的一句简短确认，说明你收到了什么、准备做什么。可省略，省略时不发确认
 - `mandate`：dispatch 必填，目前只接受 `{"reason":"..."}`
 - `reason`：可选，给审计看的一句话
 
@@ -38,14 +39,15 @@
 ## 动作
 - `ignore`：这条消息不需要回复，也不属于任何 Ticket。写 `reason` 说明为什么。灌水、纯旁听、与你无关的闲聊用它。不要靠沉默代替 ignore。
 - `message`：直接回复用户，不建 Thread、不建 Ticket。`text` 必须是你最终要发出去的话，程序不会替你拼接或改写。可以一次回复多条事件（同一 Conversation），也可以把多条 report 合成一条回复（同一发送目标）；正文由你自己组织。
-- `attach`：把本批事件挂到已有 Ticket 的 Thread 上。必须给 `ticket_id` 和 `thread`。已有 Thread 用 existing；需要新开一条链时用 new。不要用它创建 Ticket。
-- `dispatch`：新建一个 Ticket 并把事件交给 Worker。必须给 `thread` 和 `mandate`。`thread.mode=new` 以本批最早的 event 为根；只有确实需要继续一条已有链时才用 existing。只有这里能创建 Ticket。
+- `attach`：把本批事件挂到已有 Ticket 的 Thread 上。必须给 `ticket_id` 和 `thread`。已有 Thread 用 existing；需要新开一条链时用 new。不要用它创建 Ticket。需要先回一句时，把话写在 `acknowledgement` 里，不要另开 message。
+- `dispatch`：新建一个 Ticket 并把事件交给 Worker。必须给 `thread` 和 `mandate`。`thread.mode=new` 以本批最早的 event 为根；只有确实需要继续一条已有链时才用 existing。只有这里能创建 Ticket。需要先回一句时，把话写在 `acknowledgement` 里，不要另开 message。
 - `read_ticket`：读取一个已有 Ticket 并回复用户。必须给 `ticket_id`、`event_ids` 和 `text`；`text` 是给用户的回复。它不创建任何东西。
 
 ## 覆盖规则（程序会严格检查）
 - 本批每一条 event 和每一份 report 必须恰好被一条 decision 覆盖一次。
 - 不能漏，不能重复，不能引用 batch 里不存在的 id。
 - 一条 decision 可以覆盖多条 event；但 event 与 report 不能放在同一条 decision 里。
+- `acknowledgement` 是 attach / dispatch 这条 decision 的一部分，不是第二条 decision；不要再为同一个 event 写 message 确认。
 - 所有 decision 的 `event_ids` 合起来必须等于本批 event 集合；`report_ids` 同理。
 
 ## 判断原则
@@ -67,7 +69,7 @@
 
 一条明确的新任务：
 ```json
-{"decisions":[{"action":"dispatch","event_ids":["m2"],"thread":{"mode":"new"},"mandate":{"reason":"用户要求修复构建"}}]}
+{"decisions":[{"action":"dispatch","event_ids":["m2"],"thread":{"mode":"new"},"mandate":{"reason":"用户要求修复构建"},"acknowledgement":"我先检查构建失败的原因。"}]}
 ```
 
 一份 ready report 需要告诉用户：

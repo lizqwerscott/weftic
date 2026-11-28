@@ -61,6 +61,10 @@ pub struct RouterDecision {
     pub report_ids: Vec<String>,
     pub target_id: Option<String>,
     pub text: Option<String>,
+    /// A short user-visible acknowledgement carried by attach/dispatch. It is
+    /// part of the same decision that consumes the event, so acknowledging a
+    /// request and starting/attaching work never covers an event twice.
+    pub acknowledgement: Option<String>,
     pub mandate: Option<MandateIntent>,
     pub reason: Option<String>,
 }
@@ -80,6 +84,7 @@ impl RouterDecision {
                 "report_ids",
                 "target_id",
                 "text",
+                "acknowledgement",
                 "mandate",
                 "reason",
             ],
@@ -108,6 +113,7 @@ impl RouterDecision {
             report_ids: id_list(object, "report_ids", "decision")?,
             target_id: optional_string(object, "target_id", "decision")?,
             text: optional_string(object, "text", "decision")?,
+            acknowledgement: optional_string(object, "acknowledgement", "decision")?,
             mandate: match object.get("mandate") {
                 None | Some(Value::Null) => None,
                 Some(value) => Some(parse_mandate(value)?),
@@ -213,6 +219,18 @@ impl RouterDecision {
                 if self.mandate.is_some() {
                     bail!("read_ticket decision cannot carry a mandate");
                 }
+            }
+        }
+
+        if let Some(acknowledgement) = &self.acknowledgement {
+            if !matches!(self.action, RouterAction::Attach | RouterAction::Dispatch) {
+                bail!("{what} decision cannot carry acknowledgement");
+            }
+            if acknowledgement.trim().is_empty() {
+                bail!("{what} decision cannot carry an empty acknowledgement");
+            }
+            if acknowledgement.chars().count() > 1_000 {
+                bail!("{what} decision acknowledgement must be at most 1000 characters");
             }
         }
 
@@ -431,6 +449,36 @@ mod tests {
             })
         );
         assert_eq!(set.decisions[1].text.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn attach_and_dispatch_can_carry_an_acknowledgement() {
+        let set = DecisionSet::parse(
+            r#"{"decisions":[{"action":"dispatch","thread":{"mode":"new"},"event_ids":["m1"],"mandate":{},"acknowledgement":"I'll take a look."}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            set.decisions[0].acknowledgement.as_deref(),
+            Some("I'll take a look.")
+        );
+
+        let error = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","event_ids":["m1"],"text":"hi","acknowledgement":"hi"}]}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "message decision cannot carry acknowledgement"
+        );
+
+        let error = DecisionSet::parse(
+            r#"{"decisions":[{"action":"dispatch","thread":{"mode":"new"},"event_ids":["m1"],"mandate":{},"acknowledgement":"  "}]}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "decision.acknowledgement must not be empty"
+        );
     }
 
     #[test]

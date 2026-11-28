@@ -106,8 +106,14 @@ async fn apply_one(
     now: i64,
 ) -> Result<()> {
     match decision.action {
-        RouterAction::Attach => attach(database, batch, decision, now).await,
-        RouterAction::Dispatch => dispatch(database, batch, decision, now).await,
+        RouterAction::Attach => {
+            attach(database, batch, decision, now).await?;
+            acknowledge(database, batch, decision, outbound, now).await
+        }
+        RouterAction::Dispatch => {
+            dispatch(database, batch, decision, now).await?;
+            acknowledge(database, batch, decision, outbound, now).await
+        }
         RouterAction::Message => message(database, batch, decision, outbound, now).await,
         RouterAction::ReadTicket => read_ticket(database, batch, decision, outbound, now).await,
         RouterAction::Ignore => ignore(database, decision, now).await,
@@ -242,6 +248,40 @@ async fn dispatch(
             )
             .await?;
     }
+    Ok(())
+}
+
+/// Send the optional acknowledgement carried by attach/dispatch. It is the
+/// same user-visible effect as a `message`, but it belongs to the decision
+/// that consumes the event, so a work request still covers the event once.
+async fn acknowledge(
+    database: &Database,
+    batch: &RouterBatch,
+    decision: &RouterDecision,
+    outbound: &dyn RouterOutbound,
+    now: i64,
+) -> Result<()> {
+    let Some(text) = decision.acknowledgement.as_deref() else {
+        return Ok(());
+    };
+    let events = events_of(decision, batch)?;
+    let origin = root_event(decision, &events)?;
+    // Do not acknowledge bots, services, or a message nobody addressed to us.
+    if !origin.human {
+        return Ok(());
+    }
+    let target = database
+        .plan_event_message(&batch.scope, &decision.event_ids)
+        .await?;
+    send_and_record(
+        database,
+        outbound,
+        &target.conversation_id,
+        text,
+        target.thread_id.as_deref(),
+        now,
+    )
+    .await?;
     Ok(())
 }
 
@@ -858,6 +898,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attach_acknowledges_the_same_event_once() {
+        let db = seeded_database().await;
+        ticket(&db, "t1").await;
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"attach","ticket_id":"t1","thread":{"mode":"new"},"event_ids":["m1"],"acknowledgement":"I'll add it to the existing ticket."}]}"#,
+        )
+        .unwrap();
+        let outbound = FakeOutbound::working();
+        let outcome = apply_decisions(&db, &batch(), &decisions, &outbound, 30)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 1);
+        assert_eq!(
+            outbound.sent.lock().unwrap().as_slice(),
+            &[(
+                "conv:1".to_string(),
+                "I'll add it to the existing ticket.".to_string()
+            )]
+        );
+    }
+
+    #[tokio::test]
     async fn dispatch_creates_a_ticket_and_assignment() {
         let db = seeded_database().await;
         let decisions = DecisionSet::parse(
@@ -874,6 +936,52 @@ mod tests {
         assert!(db.load_worker("worker:m1").await.unwrap().is_some());
         let assignment = db.load_assignment("assignment:m1").await.unwrap().unwrap();
         assert_eq!(assignment.state, crate::ticket::AssignmentState::Pending);
+    }
+
+    #[tokio::test]
+    async fn dispatch_acknowledges_the_same_event_once() {
+        let db = seeded_database().await;
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"dispatch","thread":{"mode":"new"},"event_ids":["m1"],"mandate":{"reason":"needs work"},"acknowledgement":"On it."}]}"#,
+        )
+        .unwrap();
+        let outbound = FakeOutbound::working();
+        let outcome = apply_decisions(&db, &batch(), &decisions, &outbound, 30)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 1);
+        assert_eq!(
+            outbound.sent.lock().unwrap().as_slice(),
+            &[("conv:1".to_string(), "On it.".to_string())]
+        );
+        assert!(db.load_ticket("ticket:m1").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_bot_event_is_not_acknowledged() {
+        let db = seeded_database().await;
+        let mut event = trigger("m1");
+        event.human = false;
+        db.save_trigger(&event).await.unwrap();
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"dispatch","thread":{"mode":"new"},"event_ids":["m1"],"mandate":{},"acknowledgement":"On it."}]}"#,
+        )
+        .unwrap();
+        let outbound = FakeOutbound::working();
+        apply_decisions(
+            &db,
+            &RouterBatch {
+                scope: "chat:-100".to_string(),
+                events: vec![event],
+                reports: vec![],
+            },
+            &decisions,
+            &outbound,
+            30,
+        )
+        .await
+        .unwrap();
+        assert!(outbound.sent.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

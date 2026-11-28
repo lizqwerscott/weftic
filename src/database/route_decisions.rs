@@ -324,6 +324,7 @@ mod tests {
             report_ids: vec![],
             target_id: None,
             text: None,
+            acknowledgement: None,
             mandate: None,
             reason: Some("chatter".to_string()),
         }
