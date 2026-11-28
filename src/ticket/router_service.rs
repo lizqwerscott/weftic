@@ -27,7 +27,7 @@ use crate::session::history::{SessionStep, SessionTurn};
 use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::ticket::{
     AppliedBatch, ConversationContext, DecisionSet, RouterBatch, RouterOutbound, RouterTurn,
-    action_tools, apply_decisions, render_router_batch_with_context_and_cards,
+    action_tools, apply_decisions, flush_pending_acks, render_router_batch_with_context_and_cards,
 };
 use crate::workspace::{Room, WorkspaceResolver};
 
@@ -299,6 +299,14 @@ impl TicketRouterService {
 
     /// `run_once` with an explicit clock, for tests and schedulers.
     pub async fn run_once_at(&self, now: i64) -> Result<usize> {
+        if let Err(error) =
+            flush_pending_acks(&self.database, self.outbound.as_ref(), 20, now).await
+        {
+            warn!(
+                target: "ticket_router",
+                "could not flush pending acknowledgements: {error:#}"
+            );
+        }
         let scopes = self.database.pending_router_scopes().await?;
         let mut applied = 0;
         for scope in scopes {

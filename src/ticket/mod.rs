@@ -6,6 +6,7 @@
 //! `ticket_inputs.rs`; deterministic Thread resolution and Fast Path fanout live
 //! here. Router wiring is still pending.
 
+pub mod ack;
 pub mod action_tools;
 pub mod assignment_runtime;
 pub mod attach;
@@ -38,6 +39,7 @@ pub mod trigger;
 pub mod worker;
 pub mod worker_service;
 
+pub use ack::flush_pending_acks;
 pub use action_tools::{RouterTurn, action_tools};
 pub use attach::AttachRequest;
 pub use batch::RouterBatch;

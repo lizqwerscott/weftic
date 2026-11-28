@@ -9,13 +9,15 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
+use tracing::warn;
 
 use crate::database::Database;
 use crate::database::route_decisions::RouteDecisionWrite;
+use crate::database::router_acks::AckDraft;
 use crate::ticket::{
     AttachRequest, DecisionSet, DispatchRequest, DispatchThread, Mandate, MandateIntent,
     MandateStrength, RouterAction, RouterBatch, RouterDecision, RouterOutbound, Thread,
-    ThreadChoice, Trigger, Worker, WorkerKind, outbound_ref, reply_chain_id,
+    ThreadChoice, Ticket, Trigger, Worker, WorkerKind, outbound_ref, reply_chain_id,
 };
 
 /// One decision that could not be applied. The items it covers stay queued.
@@ -98,6 +100,16 @@ pub async fn apply_decision(
             now,
         })
         .await?;
+    if error.is_none()
+        && let Err(flush_error) =
+            crate::ticket::flush_pending_acks(database, outbound, 20, now).await
+    {
+        warn!(
+            target: "ticket_router",
+            "could not flush an acknowledgement after {}: {flush_error:#}",
+            decision.action.as_str()
+        );
+    }
     result
 }
 
@@ -110,12 +122,12 @@ async fn apply_one(
 ) -> Result<()> {
     match decision.action {
         RouterAction::Attach => {
-            attach(database, batch, decision, now).await?;
-            acknowledge(database, batch, decision, outbound, now).await
+            let ticket_id = attach(database, batch, decision, now).await?;
+            acknowledge(database, batch, decision, &ticket_id, now).await
         }
         RouterAction::Dispatch => {
-            dispatch(database, batch, decision, now).await?;
-            acknowledge(database, batch, decision, outbound, now).await
+            let ticket = dispatch(database, batch, decision, now).await?;
+            acknowledge(database, batch, decision, &ticket.id, now).await
         }
         RouterAction::Message => message(database, batch, decision, outbound, now).await,
         RouterAction::ReplyTicket => reply_ticket(database, batch, decision, outbound, now).await,
@@ -141,7 +153,7 @@ async fn attach(
     batch: &RouterBatch,
     decision: &RouterDecision,
     now: i64,
-) -> Result<()> {
+) -> Result<String> {
     let ticket_id = decision
         .ticket_id
         .as_deref()
@@ -179,7 +191,7 @@ async fn attach(
     // Only claim an executor after the Thread and inputs landed: a failed
     // attach must not leave a Worker/Assignment on a Ticket with no input.
     database.ensure_ticket_assignment(&ticket.id, now).await?;
-    Ok(())
+    Ok(ticket.id)
 }
 
 async fn dispatch(
@@ -187,7 +199,7 @@ async fn dispatch(
     batch: &RouterBatch,
     decision: &RouterDecision,
     now: i64,
-) -> Result<()> {
+) -> Result<Ticket> {
     let events = events_of(decision, batch)?;
     let root = root_event(decision, &events)?;
     let thread = match decision.thread.as_ref() {
@@ -251,17 +263,17 @@ async fn dispatch(
             )
             .await?;
     }
-    Ok(())
+    Ok(ticket)
 }
 
-/// Send the optional acknowledgement carried by attach/dispatch. It is the
-/// same user-visible effect as a `message`, but it belongs to the decision
-/// that consumes the event, so a work request still covers the event once.
+/// Persist the optional acknowledgement carried by attach/dispatch. The
+/// outbox send happens after the action is audited, so a retry of the same
+/// decision reuses the row instead of sending a second confirmation.
 async fn acknowledge(
     database: &Database,
     batch: &RouterBatch,
     decision: &RouterDecision,
-    outbound: &dyn RouterOutbound,
+    ticket_id: &str,
     now: i64,
 ) -> Result<()> {
     let Some(text) = decision.acknowledgement.as_deref() else {
@@ -276,15 +288,16 @@ async fn acknowledge(
     let target = database
         .plan_event_message(&batch.scope, &decision.event_ids)
         .await?;
-    send_and_record(
-        database,
-        outbound,
-        &target.conversation_id,
-        text,
-        target.thread_id.as_deref(),
-        now,
-    )
-    .await?;
+    database
+        .enqueue_ack(AckDraft {
+            trigger_id: &origin.id,
+            ticket_id,
+            conversation_id: &target.conversation_id,
+            thread_id: target.thread_id.as_deref(),
+            text,
+            now,
+        })
+        .await?;
     Ok(())
 }
 
@@ -390,7 +403,7 @@ async fn reply_ticket(
     Ok(())
 }
 
-async fn send_and_record(
+pub(crate) async fn send_and_record(
     database: &Database,
     outbound: &dyn RouterOutbound,
     conversation_id: &str,

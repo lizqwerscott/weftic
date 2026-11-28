@@ -22,6 +22,7 @@ pub mod persons;
 pub mod quotes;
 pub mod replies;
 pub mod route_decisions;
+pub mod router_acks;
 pub mod router_cards;
 pub mod router_context;
 pub mod router_pending;
@@ -111,6 +112,7 @@ impl Database {
         database.init_ticket_worker_schema().await?;
         database.init_ticket_cron_schema().await?;
         database.init_route_decision_schema().await?;
+        database.init_router_ack_schema().await?;
         let now = crate::event::Timestamp::now().as_millis();
         database.recover_interrupted_ticket_cron_runs(now).await?;
         database.recover_orphaned_assignments(now).await?;
