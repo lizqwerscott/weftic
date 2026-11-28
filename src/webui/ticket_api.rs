@@ -19,7 +19,7 @@ use crate::database::{
     ticket_console::{
         TicketAssignmentRow, TicketConversationRow, TicketInputRow, TicketLinkRow, TicketListRow,
         TicketReportRow, TicketRouterScopeRow, TicketThreadListRow, TicketThreadRow,
-        TicketTriggerRow,
+        TicketTriggerRow, TicketWorkerRow,
     },
 };
 use crate::ticket::{Follow, Mandate, Subscription, Ticket, TicketEnd, TicketTarget};
@@ -45,6 +45,13 @@ pub struct TicketParams {
 pub struct ThreadParams {
     scope: Option<String>,
     kind: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WorkerParams {
+    scope: Option<String>,
+    state: Option<String>,
     limit: Option<usize>,
 }
 
@@ -196,6 +203,29 @@ pub async fn threads(
     rows.truncate(limit);
     Ok(Json(json!({
         "threads": rows.iter().map(thread_list_view).collect::<Vec<_>>(),
+    })))
+}
+
+pub async fn workers(
+    State(state): State<AppState>,
+    Query(params): Query<WorkerParams>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = params.limit.unwrap_or(100).clamp(1, 500);
+    let lifecycle = params.state.as_deref().unwrap_or("all");
+    if !matches!(lifecycle, "all" | "active" | "dormant" | "closed") {
+        return Err(ApiError::bad_request(
+            "state must be one of all, active, dormant, closed",
+        ));
+    }
+    let lifecycle = (lifecycle != "all").then_some(lifecycle);
+    let rows = state
+        .db
+        .ticket_workers(params.scope.as_deref(), lifecycle, limit)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({
+        "total": rows.len(),
+        "workers": rows.iter().map(worker_row_view).collect::<Vec<_>>(),
     })))
 }
 
@@ -377,6 +407,37 @@ fn link_view(row: &TicketLinkRow) -> Value {
         "ticket_id": row.ticket_id,
         "title": row.title,
         "state": row.state,
+    })
+}
+
+fn worker_row_view(row: &TicketWorkerRow) -> Value {
+    let assignment = row.active_assignment_id.as_ref().map(|id| {
+        json!({
+            "id": id,
+            "ticket_id": row.active_ticket_id.clone(),
+            "ticket_title": row.active_ticket_title.clone(),
+            "state": row.active_assignment_state.clone(),
+            "started_at": row.active_started_at.map(iso),
+            "idle_at": row.active_idle_at.map(iso),
+        })
+    });
+    json!({
+        "id": row.id.clone(),
+        "scope": row.scope.clone(),
+        "kind": row.kind.clone(),
+        "role": row.role.clone(),
+        "name": row.name.clone(),
+        "session_key": row.session_key.clone(),
+        "lifecycle": row.lifecycle.clone(),
+        "created_at": iso(row.created_at),
+        "last_active_at": iso(row.last_active_at),
+        "dormant_at": row.dormant_at.map(iso),
+        "closed_at": row.closed_at.map(iso),
+        "resume_count": row.resume_count,
+        "assignment": assignment,
+        "assignment_count": row.assignment_count,
+        "report_count": row.report_count,
+        "last_report_at": row.last_report_at.map(iso),
     })
 }
 

@@ -36,10 +36,23 @@ pub trait DecisionMaker: Send + Sync {
     fn decide<'a>(&'a self, scope: &'a str, prompt: &'a str) -> DecisionFuture<'a>;
 }
 
+/// The stateless Router session for one scope. It is never resumed: every
+/// batch starts from the rendered prompt, but its trace is persisted so the
+/// webui can explain how that prompt was assembled.
+pub fn ticket_router_session_key(scope: &str) -> SessionKey {
+    SessionKey::from(format!("agent:main:ticket_router:{scope}"))
+}
+
+/// The scope encoded in a Ticket Router session key.
+pub fn ticket_router_scope(key: &str) -> Option<&str> {
+    key.strip_prefix("agent:main:ticket_router:")
+}
+
 /// The production decision maker: one stateless Router session per call.
 pub struct AgentDecisionMaker {
     engine: Arc<AgentEngine>,
     workspaces: WorkspaceResolver,
+    database: Arc<Database>,
     template: String,
 }
 
@@ -51,7 +64,8 @@ impl AgentDecisionMaker {
     ) -> Self {
         Self {
             engine,
-            workspaces: WorkspaceResolver::new(base, database),
+            workspaces: WorkspaceResolver::new(base, database.clone()),
+            database,
             template: "ticket_router".to_string(),
         }
     }
@@ -70,8 +84,9 @@ impl DecisionMaker for AgentDecisionMaker {
                 .for_scope(scope, Room::Router)
                 .await
                 .with_context(|| format!("resolving the workspace of scope {scope}"))?;
+            let key = ticket_router_session_key(scope);
             let spec = SessionSpec {
-                key: SessionKey::from(format!("agent:main:ticket_router:{scope}")),
+                key: key.clone(),
                 workspace_policy: view.policy(),
                 template: self.template.clone(),
                 mode: Mode::Chat,
@@ -99,6 +114,27 @@ impl DecisionMaker for AgentDecisionMaker {
                 )
                 .await
                 .map_err(|error| anyhow!("ticket router turn failed: {error}"))?;
+            // The Router is stateless, so this trace is an audit record rather
+            // than resumable history. Persisting it lets the webui show the
+            // exact prompt, tools and calls behind a decision.
+            match self.database.next_trace_turn(&key).await {
+                Ok(turn_idx) => {
+                    if let Err(error) = self.database.append_turn_meta(&key, turn_idx, &turn).await
+                    {
+                        warn!(target: "ticket_router", "persisting router trace for scope {scope} failed: {error:#}");
+                    }
+                    if let Err(error) = self
+                        .database
+                        .append_call_metrics(&key, turn_idx, turn.call_metrics())
+                        .await
+                    {
+                        warn!(target: "ticket_router", "persisting router usage for scope {scope} failed: {error:#}");
+                    }
+                }
+                Err(error) => {
+                    warn!(target: "ticket_router", "allocating router trace for scope {scope} failed: {error:#}");
+                }
+            }
             let text = turn
                 .steps()
                 .iter()

@@ -124,6 +124,33 @@ pub struct TicketAssignmentRow {
     pub idle_at: Option<i64>,
 }
 
+/// A Worker joined with its current Assignment and the Ticket that Assignment
+/// serves. The Worker list is about execution identities, not Tickets.
+#[derive(Debug, Clone)]
+pub struct TicketWorkerRow {
+    pub id: String,
+    pub scope: String,
+    pub kind: String,
+    pub role: String,
+    pub name: String,
+    pub session_key: String,
+    pub lifecycle: String,
+    pub created_at: i64,
+    pub last_active_at: i64,
+    pub dormant_at: Option<i64>,
+    pub closed_at: Option<i64>,
+    pub resume_count: i64,
+    pub active_assignment_id: Option<String>,
+    pub active_ticket_id: Option<String>,
+    pub active_ticket_title: Option<String>,
+    pub active_assignment_state: Option<String>,
+    pub active_started_at: Option<i64>,
+    pub active_idle_at: Option<i64>,
+    pub assignment_count: i64,
+    pub report_count: i64,
+    pub last_report_at: Option<i64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TicketListRow {
     pub id: String,
@@ -485,6 +512,82 @@ impl Database {
                     at: row.get(10)?,
                     relayed_at: row.get(11)?,
                     user_message_id: row.get(12)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// Every scope a Router session can exist for, including scopes whose
+    /// queue is currently empty (they still have a trace to inspect).
+    pub async fn ticket_router_scopes_all(&self) -> Result<Vec<String>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT scope FROM conversations
+                 UNION SELECT scope FROM router_pending
+                 UNION SELECT scope FROM route_decisions
+                 ORDER BY scope",
+            )?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+        })
+        .await
+    }
+
+    /// Workers with their current Assignment, newest activity first.
+    pub async fn ticket_workers(
+        &self,
+        scope: Option<&str>,
+        lifecycle: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<TicketWorkerRow>> {
+        let scope = scope.map(str::to_owned);
+        let lifecycle = lifecycle.map(str::to_owned);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT w.id, w.scope, w.kind, w.role, w.name, w.session_key, w.lifecycle,
+                        w.created_at, w.last_active_at, w.dormant_at, w.closed_at, w.resume_count,
+                        a.id, a.ticket_id, t.title, a.state, a.started_at, a.idle_at,
+                        (SELECT COUNT(*) FROM assignments ax WHERE ax.worker_id = w.id),
+                        (SELECT COUNT(*) FROM reports r
+                           JOIN assignments ax ON ax.id = r.assignment_id
+                          WHERE ax.worker_id = w.id),
+                        (SELECT MAX(r.at) FROM reports r
+                           JOIN assignments ax ON ax.id = r.assignment_id
+                          WHERE ax.worker_id = w.id)
+                   FROM workers w
+                   LEFT JOIN assignments a ON a.worker_id = w.id
+                        AND a.state IN ('pending', 'running')
+                   LEFT JOIN tickets t ON t.id = a.ticket_id
+                  WHERE (?1 IS NULL OR w.scope = ?1)
+                    AND (?2 IS NULL OR w.lifecycle = ?2)
+                  ORDER BY w.last_active_at DESC, w.id LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![scope, lifecycle, limit], |row| {
+                Ok(TicketWorkerRow {
+                    id: row.get(0)?,
+                    scope: row.get(1)?,
+                    kind: row.get(2)?,
+                    role: row.get(3)?,
+                    name: row.get(4)?,
+                    session_key: row.get(5)?,
+                    lifecycle: row.get(6)?,
+                    created_at: row.get(7)?,
+                    last_active_at: row.get(8)?,
+                    dormant_at: row.get(9)?,
+                    closed_at: row.get(10)?,
+                    resume_count: row.get(11)?,
+                    active_assignment_id: row.get(12)?,
+                    active_ticket_id: row.get(13)?,
+                    active_ticket_title: row.get(14)?,
+                    active_assignment_state: row.get(15)?,
+                    active_started_at: row.get(16)?,
+                    active_idle_at: row.get(17)?,
+                    assignment_count: row.get(18)?,
+                    report_count: row.get(19)?,
+                    last_report_at: row.get(20)?,
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

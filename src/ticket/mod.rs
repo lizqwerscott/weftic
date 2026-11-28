@@ -53,6 +53,7 @@ pub use resolve::{ThreadResolution, UnresolvedReason};
 pub use router::{RouteOutcome, RoutePath, SlowPathReason};
 pub use router_service::{
     AgentDecisionMaker, DecisionFuture, DecisionMaker, TicketRouterService, clean_decision_json,
+    ticket_router_scope, ticket_router_session_key,
 };
 pub use subscription::{InputPolicy, Subscription, SubscriptionMode};
 pub use thread::{Thread, ThreadKind, reply_chain_id, source_thread_id};

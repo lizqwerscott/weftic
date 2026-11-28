@@ -1,6 +1,9 @@
 //! HTTP handlers for the read-only webui API.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use axum::{
     Json,
@@ -925,10 +928,21 @@ pub async fn sessions(
     Query(params): Query<PageParams>,
 ) -> Result<Json<Value>, ApiError> {
     let limit = clamp_limit(params.limit);
-    let mut keys = state.db.session_keys().await.map_err(ApiError::internal)?;
-    if !keys.iter().any(|key| crate::router::is_router_key(key)) {
-        keys.push(
-            crate::router::router_session_key(crate::scope::OWNER_SCOPE)
+    let mut keys: BTreeSet<String> = state
+        .db
+        .session_keys()
+        .await
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .collect();
+    for scope in state
+        .db
+        .ticket_router_scopes_all()
+        .await
+        .map_err(ApiError::internal)?
+    {
+        keys.insert(
+            crate::ticket::ticket_router_session_key(&scope)
                 .as_str()
                 .to_string(),
         );
@@ -1129,22 +1143,53 @@ pub struct ThreadParams {
 async fn session_view(state: &AppState, key: &str) -> Result<Option<SessionView>, ApiError> {
     let db = &state.db;
     let session_key = SessionKey::from(key);
-    let worker = db
+    let ticket_router_scope = crate::ticket::ticket_router_scope(key);
+    let ticket_worker = db
+        .ticket_worker_by_session(key)
+        .await
+        .map_err(ApiError::internal)?;
+    let legacy_worker = db
         .worker_by_session(&session_key)
         .await
         .map_err(ApiError::internal)?;
-    let is_router = crate::router::is_router_key(key);
+    let is_legacy_router = crate::router::is_router_key(key);
     let stats = db
         .session_stats(&session_key)
         .await
         .map_err(ApiError::internal)?;
 
-    let known = is_router || worker.is_some() || stats.turn_count > 0;
+    let known = ticket_router_scope.is_some()
+        || ticket_worker.is_some()
+        || is_legacy_router
+        || legacy_worker.is_some()
+        || stats.turn_count > 0;
     if !known {
         return Ok(None);
     }
 
-    let (kind, label, thread_id, role, mode, template) = if is_router {
+    let (kind, label, thread_id, role, mode, template) = if let Some(scope) = ticket_router_scope {
+        (
+            "router".to_string(),
+            format!("Ticket Router · {scope}"),
+            None,
+            "owner".to_string(),
+            "chat".to_string(),
+            "ticket_router.j2".to_string(),
+        )
+    } else if let Some(worker) = &ticket_worker {
+        (
+            worker.kind.as_str().to_string(),
+            if worker.name.trim().is_empty() {
+                worker.id.clone()
+            } else {
+                worker.name.clone()
+            },
+            None,
+            worker.role.clone(),
+            "chat".to_string(),
+            "worker_task.j2".to_string(),
+        )
+    } else if is_legacy_router {
         (
             "router".to_string(),
             "Router".to_string(),
@@ -1153,7 +1198,7 @@ async fn session_view(state: &AppState, key: &str) -> Result<Option<SessionView>
             "chat".to_string(),
             "router.j2".to_string(),
         )
-    } else if let Some(worker) = &worker {
+    } else if let Some(worker) = &legacy_worker {
         (
             worker.kind.clone(),
             if worker.name.trim().is_empty() {
@@ -1185,12 +1230,30 @@ async fn session_view(state: &AppState, key: &str) -> Result<Option<SessionView>
         .session_usage(&session_key)
         .await
         .map_err(ApiError::internal)?;
-    let status = match &worker {
-        Some(worker) if worker.status == "running" => "live",
-        Some(_) => "idle",
-        None if recently_active(stats.last_active) => "live",
-        None => "idle",
+    let status = if let Some(worker) = &ticket_worker {
+        match worker.lifecycle.as_str() {
+            "active" => "live",
+            "closed" => "closed",
+            _ => "idle",
+        }
+    } else if ticket_router_scope.is_some() {
+        if recently_active(stats.last_active) {
+            "live"
+        } else {
+            "idle"
+        }
+    } else {
+        match &legacy_worker {
+            Some(worker) if worker.status == "running" => "live",
+            Some(_) => "idle",
+            None if recently_active(stats.last_active) => "live",
+            None => "idle",
+        }
     };
+
+    let last_active = stats
+        .last_active
+        .or_else(|| ticket_worker.as_ref().map(|worker| worker.last_active_at));
 
     Ok(Some(SessionView {
         key: key.to_string(),
@@ -1201,7 +1264,7 @@ async fn session_view(state: &AppState, key: &str) -> Result<Option<SessionView>
         mode,
         template,
         turn_count: stats.turn_count,
-        last_active_at: stats.last_active.map(super::views::iso),
+        last_active_at: last_active.map(super::views::iso),
         status: status.to_string(),
         usage: UsageView::from_totals(usage),
     }))

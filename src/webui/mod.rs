@@ -158,6 +158,7 @@ pub fn router(
             get(ticket_api::conversation_detail),
         )
         .route("/api/ticket/threads", get(ticket_api::threads))
+        .route("/api/ticket/workers", get(ticket_api::workers))
         .route("/api/ticket/tickets", get(ticket_api::tickets))
         .route("/api/ticket/tickets/{id}", get(ticket_api::ticket_detail))
         .route("/api/ticket/router", get(ticket_api::router))
@@ -1206,7 +1207,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sessions_list_the_router_and_the_worker() {
+    async fn sessions_list_the_legacy_worker() {
         let (app, thread_id) = seeded_app().await;
         let response = app
             .clone()
@@ -1214,7 +1215,7 @@ mod tests {
             .await
             .expect("response");
         let body = body_json(response).await;
-        assert_eq!(body["total"], 2);
+        assert_eq!(body["total"], 1);
         let sessions = body["sessions"].as_array().expect("sessions");
         let worker = sessions
             .iter()
@@ -1226,7 +1227,7 @@ mod tests {
         assert_eq!(worker["status"], "idle");
         assert_eq!(worker["role"], "ops");
         assert_eq!(worker["template"], "worker_task.j2");
-        assert!(sessions.iter().any(|session| session["kind"] == "router"));
+        assert!(!sessions.iter().any(|session| session["kind"] == "router"));
 
         let detail = app
             .oneshot(get("/api/sessions/agent%3Amain%3Aworker%3Aw1?token=t"))
@@ -1239,6 +1240,89 @@ mod tests {
                 .expect("turns")
                 .len(),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn ticket_router_and_worker_sessions_are_visible() {
+        use crate::channel::{Channel, DeliveryTarget};
+        use crate::event::{ActorRef, Event, EventId};
+        use crate::ticket::{Worker, WorkerKind};
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let target = DeliveryTarget::group(Channel::Telegram, "main", "dev");
+        let event = Event::platform_text(
+            target,
+            ActorRef::new("member_1"),
+            "u1".to_string(),
+            "@bot 看下登录 502",
+        );
+        db.record_ingested_event(&event, EventId(1), "chat:telegram:main:dev", true, false)
+            .await
+            .expect("ingest");
+        db.save_worker(&Worker::new(
+            "w-ticket",
+            "chat:telegram:main:dev",
+            WorkerKind::Task,
+            "worker",
+            "Ticket Worker",
+            "agent:main:worker:w-ticket",
+            10,
+        ))
+        .await
+        .expect("worker");
+
+        let app = router(
+            db,
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        );
+        let response = app
+            .clone()
+            .oneshot(get("/api/sessions?token=secret-token"))
+            .await
+            .expect("response");
+        let body = body_json(response).await;
+        assert_eq!(body["total"], 2, "{body}");
+        let sessions = body["sessions"].as_array().expect("sessions");
+        let router = sessions
+            .iter()
+            .find(|session| session["key"] == "agent:main:ticket_router:chat:telegram:main:dev")
+            .expect("ticket router session");
+        assert_eq!(router["kind"], "router");
+        assert_eq!(router["label"], "Ticket Router · chat:telegram:main:dev");
+        assert_eq!(router["template"], "ticket_router.j2");
+        let worker = sessions
+            .iter()
+            .find(|session| session["key"] == "agent:main:worker:w-ticket")
+            .expect("ticket worker session");
+        assert_eq!(worker["kind"], "task");
+        assert_eq!(worker["label"], "Ticket Worker");
+        assert_eq!(worker["status"], "live");
+
+        let workers = app
+            .clone()
+            .oneshot(get("/api/ticket/workers?token=secret-token"))
+            .await
+            .expect("response");
+        assert_eq!(workers.status(), StatusCode::OK);
+        let workers = body_json(workers).await;
+        assert_eq!(workers["total"], 1);
+        assert_eq!(workers["workers"][0]["id"], "w-ticket");
+        assert_eq!(workers["workers"][0]["lifecycle"], "active");
+        assert!(workers["workers"][0]["assignment"].is_null());
+
+        let detail = app
+            .oneshot(get(
+                "/api/sessions/agent%3Amain%3Aworker%3Aw-ticket?token=secret-token",
+            ))
+            .await
+            .expect("response");
+        assert_eq!(detail.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(detail).await["session"]["kind"],
+            serde_json::json!("task")
         );
     }
 
