@@ -622,15 +622,28 @@ impl Database {
         ticket_id: &str,
         limit: usize,
     ) -> Result<Vec<TicketInputRow>> {
+        Ok(self.ticket_inputs_page(ticket_id, 0, limit).await?.0)
+    }
+
+    /// One page of a Ticket's inputs, newest first. `has_more` means an older
+    /// page exists; the Router's `read` tool exposes this as an opaque cursor.
+    pub async fn ticket_inputs_page(
+        &self,
+        ticket_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<TicketInputRow>, bool)> {
         let ticket_id = ticket_id.to_string();
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let fetch = limit.saturating_add(1);
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
         self.read(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, ticket_id, kind, trigger_id, body, at, read_at, delivered_to, delivered_at
                    FROM ticket_inputs WHERE ticket_id = ?1
-                  ORDER BY at DESC, id DESC LIMIT ?2",
+                  ORDER BY at DESC, id DESC LIMIT ?2 OFFSET ?3",
             )?;
-            let rows = stmt.query_map(params![ticket_id, limit], |row| {
+            let rows = stmt.query_map(params![ticket_id, fetch, offset], |row| {
                 Ok(TicketInputRow {
                     id: row.get(0)?,
                     ticket_id: row.get(1)?,
@@ -643,7 +656,12 @@ impl Database {
                     delivered_at: row.get(8)?,
                 })
             })?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            let mut inputs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            let has_more = inputs.len() > usize::try_from(limit).unwrap_or(usize::MAX);
+            if has_more {
+                inputs.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+            }
+            Ok((inputs, has_more))
         })
         .await
     }

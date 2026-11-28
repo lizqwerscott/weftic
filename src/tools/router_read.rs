@@ -6,6 +6,7 @@
 //! or change a Ticket.
 
 use anyhow::{Result, bail};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -15,6 +16,7 @@ use crate::tools::{BoxedFuture, Tool, ToolContext};
 const MAX_THREAD_MESSAGES: usize = 50;
 const MAX_INPUTS: usize = 20;
 const MAX_BODY: usize = 2_000;
+const MAX_READ_BODY: usize = 4_000;
 
 pub struct ReadThreadTool;
 
@@ -241,6 +243,363 @@ impl Tool for ReadTicketTool {
     }
 }
 
+/// Unified read-only resource reader for the Router.
+///
+/// `read_thread` and `read_ticket` remain as aliases for older prompts. The
+/// `read_resource` tool adds message/report kinds and an opaque cursor for
+/// paged Thread/Ticket-input history. It never mutates a Ticket or consumes a batch
+/// item.
+pub struct ReadTool;
+
+#[derive(Deserialize)]
+pub struct ReadArgs {
+    pub kind: String,
+    pub id: String,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+impl Tool for ReadTool {
+    type Args = ReadArgs;
+
+    const NAME: &'static str = "read_resource";
+    const GROUP: ToolGroup = ToolGroup::Router;
+
+    fn description(&self) -> &str {
+        "Read one Router resource by kind and id: thread, message, ticket, or report. Use cursor from a previous page to read older Thread messages or older Ticket inputs. Read-only."
+    }
+
+    fn system_description(&self) -> &str {
+        "Read-only. kind=thread reads one page of a Thread's messages oldest-first; kind=message reads one trigger body; kind=ticket reads metadata plus a page of TicketInputs; kind=report reads one Report. Results are scoped to this Router's scope and are not decisions or batch items. Cursor is opaque; pass the exact cursor from the previous result. Files, directories and images are not part of this tool yet."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["thread", "message", "ticket", "report"]},
+                "id": {"type": "string", "description": "Thread id, trigger id, ticket id, or report id from a card."},
+                "cursor": {"type": "string", "description": "Opaque cursor returned by a previous read; omit for the newest page."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_THREAD_MESSAGES, "description": "Maximum items per page, defaults to 20."}
+            },
+            "required": ["kind", "id"],
+            "additionalProperties": false
+        })
+    }
+
+    fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let db = ctx
+                .db
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("read_resource requires the ticket database"))?;
+            let kind = args.kind.as_str();
+            if !matches!(kind, "thread" | "message" | "ticket" | "report") {
+                bail!("read kind must be thread, message, ticket, or report, not {kind}");
+            }
+            let limit = args.limit.unwrap_or(20).clamp(1, MAX_THREAD_MESSAGES);
+            let offset = match args.cursor.as_deref() {
+                Some(cursor) => decode_cursor(cursor, kind, &args.id)?,
+                None => 0,
+            };
+            let (body, has_more, next_offset) = match kind {
+                "thread" => {
+                    let (body, has_more) =
+                        read_thread_body(db, &ctx.scope, &args.id, offset, limit).await?;
+                    (body, has_more, has_more.then_some(offset + limit))
+                }
+                "ticket" => {
+                    let (body, has_more) =
+                        read_ticket_body(db, &ctx.scope, &args.id, offset, limit).await?;
+                    (body, has_more, has_more.then_some(offset + limit))
+                }
+                "message" => (
+                    read_message_body(db, &ctx.scope, &args.id).await?,
+                    false,
+                    None,
+                ),
+                "report" => (
+                    read_report_body(db, &ctx.scope, &args.id).await?,
+                    false,
+                    None,
+                ),
+                _ => unreachable!(),
+            };
+            let cursor = next_offset.map(|offset| encode_cursor(kind, &args.id, offset));
+            let mut out = String::new();
+            out.push_str(&format!("kind: {kind}\n"));
+            out.push_str(&format!("id: {}\n", args.id));
+            out.push_str(&format!("cursor: {}\n", cursor.as_deref().unwrap_or("—")));
+            out.push_str(&format!(
+                "has_more: {}\n\n",
+                if has_more { "yes" } else { "no" }
+            ));
+            out.push_str(&body);
+            Ok(out)
+        })
+    }
+}
+
+async fn read_thread_body(
+    db: &crate::database::Database,
+    scope: &str,
+    thread_id: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(String, bool)> {
+    let Some((conversation_id, turns, has_more)) = db
+        .router_thread_page(scope, thread_id, offset, limit)
+        .await?
+    else {
+        bail!("thread {thread_id} does not exist in scope {scope}");
+    };
+    let mut out = String::new();
+    out.push_str(&format!("thread: {thread_id}\n"));
+    out.push_str(&format!("conversation: {conversation_id}\n"));
+    out.push_str(&format!("scope: {scope}\n"));
+    if turns.is_empty() {
+        out.push_str("(no text messages)\n");
+    } else {
+        for turn in turns {
+            out.push_str(&format!(
+                "- [{}] at {}: {}\n",
+                turn.role.as_str(),
+                turn.at,
+                truncate(&turn.text, MAX_READ_BODY)
+            ));
+        }
+    }
+    Ok((out, has_more))
+}
+
+async fn read_ticket_body(
+    db: &crate::database::Database,
+    scope: &str,
+    ticket_id: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(String, bool)> {
+    let Some(ticket) = db.load_ticket(ticket_id).await? else {
+        bail!("ticket {ticket_id} does not exist");
+    };
+    if ticket.scope != scope {
+        bail!(
+            "ticket {} is in scope {}, not {}",
+            ticket.id,
+            ticket.scope,
+            scope
+        );
+    }
+    let (inputs, has_more) = db.ticket_inputs_page(&ticket.id, offset, limit).await?;
+    let reports = db.ticket_reports(&ticket.id).await?;
+    let assignments = db.ticket_assignments(&ticket.id).await?;
+
+    let mut out = String::new();
+    out.push_str(&format!("ticket: {}\n", ticket.id));
+    out.push_str(&format!("title: {}\n", ticket.title));
+    out.push_str(&format!("kind: {}\n", ticket.kind.as_str()));
+    out.push_str(&format!("scope: {}\n", ticket.scope));
+    out.push_str(&format!(
+        "origin_trigger: {}\n",
+        opt(&ticket.origin_trigger_id)
+    ));
+    out.push_str(&format!(
+        "origin_thread: {}\n",
+        opt(&ticket.origin_thread_id)
+    ));
+    match &ticket.ended {
+        None => out.push_str("ended: no\n"),
+        Some(end) => out.push_str(&format!(
+            "ended: {} at {} reason={}\n",
+            end.outcome.as_str(),
+            end.at,
+            end.reason.as_deref().unwrap_or("—")
+        )),
+    }
+    out.push_str(&format!(
+        "mandate: {} actor={} source={} scope={}\n",
+        ticket.mandate.strength.as_str(),
+        ticket.mandate.actor,
+        ticket.mandate.source,
+        ticket.mandate.scope
+    ));
+
+    out.push_str("inputs:\n");
+    if inputs.is_empty() {
+        out.push_str("  (none)\n");
+    }
+    for input in inputs {
+        out.push_str(&format!(
+            "- {} [{}] at {} delivered={} read={}: {}\n",
+            input.id,
+            input.kind,
+            input.at,
+            input.delivered_at.is_some(),
+            input.read_at.is_some(),
+            truncate(&input.body, MAX_READ_BODY)
+        ));
+    }
+
+    out.push_str(&format!("reports: {}\n", reports.len()));
+    if reports.is_empty() {
+        out.push_str("  (none)\n");
+    }
+    for report in reports.iter().take(MAX_INPUTS) {
+        out.push_str(&format!(
+            "- {} [{}] at {} worker={} relayed={}: {}\n",
+            report.id,
+            report.state,
+            report.at,
+            report.worker_name.as_deref().unwrap_or("—"),
+            report.relayed_at.is_some(),
+            truncate(&report.summary, MAX_READ_BODY)
+        ));
+        if let Some(question) = &report.question {
+            out.push_str(&format!(
+                "    question: {}\n",
+                truncate(question, MAX_READ_BODY)
+            ));
+        }
+        if let Some(answers) = &report.answers {
+            out.push_str(&format!(
+                "    answers: {}\n",
+                truncate(answers, MAX_READ_BODY)
+            ));
+        }
+    }
+
+    out.push_str(&format!("assignments: {}\n", assignments.len()));
+    if assignments.is_empty() {
+        out.push_str("  (none)\n");
+    }
+    for assignment in assignments {
+        out.push_str(&format!(
+            "- {} state={} worker={} started={} ended={} reason={}\n",
+            assignment.id,
+            assignment.state,
+            assignment.worker_name,
+            assignment
+                .started_at
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "—".to_string()),
+            assignment
+                .ended_at
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "—".to_string()),
+            assignment.ended_reason.as_deref().unwrap_or("—")
+        ));
+    }
+    Ok((out, has_more))
+}
+
+async fn read_message_body(
+    db: &crate::database::Database,
+    scope: &str,
+    trigger_id: &str,
+) -> Result<String> {
+    let Some(trigger) = db.load_trigger(trigger_id).await? else {
+        bail!("message {trigger_id} does not exist");
+    };
+    if trigger.scope != scope {
+        bail!(
+            "message {} is in scope {}, not {}",
+            trigger.id,
+            trigger.scope,
+            scope
+        );
+    }
+    let mut out = String::new();
+    out.push_str(&format!("message: {}\n", trigger.id));
+    out.push_str(&format!("conversation: {}\n", trigger.conversation_id));
+    out.push_str(&format!("thread: {}\n", opt(&trigger.thread_id)));
+    out.push_str(&format!("kind: {}\n", trigger.kind.as_str()));
+    out.push_str(&format!(
+        "human: {}\naddressed: {}\n",
+        trigger.human, trigger.addressed
+    ));
+    out.push_str(&format!("at: {}\n", trigger.at));
+    out.push_str(&format!("reply_to: {}\n", opt(&trigger.reply_to)));
+    out.push_str(&format!("quote_of: {}\n", opt(&trigger.quote_of)));
+    out.push_str(&format!(
+        "text:\n{}\n",
+        truncate(trigger.text.as_deref().unwrap_or(""), MAX_READ_BODY)
+    ));
+    Ok(out)
+}
+
+async fn read_report_body(
+    db: &crate::database::Database,
+    scope: &str,
+    report_id: &str,
+) -> Result<String> {
+    let Some(report) = db.load_report(report_id).await? else {
+        bail!("report {report_id} does not exist");
+    };
+    let Some(ticket) = db.load_ticket(&report.ticket_id).await? else {
+        bail!(
+            "report {} names missing ticket {}",
+            report.id,
+            report.ticket_id
+        );
+    };
+    if ticket.scope != scope {
+        bail!(
+            "report {} belongs to scope {}, not {}",
+            report.id,
+            ticket.scope,
+            scope
+        );
+    }
+    let mut out = String::new();
+    out.push_str(&format!("report: {}\n", report.id));
+    out.push_str(&format!("ticket: {} ({})\n", ticket.id, ticket.title));
+    out.push_str(&format!("assignment: {}\n", report.assignment_id));
+    out.push_str(&format!("state: {}\n", report.state.as_str()));
+    out.push_str(&format!("at: {}\n", report.at));
+    out.push_str(&format!("relayed: {}\n", report.relayed_at.is_some()));
+    out.push_str(&format!(
+        "summary:\n{}\n",
+        truncate(&report.summary, MAX_READ_BODY)
+    ));
+    if let Some(question) = &report.question {
+        out.push_str(&format!(
+            "question:\n{}\n",
+            truncate(question, MAX_READ_BODY)
+        ));
+    }
+    if let Some(answers) = &report.answers {
+        out.push_str(&format!("answers:\n{}\n", truncate(answers, MAX_READ_BODY)));
+    }
+    Ok(out)
+}
+
+fn encode_cursor(kind: &str, id: &str, offset: usize) -> String {
+    URL_SAFE_NO_PAD.encode(format!("{kind}\n{id}\n{offset}"))
+}
+
+fn decode_cursor(cursor: &str, kind: &str, id: &str) -> Result<usize> {
+    let decoded = URL_SAFE_NO_PAD
+        .decode(cursor)
+        .map_err(|_| anyhow::anyhow!("invalid read cursor"))?;
+    let decoded = String::from_utf8(decoded).map_err(|_| anyhow::anyhow!("invalid read cursor"))?;
+    let mut parts = decoded.split('\n');
+    let cursor_kind = parts.next().unwrap_or_default();
+    let cursor_id = parts.next().unwrap_or_default();
+    let offset = parts.next().unwrap_or_default();
+    if cursor_kind != kind || cursor_id != id {
+        bail!("read cursor does not belong to {kind} {id}");
+    }
+    let offset = offset
+        .parse::<usize>()
+        .map_err(|_| anyhow::anyhow!("invalid read cursor"))?;
+    if offset > 100_000 {
+        bail!("read cursor is too far into the resource");
+    }
+    Ok(offset)
+}
+
 fn opt(value: &Option<String>) -> &str {
     value.as_deref().unwrap_or("—")
 }
@@ -384,6 +743,153 @@ mod handler_tests {
         assert_eq!(
             format!("{err}"),
             "thread th-1 does not exist in scope dm:other"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_resource_pages_a_thread_with_a_cursor() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        seed_thread(&db).await;
+        let first = ReadTool
+            .call(
+                ReadArgs {
+                    kind: "thread".to_string(),
+                    id: "th-1".to_string(),
+                    cursor: None,
+                    limit: Some(1),
+                },
+                context(db.clone(), "dm:owner"),
+            )
+            .await
+            .unwrap();
+        assert!(first.contains("has_more: yes"), "{first}");
+        assert!(first.contains("第二句"), "{first}");
+        assert!(!first.contains("第一句"), "{first}");
+        let cursor = first
+            .lines()
+            .find_map(|line| line.strip_prefix("cursor: "))
+            .unwrap()
+            .to_string();
+        assert_ne!(cursor, "—");
+
+        let second = ReadTool
+            .call(
+                ReadArgs {
+                    kind: "thread".to_string(),
+                    id: "th-1".to_string(),
+                    cursor: Some(cursor),
+                    limit: Some(1),
+                },
+                context(db.clone(), "dm:owner"),
+            )
+            .await
+            .unwrap();
+        assert!(second.contains("has_more: no"), "{second}");
+        assert!(second.contains("第一句"), "{second}");
+        assert!(!second.contains("第二句"), "{second}");
+
+        let wrong = ReadTool
+            .call(
+                ReadArgs {
+                    kind: "thread".to_string(),
+                    id: "th-1".to_string(),
+                    cursor: Some("not-a-cursor".to_string()),
+                    limit: None,
+                },
+                context(db, "dm:owner"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(format!("{wrong}"), "invalid read cursor");
+    }
+
+    #[tokio::test]
+    async fn read_resource_pages_ticket_inputs_and_checks_scope() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        seed_ticket(&db).await;
+        for (id, text, at) in [("m1", "第一句", 5), ("m2", "第二句", 6)] {
+            let mut draft =
+                TriggerDraft::new(id, "conv:1", "chat:1", "telegram", TriggerKind::Work, at);
+            draft.human = true;
+            draft.addressed = true;
+            draft.text = Some(text.to_string());
+            db.save_trigger(&Trigger::new(draft).unwrap())
+                .await
+                .unwrap();
+            db.set_trigger_thread(id, "th-1").await.unwrap();
+        }
+        db.attach_trigger("t1", "th-1", "input:1", "m1", "fanout:1", "第一句", 30)
+            .await
+            .unwrap();
+        db.attach_trigger("t1", "th-1", "input:2", "m2", "fanout:2", "第二句", 31)
+            .await
+            .unwrap();
+
+        let first = ReadTool
+            .call(
+                ReadArgs {
+                    kind: "ticket".to_string(),
+                    id: "t1".to_string(),
+                    cursor: None,
+                    limit: Some(1),
+                },
+                context(db.clone(), "chat:1"),
+            )
+            .await
+            .unwrap();
+        assert!(first.contains("has_more: yes"), "{first}");
+        assert!(first.contains("第二句"), "{first}");
+        assert!(!first.contains("第一句"), "{first}");
+
+        let err = ReadTool
+            .call(
+                ReadArgs {
+                    kind: "ticket".to_string(),
+                    id: "t1".to_string(),
+                    cursor: None,
+                    limit: None,
+                },
+                context(db, "chat:2"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(format!("{err}"), "ticket t1 is in scope chat:1, not chat:2");
+    }
+
+    #[tokio::test]
+    async fn read_resource_reads_a_message_in_scope() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        seed_thread(&db).await;
+        let out = ReadTool
+            .call(
+                ReadArgs {
+                    kind: "message".to_string(),
+                    id: "m1".to_string(),
+                    cursor: None,
+                    limit: None,
+                },
+                context(db.clone(), "dm:owner"),
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("message: m1"), "{out}");
+        assert!(out.contains("text:\n第一句"), "{out}");
+
+        let err = ReadTool
+            .call(
+                ReadArgs {
+                    kind: "message".to_string(),
+                    id: "m1".to_string(),
+                    cursor: None,
+                    limit: None,
+                },
+                context(db, "dm:other"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{err}"),
+            "message m1 is in scope dm:owner, not dm:other"
         );
     }
 

@@ -48,7 +48,7 @@ use crate::tools::{
     media::MediaTool,
     message::MessageTool,
     read_media::ReadMediaTool,
-    router_read::{ReadThreadTool, ReadTicketTool},
+    router_read::{ReadThreadTool, ReadTicketTool, ReadTool as RouterReadTool},
     send_file::SendFileTool,
 };
 use crate::workspace::Workspace;
@@ -300,6 +300,7 @@ impl ToolRouter {
         self.register(ReadMediaTool)?;
         self.register(ReadThreadTool)?;
         self.register(ReadTicketTool)?;
+        self.register(RouterReadTool)?;
 
         Ok(())
     }
@@ -479,7 +480,10 @@ mod tests {
             false,
             None,
         );
-        assert_eq!(router.names(), vec!["read_thread", "read_ticket"]);
+        assert_eq!(
+            router.names(),
+            vec!["read_thread", "read_ticket", "read_resource"]
+        );
     }
 
     #[test]

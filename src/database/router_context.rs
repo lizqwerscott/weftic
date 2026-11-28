@@ -134,6 +134,22 @@ impl Database {
         thread_id: &str,
         limit: usize,
     ) -> Result<Option<(String, Vec<ContextTurn>)>> {
+        Ok(self
+            .router_thread_page(scope, thread_id, 0, limit)
+            .await?
+            .map(|(conversation_id, turns, _)| (conversation_id, turns)))
+    }
+
+    /// One page of a Thread, newest page first. `offset` counts from the newest
+    /// message; `has_more` means an older page exists. Used by the Router's
+    /// on-demand `read` tool.
+    pub async fn router_thread_page(
+        &self,
+        scope: &str,
+        thread_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<(String, Vec<ContextTurn>, bool)>> {
         if limit == 0 {
             return Ok(None);
         }
@@ -155,6 +171,8 @@ impl Database {
             };
 
             let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let fetch = limit.saturating_add(1);
+            let offset = i64::try_from(offset).unwrap_or(i64::MAX);
             let mut stmt = conn.prepare(
                 "SELECT text, at, human, thread_id
                    FROM triggers
@@ -163,9 +181,9 @@ impl Database {
                     AND text IS NOT NULL
                     AND trim(text) <> ''
                   ORDER BY at DESC, id DESC
-                  LIMIT ?3",
+                  LIMIT ?3 OFFSET ?4",
             )?;
-            let rows = stmt.query_map(params![thread_id, scope, limit], |row| {
+            let rows = stmt.query_map(params![thread_id, scope, fetch, offset], |row| {
                 let human: bool = row.get(2)?;
                 Ok(ContextTurn {
                     role: if human {
@@ -179,8 +197,12 @@ impl Database {
                 })
             })?;
             let mut turns = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            let has_more = turns.len() > usize::try_from(limit).unwrap_or(usize::MAX);
+            if has_more {
+                turns.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+            }
             turns.reverse();
-            Ok(Some((conversation_id, turns)))
+            Ok(Some((conversation_id, turns, has_more)))
         })
         .await
     }
