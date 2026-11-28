@@ -245,6 +245,7 @@ mod tests {
                     sender: ActorRef::new("member_1"),
                     sender_platform_id: "1".to_string(),
                     sender_name: None,
+                    sender_is_bot: false,
                     bot: None,
                     date: Timestamp::from_millis(0),
                     edit_date: None,

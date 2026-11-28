@@ -133,7 +133,7 @@ fn trigger_for(
     addressed: bool,
     route: bool,
 ) -> Result<Trigger> {
-    let human = platform.kind == PlatformKind::Message && platform.envelope.bot.as_ref().is_none();
+    let human = platform.kind == PlatformKind::Message && !platform.envelope.sender_is_bot;
     let addressed = addressed && human;
     // A soft-trigger candidate is not addressed, but it still needs a Router
     // decision: otherwise enabling the Ticket runtime would silently drop the
@@ -264,6 +264,7 @@ mod tests {
                     sender: ActorRef::new("member_1"),
                     sender_platform_id: "1".to_string(),
                     sender_name: Some("member".to_string()),
+                    sender_is_bot: false,
                     bot: None,
                     date: Timestamp::from_millis(10),
                     edit_date: None,
@@ -291,6 +292,10 @@ mod tests {
     fn bot_reply(text: &str, message_id: &str, parent: &str) -> Event {
         let mut event = platform_event(text, message_id);
         if let EventOrigin::Platform(platform) = &mut event.origin {
+            platform.envelope.sender = ActorRef::new("service_bot");
+            platform.envelope.sender_platform_id = "900".to_string();
+            platform.envelope.sender_name = Some("deploybot".to_string());
+            platform.envelope.sender_is_bot = true;
             platform.envelope.bot = Some(BotRef {
                 actor: ActorRef::new("service_bot"),
                 platform_id: "900".to_string(),
@@ -414,6 +419,30 @@ mod tests {
                 .event_ids(),
             vec!["trig:7"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_telegram_human_message_is_not_mistaken_for_the_receiving_bot() {
+        let db = Database::in_memory().await.unwrap();
+        let mut event = platform_event("hello", "50");
+        if let EventOrigin::Platform(platform) = &mut event.origin {
+            platform.envelope.bot = Some(BotRef {
+                actor: ActorRef::new("member_900"),
+                platform_id: "900".to_string(),
+                username: Some("weftic_bot".to_string()),
+            });
+        }
+
+        let outcome = db
+            .record_ingested_event(&event, EventId(50), "owner", true, true)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let trigger = db.load_trigger("trig:50").await.unwrap().unwrap();
+        assert!(trigger.human);
+        assert_eq!(trigger.kind, TriggerKind::Work);
+        assert!(outcome.needs_router());
     }
 
     #[tokio::test]

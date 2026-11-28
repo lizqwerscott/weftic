@@ -62,6 +62,7 @@ impl Event {
                     sender,
                     sender_platform_id: sender_id,
                     sender_name: None,
+                    sender_is_bot: false,
                     bot: None,
                     date: Timestamp::now(),
                     edit_date: None,
@@ -202,6 +203,11 @@ pub struct Envelope {
     pub sender: ActorRef,
     pub sender_platform_id: String,
     pub sender_name: Option<String>,
+    /// Whether the sender itself is a bot. This is not the bot account that
+    /// received the event: every Telegram event carries that account even when
+    /// a person typed the message.
+    #[serde(default)]
+    pub sender_is_bot: bool,
     pub bot: Option<BotRef>,
     pub date: Timestamp,
     pub edit_date: Option<Timestamp>,
@@ -445,6 +451,7 @@ mod tests {
                     sender: ActorRef::new("member_0a1b"),
                     sender_platform_id: "webui".to_string(),
                     sender_name: None,
+                    sender_is_bot: false,
                     bot: None,
                     date: Timestamp::from_millis(1_700_000_000_000),
                     edit_date: None,

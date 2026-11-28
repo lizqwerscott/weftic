@@ -133,6 +133,7 @@ impl QqbotAdapter {
                     sender,
                     sender_platform_id: sender_platform_id.to_string(),
                     sender_name: author_name(data),
+                    sender_is_bot: false,
                     bot: None,
                     date: timestamp(data),
                     edit_date: None,

@@ -396,7 +396,7 @@ impl SessionManager {
                         &stored.event.origin,
                         crate::event::EventOrigin::Platform(platform)
                             if platform.kind == crate::event::PlatformKind::Message
-                                && platform.envelope.bot.is_none()
+                                && !platform.envelope.sender_is_bot
                     );
                     // A chat can run several topics; the message goes to the
                     // one worker that owns it, and only when that is

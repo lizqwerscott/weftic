@@ -599,6 +599,7 @@ mod tests {
                     sender: ActorRef::new("u1"),
                     sender_platform_id: "u1".to_string(),
                     sender_name: None,
+                    sender_is_bot: false,
                     bot: None,
                     date: Timestamp::now(),
                     edit_date: None,

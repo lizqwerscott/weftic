@@ -99,6 +99,7 @@ impl TelegramAdapter {
             sender,
             sender_platform_id: sender_id,
             sender_name: Some(sender_name),
+            sender_is_bot: message.from.as_ref().is_some_and(|user| user.is_bot),
             bot: Some(self.bot.clone()),
             date: Timestamp::from_millis(message.date.saturating_mul(1000)),
             edit_date: message
@@ -648,6 +649,7 @@ mod tests {
                     sender: member_ref(Channel::Telegram, "default", sender_id),
                     sender_platform_id: sender_id.to_string(),
                     sender_name: Some(sender_name.to_string()),
+                    sender_is_bot: false,
                     bot: Some(bot_ref()),
                     date: Timestamp::from_millis(date_ms),
                     edit_date: edit_ms.map(Timestamp::from_millis),
@@ -783,6 +785,36 @@ mod tests {
                 "102",
                 payload,
             )]
+        );
+    }
+
+    #[test]
+    fn a_bot_sender_is_marked_as_a_bot() {
+        let payload = json!({
+            "update_id": 104,
+            "message": {
+                "message_id": 8,
+                "from": {"id": 424242, "is_bot": true, "first_name": "Deploy"},
+                "date": 1_700_000_300,
+                "chat": {"id": 9, "type": "private", "first_name": "Cara"},
+                "text": "deploy finished"
+            }
+        });
+        let raw = RawUpdate::new(Channel::Telegram, payload);
+
+        let events = adapter().normalize(&raw).unwrap();
+
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+        assert!(platform.envelope.sender_is_bot);
+        assert_eq!(
+            platform
+                .envelope
+                .bot
+                .as_ref()
+                .map(|bot| bot.platform_id.as_str()),
+            Some("424242")
         );
     }
 

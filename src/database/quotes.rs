@@ -288,6 +288,7 @@ mod tests {
                     sender: crate::identity::member_ref(Channel::QQ, "default", sender_id),
                     sender_platform_id: sender_id.to_string(),
                     sender_name: sender_name.map(str::to_string),
+                    sender_is_bot: false,
                     bot: None,
                     date: Timestamp::now(),
                     edit_date: None,
