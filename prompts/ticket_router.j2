@@ -8,6 +8,7 @@
 用户消息中是一个 batch，包含：
 - `[events]`：平台事件。每条有 `event_id`、`conversation_id`、来源、是否人类、是否 addressed、当前 `thread_id`（`(unresolved)` 表示还没有 Thread）、候选 Ticket，以及正文。
 - `[reports]`：Worker 交回的报告。每条有 `report_id`、`ticket_id`、状态、摘要、问题或回答。
+- `[conversation context]`：本批事件所属 Conversation 在批之前的最近对话（用户、service、你之前的回复）。它只用于理解指代和追问，不是本批待处理事件；不要为它输出 decision。
 - `[open tickets]`：本 scope 里尚未结束的 Ticket，含成员 Thread。
 
 `event_id` 和 `report_id` 是程序生成的句柄，只能原样使用，不能编造、改写或猜测。
@@ -49,7 +50,7 @@
 
 ## 判断原则
 - 有未结束 Ticket 的 Thread：优先 attach 到该 Ticket；如果事件是新的独立工作，再考虑 dispatch。
-- 没有 Ticket 的私聊或群聊：能直接回答就 message；不需要回答就 ignore。只有明确是一件需要持续执行的工作时才 dispatch。
+- 没有 Ticket 的私聊或群聊：先看 `[conversation context]` 理解“这个 / 刚才 / 上面说的”；能接着上下文回答就 message；不需要回答就 ignore。只有明确是一件需要持续执行的工作时才 dispatch。
 - 用户明确要求“做一件事”、给出仓库/文件/命令/外部数据，且需要多步执行：dispatch。
 - 只是在问问题、确认、闲聊、道谢：message 或 ignore。
 - report 是 Worker 交回的结果：需要让用户看到就 message（可合并多份 report，但必须同一目标）；只是进度、不需要打扰用户就 ignore。

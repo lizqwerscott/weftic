@@ -9,6 +9,7 @@
 pub mod assignment_runtime;
 pub mod attach;
 pub mod batch;
+pub mod context;
 pub mod conversation;
 pub mod cron;
 pub mod cron_service;
@@ -37,6 +38,7 @@ pub mod worker_service;
 
 pub use attach::AttachRequest;
 pub use batch::RouterBatch;
+pub use context::{ContextRole, ContextTurn, ConversationContext};
 pub use conversation::{Conversation, ConversationKind};
 pub use cron::{CronJobKind, CronNotify, CronOverlap, CronRunStatus, TicketCronJob, TicketCronRun};
 pub use cron_service::{CronSettings, TicketCronService};
@@ -46,7 +48,7 @@ pub use dispatch::{DispatchRequest, DispatchThread};
 pub use input::{TicketInput, TicketInputKind};
 pub use message::MessageTarget;
 pub use outbound::{ChannelRouterOutbound, RouterOutbound, outbound_ref};
-pub use prompt::render_router_batch;
+pub use prompt::{render_router_batch, render_router_batch_with_context};
 pub use relay::RelayBatch;
 pub use report::{Report, ReportState};
 pub use resolve::{ThreadResolution, UnresolvedReason};

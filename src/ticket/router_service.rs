@@ -5,7 +5,7 @@
 //! for the model, parses the JSON decision set, and applies it. A scope that
 //! fails stays queued and is retried with exponential backoff.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -23,11 +23,17 @@ use crate::event::Timestamp;
 use crate::output::{NullSink, OutputSink};
 use crate::permissions::{Mode, Role};
 use crate::session::{ChannelBinding, Session, SessionSpec};
-use crate::ticket::{DecisionSet, RouterOutbound, apply_decisions, render_router_batch};
+use crate::ticket::{
+    ConversationContext, DecisionSet, RouterOutbound, apply_decisions,
+    render_router_batch_with_context,
+};
 use crate::workspace::{Room, WorkspaceResolver};
 
 /// How many open Tickets one scope sends to the Router for context.
 const OPEN_TICKET_LIMIT: usize = 50;
+
+/// How many earlier turns of each Conversation the Router sees.
+const CONTEXT_TURNS: usize = 12;
 
 pub type DecisionFuture<'a> = Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>>;
 
@@ -298,7 +304,8 @@ impl TicketRouterService {
             .database
             .open_tickets_for_scope(scope, OPEN_TICKET_LIMIT)
             .await?;
-        let prompt = render_router_batch(&batch, &tickets);
+        let contexts = self.conversation_context(&batch, now).await;
+        let prompt = render_router_batch_with_context(&batch, &tickets, &contexts);
         let raw = self.maker.decide(scope, &prompt).await?;
         let decisions = DecisionSet::parse(&clean_decision_json(&raw))?;
         let outcome = apply_decisions(
@@ -322,6 +329,46 @@ impl TicketRouterService {
             applied: outcome.applied,
             failed: outcome.failures.len(),
         })
+    }
+
+    /// Earlier turns for every Conversation represented in this batch. This is
+    /// background only; coverage validation still uses `batch.events`.
+    async fn conversation_context(
+        &self,
+        batch: &crate::ticket::RouterBatch,
+        now: i64,
+    ) -> Vec<ConversationContext> {
+        let ids: BTreeSet<String> = batch
+            .events
+            .iter()
+            .map(|event| event.conversation_id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let before = batch
+            .events
+            .iter()
+            .map(|event| event.at)
+            .min()
+            .unwrap_or(now);
+        match self
+            .database
+            .router_context(
+                &batch.scope,
+                ids.into_iter().collect(),
+                before,
+                now,
+                CONTEXT_TURNS,
+            )
+            .await
+        {
+            Ok(contexts) => contexts,
+            Err(error) => {
+                warn!(target: "ticket_router", "loading conversation context for scope {} failed: {error:#}", batch.scope);
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -465,6 +512,20 @@ mod tests {
         db.save_trigger(&Trigger::new(draft).unwrap())
             .await
             .unwrap();
+        let mut earlier = TriggerDraft::new(
+            "m0",
+            "conv:1",
+            "chat:-100",
+            "telegram",
+            TriggerKind::Work,
+            5,
+        );
+        earlier.human = true;
+        earlier.addressed = true;
+        earlier.text = Some("earlier context".to_string());
+        db.save_trigger(&Trigger::new(earlier).unwrap())
+            .await
+            .unwrap();
         db.enqueue_router_event("chat:-100", "m1", 10)
             .await
             .unwrap();
@@ -494,6 +555,12 @@ mod tests {
             assert_eq!(seen.len(), 1);
             assert_eq!(seen[0].0, "chat:-100");
             assert!(seen[0].1.contains("event_id: m1"), "{}", seen[0].1);
+            assert!(
+                seen[0].1.contains("[conversation context]"),
+                "{}",
+                seen[0].1
+            );
+            assert!(seen[0].1.contains("earlier context"), "{}", seen[0].1);
         }
         assert!(
             db.pending_router_batch("chat:-100", 10)

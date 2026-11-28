@@ -5,13 +5,24 @@
 //! name ids that appear here; coverage is checked again before any decision is
 //! applied.
 
-use crate::ticket::{RouterBatch, SubscriptionMode, Ticket};
+use crate::ticket::{ConversationContext, RouterBatch, SubscriptionMode, Ticket};
 
 /// How much of one message body the Router sees. A longer body is still
 /// stored; the Router can read the Ticket or ask for the rest later.
 const MAX_TEXT: usize = 4_000;
 
+/// Earlier turns are background, not decisions: keep them short.
+const MAX_CONTEXT_TEXT: usize = 1_000;
+
 pub fn render_router_batch(batch: &RouterBatch, tickets: &[Ticket]) -> String {
+    render_router_batch_with_context(batch, tickets, &[])
+}
+
+pub fn render_router_batch_with_context(
+    batch: &RouterBatch,
+    tickets: &[Ticket],
+    contexts: &[ConversationContext],
+) -> String {
     let mut out = String::new();
     out.push_str("scope: ");
     out.push_str(&batch.scope);
@@ -84,6 +95,30 @@ pub fn render_router_batch(batch: &RouterBatch, tickets: &[Ticket]) -> String {
         out.push('\n');
     }
 
+    out.push_str("\n[conversation context]\n");
+    if contexts.is_empty() {
+        out.push_str("(none)\n");
+    }
+    for context in contexts {
+        out.push_str("- conversation_id: ");
+        out.push_str(&context.conversation_id);
+        out.push('\n');
+        if context.turns.is_empty() {
+            out.push_str("  (no earlier messages)\n");
+            continue;
+        }
+        for turn in &context.turns {
+            out.push_str("  [");
+            out.push_str(turn.role.as_str());
+            out.push_str("] at ");
+            out.push_str(&turn.at.to_string());
+            out.push_str(": ");
+            out.push_str(&quote_with_limit(&turn.text, MAX_CONTEXT_TEXT));
+            out.push('\n');
+        }
+    }
+    out.push_str("(Earlier messages are context for references and follow-ups; do not emit decisions for them.)\n");
+
     out.push_str("\n[reports]\n");
     if batch.reports.is_empty() {
         out.push_str("(none)\n");
@@ -155,8 +190,12 @@ pub fn render_router_batch(batch: &RouterBatch, tickets: &[Ticket]) -> String {
 }
 
 fn quote(text: &str) -> String {
-    let mut text: String = text.chars().take(MAX_TEXT).collect();
-    if text.chars().count() == MAX_TEXT {
+    quote_with_limit(text, MAX_TEXT)
+}
+
+fn quote_with_limit(text: &str, limit: usize) -> String {
+    let mut text: String = text.chars().take(limit).collect();
+    if text.chars().count() == limit {
         text.push('…');
     }
     serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".to_string())
@@ -252,5 +291,36 @@ mod tests {
         };
         let text = render_router_batch(&batch, &[]);
         assert!(text.contains(r#"text: "line one\nline two""#), "{text}");
+    }
+    #[test]
+    fn renders_earlier_turns_as_context_without_asking_for_decisions() {
+        use crate::ticket::{ContextRole, ContextTurn, ConversationContext};
+
+        let batch = RouterBatch {
+            scope: "chat:1".to_string(),
+            events: vec![trigger("m2", None)],
+            reports: vec![],
+        };
+        let contexts = vec![ConversationContext {
+            conversation_id: "conv:1".to_string(),
+            turns: vec![
+                ContextTurn {
+                    role: ContextRole::User,
+                    text: "第一个问题".to_string(),
+                    at: 5,
+                },
+                ContextTurn {
+                    role: ContextRole::Assistant,
+                    text: "第一个回答".to_string(),
+                    at: 6,
+                },
+            ],
+        }];
+        let text = render_router_batch_with_context(&batch, &[], &contexts);
+        assert!(text.contains("[conversation context]"), "{text}");
+        assert!(text.contains("[user] at 5"), "{text}");
+        assert!(text.contains("[assistant] at 6"), "{text}");
+        assert!(text.contains("第一个回答"), "{text}");
+        assert!(text.contains("do not emit decisions for them"), "{text}");
     }
 }
