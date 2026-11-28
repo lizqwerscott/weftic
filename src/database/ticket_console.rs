@@ -44,6 +44,27 @@ pub struct TicketThreadRow {
     pub trigger_count: i64,
 }
 
+/// A Thread joined with the Conversation that anchors it, for the Threads list.
+#[derive(Debug, Clone)]
+pub struct TicketThreadListRow {
+    pub id: String,
+    pub conversation_id: String,
+    pub source: String,
+    pub external_id: String,
+    pub conversation_kind: String,
+    pub scope: String,
+    pub kind: String,
+    pub title: Option<String>,
+    pub root_trigger_id: Option<String>,
+    pub created_at: i64,
+    pub last_at: i64,
+    pub trigger_count: i64,
+    pub ticket_count: i64,
+    pub open_ticket_count: i64,
+    pub pending_count: i64,
+    pub last_text: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TicketTriggerRow {
     pub id: String,
@@ -252,6 +273,54 @@ impl Database {
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([limit], conversation_row)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    pub async fn ticket_threads(&self, limit: usize) -> Result<Vec<TicketThreadListRow>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT th.id, th.conversation_id, c.source, c.external_id, c.kind, c.scope,
+                        th.kind, th.title, th.root_trigger_id, th.created_at,
+                        COALESCE((SELECT MAX(at) FROM triggers tr WHERE tr.thread_id = th.id), th.last_at),
+                        (SELECT COUNT(*) FROM triggers tr WHERE tr.thread_id = th.id),
+                        (SELECT COUNT(DISTINCT s.ticket_id) FROM subscriptions s WHERE s.thread_id = th.id),
+                        (SELECT COUNT(DISTINCT s.ticket_id) FROM subscriptions s
+                           JOIN tickets tk ON tk.id = s.ticket_id
+                          WHERE s.thread_id = th.id AND tk.ended_at IS NULL),
+                        (SELECT COUNT(*) FROM triggers tr
+                          WHERE tr.thread_id = th.id
+                            AND EXISTS (SELECT 1 FROM router_pending rp
+                                         WHERE rp.scope = tr.scope AND rp.kind = 'event'
+                                           AND rp.item_id = tr.id)),
+                        (SELECT text FROM triggers tr
+                          WHERE tr.thread_id = th.id ORDER BY tr.at DESC, tr.id DESC LIMIT 1)
+                   FROM threads th
+                   JOIN conversations c ON c.id = th.conversation_id
+                  ORDER BY COALESCE((SELECT MAX(at) FROM triggers tr WHERE tr.thread_id = th.id), th.last_at) DESC, th.id LIMIT ?1",
+            )?;
+            let rows = stmt.query_map([limit], |row| {
+                Ok(TicketThreadListRow {
+                    id: row.get(0)?,
+                    conversation_id: row.get(1)?,
+                    source: row.get(2)?,
+                    external_id: row.get(3)?,
+                    conversation_kind: row.get(4)?,
+                    scope: row.get(5)?,
+                    kind: row.get(6)?,
+                    title: row.get(7)?,
+                    root_trigger_id: row.get(8)?,
+                    created_at: row.get(9)?,
+                    last_at: row.get(10)?,
+                    trigger_count: row.get(11)?,
+                    ticket_count: row.get(12)?,
+                    open_ticket_count: row.get(13)?,
+                    pending_count: row.get(14)?,
+                    last_text: row.get(15)?,
+                })
+            })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await
@@ -580,4 +649,53 @@ fn conversation_ticket_links(
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_thread_row_joins_its_conversation_and_counts() {
+        let db = Database::in_memory().await.expect("in-memory db");
+        db.write(|conn| {
+            conn.execute(
+                "INSERT INTO conversations
+                   (id, source, account, external_id, kind, scope, created_at)
+                 VALUES ('c1', 'telegram', 'bot', 'dev', 'group', 'chat:dev', 10)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO threads
+                   (id, conversation_id, source, kind, root_trigger_id, created_at, last_at)
+                 VALUES ('th1', 'c1', 'telegram', 'reply_chain', 'tr1', 10, 10)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO triggers
+                   (id, conversation_id, scope, thread_id, source, kind, human, at, text)
+                 VALUES ('tr1', 'c1', 'chat:dev', 'th1', 'telegram', 'work', 1, 20, 'hello')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO router_pending (scope, kind, item_id, enqueued_at)
+                 VALUES ('chat:dev', 'event', 'tr1', 20)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed");
+
+        let rows = db.ticket_threads(10).await.expect("threads");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "th1");
+        assert_eq!(rows[0].source, "telegram");
+        assert_eq!(rows[0].external_id, "dev");
+        assert_eq!(rows[0].scope, "chat:dev");
+        assert_eq!(rows[0].last_at, 20);
+        assert_eq!(rows[0].trigger_count, 1);
+        assert_eq!(rows[0].pending_count, 1);
+        assert_eq!(rows[0].last_text.as_deref(), Some("hello"));
+    }
 }

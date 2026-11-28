@@ -18,7 +18,8 @@ use crate::database::{
     route_decisions::RouteDecisionRecord,
     ticket_console::{
         TicketAssignmentRow, TicketConversationRow, TicketInputRow, TicketLinkRow, TicketListRow,
-        TicketReportRow, TicketRouterScopeRow, TicketThreadRow, TicketTriggerRow,
+        TicketReportRow, TicketRouterScopeRow, TicketThreadListRow, TicketThreadRow,
+        TicketTriggerRow,
     },
 };
 use crate::ticket::{Follow, Mandate, Subscription, Ticket, TicketEnd, TicketTarget};
@@ -37,6 +38,13 @@ const ROUTER_DECISIONS: usize = 30;
 pub struct TicketParams {
     state: Option<String>,
     scope: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ThreadParams {
+    scope: Option<String>,
+    kind: Option<String>,
     limit: Option<usize>,
 }
 
@@ -158,6 +166,39 @@ pub async fn conversation_detail(
     })))
 }
 
+pub async fn threads(
+    State(state): State<AppState>,
+    Query(params): Query<ThreadParams>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = params.limit.unwrap_or(100).clamp(1, 500);
+    let kind = params.kind.as_deref().unwrap_or("all");
+    if !matches!(kind, "all" | "reply_chain" | "source_thread") {
+        return Err(ApiError::bad_request(
+            "kind must be one of all, reply_chain, source_thread",
+        ));
+    }
+    let rows = state
+        .db
+        .ticket_threads(500)
+        .await
+        .map_err(ApiError::internal)?;
+    let mut rows: Vec<TicketThreadListRow> = rows
+        .into_iter()
+        .filter(|thread| kind == "all" || thread.kind == kind)
+        .filter(|thread| {
+            params
+                .scope
+                .as_deref()
+                .map(|scope| thread.scope == scope)
+                .unwrap_or(true)
+        })
+        .collect();
+    rows.truncate(limit);
+    Ok(Json(json!({
+        "threads": rows.iter().map(thread_list_view).collect::<Vec<_>>(),
+    })))
+}
+
 pub async fn tickets(
     State(state): State<AppState>,
     Query(params): Query<TicketParams>,
@@ -272,6 +313,27 @@ fn conversation_view(row: &TicketConversationRow) -> Value {
         "open_ticket_count": row.open_ticket_count,
         "pending_count": row.pending_count,
         "last_at": row.last_at.map(iso),
+        "last_text": row.last_text,
+    })
+}
+
+fn thread_list_view(row: &TicketThreadListRow) -> Value {
+    json!({
+        "id": row.id,
+        "conversation_id": row.conversation_id,
+        "source": row.source,
+        "external_id": row.external_id,
+        "conversation_kind": row.conversation_kind,
+        "scope": row.scope,
+        "kind": row.kind,
+        "title": row.title,
+        "root_trigger_id": row.root_trigger_id,
+        "created_at": iso(row.created_at),
+        "last_at": iso(row.last_at),
+        "trigger_count": row.trigger_count,
+        "ticket_count": row.ticket_count,
+        "open_ticket_count": row.open_ticket_count,
+        "pending_count": row.pending_count,
         "last_text": row.last_text,
     })
 }

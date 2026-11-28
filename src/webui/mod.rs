@@ -157,6 +157,7 @@ pub fn router(
             "/api/ticket/conversations/{id}",
             get(ticket_api::conversation_detail),
         )
+        .route("/api/ticket/threads", get(ticket_api::threads))
         .route("/api/ticket/tickets", get(ticket_api::tickets))
         .route("/api/ticket/tickets/{id}", get(ticket_api::ticket_detail))
         .route("/api/ticket/router", get(ticket_api::router))
@@ -335,6 +336,10 @@ mod tests {
         assert_eq!(flow["conversations"], serde_json::json!([]));
         assert_eq!(flow["tickets"], serde_json::json!([]));
         assert_eq!(flow["router"], serde_json::json!([]));
+
+        let (status, threads) = get_json(app.clone(), "/api/ticket/threads").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(threads["threads"], serde_json::json!([]));
 
         let (status, tickets) = get_json(app.clone(), "/api/ticket/tickets").await;
         assert_eq!(status, StatusCode::OK);
