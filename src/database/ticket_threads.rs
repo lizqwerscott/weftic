@@ -389,7 +389,10 @@ impl Database {
     }
 }
 
-fn save_conversation_row(conn: &rusqlite::Connection, conversation: &Conversation) -> Result<()> {
+pub(crate) fn save_conversation_row(
+    conn: &rusqlite::Connection,
+    conversation: &Conversation,
+) -> Result<()> {
     let meta =
         serde_json::to_string(&conversation.meta).context("serializing conversation meta")?;
     conn.execute(
@@ -416,7 +419,7 @@ fn save_conversation_row(conn: &rusqlite::Connection, conversation: &Conversatio
     Ok(())
 }
 
-fn save_trigger_row(conn: &rusqlite::Connection, trigger: &Trigger) -> Result<()> {
+pub(crate) fn save_trigger_row(conn: &rusqlite::Connection, trigger: &Trigger) -> Result<()> {
     let meta = serde_json::to_string(&trigger.meta).context("serializing trigger meta")?;
     conn.execute(
         "INSERT INTO triggers

@@ -18,7 +18,7 @@ use crate::sandbox::Sandbox;
 use crate::ticket::{
     Conversation, CronJobKind, CronNotify, CronRunStatus, Mandate, MandateStrength, TicketCronJob,
     TicketCronRun, TicketDraft, TicketInput, TicketInputKind, TicketKind, TicketService,
-    TicketTargetDraft, Trigger, TriggerDraft, TriggerKind,
+    TicketTargetDraft, Trigger, TriggerDraft, TriggerKind, Worker, WorkerKind,
 };
 use crate::workspace::{Room, Workspace, WorkspaceResolver};
 
@@ -239,10 +239,6 @@ impl TicketCronService {
             text: Some(brief.clone()),
             ..trigger
         };
-        self.database
-            .save_ingested(&conversation, &trigger, None)
-            .await?;
-
         let ticket_id = format!("ticket:cron:{}:{scheduled}", job.id);
         let mandate_id = format!("mandate:cron:{}:{scheduled}", job.id);
         let mut draft = TicketDraft::new(
@@ -282,9 +278,29 @@ impl TicketCronService {
             brief,
             scheduled,
         )?;
-        self.database.save_cron_ticket(&ticket, &input).await?;
+        let mut worker = Worker::new(
+            format!("worker:{ticket_id}:{scheduled}"),
+            job.scope.clone(),
+            WorkerKind::Task,
+            "worker",
+            "Weft",
+            format!("agent:main:worker:worker:{ticket_id}:{scheduled}"),
+            scheduled,
+        );
+        let assignment = worker.claim(
+            format!("assignment:{ticket_id}:{scheduled}"),
+            &ticket_id,
+            scheduled,
+        )?;
         self.database
-            .ensure_ticket_assignment(&ticket_id, scheduled)
+            .save_cron_task(
+                &conversation,
+                &trigger,
+                &ticket,
+                &input,
+                &worker,
+                &assignment,
+            )
             .await?;
         Ok(trigger.id)
     }

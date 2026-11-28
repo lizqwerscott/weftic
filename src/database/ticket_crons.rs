@@ -9,10 +9,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::database::Database;
 use crate::database::ticket_inputs::save_input;
+use crate::database::ticket_threads::{save_conversation_row, save_trigger_row};
+use crate::database::ticket_workers::{save_assignment, save_worker};
 use crate::ticket::cron::{
     CronJobKind, CronNotify, CronOverlap, CronRunStatus, TicketCronJob, TicketCronRun,
 };
-use crate::ticket::{Ticket, TicketInput};
+use crate::ticket::{Assignment, Conversation, Ticket, TicketInput, Trigger, Worker};
 
 /// What the scheduler should do after asking to fire one occurrence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,15 +369,32 @@ impl Database {
         .await
     }
 
-    /// Save the automation Ticket and its first note atomically, so a crash
-    /// cannot leave a Ticket with no work description.
-    pub async fn save_cron_ticket(&self, ticket: &Ticket, input: &TicketInput) -> Result<()> {
+    /// Save a fired task as one unit: the audit Trigger, the automation Ticket,
+    /// its note, and the Worker claim. A crash must not leave a Ticket with no
+    /// executor or a claimed Worker with no Ticket.
+    pub async fn save_cron_task(
+        &self,
+        conversation: &Conversation,
+        trigger: &Trigger,
+        ticket: &Ticket,
+        input: &TicketInput,
+        worker: &Worker,
+        assignment: &Assignment,
+    ) -> Result<()> {
+        let conversation = conversation.clone();
+        let trigger = trigger.clone();
         let ticket = ticket.clone();
         let input = input.clone();
+        let worker = worker.clone();
+        let assignment = assignment.clone();
         self.write(move |conn| {
             let tx = conn.transaction()?;
+            save_conversation_row(&tx, &conversation)?;
+            save_trigger_row(&tx, &trigger)?;
             crate::database::tickets::save_ticket_graph(&tx, &ticket)?;
             save_input(&tx, &input)?;
+            save_worker(&tx, &worker)?;
+            save_assignment(&tx, &assignment)?;
             tx.commit()?;
             Ok(())
         })
