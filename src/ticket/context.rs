@@ -1,10 +1,11 @@
 //! Recent conversation history supplied to the Router.
 //!
 //! A conversation without a Ticket is answered by the Router, not by a Worker.
-//! The Router stays stateless per batch, so without an explicit transcript it
-//! cannot resolve "这个", "刚才", or a follow-up question. The transcript is
-//! read from the durable Trigger and `route_decisions` rows, never from a
-//! resumable model session.
+//! The Router has a persistent transcript per scope, but that transcript only
+//! contains batches the Router saw. Messages delivered on the Fast Path (or
+//! handled inside a Ticket) never enter it, so the prompt also receives the
+//! conversation's recent Trigger / applied `route_decisions` rows. This is a
+//! supplement, not a replacement for the Router transcript.
 
 /// One visible line in a conversation's recent history.
 #[derive(Debug, Clone, PartialEq, Eq)]

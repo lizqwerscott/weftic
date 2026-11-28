@@ -42,9 +42,9 @@ pub trait DecisionMaker: Send + Sync {
     fn decide<'a>(&'a self, scope: &'a str, prompt: &'a str) -> DecisionFuture<'a>;
 }
 
-/// The stateless Router session for one scope. It is never resumed: every
-/// batch starts from the rendered prompt, but its trace is persisted so the
-/// webui can explain how that prompt was assembled.
+/// The persistent Router session for one scope. Every batch loads this key's
+/// transcript, so the Router keeps one history per scope as the design
+/// requires; traces remain the per-batch audit of how a prompt was assembled.
 pub fn ticket_router_session_key(scope: &str) -> SessionKey {
     SessionKey::from(format!("agent:main:ticket_router:{scope}"))
 }
@@ -54,7 +54,7 @@ pub fn ticket_router_scope(key: &str) -> Option<&str> {
     key.strip_prefix("agent:main:ticket_router:")
 }
 
-/// The production decision maker: one stateless Router session per call.
+/// The production decision maker: one persistent Router transcript per scope.
 pub struct AgentDecisionMaker {
     engine: Arc<AgentEngine>,
     workspaces: WorkspaceResolver,
@@ -105,7 +105,14 @@ impl DecisionMaker for AgentDecisionMaker {
                 speaker: false,
                 outbound: None,
             };
-            let session = Session::new(spec)?;
+            let history = match self.database.load_history(&key).await {
+                Ok(history) => history,
+                Err(error) => {
+                    warn!(target: "ticket_router", "loading router history for scope {scope} failed: {error:#}");
+                    Default::default()
+                }
+            };
+            let session = Session::new_with_history(spec, history)?;
             session.set_scope(scope);
             let sink: Arc<dyn OutputSink> = Arc::new(NullSink);
             let turn = self
@@ -120,27 +127,6 @@ impl DecisionMaker for AgentDecisionMaker {
                 )
                 .await
                 .map_err(|error| anyhow!("ticket router turn failed: {error}"))?;
-            // The Router is stateless, so this trace is an audit record rather
-            // than resumable history. Persisting it lets the webui show the
-            // exact prompt, tools and calls behind a decision.
-            match self.database.next_trace_turn(&key).await {
-                Ok(turn_idx) => {
-                    if let Err(error) = self.database.append_turn_meta(&key, turn_idx, &turn).await
-                    {
-                        warn!(target: "ticket_router", "persisting router trace for scope {scope} failed: {error:#}");
-                    }
-                    if let Err(error) = self
-                        .database
-                        .append_call_metrics(&key, turn_idx, turn.call_metrics())
-                        .await
-                    {
-                        warn!(target: "ticket_router", "persisting router usage for scope {scope} failed: {error:#}");
-                    }
-                }
-                Err(error) => {
-                    warn!(target: "ticket_router", "allocating router trace for scope {scope} failed: {error:#}");
-                }
-            }
             let text = turn
                 .steps()
                 .iter()
@@ -150,6 +136,23 @@ impl DecisionMaker for AgentDecisionMaker {
                 .unwrap_or_default();
             if text.trim().is_empty() {
                 bail!("ticket router returned no text for scope {scope}");
+            }
+            // Persist the completed turn as the scope's Router transcript. The
+            // next batch loads it before building its prompt, so the Router
+            // keeps one history per scope; traces still explain each batch.
+            let turn_idx = session.turn_count();
+            if let Err(error) = self.database.append_turn(&key, turn_idx, &turn).await {
+                warn!(target: "ticket_router", "persisting router turn {turn_idx} for scope {scope} failed: {error:#}");
+            }
+            if let Err(error) = self.database.append_turn_meta(&key, turn_idx, &turn).await {
+                warn!(target: "ticket_router", "persisting router trace for scope {scope} failed: {error:#}");
+            }
+            if let Err(error) = self
+                .database
+                .append_call_metrics(&key, turn_idx, turn.call_metrics())
+                .await
+            {
+                warn!(target: "ticket_router", "persisting router usage for scope {scope} failed: {error:#}");
             }
             Ok(text)
         })
@@ -407,14 +410,21 @@ pub fn clean_decision_json(raw: &str) -> String {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use std::path::PathBuf;
     use std::sync::Mutex;
 
     use crate::channel::sender::SentMessage;
+    use crate::config::budget::BudgetConfig;
+    use crate::config::model_provider::testing::{ScriptedModel, text_events};
+    use crate::config::system_prompt::SystemPromptConfig;
+    use crate::media::MediaStore;
+    use crate::system_prompt::SystemPromptManager;
     use crate::ticket::outbound::OutboundFuture;
     use crate::ticket::{
         Conversation, ConversationKind, ReportState, Ticket, TicketInput, TicketWorkerService,
         Trigger, TriggerDraft, TriggerKind, Worker, WorkerRunner, WorkerTurnFuture,
     };
+    use crate::tools::ToolRouter;
 
     struct FakeOutbound;
 
@@ -540,6 +550,68 @@ mod tests {
             10,
             Duration::from_millis(10),
         )
+    }
+
+    #[tokio::test]
+    async fn the_router_keeps_one_transcript_per_scope() {
+        let model = ScriptedModel::new(vec![
+            text_events("{\"decisions\":[]}"),
+            text_events("{\"decisions\":[]}"),
+        ]);
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let media =
+            Arc::new(MediaStore::new(crate::workspace::temp_base("router-history")).unwrap());
+        let prompts = SystemPromptManager::new(
+            &SystemPromptConfig {
+                character_path: PathBuf::from("./characters/default.md"),
+            },
+            ["ticket_router".to_string()],
+        )
+        .unwrap();
+        let mut tools = ToolRouter::new();
+        tools.register_builtin_tools().unwrap();
+        let engine = Arc::new(AgentEngine::new(
+            model.clone(),
+            media,
+            tools,
+            prompts,
+            10,
+            BudgetConfig::default(),
+        ));
+        let maker = AgentDecisionMaker::new(
+            engine,
+            crate::workspace::temp_base("router-history-workspace"),
+            database.clone(),
+        );
+
+        maker.decide("owner", "first prompt").await.unwrap();
+        let key = ticket_router_session_key("owner");
+        let history = database.load_history(&key).await.unwrap();
+        assert_eq!(history.turns.len(), 1);
+        assert!(
+            history.turns[0]
+                .steps()
+                .iter()
+                .any(|step| step.data().content.texts().join("") == "first prompt"),
+            "the first prompt must be in the transcript"
+        );
+
+        maker.decide("owner", "second prompt").await.unwrap();
+        let requests = model.requests();
+        let second = requests.last().expect("second request");
+        assert!(
+            second.messages.iter().any(|message| message
+                .content
+                .texts()
+                .join("")
+                .contains("first prompt")),
+            "the second request must carry the first turn's history"
+        );
+        assert_eq!(
+            database.load_history(&key).await.unwrap().turns.len(),
+            2,
+            "both turns must be persisted"
+        );
     }
 
     #[tokio::test]

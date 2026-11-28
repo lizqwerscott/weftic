@@ -134,7 +134,7 @@ async fn main() -> Result<()> {
         .flat_map(|templates| templates.names().map(str::to_string))
         .collect();
     template_names.push(config.ticket.worker_template.clone());
-    // The Ticket Router is a separate, stateless decision session.
+    // The Ticket Router is a separate decision session with one history per scope.
     template_names.push("ticket_router".to_string());
 
     let system_prompt_manager = SystemPromptManager::new(&config.system_prompt, template_names)?;

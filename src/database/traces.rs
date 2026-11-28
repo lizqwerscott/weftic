@@ -176,21 +176,6 @@ impl Database {
         .await
     }
 
-    /// The next unused turn index for a session that has traces but no
-    /// transcript (the stateless Ticket Router).
-    pub async fn next_trace_turn(&self, session_key: &SessionKey) -> Result<usize> {
-        let key = session_key.as_str().to_owned();
-        self.read(move |conn| {
-            let next: i64 = conn.query_row(
-                "SELECT COALESCE(MAX(turn_idx) + 1, 0) FROM turn_traces WHERE session_key = ?1",
-                params![key],
-                |row| row.get(0),
-            )?;
-            Ok(usize::try_from(next).unwrap_or(0))
-        })
-        .await
-    }
-
     /// A session's turns with their traces, oldest first.
     pub async fn list_turn_traces(&self, session_key: &SessionKey) -> Result<Vec<TurnMetaRow>> {
         let key = session_key.as_str().to_owned();
