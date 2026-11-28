@@ -136,6 +136,13 @@ impl SessionResolver {
             .decide_with_thread_names(event, soft, in_thread, names)
     }
 
+    /// Whether the sender explicitly addressed the bot (DM, mention, reply
+    /// to the bot, configured name prefix, or a slash command). This is the
+    /// Router's `explicit` signal, not the admission result.
+    pub fn addressed(&self, event: &Event, names: &[String]) -> bool {
+        self.access.policy().addressed(event, names)
+    }
+
     /// Whether the chat is admitted at all, trigger ignored. A dropped message
     /// still belongs to an admitted chat's record, so its attachments are worth
     /// fetching even though the message itself opens no turn.

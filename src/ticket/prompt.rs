@@ -19,6 +19,21 @@ const MAX_CONTEXT_TEXT: usize = 240;
 /// touch many conversations and the budget must not grow with their count.
 const MAX_CONTEXT_CHARS: usize = 8_000;
 
+/// How the Router should read the event's intent. `explicit` means the sender
+/// addressed the bot; `in_thread` is a reply inside a known Ticket chain;
+/// `ambient` is an unaddressed group message; `service` is a bot/service post.
+fn event_mode(event: &crate::ticket::Trigger) -> &'static str {
+    if !event.human {
+        "service"
+    } else if event.addressed {
+        "explicit"
+    } else if event.thread_id.is_some() && (event.reply_to.is_some() || event.quote_of.is_some()) {
+        "in_thread"
+    } else {
+        "ambient"
+    }
+}
+
 pub fn render_router_batch(batch: &RouterBatch, tickets: &[Ticket]) -> String {
     render_router_batch_with_context(batch, tickets, &[])
 }
@@ -52,6 +67,8 @@ pub fn render_router_batch_with_context(
         out.push_str(if event.human { "true" } else { "false" });
         out.push_str("  addressed: ");
         out.push_str(if event.addressed { "true" } else { "false" });
+        out.push_str("  mode: ");
+        out.push_str(event_mode(event));
         out.push('\n');
         out.push_str("  actor: ");
         out.push_str(event.actor_id.as_deref().unwrap_or("(unknown)"));
@@ -299,6 +316,7 @@ mod tests {
         assert!(text.contains("scope: chat:1"), "{text}");
         assert!(text.contains("event_id: m1"), "{text}");
         assert!(text.contains("candidate_tickets: ticket:m1"), "{text}");
+        assert!(text.contains("mode: explicit"), "{text}");
         assert!(text.contains("event_id: m2"), "{text}");
         assert!(text.contains("thread_id: (unresolved)"), "{text}");
         assert!(text.contains("[open tickets]"), "{text}");

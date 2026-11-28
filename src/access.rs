@@ -87,6 +87,24 @@ impl AccessPolicy {
         self.decide_with(event, None)
     }
 
+    /// Whether the sender explicitly addressed the bot, independent of whether
+    /// the chat itself is admitted. DMs and the WebUI are always addressed;
+    /// a group message must mention / reply to / name the bot or start with a
+    /// slash. This is the Router's `explicit` signal; it is not the admission
+    /// result (a soft-trigger candidate is admitted without being addressed).
+    pub fn addressed(&self, event: &Event, names: &[String]) -> bool {
+        let EventOrigin::Platform(platform) = &event.origin else {
+            return false;
+        };
+        match platform.target.channel() {
+            Channel::Webui => true,
+            _ => match platform.target.chat_type() {
+                ChannelChatType::Direct => true,
+                ChannelChatType::Group => triggers(&platform.envelope, &platform.parts, names),
+            },
+        }
+    }
+
     /// Admission with the optional soft-trigger layer. `soft = None` is the
     /// plain hard-trigger policy (what tests and disabled configs see).
     pub fn decide_with(&self, event: &Event, soft: Option<SoftTrigger<'_>>) -> Admission {
@@ -544,6 +562,58 @@ mod tests {
             policy.decide_with_thread(&event, None, true),
             Admission::Granted
         );
+    }
+
+    #[test]
+    fn a_direct_message_is_explicit() {
+        let event = platform_event(direct("123456"), "hi");
+
+        assert!(AccessPolicy::default().addressed(&event, &[]));
+    }
+
+    #[test]
+    fn an_unaddressed_group_message_is_not_explicit() {
+        let event = platform_event(group("-100"), "just chatting");
+
+        assert!(!AccessPolicy::default().addressed(&event, &[]));
+    }
+
+    #[test]
+    fn a_mention_makes_a_group_message_explicit() {
+        let mut event = platform_event(group("-100"), "@weftic_bot hi");
+        envelope_mut(&mut event).mentions.push(Mention {
+            actor: Some(ActorRef::new("member_bot")),
+            platform_id: Some("424242".to_string()),
+            username: Some("weftic_bot".to_string()),
+            name: "weftic_bot".to_string(),
+            is_bot: true,
+            is_self: true,
+        });
+
+        assert!(AccessPolicy::default().addressed(&event, &[]));
+    }
+
+    #[test]
+    fn a_name_prefix_makes_a_group_message_explicit() {
+        let event = platform_event(group("-100"), "铃喵 今天上线吗");
+
+        assert!(AccessPolicy::default().addressed(&event, &["铃喵".to_string()]));
+    }
+
+    #[test]
+    fn a_reply_to_the_bot_makes_a_group_message_explicit() {
+        let mut event = platform_event(group("-100"), "and then?");
+        let envelope = envelope_mut(&mut event);
+        envelope.bot = Some(bot());
+        envelope.reply_to = Some(ReplyRef {
+            message_id: "7".to_string(),
+            sender: ActorRef::new("member_bot"),
+            sender_name: "weftic_bot".to_string(),
+            sender_platform_id: "424242".to_string(),
+            snippet: None,
+        });
+
+        assert!(AccessPolicy::default().addressed(&event, &[]));
     }
 
     #[test]

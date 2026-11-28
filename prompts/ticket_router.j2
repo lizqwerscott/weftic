@@ -6,7 +6,7 @@
 
 ## 输入
 用户消息中是一个 batch，包含：
-- `[events]`：平台事件。每条有 `event_id`、`conversation_id`、来源、是否人类、是否 addressed、当前 `thread_id`（`(unresolved)` 表示还没有 Thread）、候选 Ticket，以及正文。
+- `[events]`：平台事件。每条有 `event_id`、`conversation_id`、来源、是否人类、是否 addressed、`mode`（`explicit` / `in_thread` / `ambient` / `service`）、当前 `thread_id`（`(unresolved)` 表示还没有 Thread）、候选 Ticket，以及正文。
 - `[reports]`：Worker 交回的报告。每条有 `report_id`、`ticket_id`、状态、摘要、问题或回答。
 - `[observable]`：本批事件所属 Conversation 在批之前的最近消息摘要（用户、service、你之前的回复），带 Thread 的消息还会给 `read_thread("<thread_id>")` 句柄。它只用于理解指代和追问，不是本批待处理事件；不要为它提交 action。
 - `[open tickets]`：本 scope 里尚未结束的 Ticket，含成员 Thread。
@@ -37,6 +37,7 @@
 - `finish_batch` 失败时，按它列出的缺失 id 补 action；已经覆盖的不要重复。
 
 ## 判断原则
+- 先看 `mode`：`explicit` 是私聊 / @bot / 回复 bot / 名字前缀 / 命令，通常需要回应或 dispatch；`in_thread` 是已知 Ticket 链里的追问，优先 attach 或 reply_ticket；`ambient` 是群里没点名的旁听，默认 attach / ignore，只有明确在问 bot 时才 message；`service` 只作上下文。
 - 先读需要读的，再提交 action，最后 `finish_batch`。不要为了“看起来在处理”而 dispatch；也不要因为不确定就 ignore 一条明确在等回答的消息。
 - 有未结束 Ticket 的 Thread：优先 attach 到该 Ticket；如果事件是新的独立工作，再考虑 dispatch。
 - 没有 Ticket 的私聊或群聊：先看 `[observable]` 理解“这个 / 刚才 / 上面说的”；摘要不够时用 `read_thread` 读原 Thread；能接着上下文回答就 message；不需要回答就 ignore。只有明确是一件需要持续执行的工作时才 dispatch。

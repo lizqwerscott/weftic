@@ -390,6 +390,7 @@ impl SessionManager {
                 // platform gave one) a message ref. Legacy mode leaves the new
                 // tables alone. A failure here is logged, not fatal: the event
                 // itself is already durable.
+                let addressed = self.resolver.addressed(&stored.event, &self.bot_names);
                 if self.ticket_mode
                     && let Err(error) = self
                         .database
@@ -397,7 +398,7 @@ impl SessionManager {
                             &stored.event,
                             event_id,
                             &scope,
-                            admission == Admission::Granted,
+                            addressed,
                             admission != Admission::Denied,
                         )
                         .await
