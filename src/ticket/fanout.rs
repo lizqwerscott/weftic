@@ -9,7 +9,7 @@
 use anyhow::{Result, bail};
 
 use crate::database::Database;
-use crate::ticket::TicketInput;
+use crate::ticket::{TicketInput, TicketInputKind, TicketOutcome, TicketService};
 
 /// Why a member subscription did not receive the fanout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,18 +108,72 @@ impl Database {
                 });
                 continue;
             };
-            if ticket.ended.is_some() {
-                outcome.skipped.push(FanoutSkipRow {
-                    ticket_id,
-                    reason: FanoutSkip::TicketEnded,
-                });
-                continue;
-            }
             if !subscription.input_policy.accepts(human) {
                 outcome.skipped.push(FanoutSkipRow {
                     ticket_id,
                     reason: FanoutSkip::InputPolicyMismatch,
                 });
+                continue;
+            }
+            if ticket.ended.is_some() {
+                // A dropped Ticket is the one ending a human can undo just by
+                // talking to it again. Resume it in place and turn this
+                // message into the first input of the new attempt; every
+                // other outcome needs a new dispatch.
+                let dropped = ticket
+                    .ended
+                    .as_ref()
+                    .is_some_and(|end| end.outcome == TicketOutcome::Dropped);
+                if !human || !dropped {
+                    outcome.skipped.push(FanoutSkipRow {
+                        ticket_id,
+                        reason: FanoutSkip::TicketEnded,
+                    });
+                    continue;
+                }
+                let mut resumed = ticket.clone();
+                TicketService::resume(&mut resumed, now)?;
+                self.resume_ticket(&resumed).await?;
+
+                let assignment = match self.ensure_ticket_assignment(&ticket_id, now).await? {
+                    Some(assignment) => assignment,
+                    None => {
+                        outcome.skipped.push(FanoutSkipRow {
+                            ticket_id,
+                            reason: FanoutSkip::NoLiveAssignment,
+                        });
+                        continue;
+                    }
+                };
+                let input_id = format!("resume:{fanout_id}:{ticket_id}");
+                if let Some(existing) = self.load_ticket_input(&input_id).await? {
+                    outcome.delivered.push(FanoutDelivery {
+                        ticket_id,
+                        input_id,
+                        assignment_id: existing
+                            .delivered_to
+                            .unwrap_or_else(|| assignment.id.clone()),
+                    });
+                    continue;
+                }
+                let input = TicketInput::new(
+                    input_id.clone(),
+                    ticket_id.clone(),
+                    TicketInputKind::Resumed,
+                    body,
+                    now,
+                )?;
+                match self.save_ticket_input(&input).await {
+                    Ok(()) => outcome.delivered.push(FanoutDelivery {
+                        ticket_id,
+                        input_id,
+                        assignment_id: assignment.id,
+                    }),
+                    Err(error) => outcome.failed.push(FanoutFailure {
+                        ticket_id,
+                        error: format!("{error:#}"),
+                    }),
+                }
                 continue;
             }
             let Some(assignment) = self.live_assignment_for_ticket(&ticket_id).await? else {
@@ -296,6 +350,83 @@ mod tests {
 
         assert!(outcome.needs_router());
         assert_eq!(outcome.skipped[0].reason, FanoutSkip::TicketEnded);
+    }
+
+    #[tokio::test]
+    async fn a_human_message_resumes_a_dropped_ticket() {
+        let db = Database::in_memory().await.unwrap();
+        let mut ticket = ticket("t1", "th-1");
+        db.save_ticket(&ticket).await.unwrap();
+        live_worker(&db, "t1").await;
+        TicketService::end(
+            &mut ticket,
+            TicketOutcome::Dropped,
+            Some("gave up".to_string()),
+            35,
+        )
+        .unwrap();
+        db.save_ticket(&ticket).await.unwrap();
+        db.end_assignment("a1", "ticket_ended", 36).await.unwrap();
+
+        let outcome = db
+            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "try again", true, 40)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.delivered.len(), 1);
+        assert_eq!(outcome.delivered[0].ticket_id, "t1");
+        assert_eq!(outcome.delivered[0].input_id, "resume:f-1:t1");
+        assert_eq!(
+            outcome.delivered[0].assignment_id,
+            "assignment:t1:40".to_string()
+        );
+
+        let ticket = db.load_ticket("t1").await.unwrap().unwrap();
+        assert!(ticket.ended.is_none());
+        let input = db
+            .load_ticket_input("resume:f-1:t1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(input.kind, TicketInputKind::Resumed);
+        assert_eq!(input.body, "try again");
+        assert_eq!(input.trigger_id, None);
+    }
+
+    #[tokio::test]
+    async fn a_service_message_does_not_resume_a_dropped_ticket() {
+        let db = Database::in_memory().await.unwrap();
+        let mut ticket = ticket("t1", "th-1");
+        ticket.subscriptions[0].input_policy = InputPolicy::All;
+        db.save_ticket(&ticket).await.unwrap();
+        live_worker(&db, "t1").await;
+        TicketService::end(
+            &mut ticket,
+            TicketOutcome::Dropped,
+            Some("gave up".to_string()),
+            35,
+        )
+        .unwrap();
+        db.save_ticket(&ticket).await.unwrap();
+
+        let outcome = db
+            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "status", false, 40)
+            .await
+            .unwrap();
+
+        assert!(outcome.needs_router());
+        assert_eq!(outcome.skipped[0].reason, FanoutSkip::TicketEnded);
+        assert!(
+            db.load_ticket_input("resume:f-1:t1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let ticket = db.load_ticket("t1").await.unwrap().unwrap();
+        assert_eq!(
+            ticket.ended.as_ref().map(|end| end.outcome),
+            Some(TicketOutcome::Dropped)
+        );
     }
 
     #[tokio::test]

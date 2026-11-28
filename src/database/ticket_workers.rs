@@ -360,6 +360,24 @@ impl Database {
         .await
     }
 
+    /// Mark one Report as deliberately not shown to the user.
+    ///
+    /// `ignore` resolves the queue, but the report still counts as unrelayed
+    /// until this write; keeping the two states separate lets the console show
+    /// "seen, no message" without inventing a user message id.
+    pub async fn silence_report(&self, id: &str, at: i64) -> Result<bool> {
+        let id = id.to_string();
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "UPDATE reports SET relayed_at = ?2
+                  WHERE id = ?1 AND relayed_at IS NULL",
+                params![id, at],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
     /// Mark one Report as relayed. Returns false when it was already relayed
     /// (or does not exist), so retries cannot double-send.
     pub async fn mark_report_relayed(

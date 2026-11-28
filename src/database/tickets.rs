@@ -103,6 +103,35 @@ impl Database {
         self.write(move |conn| save_ticket_tx(conn, &ticket)).await
     }
 
+    /// Clear the ended columns of a Ticket that was ended as `dropped`.
+    ///
+    /// `save_ticket` deliberately never reopens a Ticket, so this is the only
+    /// write path that undoes an ending. The caller must also write the
+    /// `TicketInput(kind=resumed)` and a fresh Assignment.
+    pub async fn resume_ticket(&self, ticket: &Ticket) -> Result<()> {
+        if ticket.ended.is_some() {
+            bail!("ticket {} is still ended", ticket.id);
+        }
+        let ticket = ticket.clone();
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "UPDATE tickets
+                    SET ended_at = NULL, ended_by = NULL, outcome = NULL,
+                        end_reason = NULL, updated_at = ?2
+                  WHERE id = ?1 AND ended_at IS NOT NULL AND outcome = 'dropped'",
+                params![ticket.id, ticket.updated_at],
+            )?;
+            if changed == 0 {
+                bail!(
+                    "ticket {} cannot resume: only a dropped Ticket can be resumed",
+                    ticket.id
+                );
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn load_ticket(&self, id: &str) -> Result<Option<Ticket>> {
         let id = id.to_string();
         self.read(move |conn| load_ticket(conn, &id)).await
@@ -320,10 +349,17 @@ pub(crate) fn save_ticket_graph(conn: &Connection, ticket: &Ticket) -> Result<()
              origin_trigger_id = excluded.origin_trigger_id,
              origin_thread_id = excluded.origin_thread_id,
              updated_at = excluded.updated_at,
-             ended_at = excluded.ended_at,
-             ended_by = excluded.ended_by,
-             outcome = excluded.outcome,
-             end_reason = excluded.end_reason,
+             -- Ending is a one-way transition. A stale copy of an open Ticket
+             -- must not resurrect a row another writer already ended; only
+             -- resume_ticket clears these columns.
+             ended_at = CASE WHEN tickets.ended_at IS NULL
+                             THEN excluded.ended_at ELSE tickets.ended_at END,
+             ended_by = CASE WHEN tickets.ended_at IS NULL
+                             THEN excluded.ended_by ELSE tickets.ended_by END,
+             outcome = CASE WHEN tickets.ended_at IS NULL
+                            THEN excluded.outcome ELSE tickets.outcome END,
+             end_reason = CASE WHEN tickets.ended_at IS NULL
+                               THEN excluded.end_reason ELSE tickets.end_reason END,
              meta = excluded.meta",
         params![
             ticket.id,
@@ -762,9 +798,45 @@ mod tests {
         assert_eq!(loaded.ended.as_ref().unwrap().at, 40);
 
         TicketService::resume(&mut loaded, 50).unwrap();
-        db.save_ticket(&loaded).await.unwrap();
+        db.resume_ticket(&loaded).await.unwrap();
         let loaded = db.load_ticket("t1").await.unwrap().unwrap();
         assert!(loaded.ended.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stale_open_copy_does_not_reopen_an_ended_ticket() {
+        let db = Database::in_memory().await.unwrap();
+        let stale = conversation();
+        db.save_ticket(&stale).await.unwrap();
+
+        let mut ended = stale.clone();
+        TicketService::end(&mut ended, TicketOutcome::Completed, None, 40).unwrap();
+        db.save_ticket(&ended).await.unwrap();
+        // Another writer still holds the pre-end copy and saves it later.
+        db.save_ticket(&stale).await.unwrap();
+
+        let loaded = db.load_ticket("t1").await.unwrap().unwrap();
+        assert_eq!(
+            loaded.ended.as_ref().map(|end| end.outcome),
+            Some(TicketOutcome::Completed)
+        );
+        assert_eq!(loaded.ended.as_ref().map(|end| end.at), Some(40));
+    }
+
+    #[tokio::test]
+    async fn only_a_dropped_ticket_can_resume() {
+        let db = Database::in_memory().await.unwrap();
+        let mut ticket = conversation();
+        TicketService::end(&mut ticket, TicketOutcome::Completed, None, 40).unwrap();
+        db.save_ticket(&ticket).await.unwrap();
+        ticket.ended = None;
+        ticket.updated_at = 50;
+
+        let error = db.resume_ticket(&ticket).await.unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "ticket t1 cannot resume: only a dropped Ticket can be resumed"
+        );
     }
 
     #[tokio::test]

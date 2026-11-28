@@ -111,8 +111,21 @@ async fn apply_one(
         RouterAction::Dispatch => dispatch(database, batch, decision, now).await,
         RouterAction::Message => message(database, batch, decision, outbound, now).await,
         RouterAction::ReadTicket => read_ticket(database, batch, decision, outbound, now).await,
-        RouterAction::Ignore => Ok(()),
+        RouterAction::Ignore => ignore(database, decision, now).await,
     }
+}
+
+/// `ignore` is a deliberate decision not to answer, not a missing action.
+/// Resolve its reports too, otherwise they stay "unrelayed" forever and every
+/// console count claims the Router still owes the user a message.
+async fn ignore(database: &Database, decision: &RouterDecision, now: i64) -> Result<()> {
+    for report_id in &decision.report_ids {
+        let Some(_report) = database.load_report(report_id).await? else {
+            bail!("ignore names report {report_id} which does not exist");
+        };
+        database.silence_report(report_id, now).await?;
+    }
+    Ok(())
 }
 
 async fn attach(
@@ -911,6 +924,56 @@ mod tests {
         let report = db.load_report("r1").await.unwrap().unwrap();
         assert_eq!(report.relayed_at, Some(30));
         assert_eq!(report.user_message_id.as_deref(), Some("sent-conv:1"));
+    }
+
+    #[tokio::test]
+    async fn ignoring_a_report_marks_it_seen_without_a_message() {
+        let db = seeded_database().await;
+        ticket(&db, "t1").await;
+        let mut worker = Worker::new(
+            "w1",
+            "chat:-100",
+            WorkerKind::Task,
+            "worker",
+            "w1",
+            "agent:main:worker:w1",
+            10,
+        );
+        let assignment = worker.claim("a1", "t1", 10).unwrap();
+        db.save_worker(&worker).await.unwrap();
+        db.save_assignment(&assignment).await.unwrap();
+        let report = Report {
+            id: "r1".to_string(),
+            ticket_id: "t1".to_string(),
+            assignment_id: "a1".to_string(),
+            trigger_id: Some("m1".to_string()),
+            fanout_id: None,
+            state: ReportState::Ready,
+            summary: "done".to_string(),
+            question: None,
+            answers: None,
+            at: 10,
+            relayed_at: None,
+            user_message_id: None,
+            meta: "{}".to_string(),
+        };
+        db.save_report(&report).await.unwrap();
+        db.enqueue_router_report("chat:-100", "r1", 10)
+            .await
+            .unwrap();
+        let mut batch = batch();
+        batch.events.clear();
+        batch.reports = vec![report];
+        let decisions =
+            DecisionSet::parse(r#"{"decisions":[{"action":"ignore","report_ids":["r1"]}]}"#)
+                .unwrap();
+        let outcome = apply_decisions(&db, &batch, &decisions, &FakeOutbound::working(), 30)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 1);
+        let report = db.load_report("r1").await.unwrap().unwrap();
+        assert_eq!(report.relayed_at, Some(30));
+        assert!(report.user_message_id.is_none());
     }
 
     #[tokio::test]
