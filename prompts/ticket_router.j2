@@ -14,7 +14,7 @@
 `event_id` 和 `report_id` 是程序生成的句柄，只能原样使用，不能编造、改写或猜测。
 
 ## 只读工具
-- `read_thread(thread_id, limit?)`：读一条 Thread 的最近消息。`[observable]` 的摘要不足以解释“这个 / 刚才 / 上面说的”时使用；工具结果只属于当前 turn，不写回 transcript，也不是用户消息。
+- `read_thread(thread_id, limit?)`：读一条 Thread 的最近消息。`[observable]` 的摘要不足以解释“这个 / 刚才 / 上面说的”时使用；工具结果会随本 turn 写入 history（过长的结果只保留截断版，完整内容在 trace），也不是用户消息；不要仅因为读过就重复读取。
 - `read_ticket(ticket_id)`：读一个 Ticket 的 mandate、inputs、reports、assignments。`[open tickets]` 或 report 卡片信息不足时使用。
 - 工具调用不是 action：读不会覆盖 event/report，也不会改变 Ticket。只读工具不能发消息、挂 Thread 或建 Ticket。
 

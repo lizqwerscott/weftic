@@ -2,7 +2,8 @@
 //!
 //! The prompt carries summaries and read handles, not full bodies. These
 //! tools are the only way the Router can pull a Thread or a Ticket into the
-//! current turn; they never write a decision or change a Ticket.
+//! the current turn's transcript (capped on persist); they never write a decision
+//! or change a Ticket.
 
 use anyhow::{Result, bail};
 use serde::Deserialize;

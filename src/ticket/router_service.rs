@@ -34,6 +34,10 @@ use crate::workspace::{Room, WorkspaceResolver};
 /// How many open Tickets one scope sends to the Router for context.
 const OPEN_TICKET_LIMIT: usize = 50;
 
+/// Keep tool results in the persistent transcript, but cap them: the trace
+/// still has the full result, and the model can read again if needed.
+const MAX_STORED_TOOL_RESULT: usize = 4_000;
+
 /// How many earlier turns of each Conversation the Router sees.
 const CONTEXT_TURNS: usize = 12;
 
@@ -162,16 +166,10 @@ impl DecisionMaker for AgentDecisionMaker {
                     anyhow!("ticket router did not finish the batch for scope {scope}: {error}")
                 })?
             };
-            // Persist only the prompt and the final decisions. Intermediate read
-            // results are visible in the trace, but they must not become
-            // conversation history for the next batch.
-            let stored = SessionTurn::from_steps_with_metrics(
-                vec![
-                    SessionStep::new(ChatMessage::user(prompt), None),
-                    SessionStep::new(ChatMessage::assistant(answer.clone()), None),
-                ],
-                turn.call_metrics().to_vec(),
-            );
+            // Persist the real tool-call turn: the next batch sees the calls and
+            // their results, not a JSON re-rendering of the decisions. Long tool
+            // results are capped here; the trace keeps the full payload.
+            let stored = transcript_turn(&turn);
             let turn_idx = session.turn_count();
             if let Err(error) = self.database.append_turn(&key, turn_idx, &stored).await {
                 warn!(target: "ticket_router", "persisting router turn {turn_idx} for scope {scope} failed: {error:#}");
@@ -189,6 +187,39 @@ impl DecisionMaker for AgentDecisionMaker {
             Ok(answer)
         })
     }
+}
+
+fn transcript_turn(turn: &SessionTurn) -> SessionTurn {
+    let steps = turn
+        .steps()
+        .iter()
+        .map(|step| {
+            let responses = step.data().content.tool_responses();
+            if responses.is_empty() {
+                SessionStep::new(step.data().clone(), step.source_event_id())
+            } else {
+                let capped: Vec<_> = responses
+                    .iter()
+                    .map(|response| {
+                        let mut response = (*response).clone();
+                        if response.content.chars().count() > MAX_STORED_TOOL_RESULT {
+                            response.content = response
+                                .content
+                                .chars()
+                                .take(MAX_STORED_TOOL_RESULT)
+                                .collect();
+                            response.content.push_str(
+                                "\n… (tool result truncated in transcript; full result is in the trace)",
+                            );
+                        }
+                        response
+                    })
+                    .collect();
+                SessionStep::new(ChatMessage::from(capped), step.source_event_id())
+            }
+        })
+        .collect();
+    SessionTurn::from_steps_with_metrics(steps, turn.call_metrics().to_vec())
 }
 
 /// How many decisions in one batch applied and how many failed. A partial
@@ -447,6 +478,7 @@ mod tests {
 
     use crate::channel::sender::SentMessage;
     use crate::config::budget::BudgetConfig;
+    use genai::chat::ToolResponse;
     use serde_json::json;
 
     use crate::config::model_provider::testing::{ScriptedModel, text_events, tool_call_events};
@@ -724,12 +756,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(history.turns.len(), 1);
+        let stored = &history.turns[0];
         assert!(
-            history.turns[0]
+            stored.steps().iter().any(|step| step
+                .data()
+                .content
+                .tool_calls()
+                .iter()
+                .any(|call| call.fn_name == "message")),
+            "the action tool call must stay in the transcript"
+        );
+        assert!(
+            stored
                 .steps()
                 .iter()
-                .all(|step| step.data().role.to_string() != "Tool"),
-            "tool results must stay out of the next batch's history"
+                .any(|step| !step.data().content.tool_responses().is_empty()),
+            "the action tool result must stay in the transcript"
         );
         let requests = model.requests();
         assert_eq!(requests.len(), 3);
@@ -739,6 +781,35 @@ mod tests {
                 .iter()
                 .any(|message| !message.content.tool_responses().is_empty()),
             "the tool result must be sent back to the model"
+        );
+    }
+
+    #[test]
+    fn transcript_caps_long_tool_results_but_keeps_the_call() {
+        let long = "x".repeat(MAX_STORED_TOOL_RESULT * 2);
+        let steps = vec![
+            SessionStep::new(ChatMessage::user("hi"), None),
+            SessionStep::new(
+                ChatMessage::from(
+                    ToolResponse::new("call-1", long.clone()).with_fn_name("read_thread"),
+                ),
+                None,
+            ),
+            SessionStep::new(ChatMessage::assistant("done"), None),
+        ];
+        let turn = SessionTurn::from_steps(steps);
+        let stored = transcript_turn(&turn);
+
+        let original = &turn.steps()[1].data().content.tool_responses()[0].content;
+        assert_eq!(original.chars().count(), long.chars().count());
+        let capped = &stored.steps()[1].data().content.tool_responses()[0].content;
+        assert!(capped.chars().count() < original.chars().count());
+        assert!(capped.contains("truncated in transcript"));
+        assert_eq!(
+            stored.steps()[1].data().content.tool_responses()[0]
+                .fn_name
+                .as_deref(),
+            Some("read_thread")
         );
     }
 
