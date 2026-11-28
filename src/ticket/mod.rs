@@ -35,6 +35,7 @@ pub mod trigger;
 pub mod worker;
 pub mod worker_service;
 
+pub use attach::AttachRequest;
 pub use batch::RouterBatch;
 pub use conversation::{Conversation, ConversationKind};
 pub use cron::{CronJobKind, CronNotify, CronOverlap, CronRunStatus, TicketCronJob, TicketCronRun};

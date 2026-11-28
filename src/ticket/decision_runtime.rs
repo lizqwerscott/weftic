@@ -13,9 +13,9 @@ use anyhow::{Result, bail};
 use crate::database::Database;
 use crate::database::route_decisions::RouteDecisionWrite;
 use crate::ticket::{
-    DecisionSet, DispatchRequest, DispatchThread, Mandate, MandateIntent, MandateStrength,
-    RouterAction, RouterBatch, RouterDecision, RouterOutbound, Thread, ThreadChoice, Trigger,
-    Worker, WorkerKind, outbound_ref, reply_chain_id,
+    AttachRequest, DecisionSet, DispatchRequest, DispatchThread, Mandate, MandateIntent,
+    MandateStrength, RouterAction, RouterBatch, RouterDecision, RouterOutbound, Thread,
+    ThreadChoice, Trigger, Worker, WorkerKind, outbound_ref, reply_chain_id,
 };
 
 /// One decision that could not be applied. The items it covers stay queued.
@@ -153,26 +153,20 @@ async fn attach(
     let events = events_of(decision, batch)?;
     let thread = thread_for(database, batch, decision, &events, now).await?;
 
-    for trigger in events {
-        if database
-            .load_ticket_input(&format!("input:{}", trigger.id))
-            .await?
-            .is_some()
-        {
-            continue;
-        }
-        database
-            .attach_trigger(
-                &ticket.id,
-                &thread.id,
-                &format!("input:{}", trigger.id),
+    let requests = events
+        .iter()
+        .map(|trigger| {
+            AttachRequest::new(
+                format!("input:{}", trigger.id),
                 &trigger.id,
-                &format!("fanout:{}", trigger.id),
+                format!("fanout:{}", trigger.id),
                 trigger.text.as_deref().unwrap_or_default(),
-                now,
             )
-            .await?;
-    }
+        })
+        .collect();
+    database
+        .attach_triggers(&ticket.id, &thread.id, requests, now)
+        .await?;
     // Only claim an executor after the Thread and inputs landed: a failed
     // attach must not leave a Worker/Assignment on a Ticket with no input.
     database.ensure_ticket_assignment(&ticket.id, now).await?;

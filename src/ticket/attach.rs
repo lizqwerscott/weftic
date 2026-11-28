@@ -15,6 +15,31 @@ use crate::database::tickets::{load_ticket, save_ticket_graph};
 use crate::ticket::ingest::message_ref_id;
 use crate::ticket::{Ticket, TicketInput, TicketService};
 
+/// One Trigger resolved into a Thread by an `attach` decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachRequest {
+    pub input_id: String,
+    pub trigger_id: String,
+    pub fanout_id: String,
+    pub body: String,
+}
+
+impl AttachRequest {
+    pub fn new(
+        input_id: impl Into<String>,
+        trigger_id: impl Into<String>,
+        fanout_id: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        Self {
+            input_id: input_id.into(),
+            trigger_id: trigger_id.into(),
+            fanout_id: fanout_id.into(),
+            body: body.into(),
+        }
+    }
+}
+
 impl Database {
     /// `attach(thread=...)` for an existing conversation Ticket. Idempotent
     /// for an already subscribed Thread; ended Tickets are rejected.
@@ -29,74 +54,108 @@ impl Database {
         body: &str,
         now: i64,
     ) -> Result<Ticket> {
+        self.attach_triggers(
+            ticket_id,
+            thread_id,
+            vec![AttachRequest::new(input_id, trigger_id, fanout_id, body)],
+            now,
+        )
+        .await
+    }
+
+    /// Attach several Triggers in one transaction. A decision covers every
+    /// event in its batch, so a bad Trigger must not leave the earlier ones
+    /// attached to a Thread the Router never fully used.
+    pub async fn attach_triggers(
+        &self,
+        ticket_id: &str,
+        thread_id: &str,
+        requests: Vec<AttachRequest>,
+        now: i64,
+    ) -> Result<Ticket> {
         let ticket_id = ticket_id.to_string();
         let thread_id = thread_id.to_string();
-        let input_id = input_id.to_string();
-        let trigger_id = trigger_id.to_string();
-        let fanout_id = fanout_id.to_string();
-        let body = body.to_string();
         self.write(move |conn| {
             let tx = conn.transaction()?;
-            let mut ticket = load_ticket(&tx, &ticket_id)?.ok_or_else(|| {
-                anyhow::anyhow!("attach names ticket {ticket_id} which does not exist")
-            })?;
-            let trigger = load_trigger(&tx, &trigger_id)?.ok_or_else(|| {
-                anyhow::anyhow!("attach names trigger {trigger_id} which does not exist")
-            })?;
-            let thread = load_thread(&tx, &thread_id)?.ok_or_else(|| {
-                anyhow::anyhow!("attach names thread {thread_id} which does not exist")
-            })?;
-            let conversation =
-                load_conversation(&tx, &thread.conversation_id)?.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "attach thread {} names conversation {} which does not exist",
-                        thread.id,
-                        thread.conversation_id
-                    )
-                })?;
-            if thread.conversation_id != trigger.conversation_id {
-                bail!(
-                    "attach thread {} belongs to conversation {}, not {}",
-                    thread.id,
-                    thread.conversation_id,
-                    trigger.conversation_id
-                );
-            }
-            if conversation.scope != ticket.scope || trigger.scope != ticket.scope {
-                bail!(
-                    "attach ticket {} is in scope {}, but thread {} is in scope {} and trigger {} is in scope {}",
-                    ticket.id,
-                    ticket.scope,
-                    thread.id,
-                    conversation.scope,
-                    trigger.id,
-                    trigger.scope
-                );
-            }
-            TicketService::attach(&mut ticket, &thread_id, now)?;
-            save_ticket_graph(&tx, &ticket)?;
-            // A fanout may already have delivered this Trigger to the Ticket
-            // under its own input id. Keep that input rather than creating a
-            // second copy under the Router's input id.
-            if input_for_trigger(&tx, &ticket.id, &trigger_id)?.is_none() {
-                let input =
-                    TicketInput::trigger(input_id, &ticket.id, trigger_id, fanout_id, body, now)?;
-                save_input(&tx, &input)?;
-            }
-            if !set_trigger_thread(&tx, &trigger.id, &thread.id)? {
-                bail!(
-                    "attach trigger {} already belongs to another thread",
-                    trigger.id
-                );
-            }
-            if let Some(external_id) = message_ref_id(&trigger) {
-                set_message_ref_thread(&tx, &trigger.conversation_id, &external_id, &thread.id)?;
-            }
+            let ticket = attach_in_tx(&tx, &ticket_id, &thread_id, &requests, now)?;
             tx.commit()?;
             Ok(ticket)
         })
         .await
     }
+}
+
+fn attach_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    ticket_id: &str,
+    thread_id: &str,
+    requests: &[AttachRequest],
+    now: i64,
+) -> Result<Ticket> {
+    let mut ticket = load_ticket(tx, ticket_id)?
+        .ok_or_else(|| anyhow::anyhow!("attach names ticket {ticket_id} which does not exist"))?;
+    let thread = load_thread(tx, thread_id)?
+        .ok_or_else(|| anyhow::anyhow!("attach names thread {thread_id} which does not exist"))?;
+    let conversation = load_conversation(tx, &thread.conversation_id)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "attach thread {} names conversation {} which does not exist",
+            thread.id,
+            thread.conversation_id
+        )
+    })?;
+    TicketService::attach(&mut ticket, &thread.id, now)?;
+    for request in requests {
+        let trigger = load_trigger(tx, &request.trigger_id)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "attach names trigger {} which does not exist",
+                request.trigger_id
+            )
+        })?;
+        if thread.conversation_id != trigger.conversation_id {
+            bail!(
+                "attach thread {} belongs to conversation {}, not {}",
+                thread.id,
+                thread.conversation_id,
+                trigger.conversation_id
+            );
+        }
+        if conversation.scope != ticket.scope || trigger.scope != ticket.scope {
+            bail!(
+                "attach ticket {} is in scope {}, but thread {} is in scope {} and trigger {} is in scope {}",
+                ticket.id,
+                ticket.scope,
+                thread.id,
+                conversation.scope,
+                trigger.id,
+                trigger.scope
+            );
+        }
+        // A fanout may already have delivered this Trigger to the Ticket under
+        // its own input id. Keep that input rather than creating a second copy
+        // under the Router's input id.
+        if input_for_trigger(tx, &ticket.id, &trigger.id)?.is_none() {
+            let input = TicketInput::trigger(
+                &request.input_id,
+                &ticket.id,
+                &trigger.id,
+                &request.fanout_id,
+                &request.body,
+                now,
+            )?;
+            save_input(tx, &input)?;
+        }
+        if !set_trigger_thread(tx, &trigger.id, &thread.id)? {
+            bail!(
+                "attach trigger {} already belongs to another thread",
+                trigger.id
+            );
+        }
+        if let Some(external_id) = message_ref_id(&trigger) {
+            set_message_ref_thread(tx, &trigger.conversation_id, &external_id, &thread.id)?;
+        }
+    }
+    save_ticket_graph(tx, &ticket)?;
+    Ok(ticket)
 }
 
 #[cfg(test)]
@@ -254,6 +313,55 @@ mod tests {
             error.to_string()
         );
         assert!(db.load_ticket_input("i-cross").await.unwrap().is_none());
+        let ticket = db.load_ticket("t1").await.unwrap().unwrap();
+        assert_eq!(ticket.subscriptions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_batch_attach_rolls_back_when_a_later_trigger_does_not_match() {
+        let (db, _) = setup().await;
+        let other = Conversation::new(
+            "c-2",
+            "telegram",
+            "bot",
+            "-2",
+            ConversationKind::Group,
+            "chat:1",
+            1,
+        )
+        .unwrap();
+        db.save_conversation(&other).await.unwrap();
+        let trigger = crate::ticket::Trigger::new(crate::ticket::TriggerDraft::new(
+            "tr-3",
+            "c-2",
+            "chat:1",
+            "telegram",
+            crate::ticket::TriggerKind::Work,
+            3,
+        ))
+        .unwrap();
+        db.save_trigger(&trigger).await.unwrap();
+
+        let error = db
+            .attach_triggers(
+                "t1",
+                "th-2",
+                vec![
+                    AttachRequest::new("i1", "tr-1", "f-1", "hello"),
+                    AttachRequest::new("i3", "tr-3", "f-3", "wrong conversation"),
+                ],
+                30,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            "attach thread th-2 belongs to conversation c-1, not c-2",
+            error.to_string()
+        );
+        assert!(db.load_ticket_input("i1").await.unwrap().is_none());
+        assert!(db.load_ticket_input("i3").await.unwrap().is_none());
+        let trigger = db.load_trigger("tr-1").await.unwrap().unwrap();
+        assert!(trigger.thread_id.is_none());
         let ticket = db.load_ticket("t1").await.unwrap().unwrap();
         assert_eq!(ticket.subscriptions.len(), 1);
     }
