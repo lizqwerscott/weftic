@@ -353,6 +353,14 @@ impl ToolRouter {
         view
     }
 
+    /// Add session-only tools after the group filter. They are not part of the
+    /// global catalog, so they cannot leak into another session.
+    pub fn extend(&mut self, tools: &[Arc<dyn DynTool>]) {
+        for tool in tools {
+            self.push_arc(tool.clone());
+        }
+    }
+
     fn push_arc(&mut self, tool: Arc<dyn DynTool>) {
         self.index.insert(tool.name().to_string(), self.tools.len());
         self.tools.push(tool);

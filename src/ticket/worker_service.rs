@@ -90,6 +90,7 @@ impl WorkerRunner for AgentWorkerRunner {
                 groups: WORKER_TOOL_GROUPS.to_vec(),
                 speaker: false,
                 outbound: None,
+                extra_tools: Vec::new(),
             };
             let history = self
                 .database

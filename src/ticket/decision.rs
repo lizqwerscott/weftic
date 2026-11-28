@@ -1,6 +1,7 @@
 //! The Slow Path decision contract.
 //!
-//! The Router answers with a JSON object holding `decisions[]`. Parsing and
+//! The host's internal decision contract: the Router stages action tool calls,
+//! the host serializes them as `decisions[]`. Parsing and
 //! validation live here, away from the database and the model, so a malformed
 //! answer is rejected before any write. Coverage is checked separately against
 //! the exact set of events and reports in the batch.
@@ -258,7 +259,7 @@ fn reject_text_and_target(decision: &RouterDecision) -> Result<()> {
     Ok(())
 }
 
-/// A parsed `decisions[]` answer.
+/// A parsed internal `decisions[]` set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionSet {
     pub decisions: Vec<RouterDecision>,

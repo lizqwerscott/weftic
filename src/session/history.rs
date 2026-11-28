@@ -120,10 +120,17 @@ impl SessionTurn {
     /// transcript). Historical turns are always `Complete`: their runtime
     /// status / usage were only meaningful while the turn was in flight.
     pub fn from_steps(steps: Vec<SessionStep>) -> Self {
+        Self::from_steps_with_metrics(steps, Vec::new())
+    }
+
+    /// Keep usage from the live turn while storing only the steps that should
+    /// survive into the transcript (the Router keeps the prompt and the final
+    /// decisions, not intermediate tool results).
+    pub fn from_steps_with_metrics(steps: Vec<SessionStep>, call_metrics: Vec<CallMetric>) -> Self {
         Self {
             steps,
             status: TurnStatus::Complete,
-            call_metrics: Vec::new(),
+            call_metrics,
             trace: None,
         }
     }

@@ -107,14 +107,15 @@ mod tests {
     }
 
     #[test]
-    fn the_ticket_router_template_compiles_and_keeps_the_json_protocol() {
+    fn the_ticket_router_template_compiles_and_keeps_the_tool_protocol() {
         let config = SystemPromptConfig {
             character_path: std::path::PathBuf::from("./characters/default.md"),
         };
         let manager = SystemPromptManager::new(&config, ["ticket_router".to_string()]).unwrap();
         let prompt = manager.render("ticket_router", &[], false).unwrap();
-        assert!(prompt.contains("\"decisions\""), "{prompt}");
+        assert!(prompt.contains("finish_batch"), "{prompt}");
         assert!(prompt.contains("read_ticket"), "{prompt}");
+        assert!(!prompt.contains("\"decisions\""), "{prompt}");
     }
 
     #[test]

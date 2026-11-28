@@ -383,6 +383,7 @@ async fn run(
         ],
         speaker: true,
         outbound: Some(outbound.clone()),
+        extra_tools: Vec::new(),
     };
 
     let mut session = match Session::new_with_history(spec, history) {

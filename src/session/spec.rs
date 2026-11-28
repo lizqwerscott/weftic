@@ -5,6 +5,7 @@ use crate::channel::SessionKey;
 use crate::channel::capabilities::ReplyMode;
 use crate::permissions::{Mode, Role, ToolGroup};
 use crate::session::ChannelBinding;
+use crate::tools::DynTool;
 use crate::tools::outbound::Outbound;
 use crate::workspace::WorkspacePolicy;
 
@@ -21,6 +22,8 @@ pub struct SessionSpec {
     pub groups: Vec<ToolGroup>,
     pub speaker: bool,
     pub outbound: Option<Arc<dyn Outbound>>,
+    /// Tools that exist only for this session, added after the group filter.
+    pub extra_tools: Vec<Arc<dyn DynTool>>,
 }
 
 impl fmt::Debug for SessionSpec {
@@ -33,6 +36,7 @@ impl fmt::Debug for SessionSpec {
             .field("groups", &self.groups)
             .field("speaker", &self.speaker)
             .field("has_outbound", &self.outbound.is_some())
+            .field("extra_tools", &self.extra_tools.len())
             .finish()
     }
 }

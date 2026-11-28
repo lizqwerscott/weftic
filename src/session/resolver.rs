@@ -197,6 +197,7 @@ impl SessionResolver {
             groups,
             speaker: true,
             outbound: None,
+            extra_tools: Vec::new(),
         })
     }
 

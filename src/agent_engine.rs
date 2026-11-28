@@ -292,13 +292,14 @@ impl AgentEngine {
         now: Timestamp,
         inbox: Option<&SharedInbox>,
     ) -> Result<SessionTurn, TurnStartError> {
-        let router = self.tool_router.for_session(
+        let mut router = self.tool_router.for_session(
             session.groups(),
             session.binding().capabilities.reply,
             session.binding().sender.clone(),
             session.speaker(),
             session.outbound(),
         );
+        router.extend(session.extra_tools());
 
         let system = self
             .system_prompt_manager

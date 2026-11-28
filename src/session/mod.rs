@@ -49,6 +49,7 @@ pub struct Session {
     groups: Vec<ToolGroup>,
     speaker: bool,
     outbound: Option<Arc<dyn Outbound>>,
+    extra_tools: Vec<Arc<dyn crate::tools::DynTool>>,
     turn_tokens: Mutex<Vec<usize>>,
     anchor: Mutex<Option<UsageAnchor>>,
     last_event_at: Mutex<Option<Timestamp>>,
@@ -74,6 +75,7 @@ impl Session {
             groups: spec.groups,
             speaker: spec.speaker,
             outbound: spec.outbound,
+            extra_tools: spec.extra_tools,
             turn_tokens: Mutex::new(turn_tokens),
             anchor: Mutex::default(),
             last_event_at: Mutex::default(),
@@ -183,6 +185,11 @@ impl Session {
 
     pub fn groups(&self) -> &[ToolGroup] {
         &self.groups
+    }
+
+    /// Session-only tools (the Ticket Router's action tools).
+    pub fn extra_tools(&self) -> &[Arc<dyn crate::tools::DynTool>] {
+        &self.extra_tools
     }
 
     pub fn speaker(&self) -> bool {

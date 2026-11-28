@@ -1483,6 +1483,7 @@ impl WorkerManager {
             groups: WORKER_TOOL_GROUPS.to_vec(),
             speaker: false,
             outbound: None,
+            extra_tools: Vec::new(),
         };
 
         let history = match self.database.load_history(&key).await {
