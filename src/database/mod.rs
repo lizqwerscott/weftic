@@ -22,6 +22,7 @@ pub mod persons;
 pub mod quotes;
 pub mod replies;
 pub mod route_decisions;
+pub mod router_cards;
 pub mod router_context;
 pub mod router_pending;
 pub mod scopes;

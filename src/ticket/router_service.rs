@@ -27,7 +27,7 @@ use crate::session::history::{SessionStep, SessionTurn};
 use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::ticket::{
     AppliedBatch, ConversationContext, DecisionSet, RouterBatch, RouterOutbound, RouterTurn,
-    action_tools, apply_decisions, render_router_batch_with_context,
+    action_tools, apply_decisions, render_router_batch_with_context_and_cards,
 };
 use crate::workspace::{Room, WorkspaceResolver};
 
@@ -385,7 +385,9 @@ impl TicketRouterService {
             .open_tickets_for_scope(scope, OPEN_TICKET_LIMIT)
             .await?;
         let contexts = self.conversation_context(&batch, now).await;
-        let prompt = render_router_batch_with_context(&batch, &tickets, &contexts);
+        let cards = self.database.router_event_cards(&batch.events).await?;
+        let prompt =
+            render_router_batch_with_context_and_cards(&batch, &tickets, &contexts, &cards);
         let result = self
             .maker
             .decide(&batch, &prompt, self.outbound.clone(), now)

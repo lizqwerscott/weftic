@@ -5,7 +5,9 @@
 //! name ids that appear here; coverage is checked again before any decision is
 //! applied.
 
-use crate::ticket::{ConversationContext, RouterBatch, SubscriptionMode, Ticket};
+use std::collections::HashMap;
+
+use crate::ticket::{ConversationContext, EventRelations, RouterBatch, SubscriptionMode, Ticket};
 
 /// How much of one message body the Router sees. A longer body is still
 /// stored; the Router can read the Ticket or ask for the rest later.
@@ -34,6 +36,87 @@ fn event_mode(event: &crate::ticket::Trigger) -> &'static str {
     }
 }
 
+fn event_next_action(event: &crate::ticket::Trigger) -> &'static str {
+    if !event.human {
+        "context only; do not reply"
+    } else if event.addressed {
+        "message or dispatch; attach if an open Ticket already owns this Thread"
+    } else if event.thread_id.is_some() && (event.reply_to.is_some() || event.quote_of.is_some()) {
+        "attach or reply_ticket; message only if no Ticket owns it"
+    } else {
+        "attach only if clearly related; otherwise ignore"
+    }
+}
+
+fn short_title(title: &str) -> String {
+    let mut out: String = title.chars().take(60).collect();
+    if title.chars().count() > 60 {
+        out.push('…');
+    }
+    out
+}
+
+fn render_event_relations(out: &mut String, relations: &EventRelations) {
+    if !relations.related.is_empty() {
+        out.push_str("  related_tickets: ");
+        out.push_str(&relations.related.len().to_string());
+        out.push('\n');
+        for brief in relations.related.iter().take(3) {
+            out.push_str("    - ");
+            out.push_str(&brief.id);
+            out.push_str(" [");
+            out.push_str(&brief.state);
+            out.push(']');
+            if let Some(assignment) = &brief.assignment {
+                out.push_str(" assignment=");
+                out.push_str(assignment);
+            }
+            if let Some(report) = &brief.last_report {
+                out.push_str(" report=");
+                out.push_str(report);
+            }
+            out.push_str(" title=\"");
+            out.push_str(&short_title(&brief.title));
+            out.push_str("\"\n");
+        }
+    }
+    if !relations.referenced.is_empty() {
+        out.push_str("  referenced_tickets: ");
+        out.push_str(&relations.referenced.len().to_string());
+        out.push('\n');
+        for brief in relations.referenced.iter().take(3) {
+            out.push_str("    - ");
+            out.push_str(&brief.id);
+            out.push_str(" [");
+            out.push_str(&brief.state);
+            out.push_str("] title=\"");
+            out.push_str(&short_title(&brief.title));
+            out.push_str("\"\n");
+        }
+    }
+    if !relations.delivered_to.is_empty() {
+        out.push_str("  delivered_to: ");
+        out.push_str(&relations.delivered_to.len().to_string());
+        out.push('\n');
+        for delivered in relations.delivered_to.iter().take(3) {
+            out.push_str("    - ");
+            out.push_str(&delivered.ticket_id);
+            out.push_str(" title=\"");
+            out.push_str(&short_title(&delivered.title));
+            out.push_str(if delivered.delivered_at.is_some() {
+                "\" delivered=yes"
+            } else {
+                "\" delivered=no"
+            });
+            out.push_str(if delivered.read_at.is_some() {
+                " read=yes\n"
+            } else {
+                " read=no\n"
+            });
+        }
+    }
+}
+
 pub fn render_router_batch(batch: &RouterBatch, tickets: &[Ticket]) -> String {
     render_router_batch_with_context(batch, tickets, &[])
 }
@@ -42,6 +125,15 @@ pub fn render_router_batch_with_context(
     batch: &RouterBatch,
     tickets: &[Ticket],
     contexts: &[ConversationContext],
+) -> String {
+    render_router_batch_with_context_and_cards(batch, tickets, contexts, &HashMap::new())
+}
+
+pub fn render_router_batch_with_context_and_cards(
+    batch: &RouterBatch,
+    tickets: &[Ticket],
+    contexts: &[ConversationContext],
+    cards: &HashMap<String, EventRelations>,
 ) -> String {
     let mut out = String::new();
     out.push_str("scope: ");
@@ -111,6 +203,12 @@ pub fn render_router_batch_with_context(
             out.push_str("  quote_of: ");
             out.push_str(quote_of);
             out.push('\n');
+        }
+        out.push_str("  next_action: ");
+        out.push_str(event_next_action(event));
+        out.push('\n');
+        if let Some(relations) = cards.get(&event.id) {
+            render_event_relations(&mut out, relations);
         }
         out.push_str("  text: ");
         out.push_str(&quote(event.text.as_deref().unwrap_or("")));
@@ -320,6 +418,54 @@ mod tests {
         assert!(text.contains("event_id: m2"), "{text}");
         assert!(text.contains("thread_id: (unresolved)"), "{text}");
         assert!(text.contains("[open tickets]"), "{text}");
+    }
+
+    #[test]
+    fn renders_related_referenced_and_delivered_cards() {
+        use crate::ticket::{DeliveredTo, EventRelations, TicketBrief};
+
+        let batch = RouterBatch {
+            scope: "chat:1".to_string(),
+            events: vec![trigger("m1", Some("thread:reply:m1"))],
+            reports: vec![],
+        };
+        let cards = HashMap::from([(
+            "m1".to_string(),
+            EventRelations {
+                related: vec![TicketBrief {
+                    id: "ticket:m1".to_string(),
+                    title: "a task".to_string(),
+                    state: "open".to_string(),
+                    assignment: Some("running".to_string()),
+                    last_report: Some("ready".to_string()),
+                }],
+                referenced: vec![TicketBrief {
+                    id: "ticket:old".to_string(),
+                    title: "an old task".to_string(),
+                    state: "completed".to_string(),
+                    assignment: None,
+                    last_report: None,
+                }],
+                delivered_to: vec![DeliveredTo {
+                    ticket_id: "ticket:m1".to_string(),
+                    title: "a task".to_string(),
+                    delivered_at: Some(5),
+                    read_at: None,
+                }],
+            },
+        )]);
+
+        let text = render_router_batch_with_context_and_cards(&batch, &[], &[], &cards);
+        assert!(text.contains("next_action: message or dispatch"), "{text}");
+        assert!(text.contains("related_tickets: 1"), "{text}");
+        assert!(
+            text.contains("ticket:m1 [open] assignment=running report=ready"),
+            "{text}"
+        );
+        assert!(text.contains("referenced_tickets: 1"), "{text}");
+        assert!(text.contains("ticket:old [completed]"), "{text}");
+        assert!(text.contains("delivered_to: 1"), "{text}");
+        assert!(text.contains("delivered=yes read=no"), "{text}");
     }
 
     #[test]
