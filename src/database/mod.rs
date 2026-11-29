@@ -36,6 +36,7 @@ pub mod ticket_inputs;
 pub mod ticket_threads;
 pub mod ticket_workers;
 pub mod tickets;
+pub mod trace_messages;
 pub mod traces;
 pub mod transcript;
 pub mod watches;
@@ -121,6 +122,7 @@ impl Database {
         database.recover_orphaned_assignments(now).await?;
         database.init_workers_schema().await?;
         database.init_traces_schema().await?;
+        database.init_trace_messages_schema().await?;
         database.init_jobs_schema().await?;
         database.init_media_schema().await?;
         database.init_media_files_schema().await?;

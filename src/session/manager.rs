@@ -2225,18 +2225,20 @@ mod tests {
             "the request carries the bytes"
         );
 
-        let traces = manager.database.list_turn_traces(&key).await.unwrap();
-        let assembled = traces[0]
-            .assembled_json
-            .as_deref()
+        let trace = manager
+            .database
+            .turn_trace(&key, 0)
+            .await
+            .unwrap()
             .expect("the turn must leave a trace");
+        let stored = serde_json::to_string(&trace.assembled).unwrap();
         assert!(
-            !assembled.contains(BASE64.encode(JPEG).as_str()),
+            !stored.contains(BASE64.encode(JPEG).as_str()),
             "the trace copied the picture bytes ({} chars of JSON)",
-            assembled.len()
+            stored.len()
         );
-        let messages: Vec<crate::llm::ChatMessage> = serde_json::from_str(assembled).unwrap();
-        let traced = messages
+        let traced = trace
+            .assembled
             .iter()
             .flat_map(|message| message.content.parts())
             .find_map(|part| part.as_binary())
