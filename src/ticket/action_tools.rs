@@ -8,6 +8,7 @@
 //! the rest queued, like any other tool loop.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -21,7 +22,7 @@ use crate::ticket::{
     AppliedBatch, DecisionFailure, MandateIntent, RouterBatch, RouterDecision, RouterOutbound,
     ThreadChoice,
     decision::RouterAction,
-    decision_runtime::{apply_decision, next_batch_id},
+    decision_runtime::{apply_decision, next_batch_id, plan_message_target, send_file_and_record},
 };
 use crate::tools::{BoxedFuture, DynTool, Tool, ToolContext};
 
@@ -191,6 +192,78 @@ impl RouterTurn {
         Ok(inner.applied)
     }
 
+    /// Check ids without reserving them: sending a file covers nothing, but it
+    /// must not fire for an id the batch does not hold either.
+    pub async fn check_membership(
+        &self,
+        event_ids: &[String],
+        report_ids: &[String],
+    ) -> Result<()> {
+        let inner = self.inner.lock().await;
+        if inner.finished {
+            bail!("the batch is already finished");
+        }
+        for id in event_ids {
+            if !self.batch_events.contains(id) {
+                bail!("event {id} is not in this batch");
+            }
+            if inner.covered_events.contains(id) {
+                bail!("event {id} is already covered");
+            }
+        }
+        for id in report_ids {
+            if !self.batch_reports.contains(id) {
+                bail!("report {id} is not in this batch");
+            }
+            if inner.covered_reports.contains(id) {
+                bail!("report {id} is already covered");
+            }
+        }
+        Ok(())
+    }
+
+    /// Deliver files to the same chat the text reply goes to. Sending is not a
+    /// decision: the batch still needs its `message` for the text, and the
+    /// file never covers an event or report.
+    pub async fn send_files(
+        &self,
+        event_ids: &[String],
+        report_ids: &[String],
+        target_id: Option<&str>,
+        files: &[String],
+        ctx: &ToolContext,
+    ) -> Result<Vec<String>> {
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.check_membership(event_ids, report_ids).await?;
+        let target = plan_message_target(
+            &self.database,
+            &self.batch,
+            event_ids,
+            report_ids,
+            target_id,
+        )
+        .await?;
+        let mut sent = Vec::with_capacity(files.len());
+        for raw in files {
+            let path = file_path(ctx, raw)?;
+            sent.push(
+                send_file_and_record(
+                    &self.database,
+                    self.outbound.as_ref(),
+                    &target.conversation_id,
+                    &path,
+                    None,
+                    target.thread_id.as_deref(),
+                    self.now,
+                )
+                .await?,
+            );
+        }
+        Ok(sent)
+    }
+
     /// The applied/failed summary for the service and the transcript.
     pub async fn outcome(&self) -> (AppliedBatch, bool) {
         let inner = self.inner.lock().await;
@@ -240,6 +313,32 @@ fn check_scope(draft: &RouterTurn, ctx: &ToolContext) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Resolve a file the model named. Report refs are often written relative to
+/// the workspace home while tool paths start at the cwd, so fall back to the
+/// home when the cwd spelling names nothing — and only when the file is really
+/// inside the home.
+fn file_path(ctx: &ToolContext, raw: &str) -> Result<PathBuf> {
+    let direct = ctx.workspace.resolve(raw)?;
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    let raw_path = Path::new(raw);
+    if raw_path.is_relative() {
+        let home = ctx.workspace.home().canonicalize()?;
+        let candidate = home.join(raw_path);
+        if candidate.is_file() {
+            let candidate = candidate.canonicalize()?;
+            if candidate.starts_with(&home) {
+                return Ok(candidate);
+            }
+        }
+    }
+    bail!(
+        "there is no file at {}; pass a path that exists in the workspace, for example the absolute path from a report ref",
+        direct.display()
+    )
 }
 
 async fn applied(draft: &RouterTurn, decision: RouterDecision) -> Result<String> {
@@ -300,6 +399,11 @@ struct MessageArgs {
     #[serde(default)]
     target_id: Option<String>,
     text: String,
+    /// Workspace files delivered to the same chat just before the text. A
+    /// report's `refs` are the paths to put here; a path written inside `text`
+    /// is only a string the user cannot open.
+    #[serde(default)]
+    files: Vec<String>,
     #[serde(default)]
     reason: Option<String>,
 }
@@ -314,11 +418,11 @@ impl Tool for MessageAction {
     const GROUP: ToolGroup = ToolGroup::Router;
 
     fn description(&self) -> &str {
-        "Send one reply to events or reports in this batch. Use event_ids or report_ids, never both."
+        "Send one reply to events or reports in this batch. Use event_ids or report_ids, never both. files optionally attaches workspace files before the text."
     }
 
     fn system_description(&self) -> &str {
-        "message replies to this batch; it does not create a Ticket. text is the final user-visible reply."
+        "message replies to this batch; it does not create a Ticket. text is the final user-visible reply. files takes workspace paths (absolute, or relative to the workspace home): the files are sent to the same chat first, so a report's refs reach the user as attachments instead of a path inside the text."
     }
 
     fn parameters(&self) -> Value {
@@ -329,6 +433,7 @@ impl Tool for MessageAction {
                 "report_ids": {"type": "array", "items": {"type": "string"}},
                 "target_id": {"type": "string"},
                 "text": {"type": "string"},
+                "files": {"type": "array", "items": {"type": "string"}},
                 "reason": {"type": "string"}
             },
             "required": ["text"],
@@ -339,9 +444,19 @@ impl Tool for MessageAction {
     fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
             check_scope(&self.draft, &ctx)?;
-            applied(
-                &self.draft,
-                RouterDecision {
+            let files = self
+                .draft
+                .send_files(
+                    &args.event_ids,
+                    &args.report_ids,
+                    args.target_id.as_deref(),
+                    &args.files,
+                    &ctx,
+                )
+                .await?;
+            let count = self
+                .draft
+                .apply(RouterDecision {
                     action: RouterAction::Message,
                     thread: None,
                     ticket_id: None,
@@ -352,9 +467,13 @@ impl Tool for MessageAction {
                     acknowledgement: None,
                     mandate: None,
                     reason: args.reason,
-                },
-            )
-            .await
+                })
+                .await?;
+            let mut result = json!({"ok": true, "applied": count});
+            if !files.is_empty() {
+                result["files_sent"] = json!(files);
+            }
+            Ok(result.to_string())
         })
     }
 }
@@ -692,7 +811,16 @@ mod tests {
     use crate::ticket::{RouterBatch, Trigger, TriggerDraft, TriggerKind};
     use crate::tools::test_context;
 
-    struct FakeOutbound;
+    #[derive(Default)]
+    struct FakeOutbound {
+        files: std::sync::Mutex<Vec<(String, std::path::PathBuf)>>,
+    }
+
+    impl FakeOutbound {
+        fn files(&self) -> Vec<(String, std::path::PathBuf)> {
+            self.files.lock().unwrap().clone()
+        }
+    }
 
     impl RouterOutbound for FakeOutbound {
         fn send<'a>(
@@ -701,6 +829,19 @@ mod tests {
             _text: &'a str,
         ) -> OutboundFuture<'a, anyhow::Result<SentMessage>> {
             Box::pin(async move { Ok(SentMessage::new("sent")) })
+        }
+
+        fn send_file<'a>(
+            &'a self,
+            conversation_id: &'a str,
+            path: &'a std::path::Path,
+            _caption: Option<&'a str>,
+        ) -> OutboundFuture<'a, anyhow::Result<SentMessage>> {
+            self.files
+                .lock()
+                .unwrap()
+                .push((conversation_id.to_string(), path.to_path_buf()));
+            Box::pin(async move { Ok(SentMessage::new("file-sent")) })
         }
     }
 
@@ -724,14 +865,36 @@ mod tests {
     }
 
     async fn draft(batch: RouterBatch) -> Arc<RouterTurn> {
+        draft_with_outbound(batch).await.0
+    }
+
+    async fn draft_with_outbound(batch: RouterBatch) -> (Arc<RouterTurn>, Arc<FakeOutbound>) {
         let database = Arc::new(Database::in_memory().await.unwrap());
-        Arc::new(RouterTurn::new(batch, database, Arc::new(FakeOutbound), 10))
+        let outbound = Arc::new(FakeOutbound::default());
+        (
+            Arc::new(RouterTurn::new(batch, database, outbound.clone(), 10)),
+            outbound,
+        )
     }
 
     fn ctx(scope: &str) -> ToolContext {
         let mut ctx = test_context();
         ctx.scope = scope.to_string();
         ctx
+    }
+
+    /// A workspace whose home holds `images/6f3a.png` and whose cwd is the
+    /// scratch directory below it, like a Router session.
+    fn file_workspace(ctx: &mut ToolContext) -> (std::path::PathBuf, std::path::PathBuf) {
+        use crate::workspace::{Workspace, WorkspacePolicy};
+
+        let home = crate::workspace::temp_base("router-files");
+        std::fs::create_dir_all(home.join("images")).unwrap();
+        let file = home.join("images/6f3a.png");
+        std::fs::write(&file, b"png bytes").unwrap();
+        let policy = WorkspacePolicy::new(&home).with_cwd(home.join(".weftic"));
+        ctx.workspace = Arc::new(Workspace::new(&policy).unwrap());
+        (home, file)
     }
 
     fn failure(error: crate::tools::ToolError) -> String {
@@ -803,7 +966,7 @@ mod tests {
         let draft = Arc::new(RouterTurn::new(
             batch("chat:1", &["m1"]),
             database.clone(),
-            Arc::new(FakeOutbound),
+            Arc::new(FakeOutbound::default()),
             10,
         ));
         let tools = action_tools(draft.clone());
@@ -836,6 +999,99 @@ mod tests {
         let (outcome, finished) = draft.outcome().await;
         assert_eq!(outcome.applied, 0);
         assert_eq!(outcome.failures.len(), 1);
+        assert!(!finished);
+        let error = tool(&tools, "finish_batch")
+            .call_json(json!({}), ctx("chat:1"))
+            .await
+            .map_err(failure)
+            .unwrap_err();
+        assert!(error.contains("missing events [m1]"), "{error}");
+    }
+
+    async fn seeded(batch: RouterBatch) -> (Arc<RouterTurn>, Arc<FakeOutbound>) {
+        use crate::ticket::{Conversation, ConversationKind};
+
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        database
+            .save_conversation(
+                &Conversation::new(
+                    "conv:1",
+                    "telegram",
+                    "acct",
+                    "chat:1",
+                    ConversationKind::Dm,
+                    "chat:1",
+                    1,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        for event in &batch.events {
+            database.save_trigger(event).await.unwrap();
+        }
+        let outbound = Arc::new(FakeOutbound::default());
+        (
+            Arc::new(RouterTurn::new(batch, database, outbound.clone(), 10)),
+            outbound,
+        )
+    }
+
+    #[tokio::test]
+    async fn message_sends_files_before_the_text() {
+        let (draft, outbound) = seeded(batch("chat:1", &["m1"])).await;
+        let tools = action_tools(draft.clone());
+        let mut ctx = ctx("chat:1");
+        let (_home, file) = file_workspace(&mut ctx);
+
+        let result = tool(&tools, "message")
+            .call_json(
+                json!({"event_ids": ["m1"], "text": "画好了。", "files": ["images/6f3a.png"]}),
+                ctx,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result,
+            r#"{"applied":1,"files_sent":["file-sent"],"ok":true}"#
+        );
+        assert_eq!(
+            outbound.files(),
+            vec![("conv:1".to_string(), file.canonicalize().unwrap())]
+        );
+        let (outcome, _) = draft.outcome().await;
+        assert_eq!(outcome.applied, 1);
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_leaves_the_event_queued() {
+        let (draft, outbound) = seeded(batch("chat:1", &["m1"])).await;
+        let tools = action_tools(draft.clone());
+        let mut tool_ctx = ctx("chat:1");
+        file_workspace(&mut tool_ctx);
+        let missing = tool_ctx.workspace.cwd().join("images/nope.png");
+
+        let error = tool(&tools, "message")
+            .call_json(
+                json!({"event_ids": ["m1"], "text": "画好了。", "files": ["images/nope.png"]}),
+                tool_ctx,
+            )
+            .await
+            .map_err(failure)
+            .unwrap_err();
+
+        assert_eq!(
+            error,
+            format!(
+                "Execution {{ tool: \"message\", message: \"there is no file at {}; pass a path that exists in the workspace, for example the absolute path from a report ref\" }}",
+                missing.display()
+            )
+        );
+        assert!(outbound.files().is_empty());
+        let (outcome, finished) = draft.outcome().await;
+        assert_eq!(outcome.applied, 0);
+        assert!(outcome.failures.is_empty());
         assert!(!finished);
         let error = tool(&tools, "finish_batch")
             .call_json(json!({}), ctx("chat:1"))

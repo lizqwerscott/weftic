@@ -5,16 +5,20 @@
 //! channel runtime's `DeliveryTarget`.
 
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
+use tracing::warn;
 
 use crate::channel::registry::ChannelRegistry;
-use crate::channel::sender::SentMessage;
+use crate::channel::sender::{ChannelSender, OutboundFile, SentMessage};
 use crate::channel::{Channel, DeliveryTarget};
 use crate::database::Database;
+use crate::database::media::SentMedia;
 use crate::ticket::{ConversationKind, MessageDirection, MessageRef};
+use crate::tools::send_file::{attachment_len, file_name_of, mime_for};
 
 pub type OutboundFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -25,6 +29,18 @@ pub trait RouterOutbound: Send + Sync {
         conversation_id: &'a str,
         text: &'a str,
     ) -> OutboundFuture<'a, Result<SentMessage>>;
+
+    /// Send one workspace file to the Conversation's chat. The default
+    /// implementation refuses: a transport that cannot carry attachments (or a
+    /// test double) has no destination to give the bytes to.
+    fn send_file<'a>(
+        &'a self,
+        _conversation_id: &'a str,
+        _path: &'a Path,
+        _caption: Option<&'a str>,
+    ) -> OutboundFuture<'a, Result<SentMessage>> {
+        Box::pin(async move { bail!("this outbound cannot send files") })
+    }
 }
 
 /// Sends through whichever runtime owns the Conversation's source.
@@ -38,7 +54,8 @@ impl ChannelRouterOutbound {
         Self { registry, database }
     }
 
-    async fn deliver(&self, conversation_id: &str, text: &str) -> Result<SentMessage> {
+    /// Turn a Conversation into the chat its source runtime delivers into.
+    async fn route(&self, conversation_id: &str) -> Result<(String, Channel, DeliveryTarget)> {
         let conversation = self
             .database
             .load_conversation(conversation_id)
@@ -65,14 +82,60 @@ impl ChannelRouterOutbound {
                 bail!("conversation {conversation_id} is not a chat")
             }
         };
+        Ok((conversation.source, channel, target))
+    }
+
+    fn sender(&self, channel: Channel, target: &DeliveryTarget) -> Result<Arc<dyn ChannelSender>> {
         let runtime = self
             .registry
             .runtime(channel)
             .ok_or_else(|| anyhow!("no runtime for channel {channel}"))?;
-        let sender = runtime
-            .sender(&target)
-            .ok_or_else(|| anyhow!("channel {channel} has no outbound sender"))?;
-        sender.send_message(text, None).await
+        runtime
+            .sender(target)
+            .ok_or_else(|| anyhow!("channel {channel} has no outbound sender"))
+    }
+
+    async fn deliver(&self, conversation_id: &str, text: &str) -> Result<SentMessage> {
+        let (_source, channel, target) = self.route(conversation_id).await?;
+        self.sender(channel, &target)?
+            .send_message(text, None)
+            .await
+    }
+
+    async fn deliver_file(
+        &self,
+        conversation_id: &str,
+        path: &Path,
+        caption: Option<&str>,
+    ) -> Result<SentMessage> {
+        let (source, channel, target) = self.route(conversation_id).await?;
+        let sender = self.sender(channel, &target)?;
+        let file_name = file_name_of(path)?;
+        let mime = mime_for(&file_name);
+        let len = attachment_len(path, sender.max_file_bytes())?;
+        let file = OutboundFile::from_path(path, len, &file_name)
+            .with_mime(mime)
+            .with_caption(caption.filter(|caption| !caption.is_empty()));
+        let sent = sender.send_file(file).await?;
+
+        // Keep the ledger row the WebUI lists and pruning consults, like the
+        // interactive send_file tool does.
+        let id = format!("out-{}", sent.id);
+        let path_text = path.display().to_string();
+        let record = SentMedia {
+            id: &id,
+            thread_id: None,
+            channel: &source,
+            file_name: &file_name,
+            mime,
+            size: len,
+            path: &path_text,
+        };
+        if let Err(error) = self.database.record_media_sent(record).await {
+            warn!(target: "media", "recording sent file {file_name} failed: {error:#}");
+        }
+
+        Ok(sent)
     }
 }
 
@@ -83,6 +146,15 @@ impl RouterOutbound for ChannelRouterOutbound {
         text: &'a str,
     ) -> OutboundFuture<'a, Result<SentMessage>> {
         Box::pin(self.deliver(conversation_id, text))
+    }
+
+    fn send_file<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        path: &'a Path,
+        caption: Option<&'a str>,
+    ) -> OutboundFuture<'a, Result<SentMessage>> {
+        Box::pin(self.deliver_file(conversation_id, path, caption))
     }
 }
 

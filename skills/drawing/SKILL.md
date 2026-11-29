@@ -16,7 +16,6 @@ tools: [draw_image, edit_image, image_job, send_file, read]
 
 - 用户明确要图：「画一个…」「来张…」「做个封面」「把这张改成…」。
 - 不要顺手配图。解释用的插图、烘托气氛的图，通常不是对方要的。
-- 图上要有**文字**（标题、招牌、logo 字样）就先说清楚大概做不好：这类模型擅长氛围和构图，字常常糊。
 
 ## 出图
 
@@ -34,7 +33,7 @@ tools: [draw_image, edit_image, image_job, send_file, read]
 
 返回是 JSON，`state` 决定下一步：
 
-- `done`：`images` 每项有 `image_id` 和 `path`。**把 path 交到用户手里**：有 `send_file` 就直接发（没有它用户看不到图）；在 worker 里没有 `send_file`，就把路径写进 `report`。path 已经在这个工作区里，不用改也不用拷。
+- `done`：`images` 每项有 `image_id` 和 `path`。**把 path 交到用户手里**：有 `send_file` 就直接发；在 worker 里没有 `send_file`，就把 `path` 原样写进 `report` 的 `refs`，Router 会用 `message(files=[...])` 发给用户。path 已经在这个工作区里，不用改也不用拷；只把路径写进 digest，用户只会看到一段点不开的文字。
 - `queued` / `submitted` / `running`：卡还在忙，返回里带 `job_id`。跟用户说一声在画了，之后用 `image_job(job_id=…)` 隔一会儿读一次；不要在一个回合里连刷。
 - 失败以错误的形式回来，不是 JSON 字段（见下面「出错怎么读」）。
 

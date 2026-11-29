@@ -174,7 +174,7 @@ fn channel_of(session_key: &str) -> &str {
     session_key.split(':').nth(2).unwrap_or("unknown")
 }
 
-fn file_name_of(path: &Path) -> Result<String> {
+pub(crate) fn file_name_of(path: &Path) -> Result<String> {
     path.file_name()
         .and_then(|name| name.to_str())
         .map(str::to_string)
@@ -183,7 +183,7 @@ fn file_name_of(path: &Path) -> Result<String> {
 
 /// Check the size before anything is read, then hand the path to the sender
 /// so a large file can be streamed instead of held in memory.
-fn attachment_len(path: &Path, limit: usize) -> Result<u64> {
+pub(crate) fn attachment_len(path: &Path, limit: usize) -> Result<u64> {
     let meta = std::fs::metadata(path)
         .with_context(|| format!("reading file metadata {}", path.display()))?;
 

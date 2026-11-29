@@ -312,19 +312,14 @@ async fn message(
         .text
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("message decision needs text"))?;
-    let target = if !decision.report_ids.is_empty() {
-        database
-            .plan_report_message(
-                &batch.scope,
-                &decision.report_ids,
-                decision.target_id.as_deref(),
-            )
-            .await?
-    } else {
-        database
-            .plan_event_message(&batch.scope, &decision.event_ids)
-            .await?
-    };
+    let target = plan_message_target(
+        database,
+        batch,
+        &decision.event_ids,
+        &decision.report_ids,
+        decision.target_id.as_deref(),
+    )
+    .await?;
 
     if !decision.report_ids.is_empty() {
         let mut already_relayed = true;
@@ -401,6 +396,43 @@ async fn reply_ticket(
     )
     .await?;
     Ok(())
+}
+
+/// Where a `message` goes: reports name it through their Ticket, events
+/// through their own Conversation. Shared by the decision path and the
+/// `message` action tool, which sends files before the text.
+pub(crate) async fn plan_message_target(
+    database: &Database,
+    batch: &RouterBatch,
+    event_ids: &[String],
+    report_ids: &[String],
+    target_id: Option<&str>,
+) -> Result<crate::ticket::MessageTarget> {
+    if !report_ids.is_empty() {
+        database
+            .plan_report_message(&batch.scope, report_ids, target_id)
+            .await
+    } else {
+        database.plan_event_message(&batch.scope, event_ids).await
+    }
+}
+
+/// Send one workspace file and record the outbound ref, next to the text it
+/// accompanies. The caller resolves the path; this only delivers and logs it.
+pub(crate) async fn send_file_and_record(
+    database: &Database,
+    outbound: &dyn RouterOutbound,
+    conversation_id: &str,
+    path: &std::path::Path,
+    caption: Option<&str>,
+    thread_id: Option<&str>,
+    now: i64,
+) -> Result<String> {
+    let sent = outbound.send_file(conversation_id, path, caption).await?;
+    let reference_id = sent.ref_key.clone().unwrap_or_else(|| sent.id.clone());
+    let reference = outbound_ref(conversation_id, &reference_id, thread_id, now)?;
+    database.save_message_ref(&reference).await?;
+    Ok(sent.id)
 }
 
 pub(crate) async fn send_and_record(

@@ -21,6 +21,24 @@ const MAX_CONTEXT_TEXT: usize = 240;
 /// touch many conversations and the budget must not grow with their count.
 const MAX_CONTEXT_CHARS: usize = 8_000;
 
+/// The file paths a Report carries in its `meta` JSON. The Router must see
+/// them to attach the files with `message(files=[...])`; a path it never sees
+/// can never reach the user.
+fn report_refs(report: &crate::ticket::Report) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(&report.meta)
+        .ok()
+        .and_then(|meta| {
+            meta.get("refs")
+                .and_then(|refs| refs.as_array())
+                .map(|refs| {
+                    refs.iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+        })
+        .unwrap_or_default()
+}
+
 /// How the Router should read the event's intent. `explicit` means the sender
 /// addressed the bot; `in_thread` is a reply inside a known Ticket chain;
 /// `ambient` is an unaddressed group message; `service` is a bot/service post.
@@ -302,6 +320,12 @@ pub fn render_router_batch_with_context_and_cards(
         out.push_str("  summary: ");
         out.push_str(&quote(&report.summary));
         out.push('\n');
+        let refs = report_refs(report);
+        if !refs.is_empty() {
+            out.push_str("  refs: ");
+            out.push_str(&refs.join(", "));
+            out.push('\n');
+        }
         if let Some(question) = &report.question {
             out.push_str("  question: ");
             out.push_str(&quote(question));
@@ -552,6 +576,26 @@ mod tests {
         assert!(text.contains("ticket:old [completed]"), "{text}");
         assert!(text.contains("delivered_to: 1"), "{text}");
         assert!(text.contains("delivered=yes read=no"), "{text}");
+    }
+
+    #[test]
+    fn renders_report_refs_so_the_router_can_attach_them() {
+        let mut report = crate::ticket::Report::new(
+            "report:1",
+            "ticket:m1",
+            "assignment:m1",
+            crate::ticket::ReportState::Ready,
+            "画好了",
+            20,
+        );
+        report.meta = r#"{"refs":["images/6f3a.png","ab12"]}"#.to_string();
+        let batch = RouterBatch {
+            scope: "chat:1".to_string(),
+            events: vec![],
+            reports: vec![report],
+        };
+        let text = render_router_batch(&batch, &[]);
+        assert!(text.contains("  refs: images/6f3a.png, ab12\n"), "{text}");
     }
 
     #[test]
