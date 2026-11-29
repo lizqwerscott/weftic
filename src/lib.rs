@@ -40,6 +40,7 @@ pub mod media;
 pub mod memory;
 pub mod migration;
 pub mod output;
+pub mod people;
 pub mod permissions;
 pub mod projection;
 pub mod reply_eval;
@@ -217,8 +218,10 @@ mod tests {
                 .map(|id| GroupAccess {
                     id: id.to_string(),
                     deny: vec![],
+                    unaddressed: Default::default(),
                 })
                 .collect(),
+            ..Default::default()
         }
     }
 

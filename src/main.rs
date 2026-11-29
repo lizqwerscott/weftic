@@ -90,13 +90,17 @@ async fn main() -> Result<()> {
     if let Err(error) = weftic::jobs::global().attach((*database).clone()).await {
         tracing::warn!(%error, "could not attach the job registry to the database");
     }
-    // The access gate lives in the database; `[access]` only seeds an empty
-    // table on first boot, so an edit through the webui survives a restart.
-    if database.access_rules().await?.is_empty() {
-        let seeded = database.seed_access_rules(&config.access).await?;
-        if seeded {
-            info!("seeded the access rules from [access]");
-        }
+    // `[access]` is a declaration: reconcile it into the table on every start,
+    // so the file can both grant and withdraw a rule, while rows the operator
+    // added in the webui (`source = 'ui'`) are left alone. The table is then
+    // the single source the gate and the webui read, cells included.
+    let reconciled = database.reconcile_access_rules(&config.access).await?;
+    if reconciled.inserted > 0 || reconciled.removed > 0 {
+        info!(
+            inserted = reconciled.inserted,
+            removed = reconciled.removed,
+            "reconciled the access rules from [access]"
+        );
     }
     let access = Arc::new(AccessStore::new(database.access_policy().await?));
 

@@ -513,6 +513,7 @@ mod tests {
         let access = AccessPolicy {
             dm_allow: vec!["telegram:123456".to_string()],
             groups: vec![],
+            ..Default::default()
         };
         let resolver = SessionResolver::new(
             crate::workspace::temp_base("telegram"),

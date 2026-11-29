@@ -6,7 +6,7 @@ use figment::{
     providers::{Format, Toml},
 };
 
-use crate::access::AccessPolicy;
+use crate::access::{AccessPolicy, Waiver};
 use crate::clock::Clock;
 use crate::config::{
     admin::AdminConfig,
@@ -23,6 +23,7 @@ use crate::config::{
     web::WebConfig,
     webui::WebuiConfig,
 };
+use crate::people::People;
 use crate::permissions::Permissions;
 use crate::{channel::Channel, config::workspace::WorkspaceConfig};
 
@@ -56,6 +57,9 @@ pub struct Config {
     pub spill: SpillConfig,
     pub permissions: Permissions,
     pub access: AccessPolicy,
+    /// Accounts grouped into named people; expanded into the identity lists
+    /// while loading, so nothing downstream sees a person name.
+    pub people: People,
     pub workspace: WorkspaceConfig,
     pub clock: Clock,
     pub ticket: TicketConfig,
@@ -180,17 +184,26 @@ impl Config {
             SpillConfig::default()
         };
 
-        let permissions = if app_config.contains("permissions") {
+        let people = if app_config.contains("people") {
+            app_config.extract_inner("people")?
+        } else {
+            People::default()
+        };
+        people.validate()?;
+
+        let mut permissions = if app_config.contains("permissions") {
             app_config.extract_inner("permissions")?
         } else {
             Permissions::default()
         };
 
-        let access = if app_config.contains("access") {
+        let mut access = if app_config.contains("access") {
             app_config.extract_inner("access")?
         } else {
             AccessPolicy::default()
         };
+
+        resolve_people(&people, &mut permissions, &mut access)?;
 
         let clock = if app_config.contains("clock") {
             let clock: ClockConfig = app_config.extract_inner("clock")?;
@@ -209,6 +222,7 @@ impl Config {
             spill,
             permissions,
             access,
+            people,
             workspace: app_config.extract_inner("workspace")?,
             clock,
             ticket,
@@ -265,6 +279,49 @@ impl Config {
     }
 }
 
+/// Expand person names in every identity list before the rest of the program
+/// sees the config. The rule table, the gate and the WebUI all work with
+/// concrete `channel:id` principals.
+fn resolve_people(
+    people: &People,
+    permissions: &mut Permissions,
+    access: &mut AccessPolicy,
+) -> Result<()> {
+    permissions.owner = people.resolve_list("permissions.owner", &permissions.owner)?;
+    access.dm_allow = people.resolve_list("access.dm_allow", &access.dm_allow)?;
+    for group in &mut access.groups {
+        group.deny =
+            people.resolve_list(&format!("access.groups[{}].deny", group.id), &group.deny)?;
+        resolve_waiver(
+            people,
+            &format!("access.groups[{}].unaddressed", group.id),
+            &mut group.unaddressed,
+        )?;
+    }
+    resolve_waiver(
+        people,
+        "access.unlisted.addressed",
+        &mut access.unlisted.addressed,
+    )?;
+    resolve_waiver(
+        people,
+        "access.unlisted.unaddressed",
+        &mut access.unlisted.unaddressed,
+    )?;
+
+    Ok(())
+}
+
+/// A cell that names people is expanded in place; `ignore` and `allow` hold no
+/// identities and pass through untouched.
+fn resolve_waiver(people: &People, field: &str, waiver: &mut Waiver) -> Result<()> {
+    if let Waiver::Senders(senders) = waiver {
+        *senders = people.resolve_list(field, senders)?;
+    }
+
+    Ok(())
+}
+
 pub(crate) fn resolve_env(value: &str) -> Result<String> {
     match value
         .strip_prefix('<')
@@ -280,6 +337,107 @@ pub(crate) fn resolve_env(value: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use figment::{Figment, providers::Serialized};
+
+    use crate::access::{GroupAccess, UnlistedAccess};
+
+    use super::*;
+
+    fn people(json: serde_json::Value) -> People {
+        Figment::new()
+            .merge(Serialized::defaults(json))
+            .extract_inner("people")
+            .unwrap()
+    }
+
+    #[test]
+    fn person_names_expand_in_every_identity_list() {
+        let people = people(serde_json::json!({
+            "people": {"me": ["telegram:1", "qq:2"]}
+        }));
+        let mut permissions = Permissions {
+            owner: vec!["me".to_string()],
+        };
+        let mut access = AccessPolicy {
+            dm_allow: vec!["me".to_string(), "telegram:3".to_string()],
+            groups: vec![GroupAccess {
+                id: "telegram:-100".to_string(),
+                deny: vec!["me".to_string()],
+                unaddressed: Waiver::Senders(vec!["me".to_string()]),
+            }],
+            unlisted: UnlistedAccess {
+                addressed: Waiver::Senders(vec!["me".to_string()]),
+                unaddressed: Waiver::Nobody,
+            },
+        };
+
+        resolve_people(&people, &mut permissions, &mut access).unwrap();
+
+        assert_eq!(
+            permissions.owner,
+            vec!["telegram:1".to_string(), "qq:2".to_string()]
+        );
+        assert_eq!(
+            access.dm_allow,
+            vec![
+                "telegram:1".to_string(),
+                "qq:2".to_string(),
+                "telegram:3".to_string()
+            ]
+        );
+        assert_eq!(
+            access.groups[0].deny,
+            vec!["telegram:1".to_string(), "qq:2".to_string()]
+        );
+        assert_eq!(
+            access.groups[0].unaddressed,
+            Waiver::Senders(vec!["telegram:1".to_string(), "qq:2".to_string()])
+        );
+        assert_eq!(
+            access.unlisted.addressed,
+            Waiver::Senders(vec!["telegram:1".to_string(), "qq:2".to_string()])
+        );
+        assert_eq!(access.unlisted.unaddressed, Waiver::Nobody);
+    }
+
+    #[test]
+    fn an_unknown_person_in_a_cell_names_the_cell() {
+        let people = people(serde_json::json!({
+            "people": {"me": ["telegram:1"]}
+        }));
+        let mut access = AccessPolicy {
+            groups: vec![GroupAccess {
+                id: "telegram:-100".to_string(),
+                deny: Vec::new(),
+                unaddressed: Waiver::Senders(vec!["bob".to_string()]),
+            }],
+            ..Default::default()
+        };
+
+        let error = resolve_people(&people, &mut Permissions::default(), &mut access).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "unknown person `bob` in access.groups[telegram:-100].unaddressed; known people: me"
+        );
+    }
+
+    #[test]
+    fn an_unknown_person_names_the_list_it_sits_in() {
+        let people = people(serde_json::json!({
+            "people": {"me": ["telegram:1"]}
+        }));
+        let mut permissions = Permissions {
+            owner: vec!["bob".to_string()],
+        };
+
+        let error =
+            resolve_people(&people, &mut permissions, &mut AccessPolicy::default()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "unknown person `bob` in permissions.owner; known people: me"
+        );
+    }
 
     #[test]
     fn nested_ticket_cron_is_not_the_removed_top_level_cron() {

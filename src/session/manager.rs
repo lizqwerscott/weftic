@@ -2150,6 +2150,7 @@ mod tests {
             AccessPolicy {
                 dm_allow: vec!["telegram:42".to_string()],
                 groups: Vec::new(),
+                ..Default::default()
             },
         )
         .await;
@@ -2226,6 +2227,7 @@ mod tests {
             AccessPolicy {
                 dm_allow: vec!["telegram:42".to_string()],
                 groups: Vec::new(),
+                ..Default::default()
             },
         )
         .await
@@ -2290,7 +2292,9 @@ mod tests {
                 groups: vec![GroupAccess {
                     id: "telegram:-100".to_string(),
                     deny: Vec::new(),
+                    unaddressed: Default::default(),
                 }],
+                ..Default::default()
             },
         )
         .await
@@ -2377,6 +2381,7 @@ mod tests {
             AccessPolicy {
                 dm_allow: vec!["telegram:999".to_string()],
                 groups: Vec::new(),
+                ..Default::default()
             },
         )
         .await;
@@ -2429,7 +2434,9 @@ mod tests {
                 groups: vec![GroupAccess {
                     id: "telegram:-100".to_string(),
                     deny: Vec::new(),
+                    unaddressed: Default::default(),
                 }],
+                ..Default::default()
             },
         )
         .await;
@@ -4933,6 +4940,7 @@ mod tests {
             AccessPolicy {
                 dm_allow: vec!["telegram:1".to_string(), "telegram:2".to_string()],
                 groups: Vec::new(),
+                ..Default::default()
             },
         );
         let super_agent = crate::config::super_agent::SuperAgentConfig {
@@ -5031,6 +5039,7 @@ mod tests {
             AccessPolicy {
                 dm_allow: vec!["telegram:1".to_string()],
                 groups: Vec::new(),
+                ..Default::default()
             },
         );
         let super_agent = crate::config::super_agent::SuperAgentConfig {
@@ -5175,7 +5184,9 @@ mod tests {
                 groups: vec![GroupAccess {
                     id: "telegram:-100".to_string(),
                     deny: Vec::new(),
+                    unaddressed: Default::default(),
                 }],
+                ..Default::default()
             },
         );
         let config = crate::config::super_agent::SuperAgentConfig {
@@ -5324,7 +5335,9 @@ mod tests {
                 groups: vec![GroupAccess {
                     id: "telegram:-100".to_string(),
                     deny: Vec::new(),
+                    unaddressed: Default::default(),
                 }],
+                ..Default::default()
             },
         );
         let super_agent = crate::config::super_agent::SuperAgentConfig {
@@ -5439,7 +5452,9 @@ mod tests {
                 groups: vec![GroupAccess {
                     id: "telegram:-100".to_string(),
                     deny: Vec::new(),
+                    unaddressed: Default::default(),
                 }],
+                ..Default::default()
             },
         );
         let super_agent = crate::config::super_agent::SuperAgentConfig {
@@ -5628,7 +5643,9 @@ mod tests {
             groups: vec![crate::access::GroupAccess {
                 id: "telegram:-100".to_string(),
                 deny: Vec::new(),
+                unaddressed: Default::default(),
             }],
+            ..Default::default()
         };
         let (manager, downloads, media) =
             manager_with_media_in(Channel::Telegram, access, model.clone(), database.clone()).await;

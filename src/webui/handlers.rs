@@ -13,10 +13,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
+    access::Waiver,
     channel::SessionKey,
     database::{
         Database,
-        access::AccessRule,
+        access::{AccessRule, RemoveOutcome},
         call_metrics::CallMetricRow,
         events::{EventQuery, StoredEvent},
         memory::{STATUS_FAILED, Segment},
@@ -457,7 +458,12 @@ pub async fn access(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
             "groups": policy.groups.iter().map(|group| json!({
                 "id": group.id,
                 "deny": group.deny,
+                "unaddressed": waiver_json(&group.unaddressed),
             })).collect::<Vec<_>>(),
+            "unlisted": {
+                "addressed": waiver_json(&policy.unlisted.addressed),
+                "unaddressed": waiver_json(&policy.unlisted.unaddressed),
+            },
         },
     })))
 }
@@ -487,13 +493,21 @@ pub async fn delete_access_rule(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, ApiError> {
-    let removed = state
+    match state
         .db
         .remove_access_rule(id)
         .await
-        .map_err(ApiError::internal)?;
-    if !removed {
-        return Err(ApiError::not_found(format!("access rule {id} not found")));
+        .map_err(ApiError::internal)?
+    {
+        RemoveOutcome::Removed => {}
+        RemoveOutcome::NotFound => {
+            return Err(ApiError::not_found(format!("access rule {id} not found")));
+        }
+        RemoveOutcome::Locked => {
+            return Err(ApiError::conflict(format!(
+                "access rule {id} comes from the config file; edit [access] and restart"
+            )));
+        }
     }
     publish_access(&state).await?;
 
@@ -501,6 +515,8 @@ pub async fn delete_access_rule(
 }
 
 /// Republish the gate after a rule change, so it applies to the next event.
+/// The table is the only source: cells are rows too, so a plain rebuild is
+/// enough.
 async fn publish_access(state: &AppState) -> Result<(), ApiError> {
     let policy = state.db.access_policy().await.map_err(ApiError::internal)?;
     state.access.replace(policy);
@@ -514,8 +530,19 @@ fn rule_json(rule: &AccessRule) -> Value {
         "kind": rule.kind,
         "subject": rule.subject,
         "actor": rule.actor,
+        "source": rule.source,
         "created_at": super::views::iso(rule.created_at),
     })
+}
+
+/// A cell in the same shape the config file accepts: `ignore`, `allow`, or a
+/// list of `channel:id` principals.
+fn waiver_json(waiver: &Waiver) -> Value {
+    match waiver {
+        Waiver::Nobody => json!("ignore"),
+        Waiver::Everyone => json!("allow"),
+        Waiver::Senders(senders) => json!(senders),
+    }
 }
 
 #[derive(Debug, Deserialize)]

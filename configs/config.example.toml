@@ -59,18 +59,43 @@ max_iterations = 100
 [storage]
 dir = "./data"
 
+# One human, several accounts. A bare name (no `:`) in [permissions].owner,
+# [access].dm_allow, a group's deny list, or an admission cell expands to that
+# person's accounts while the config loads, so list each account once here.
+# The rules are reconciled into the database on every start, so renaming a
+# person here and restarting updates the rows this file declares; rows added
+# in the WebUI take `channel:id` directly.
+[people]
+# me = ["telegram:123456", "qq:123456789"]
+
 [permissions]
-# Owner allowlist: `(channel, user id)` entries that get full permissions.
+# Owner allowlist: `(channel, user id)` principals or [people] names, with full
+# permissions.
 # owner = ["telegram:123456"]
 
 [access]
-# Who may open a DM (principal = `channel:user_id`). Default empty = no one.
+# Who may open a DM (principal = `channel:user_id`, or a [people] name).
+# Default empty = no one.
 dm_allow = ["telegram:123456"]
+# Everything below is reconciled into the rule table on each start: the table is
+# what the gate reads and what the WebUI edits. A rule this file declares shows
+# up in the WebUI read-only (deleting it there is a 409); remove it here and
+# restart to withdraw it. Rows added in the WebUI are never touched.
+# Cells for chats that are not listed below: who may open a turn without
+# addressing the bot. `ignore` (default) = no one, `allow` = everyone, a list
+# = exactly those principals. `unaddressed` only matches when the bot can read
+# every message of the chat (no privacy mode).
+# [access.unlisted]
+# addressed = "allow"
+# unaddressed = ["telegram:123456"]
 # Groups the bot answers in. Default empty = no group is answered; a group
 # message still needs to @ the bot / reply to it / be a `/command`.
 # [[access.groups]]
 # id = "telegram:-1001234567890"
 # deny = ["telegram:999"]
+# Who may open a turn here without addressing the bot; default `ignore`. The
+# deny list still outranks this cell.
+# unaddressed = ["telegram:555"]
 
 [clock]
 # Fixed UTC offset for every timestamp the model sees: the `<msg t="...">`

@@ -1,8 +1,8 @@
 //! Access gate: who may start a turn at all.
 //!
-//! Default deny — a principal must be listed. A denied message is dropped
-//! silently (no refusal text, no turn); the caller still records it for
-//! audit/dedup.
+//! Default deny — a principal must be listed, or match one of the sender cells
+//! configured for its chat. A denied message is dropped silently (no refusal
+//! text, no turn); the caller still records it for audit/dedup.
 
 use std::sync::Arc;
 
@@ -11,6 +11,60 @@ use serde::Deserialize;
 
 use crate::channel::{Channel, ChannelChatType, DeliveryTarget};
 use crate::event::{Envelope, Event, EventOrigin, Part};
+
+/// One cell of the admission matrix: who may open a turn here without
+/// addressing the bot.
+///
+/// `ignore` (the default) means nobody — the hard trigger is the only way in.
+/// `allow` means everyone in the chat. A list means exactly those senders; in
+/// the config file it may hold `[people]` names, which are expanded to
+/// `channel:id` principals before the gate sees them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Waiver {
+    /// No one; only an addressed message opens a turn.
+    #[default]
+    Nobody,
+    /// Everyone in the chat.
+    Everyone,
+    /// Only these principals, e.g. `telegram:123456`.
+    Senders(Vec<String>),
+}
+
+impl Waiver {
+    /// Whether `sender` (a `channel:id` principal) may open a turn here.
+    pub fn allows(&self, sender: &str) -> bool {
+        match self {
+            Self::Nobody => false,
+            Self::Everyone => true,
+            Self::Senders(senders) => senders.iter().any(|entry| entry == sender),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Waiver {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Word(String),
+            Senders(Vec<String>),
+        }
+
+        match Raw::deserialize(deserializer)? {
+            Raw::Word(word) => match word.as_str() {
+                "ignore" => Ok(Self::Nobody),
+                "allow" => Ok(Self::Everyone),
+                other => Err(serde::de::Error::custom(format!(
+                    "expected `ignore`, `allow`, or a list of `channel:id` accounts, got `{other}`"
+                ))),
+            },
+            Raw::Senders(senders) => Ok(Self::Senders(senders)),
+        }
+    }
+}
 
 /// Surface + per-group access policy, loaded from `[access]`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
@@ -21,6 +75,10 @@ pub struct AccessPolicy {
     /// Groups the bot participates in.
     #[serde(default)]
     pub groups: Vec<GroupAccess>,
+    /// Cells for groups that are not in `groups`. An unlisted DM stays governed
+    /// by `dm_allow`; this only speaks about chats discovered at runtime.
+    #[serde(default)]
+    pub unlisted: UnlistedAccess,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -30,6 +88,25 @@ pub struct GroupAccess {
     /// Members that must be ignored, e.g. `telegram:999`; default is allow-all.
     #[serde(default)]
     pub deny: Vec<String>,
+    /// Who may open a turn here without addressing the bot. An addressed
+    /// message is always admitted in a listed group, and an un-addressed one
+    /// always keeps its bytes; this only lifts the trigger requirement.
+    #[serde(default)]
+    pub unaddressed: Waiver,
+}
+
+/// The cells of an unlisted chat, split by whether the message addresses the
+/// bot. Both default to `ignore`, so an unlisted chat admits nothing.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+pub struct UnlistedAccess {
+    /// A message that @s the bot, replies to it, is a `/command`, or answers a
+    /// known Thread.
+    #[serde(default)]
+    pub addressed: Waiver,
+    /// A message that does not address the bot. Only matches when the bot can
+    /// read the whole chat (no privacy mode), which is why it stays off.
+    #[serde(default)]
+    pub unaddressed: Waiver,
 }
 
 /// The live policy: one immutable snapshot, swapped whole when the operator
@@ -167,8 +244,9 @@ impl AccessPolicy {
     /// belongs to a conversation the bot is allowed to watch: it is stored and
     /// shown to the model through `read_thread` / `read_trigger`, so its
     /// attachments must be readable rather than dangling `media://` handles.
-    /// An unlisted chat, or a sender on the group's deny list, admits nothing —
-    /// not even the bytes of a message nobody will answer.
+    /// An unlisted chat, or a sender on the group's deny list, admits nothing
+    /// unless one of its `[access]` cells names this sender — not even the
+    /// bytes of a message nobody will answer.
     pub fn chat_admitted(&self, event: &Event) -> bool {
         let EventOrigin::Platform(platform) = &event.origin else {
             return true;
@@ -200,20 +278,25 @@ impl AccessPolicy {
             .any(|entry| entry == &principal(target))
     }
 
-    /// The group half of [`Self::chat_admitted`]: the group is listed and this
-    /// sender is not muted in it. Both gates apply to every message of the
-    /// chat, whether or not it names the bot.
+    /// The group half of [`Self::chat_admitted`]: a listed group is receivable
+    /// unless this sender is muted in it; an unlisted chat is receivable only
+    /// when one of its cells lets this sender through. Both gates apply to
+    /// every message of the chat, whether or not it names the bot.
     fn group_admitted(&self, target: &DeliveryTarget, envelope: &Envelope) -> bool {
-        let Some(group) = self
-            .groups
+        let sender = sender_principal(target, envelope);
+
+        match self.listed_group(target) {
+            Some(group) => !group.deny.iter().any(|entry| entry == &sender),
+            None => {
+                self.unlisted.addressed.allows(&sender) || self.unlisted.unaddressed.allows(&sender)
+            }
+        }
+    }
+
+    fn listed_group(&self, target: &DeliveryTarget) -> Option<&GroupAccess> {
+        self.groups
             .iter()
             .find(|group| group.id == principal(target))
-        else {
-            return false;
-        };
-
-        let sender = format!("{}:{}", target.channel(), envelope.sender_platform_id);
-        !group.deny.iter().any(|entry| entry == &sender)
     }
 
     fn decide_group(
@@ -225,11 +308,35 @@ impl AccessPolicy {
         in_thread: bool,
         names: &[String],
     ) -> Admission {
-        if !self.group_admitted(target, envelope) {
+        let sender = sender_principal(target, envelope);
+        let addressed = in_thread || triggers(envelope, parts, names);
+
+        let Some(group) = self.listed_group(target) else {
+            // An unlisted chat has no row to fall back on: its cells decide.
+            let cell = if addressed {
+                &self.unlisted.addressed
+            } else {
+                &self.unlisted.unaddressed
+            };
+            return if cell.allows(&sender) {
+                Admission::Granted
+            } else {
+                Admission::Denied
+            };
+        };
+
+        // The mute list outranks every cell: a muted member is not admitted
+        // even by the group's own waiver.
+        if group.deny.iter().any(|entry| entry == &sender) {
             return Admission::Denied;
         }
 
-        if in_thread || triggers(envelope, parts, names) {
+        if addressed {
+            return Admission::Granted;
+        }
+
+        // An explicit waiver is stronger than the heuristic soft layer below.
+        if group.unaddressed.allows(&sender) {
             return Admission::Granted;
         }
 
@@ -302,6 +409,11 @@ fn principal(target: &DeliveryTarget) -> String {
     format!("{}:{}", target.channel(), target.target_id())
 }
 
+/// `channel:sender_platform_id`, the shape the cells and deny lists use.
+fn sender_principal(target: &DeliveryTarget, envelope: &Envelope) -> String {
+    format!("{}:{}", target.channel(), envelope.sender_platform_id)
+}
+
 /// A group message wakes the bot when it mentions the bot, replies to the
 /// bot, starts with one of the bot's names, or is a `/command`; anything else
 /// is dropped without opening a turn.
@@ -368,6 +480,8 @@ fn text_of(parts: &[Part]) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::channel::Channel;
+    use figment::{Figment, providers::Serialized};
+
     use crate::event::{ActorRef, BotRef, Mention, ReplyRef};
 
     fn bot() -> BotRef {
@@ -405,8 +519,10 @@ mod tests {
                 .map(|(id, deny)| GroupAccess {
                     id: id.to_string(),
                     deny: deny.iter().map(|s| s.to_string()).collect(),
+                    unaddressed: Default::default(),
                 })
                 .collect(),
+            ..Default::default()
         }
     }
 
@@ -817,5 +933,163 @@ mod tests {
         });
 
         assert_eq!(policy.decide(&event), Admission::Denied);
+    }
+    fn waiver_policy(waiver: Waiver) -> AccessPolicy {
+        AccessPolicy {
+            groups: vec![GroupAccess {
+                id: "telegram:-100".to_string(),
+                deny: Vec::new(),
+                unaddressed: waiver,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct Cell {
+        cell: Waiver,
+    }
+
+    fn cell(value: serde_json::Value) -> Result<Cell, String> {
+        Figment::new()
+            .merge(Serialized::defaults(value))
+            .extract()
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_cell_reads_ignore_allow_or_a_sender_list() {
+        assert_eq!(
+            cell(serde_json::json!({"cell": "ignore"})).unwrap().cell,
+            Waiver::Nobody
+        );
+        assert_eq!(
+            cell(serde_json::json!({"cell": "allow"})).unwrap().cell,
+            Waiver::Everyone
+        );
+        assert_eq!(
+            cell(serde_json::json!({"cell": ["telegram:1"]}))
+                .unwrap()
+                .cell,
+            Waiver::Senders(vec!["telegram:1".to_string()])
+        );
+    }
+
+    #[test]
+    fn an_unknown_cell_word_is_named_in_the_error() {
+        use serde::de::{IntoDeserializer, value::Error as ValueError};
+
+        let error = Waiver::deserialize("everyone".into_deserializer())
+            .map_err(|error: ValueError| error)
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "expected `ignore`, `allow`, or a list of `channel:id` accounts, got `everyone`"
+        );
+    }
+
+    fn mentioning_bot(mut event: Event) -> Event {
+        envelope_mut(&mut event).mentions.push(Mention {
+            actor: Some(ActorRef::new("member_bot")),
+            platform_id: Some("424242".to_string()),
+            username: Some("weftic_bot".to_string()),
+            name: "weftic_bot".to_string(),
+            is_bot: true,
+            is_self: true,
+        });
+        event
+    }
+
+    #[test]
+    fn a_named_sender_opens_a_listed_group_without_a_trigger() {
+        let policy = waiver_policy(Waiver::Senders(vec!["telegram:0".to_string()]));
+        let event = platform_event(group("-100"), "just chatting");
+
+        assert_eq!(policy.decide(&event), Admission::Granted);
+        assert!(policy.chat_admitted(&event));
+    }
+
+    #[test]
+    fn a_named_sender_does_not_open_the_group_for_others() {
+        let policy = waiver_policy(Waiver::Senders(vec!["telegram:999".to_string()]));
+        let event = platform_event(group("-100"), "just chatting");
+
+        assert_eq!(policy.decide(&event), Admission::Denied);
+        assert!(policy.chat_admitted(&event));
+    }
+
+    #[test]
+    fn an_everyone_waiver_opens_the_whole_group() {
+        let policy = waiver_policy(Waiver::Everyone);
+        let event = platform_event(group("-100"), "just chatting");
+
+        assert_eq!(policy.decide(&event), Admission::Granted);
+    }
+
+    #[test]
+    fn the_deny_list_outranks_the_waiver() {
+        let mut policy = waiver_policy(Waiver::Everyone);
+        policy.groups[0].deny = vec!["telegram:0".to_string()];
+        let event = platform_event(group("-100"), "just chatting");
+
+        assert_eq!(policy.decide(&event), Admission::Denied);
+        assert!(!policy.chat_admitted(&event));
+    }
+
+    #[test]
+    fn an_unlisted_group_cell_admits_an_unaddressed_message() {
+        let policy = AccessPolicy {
+            unlisted: UnlistedAccess {
+                addressed: Waiver::Nobody,
+                unaddressed: Waiver::Senders(vec!["telegram:0".to_string()]),
+            },
+            ..Default::default()
+        };
+        let event = platform_event(group("-100"), "just chatting");
+
+        assert_eq!(policy.decide(&event), Admission::Granted);
+        assert!(policy.chat_admitted(&event));
+    }
+
+    #[test]
+    fn an_unlisted_group_cell_admits_an_addressed_message() {
+        let policy = AccessPolicy {
+            unlisted: UnlistedAccess {
+                addressed: Waiver::Everyone,
+                unaddressed: Waiver::Nobody,
+            },
+            ..Default::default()
+        };
+        let event = mentioning_bot(platform_event(group("-100"), "@weftic_bot hi"));
+
+        assert_eq!(policy.decide(&event), Admission::Granted);
+        assert!(policy.chat_admitted(&event));
+    }
+
+    #[test]
+    fn an_unlisted_group_without_a_matching_cell_denies_a_mention() {
+        let event = mentioning_bot(platform_event(group("-100"), "@weftic_bot hi"));
+
+        assert_eq!(AccessPolicy::default().decide(&event), Admission::Denied);
+    }
+
+    #[test]
+    fn a_waived_message_is_granted_before_the_soft_layer() {
+        let policy = waiver_policy(Waiver::Senders(vec!["telegram:0".to_string()]));
+        let event = platform_event(group("-100"), "just chatting");
+
+        assert_eq!(
+            policy.decide_with(
+                &event,
+                Some(SoftTrigger {
+                    names: &[],
+                    watch: true,
+                    followup: false,
+                    heuristic: false
+                })
+            ),
+            Admission::Granted
+        );
     }
 }

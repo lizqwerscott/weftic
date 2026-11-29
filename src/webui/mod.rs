@@ -62,6 +62,16 @@ impl ApiError {
         }
     }
 
+    /// The change conflicts with the current state, e.g. deleting a rule the
+    /// config file declares.
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            error: "conflict",
+            message: message.into(),
+        }
+    }
+
     pub fn internal(error: anyhow::Error) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -988,7 +998,7 @@ mod tests {
 
         let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
         let access = Arc::new(AccessStore::new(AccessPolicy::default()));
-        let app = router(db, media_store(), access.clone(), "secret-token");
+        let app = router(db.clone(), media_store(), access.clone(), "secret-token");
 
         let response = post_json(
             app.clone(),
@@ -998,6 +1008,7 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = body_json(response).await;
+        assert_eq!(body["rule"]["source"], "ui");
         let id = body["rule"]["id"].as_i64().expect("rule id");
         assert_eq!(access.policy().dm_allow, vec!["telegram:123".to_string()]);
 
@@ -1010,6 +1021,18 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let (_, listing) = get_json(app.clone(), "/api/access").await;
         assert_eq!(listing["rules"].as_array().expect("rules").len(), 1);
+        assert_eq!(listing["policy"]["unlisted"]["addressed"], "ignore");
+
+        // A cell is a row too: adding one moves the live gate at once.
+        let response = post_json(
+            app.clone(),
+            "/api/access/rules",
+            r#"{"kind":"waive_addressed","subject":"*","actor":"*"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (_, listing) = get_json(app.clone(), "/api/access").await;
+        assert_eq!(listing["policy"]["unlisted"]["addressed"], "allow");
 
         let response = post_json(
             app.clone(),
@@ -1039,6 +1062,32 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let body = body_json(response).await;
         assert_eq!(body["message"], format!("access rule {id} not found"));
+
+        // A row `[access]` declares shows up but cannot be deleted here.
+        db.reconcile_access_rules(&AccessPolicy {
+            dm_allow: vec!["telegram:777".to_string()],
+            ..Default::default()
+        })
+        .await
+        .expect("reconcile");
+        let (_, listing) = get_json(app.clone(), "/api/access").await;
+        let locked = listing["rules"]
+            .as_array()
+            .expect("rules")
+            .iter()
+            .find(|rule| rule["subject"] == "telegram:777")
+            .expect("config rule");
+        assert_eq!(locked["source"], "config");
+        let locked_id = locked["id"].as_i64().expect("locked id");
+        let response = delete_json(app.clone(), &format!("/api/access/rules/{locked_id}")).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = body_json(response).await;
+        assert_eq!(
+            body["message"],
+            format!(
+                "access rule {locked_id} comes from the config file; edit [access] and restart"
+            )
+        );
     }
 
     #[tokio::test]
