@@ -1022,7 +1022,7 @@ pub async fn trajectory(
     }
     let session_key = SessionKey::from(key.as_str());
 
-    let Some(row) = db
+    let Some(trace) = db
         .turn_trace(&session_key, idx)
         .await
         .map_err(ApiError::internal)?
@@ -1037,25 +1037,18 @@ pub async fn trajectory(
         })));
     };
 
-    let tools: Vec<Value> =
-        serde_json::from_str(row.tools_json.as_deref().unwrap_or_default()).unwrap_or_default();
-    let assembled: Vec<crate::llm::ChatMessage> =
-        serde_json::from_str(row.assembled_json.as_deref().unwrap_or_default()).unwrap_or_default();
-    let calls: Vec<crate::session::trace::CallTrace> =
-        serde_json::from_str(row.calls_json.as_deref().unwrap_or_default()).unwrap_or_default();
-
     Ok(Json(json!({
         "session_key": key,
         "turn_idx": idx,
         "partial": false,
         "partial_reason": null,
         "assembled": {
-            "system": row.system.unwrap_or_default(),
-            "carrier": row.carrier.unwrap_or_default(),
-            "tools": tools.iter().map(tool_view).collect::<Vec<_>>(),
-            "messages": assembled.iter().map(message_view).collect::<Vec<_>>(),
+            "system": trace.system,
+            "carrier": trace.carrier,
+            "tools": trace.tools.iter().map(tool_view).collect::<Vec<_>>(),
+            "messages": trace.assembled.iter().map(message_view).collect::<Vec<_>>(),
         },
-        "calls": calls.iter().map(call_view).collect::<Vec<_>>(),
+        "calls": trace.calls.iter().map(call_view).collect::<Vec<_>>(),
     })))
 }
 
