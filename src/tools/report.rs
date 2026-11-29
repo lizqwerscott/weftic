@@ -54,6 +54,10 @@ pub struct ReportArgs {
     /// Stable ids the router can recall: events, files, artifacts.
     #[serde(default)]
     pub refs: Vec<String>,
+    /// What you observed this turn: tool calls, service status, command
+    /// output. Evidence is shown to the router; it is not a delivered file.
+    #[serde(default)]
+    pub evidence: Vec<String>,
 }
 
 fn default_intent() -> String {
@@ -80,7 +84,9 @@ impl Tool for ReportTool {
          when the work is long and the person would otherwise believe nothing \
          is happening, but remember progress releases nothing and the person is \
          still waiting for a result. Use refs for anything you produced so it \
-         can be recalled."
+         can be recalled; a Ticket that expects an image is rejected as done \
+         when refs is empty, so report blocked instead of inventing success. \
+         Use evidence for what you observed, not for files you produced."
     }
 
     fn parameters(&self) -> Value {
@@ -89,7 +95,8 @@ impl Tool for ReportTool {
             "properties": {
                 "intent": {"type": "string", "enum": ["done", "blocked", "progress"], "default": "done"},
                 "digest": {"type": "string", "description": "one or two sentences: the outcome for done/blocked, what you are doing and what is left for progress"},
-                "refs": {"type": "array", "items": {"type": "string"}, "description": "stable ids of produced artifacts"}
+                "refs": {"type": "array", "items": {"type": "string"}, "description": "stable ids of produced artifacts"},
+                "evidence": {"type": "array", "items": {"type": "string"}, "description": "tool results or observations that support the digest"}
             },
             "required": ["digest"],
             "additionalProperties": false
@@ -112,7 +119,7 @@ impl Tool for ReportTool {
                     "blocked" => ReportState::Blocked,
                     _ => ReportState::Progress,
                 };
-                let meta = json!({ "refs": args.refs }).to_string();
+                let meta = json!({ "refs": args.refs, "evidence": args.evidence }).to_string();
                 let id = database
                     .report_from_session(
                         ctx.session_key.as_str(),

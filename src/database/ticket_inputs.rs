@@ -100,8 +100,9 @@ impl Database {
         .await
     }
 
-    /// The input this Assignment received most recently. A Worker reporting
-    /// through its active Assignment is answering that input's Trigger.
+    /// The Trigger input this Assignment received most recently. A Worker
+    /// reporting through its active Assignment is answering that input's
+    /// Trigger; non-trigger inputs such as a route note must not hide it.
     pub async fn latest_delivered_input(&self, assignment_id: &str) -> Result<Option<TicketInput>> {
         let assignment_id = assignment_id.to_string();
         self.read(move |conn| {
@@ -110,7 +111,7 @@ impl Database {
                     "SELECT id, ticket_id, kind, trigger_id, fanout_id, body, at,
                             read_at, delivered_to, delivered_at, meta
                        FROM ticket_inputs
-                      WHERE delivered_to = ?1
+                      WHERE delivered_to = ?1 AND trigger_id IS NOT NULL
                       ORDER BY delivered_at DESC, at DESC, id DESC
                       LIMIT 1",
                     [assignment_id],

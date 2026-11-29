@@ -106,6 +106,7 @@ pub(crate) const WORKER_TOOL_GROUPS: &[ToolGroup] = &[
     ToolGroup::Draw,
     ToolGroup::Skill,
     ToolGroup::Web,
+    ToolGroup::Diagnostics,
 ];
 
 /// How often one worker may tell the router it is still making progress.

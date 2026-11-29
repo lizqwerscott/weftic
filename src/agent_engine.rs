@@ -32,7 +32,6 @@ use genai::chat::{
 use tracing::{error, info, warn};
 
 use crate::channel::capabilities::ReplyMode;
-use crate::permissions::ToolGroup;
 use crate::tools::Tool;
 use crate::tools::ToolContext;
 use crate::tools::ToolRouter;
@@ -265,14 +264,10 @@ impl AgentEngine {
         self
     }
 
-    /// What this turn may promise about drawing: the endpoint answered, it did
-    /// not, or the question does not apply (no drawer in this process, or this
-    /// role may not draw at all -- then the prompt stays quiet, because a
-    /// member who asks for a picture needs "not allowed", not "not running").
-    fn draw_status(&self, groups: &[ToolGroup]) -> DrawStatus {
-        if !groups.contains(&ToolGroup::Draw) {
-            return DrawStatus::Off;
-        }
+    /// What the painter itself is doing. The catalog hides the draw tools when
+    /// it is not `Up`; the model reads the same state through `service_status`
+    /// instead of a prompt snapshot that would go stale between turns.
+    fn draw_service(&self) -> DrawStatus {
         match &self.draw {
             None => DrawStatus::Off,
             Some(health) if health.is_up() => DrawStatus::Up,
@@ -321,7 +316,7 @@ impl AgentEngine {
         now: Timestamp,
         inbox: Option<&SharedInbox>,
     ) -> Result<SessionTurn, TurnStartError> {
-        let draw = self.draw_status(session.groups());
+        let draw = self.draw_service();
         let mut router = self.tool_router.for_session(
             &visible_groups(session.groups(), draw),
             session.binding().capabilities.reply,
@@ -337,7 +332,6 @@ impl AgentEngine {
                 session.get_template(),
                 &router.get_tool_system_descriptions(),
                 session.binding().capabilities.markdown,
-                draw,
             )
             .map_err(|e| TurnStartError::Render(format!("{e:#}")))?;
 

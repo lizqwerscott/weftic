@@ -25,18 +25,7 @@ const MAX_CONTEXT_CHARS: usize = 8_000;
 /// them to attach the files with `message(files=[...])`; a path it never sees
 /// can never reach the user.
 fn report_refs(report: &crate::ticket::Report) -> Vec<String> {
-    serde_json::from_str::<serde_json::Value>(&report.meta)
-        .ok()
-        .and_then(|meta| {
-            meta.get("refs")
-                .and_then(|refs| refs.as_array())
-                .map(|refs| {
-                    refs.iter()
-                        .filter_map(|item| item.as_str().map(str::to_string))
-                        .collect()
-                })
-        })
-        .unwrap_or_default()
+    report.refs()
 }
 
 /// How the Router should read the event's intent. `explicit` means the sender
@@ -455,6 +444,7 @@ mod tests {
             scope: "chat:1".to_string(),
             origin_trigger_id: Some("m1".to_string()),
             initial_thread_id: Some("thread:reply:m1".to_string()),
+            goal: None,
             meta: String::new(),
         };
         let mandate = Mandate {

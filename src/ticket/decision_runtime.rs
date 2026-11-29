@@ -234,6 +234,12 @@ async fn dispatch(
                 input_id: format!("input:{}", root.id),
                 fanout_id: format!("fanout:{}", root.id),
                 body: root.text.clone().unwrap_or_default(),
+                expects: decision
+                    .mandate
+                    .as_ref()
+                    .map(|mandate| mandate.expects)
+                    .unwrap_or_default(),
+                note: decision.note.clone(),
                 now,
             },
             worker,

@@ -80,6 +80,35 @@ impl Report {
         }
     }
 
+    /// The files this report produced. They live in the report's `meta` JSON
+    /// so the Router can attach them and the Ticket runtime can refuse a
+    /// "done" report that promised an artifact but produced none.
+    pub fn refs(&self) -> Vec<String> {
+        self.meta_strings("refs")
+    }
+
+    /// What the Worker actually observed (tool results, service status,
+    /// command output). It is evidence for the Router, not a delivered file.
+    pub fn evidence(&self) -> Vec<String> {
+        self.meta_strings("evidence")
+    }
+
+    fn meta_strings(&self, key: &str) -> Vec<String> {
+        serde_json::from_str::<serde_json::Value>(&self.meta)
+            .ok()
+            .and_then(|meta| {
+                meta.get(key)
+                    .and_then(|items| items.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect()
+                    })
+            })
+            .unwrap_or_default()
+    }
+
     /// Whether the Router must see this report. `progress` is silent unless
     /// it carries an answer; every other state is visible. `waiting` is
     /// included so a user asking for status gets an answer.

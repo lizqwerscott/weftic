@@ -34,25 +34,16 @@ pub const MISSES_BEFORE_DOWN: u8 = 2;
 /// What the host can currently promise about drawing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawStatus {
-    /// The question does not apply: `[draw]` is closed, or this role may not
-    /// draw. The catalog has no drawing tool and the prompt stays quiet.
+    /// `[draw]` is closed, so there is no endpoint to ask. The catalog has no
+    /// drawing tool.
     Off,
-    /// The endpoint answered: the tools are part of the catalog.
+    /// The endpoint answered. Sessions allowed to draw get the tools.
     Up,
     /// `[draw]` is open but the endpoint does not answer: the tools are hidden.
     Down,
 }
 
 impl DrawStatus {
-    /// The name the prompt templates compare against (`draw == "up"`).
-    pub fn key(self) -> &'static str {
-        match self {
-            DrawStatus::Off => "off",
-            DrawStatus::Up => "up",
-            DrawStatus::Down => "down",
-        }
-    }
-
     pub fn is_up(self) -> bool {
         matches!(self, DrawStatus::Up)
     }

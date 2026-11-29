@@ -136,6 +136,15 @@ impl Database {
         self.read_pool.close();
     }
 
+    /// One round trip through the read pool, for diagnostics.
+    pub async fn ping(&self) -> Result<()> {
+        self.read(|conn| {
+            conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Run a closure on the single writer connection, returning its result.
     pub(crate) async fn write<F, T>(&self, f: F) -> Result<T>
     where

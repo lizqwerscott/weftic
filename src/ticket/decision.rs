@@ -12,6 +12,8 @@ use std::collections::BTreeSet;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 
+use crate::ticket::Deliverable;
+
 /// How an attach/dispatch decision names its Thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadChoice {
@@ -49,6 +51,8 @@ impl RouterAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MandateIntent {
     pub reason: Option<String>,
+    /// What the Ticket must produce before it can be reported done.
+    pub expects: Deliverable,
 }
 
 /// One decision. `text` is the model-authored reply for `message`; it is never
@@ -68,6 +72,10 @@ pub struct RouterDecision {
     /// request and starting/attaching work never covers an event twice.
     pub acknowledgement: Option<String>,
     pub mandate: Option<MandateIntent>,
+    /// Routing context the Router wants the Worker to see. It is not a plan or
+    /// acceptance criteria; it exists because a fresh Worker cannot see the
+    /// conversation the event came from.
+    pub note: Option<String>,
     pub reason: Option<String>,
 }
 
@@ -88,6 +96,7 @@ impl RouterDecision {
                 "text",
                 "acknowledgement",
                 "mandate",
+                "note",
                 "reason",
             ],
             "decision",
@@ -120,6 +129,7 @@ impl RouterDecision {
                 None | Some(Value::Null) => None,
                 Some(value) => Some(parse_mandate(value)?),
             },
+            note: optional_string(object, "note", "decision")?,
             reason: optional_string(object, "reason", "decision")?,
         };
         decision.validate()?;
@@ -233,6 +243,18 @@ impl RouterDecision {
             }
             if acknowledgement.chars().count() > 1_000 {
                 bail!("{what} decision acknowledgement must be at most 1000 characters");
+            }
+        }
+
+        if let Some(note) = &self.note {
+            if self.action != RouterAction::Dispatch {
+                bail!("{what} decision cannot carry a note");
+            }
+            if note.trim().is_empty() {
+                bail!("dispatch decision cannot carry an empty note");
+            }
+            if note.chars().count() > 30 {
+                bail!("dispatch note must be at most 30 characters");
             }
         }
 
@@ -367,8 +389,14 @@ fn parse_mandate(value: &Value) -> Result<MandateIntent> {
     let object = value
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("decision.mandate must be a JSON object"))?;
+    let expects = match object.get("expects") {
+        None | Some(Value::Null) => Deliverable::None,
+        Some(Value::String(raw)) => Deliverable::parse(raw)?,
+        Some(_) => bail!("decision.mandate.expects must be a string"),
+    };
     Ok(MandateIntent {
         reason: optional_string(object, "reason", "decision.mandate")?,
+        expects,
     })
 }
 
@@ -480,6 +508,51 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "decision.acknowledgement must not be empty"
+        );
+    }
+
+    #[test]
+    fn a_dispatch_note_is_short_routing_context() {
+        let set = DecisionSet::parse(
+            r#"{"decisions":[{"action":"dispatch","thread":{"mode":"new"},"event_ids":["m1"],"mandate":{},"note":"接着上一张画"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(set.decisions[0].note.as_deref(), Some("接着上一张画"));
+
+        let error = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","event_ids":["m1"],"text":"hi","note":"x"}]}"#,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "message decision cannot carry a note");
+
+        let error = DecisionSet::parse(
+            r#"{"decisions":[{"action":"dispatch","thread":{"mode":"new"},"event_ids":["m1"],"mandate":{},"note":"1234567890123456789012345678901"}]}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "dispatch note must be at most 30 characters"
+        );
+    }
+
+    #[test]
+    fn a_dispatch_declares_the_expected_artifact() {
+        let set = DecisionSet::parse(
+            r#"{"decisions":[{"action":"dispatch","thread":{"mode":"new"},"event_ids":["m1"],"mandate":{"reason":"draw it","expects":"image"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            set.decisions[0].mandate.as_ref().unwrap().expects,
+            Deliverable::Image
+        );
+
+        let error = DecisionSet::parse(
+            r#"{"decisions":[{"action":"dispatch","thread":{"mode":"new"},"event_ids":["m1"],"mandate":{"expects":"video"}}]}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unknown deliverable video; use none, image, text, or code"
         );
     }
 

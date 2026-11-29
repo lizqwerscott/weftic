@@ -35,6 +35,8 @@ pub enum ToolGroup {
     Skill,
     /// The model's web tools: `web_search` and `web_fetch`.
     Web,
+    /// Read-only local service probes: `service_status`.
+    Diagnostics,
     /// Host-level escape hatch: admin_bash, only when [admin].enabled.
     Admin,
 }
@@ -52,6 +54,7 @@ pub fn allowed_groups(mode: Mode, role: Role) -> Vec<ToolGroup> {
                 ToolGroup::Draw,
                 ToolGroup::Skill,
                 ToolGroup::Web,
+                ToolGroup::Diagnostics,
             ],
         },
     }
@@ -108,6 +111,7 @@ mod tests {
                 ToolGroup::Draw,
                 ToolGroup::Skill,
                 ToolGroup::Web,
+                ToolGroup::Diagnostics,
             ]
         );
     }

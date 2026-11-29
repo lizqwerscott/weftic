@@ -145,7 +145,7 @@ impl DecisionMaker for AgentDecisionMaker {
                 // Media rides along with the read-only tools: an event body
                 // keeps `[media: media://…]` handles, and `read_media` is the
                 // only way the Router can see what the attachment shows.
-                groups: vec![ToolGroup::Router, ToolGroup::Media],
+                groups: vec![ToolGroup::Router, ToolGroup::Media, ToolGroup::Diagnostics],
                 speaker: false,
                 outbound: None,
                 extra_tools,

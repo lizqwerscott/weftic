@@ -326,6 +326,7 @@ mod tests {
             text: None,
             acknowledgement: None,
             mandate: None,
+            note: None,
             reason: Some("chatter".to_string()),
         }
     }

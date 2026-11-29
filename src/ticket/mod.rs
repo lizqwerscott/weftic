@@ -69,8 +69,8 @@ pub use router_service::{
 pub use subscription::{InputPolicy, Subscription, SubscriptionMode};
 pub use thread::{Thread, ThreadKind, reply_chain_id, source_thread_id};
 pub use ticket_model::{
-    Follow, FollowOutcome, Mandate, MandateStrength, Ticket, TicketDraft, TicketEnd, TicketKind,
-    TicketOutcome, TicketService, TicketTarget, TicketTargetDraft,
+    Deliverable, Follow, FollowOutcome, Mandate, MandateStrength, Ticket, TicketDraft, TicketEnd,
+    TicketGoal, TicketKind, TicketOutcome, TicketService, TicketTarget, TicketTargetDraft,
 };
 pub use trigger::{MessageDirection, MessageRef, Trigger, TriggerDraft, TriggerKind};
 pub use worker::{Assignment, AssignmentState, Worker, WorkerKind, WorkerLifecycle};

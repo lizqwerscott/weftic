@@ -5,6 +5,7 @@
 //! lifecycle rules can be tested without a database or a Router.
 
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 
 use super::report::{Report, ReportState};
 use super::subscription::Subscription;
@@ -92,6 +93,72 @@ pub struct Mandate {
     pub expires_at: Option<i64>,
 }
 
+/// The shape of the deliverable a Ticket promises. It is part of the
+/// immutable goal, so a Worker cannot silently redefine "done" as "explained
+/// why it is not done".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Deliverable {
+    /// No artifact is required; a text answer is enough.
+    #[default]
+    None,
+    Image,
+    Text,
+    Code,
+}
+
+impl Deliverable {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Image => "image",
+            Self::Text => "text",
+            Self::Code => "code",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "none" => Ok(Self::None),
+            "image" => Ok(Self::Image),
+            "text" => Ok(Self::Text),
+            "code" => Ok(Self::Code),
+            other => bail!("unknown deliverable {other}; use none, image, text, or code"),
+        }
+    }
+}
+
+/// The immutable request a Ticket was created for.
+///
+/// Follow-up inputs may add detail, but they never replace this text. Storing
+/// it separately from the first `TicketInput` is what lets a fresh Worker see
+/// "draw a mechanical girl" even when the Router dispatched a later one-word
+/// message such as "try again".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketGoal {
+    pub text: String,
+    pub source_trigger_id: Option<String>,
+    #[serde(default)]
+    pub expects: Deliverable,
+    pub created_at: i64,
+}
+
+impl TicketGoal {
+    pub fn new(
+        text: impl Into<String>,
+        source_trigger_id: Option<String>,
+        expects: Deliverable,
+        created_at: i64,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            source_trigger_id,
+            expects,
+            created_at,
+        }
+    }
+}
+
 /// The fields needed to create a Ticket. Runtime state (Mandate / targets)
 /// is attached by [`TicketService::create`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +170,9 @@ pub struct TicketDraft {
     pub origin_trigger_id: Option<String>,
     /// Required for a conversation Ticket and forbidden for automation.
     pub initial_thread_id: Option<String>,
+    /// The request this Ticket exists to satisfy. It is written once and
+    /// never updated by attach or by a later save.
+    pub goal: Option<TicketGoal>,
     pub meta: String,
 }
 
@@ -120,6 +190,7 @@ impl TicketDraft {
             scope: scope.into(),
             origin_trigger_id: None,
             initial_thread_id: None,
+            goal: None,
             meta: "{}".to_string(),
         }
     }
@@ -214,6 +285,9 @@ pub struct Ticket {
     pub scope: String,
     pub origin_trigger_id: Option<String>,
     pub origin_thread_id: Option<String>,
+    /// The immutable request this Ticket was opened for. `None` only for
+    /// Tickets created before goals existed.
+    pub goal: Option<TicketGoal>,
     pub mandate: Mandate,
     pub targets: Vec<TicketTarget>,
     pub subscriptions: Vec<Subscription>,
@@ -361,6 +435,7 @@ impl TicketService {
             scope: draft.scope,
             origin_trigger_id: draft.origin_trigger_id,
             origin_thread_id: draft.initial_thread_id,
+            goal: draft.goal,
             mandate,
             subscriptions,
             targets: vec![target],

@@ -22,6 +22,7 @@ use weftic::system_prompt::SystemPromptManager;
 use weftic::tools::ToolRouter;
 use weftic::tools::draw::{DrawImageTool, EditImageTool, ImageJobTool};
 use weftic::tools::report::ReportTool;
+use weftic::tools::service_status::ServiceStatusTool;
 use weftic::tools::skill::SkillTool;
 use weftic::tools::ticket_cron::TicketCronTool;
 use weftic::tools::web::{WebClient, WebFetchTool, WebSearchTool};
@@ -223,6 +224,12 @@ async fn main() -> Result<()> {
         ))?;
         tool_router.register(ImageJobTool::new(handle.clone()))?;
     }
+    // The probe is registered even with [draw] closed: the tool then says the
+    // capability is disabled, which is different from a painter that stopped.
+    let draw_probe = drawing
+        .as_ref()
+        .map(|(_, _, _, health)| (health.clone(), config.draw.base_url.clone()));
+    tool_router.register(ServiceStatusTool::new(draw_probe))?;
     if !skills.is_empty() {
         tool_router.register(SkillTool::new(skills.clone()))?;
     }

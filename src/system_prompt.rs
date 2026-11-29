@@ -4,7 +4,6 @@ use anyhow::{Context, Result, anyhow};
 use minijinja::{Environment, context};
 
 use crate::config::system_prompt::SystemPromptConfig;
-use crate::draw::health::DrawStatus;
 
 pub struct SystemPromptManager {
     env: Environment<'static>,
@@ -79,16 +78,10 @@ impl SystemPromptManager {
         self
     }
 
-    /// Render one turn's prompt. `draw` is what the host can promise about the
-    /// painter right now: templates use it to stop advertising tools that are
-    /// about to be filtered out of the catalog.
-    pub fn render(
-        &self,
-        name: &str,
-        tools: &[String],
-        markdown: bool,
-        draw: DrawStatus,
-    ) -> Result<String> {
+    /// Render one turn's prompt. The catalog and the chat history are the only
+    /// inputs; a service's state is queried by the model through the
+    /// `service_status` tool instead of being frozen into the prompt.
+    pub fn render(&self, name: &str, tools: &[String], markdown: bool) -> Result<String> {
         let prompt_template = self.env.get_template(name)?;
 
         let tool_description = tools.join("\n\n");
@@ -98,7 +91,6 @@ impl SystemPromptManager {
             tool_description => tool_description,
             skills => self.skills.as_str(),
             markdown => markdown,
-            draw => draw.key(),
         })?;
 
         Ok(prompt)
@@ -139,59 +131,49 @@ mod tests {
             character_path: std::path::PathBuf::from("./characters/default.md"),
         };
         let manager = SystemPromptManager::new(&config, ["ticket_router".to_string()]).unwrap();
-        let prompt = manager
-            .render("ticket_router", &[], false, DrawStatus::Up)
-            .unwrap();
+        let prompt = manager.render("ticket_router", &[], false).unwrap();
         assert!(prompt.contains("finish_batch"), "{prompt}");
         assert!(prompt.contains("read_ticket"), "{prompt}");
-        // Drawing is a worker job: the router has no draw tool, so the prompt
-        // must send image requests to a worker instead of answering in chat.
-        assert!(prompt.contains("dispatch 给 Worker"), "{prompt}");
+        assert!(prompt.contains("service_status"), "{prompt}");
+        assert!(prompt.contains("\"expects\":\"image\""), "{prompt}");
         assert!(prompt.contains("draw_image"), "{prompt}");
         assert!(!prompt.contains("\"decisions\""), "{prompt}");
     }
 
     #[test]
-    fn a_dead_painter_stops_the_router_from_dispatching_a_drawing() {
+    fn the_ticket_router_asks_the_service_instead_of_assuming_it() {
         let config = SystemPromptConfig {
             character_path: std::path::PathBuf::from("./characters/default.md"),
         };
         let manager = SystemPromptManager::new(&config, ["ticket_router".to_string()]).unwrap();
-        let prompt = manager
-            .render("ticket_router", &[], false, DrawStatus::Down)
-            .unwrap();
-        // The dispatch instruction is replaced, not merely annotated: a router
-        // that still dispatches sends the job into a hole.
-        assert!(!prompt.contains("dispatch 给 Worker"), "{prompt}");
-        assert!(prompt.contains("**不要 dispatch**"), "{prompt}");
-        assert!(prompt.contains("服务没开"), "{prompt}");
+        let prompt = manager.render("ticket_router", &[], false).unwrap();
+        assert!(prompt.contains("服务健康是**执行事实**"), "{prompt}");
+        assert!(
+            prompt.contains("不要因为历史对话或本轮查到 `down` / `disabled` 就拒绝 dispatch"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("一律 dispatch"), "{prompt}");
+        assert!(prompt.contains("report blocked 并带证据"), "{prompt}");
+        assert!(!prompt.contains("都**不要 dispatch**"), "{prompt}");
+        assert!(
+            !prompt.contains("画图服务（ComfyUI）现在没响应"),
+            "{prompt}"
+        );
     }
 
     #[test]
-    fn the_shared_base_warns_about_a_dead_painter_only_when_it_is_down() {
+    fn the_shared_base_points_at_the_service_tool_instead_of_a_snapshot() {
         let config = SystemPromptConfig {
             character_path: std::path::PathBuf::from("./characters/default.md"),
         };
         let manager = SystemPromptManager::new(&config, ["telegram_direct".to_string()]).unwrap();
-
-        let up = manager
-            .render("telegram_direct", &[], false, DrawStatus::Up)
-            .unwrap();
-        assert!(!up.contains("画图服务"), "{up}");
-
-        let down = manager
-            .render("telegram_direct", &[], false, DrawStatus::Down)
-            .unwrap();
-        assert!(down.contains("画图服务（ComfyUI）现在没有响应"), "{down}");
-        assert!(down.contains("draw_image"), "{down}");
-
-        // `off` is the quiet state: no drawer in this process, or a role that
-        // may not draw. Warning a member about a service they can never use
-        // would answer the wrong question.
-        let off = manager
-            .render("telegram_direct", &[], false, DrawStatus::Off)
-            .unwrap();
-        assert!(!off.contains("画图服务"), "{off}");
+        let prompt = manager.render("telegram_direct", &[], false).unwrap();
+        assert!(prompt.contains("service_status"), "{prompt}");
+        assert!(prompt.contains("不要凭历史对话"), "{prompt}");
+        assert!(
+            !prompt.contains("画图服务（ComfyUI）现在没有响应"),
+            "{prompt}"
+        );
     }
 
     #[test]
@@ -205,12 +187,8 @@ mod tests {
         )
         .unwrap();
 
-        let group = manager
-            .render("telegram_group", &[], false, DrawStatus::Off)
-            .unwrap();
-        let direct = manager
-            .render("telegram_direct", &[], false, DrawStatus::Off)
-            .unwrap();
+        let group = manager.render("telegram_group", &[], false).unwrap();
+        let direct = manager.render("telegram_direct", &[], false).unwrap();
 
         assert!(group.contains("群聊"), "{group}");
         assert!(direct.contains("私聊"), "{direct}");
@@ -228,7 +206,7 @@ mod tests {
 
         let without = SystemPromptManager::new(&config, ["telegram_direct".to_string()])
             .unwrap()
-            .render("telegram_direct", &[], false, DrawStatus::Off)
+            .render("telegram_direct", &[], false)
             .unwrap();
         assert!(!without.contains("## 技能"), "{without}");
 
@@ -244,7 +222,7 @@ mod tests {
         let with = SystemPromptManager::new(&config, ["telegram_direct".to_string()])
             .unwrap()
             .with_skills(&catalog)
-            .render("telegram_direct", &[], false, DrawStatus::Off)
+            .render("telegram_direct", &[], false)
             .unwrap();
 
         assert!(with.contains("## 技能"), "{with}");

@@ -20,7 +20,9 @@ use crate::event::Timestamp;
 use crate::output::{NullSink, OutputSink};
 use crate::permissions::{Mode, Role};
 use crate::session::{ChannelBinding, Session, SessionSpec};
-use crate::ticket::{Assignment, Report, ReportState, Ticket, TicketInput, Worker};
+use crate::ticket::{
+    Assignment, Report, ReportState, Ticket, TicketInput, TicketInputKind, Worker,
+};
 use crate::worker::WORKER_TOOL_GROUPS;
 use crate::workspace::{Room, WorkspaceResolver};
 
@@ -274,18 +276,72 @@ impl TicketWorkerService {
 
 fn render_worker_inputs(ticket: &Ticket, inputs: &[TicketInput]) -> String {
     let mut prompt = format!(
-        "Ticket {} — {}\nScope: {}\nKind: {}\n\nYou are the worker assigned to this Ticket. Do the work the inputs ask for. You cannot message the user directly; when the work is done or blocked, call report with the outcome.\n",
+        "Ticket {} — {}\nScope: {}\nKind: {}\n\nYou are the worker assigned to this Ticket. Do the work the goal and inputs ask for. You cannot message the user directly; when the work is done or blocked, call report with the outcome.\n",
         ticket.id,
         ticket.title,
         ticket.scope,
         ticket.kind.as_str(),
     );
-    for input in inputs {
-        prompt.push_str(&format!(
-            "\n## Input {} at {}\n{}\n",
-            input.id, input.at, input.body
-        ));
+    if let Some(goal) = &ticket.goal {
+        prompt.push_str("\n## 工单目标（不可变）\n");
+        prompt.push_str(&goal.text);
+        prompt.push('\n');
+        prompt.push_str(&format!("交付形态: {}\n", goal.expects.as_str()));
+        if let Some(source) = goal.source_trigger_id.as_deref() {
+            prompt.push_str(&format!("来源事件: {source}\n"));
+        }
+        prompt.push_str("这是本票的固定目标；下面的输入只补充它，不替换它。\n");
     }
+
+    prompt.push_str("\n## 本次输入\n");
+    let goal_source = ticket
+        .goal
+        .as_ref()
+        .and_then(|goal| goal.source_trigger_id.as_deref());
+    let mut wrote = false;
+    for input in inputs {
+        if matches!(input.kind, TicketInputKind::Note) {
+            continue;
+        }
+        // The dispatch input repeats the goal verbatim; keeping it here would
+        // make a fresh Worker read the same sentence twice.
+        if goal_source.is_some_and(|source| input.trigger_id.as_deref() == Some(source)) {
+            continue;
+        }
+        let heading = match input.kind {
+            TicketInputKind::Trigger => "Follow-up trigger",
+            TicketInputKind::Text => "Follow-up",
+            TicketInputKind::Resumed => "Resumed",
+            TicketInputKind::PolicyChanged => "Policy change",
+            TicketInputKind::Note => continue,
+        };
+        prompt.push_str(&format!(
+            "\n### {} {} at {}\n{}\n",
+            heading, input.id, input.at, input.body
+        ));
+        wrote = true;
+    }
+    if !wrote {
+        prompt.push_str("（没有新增输入；工单目标就是全部需求。）\n");
+    }
+
+    let notes: Vec<&TicketInput> = inputs
+        .iter()
+        .filter(|input| matches!(input.kind, TicketInputKind::Note))
+        .collect();
+    if !notes.is_empty() {
+        prompt.push_str("\n## 路由备注（背景，不是需求）\n");
+        for note in notes {
+            prompt.push_str(&format!(
+                "\n### Route note {} at {}\n{}\n",
+                note.id, note.at, note.body
+            ));
+        }
+    }
+
+    prompt.push_str(
+        "\nWhen you report done, put every produced file in refs. If the goal says 交付形态: image, a done report with empty refs is rejected: produce the image, or report blocked with the concrete reason instead of claiming the link works.\n",
+    );
     prompt
 }
 
@@ -295,8 +351,8 @@ mod tests {
 
     use super::*;
     use crate::ticket::{
-        Mandate, MandateStrength, ReportState, TicketDraft, TicketKind, TicketService,
-        TicketTargetDraft, WorkerKind,
+        Deliverable, Mandate, MandateStrength, ReportState, TicketDraft, TicketGoal, TicketInput,
+        TicketInputKind, TicketKind, TicketService, TicketTargetDraft, WorkerKind,
     };
 
     struct FakeRunner {
@@ -451,5 +507,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(service.run_once(100).await.unwrap(), 0);
+    }
+
+    #[test]
+    fn a_short_follow_up_is_read_after_the_immutable_goal() {
+        let mut draft = TicketDraft::new("t1", "Draw", TicketKind::Conversation, "chat:1");
+        draft.initial_thread_id = Some("th-1".to_string());
+        draft.goal = Some(TicketGoal::new(
+            "画一张机械动力娘",
+            Some("tr1".to_string()),
+            Deliverable::Image,
+            10,
+        ));
+        let ticket = TicketService::create(
+            draft,
+            Mandate {
+                id: "m1".to_string(),
+                ticket_id: "t1".to_string(),
+                actor: "owner".to_string(),
+                source: "telegram".to_string(),
+                basis_trigger_id: None,
+                scope: "chat:1".to_string(),
+                strength: MandateStrength::Explicit,
+                policy_version: "v1".to_string(),
+                created_at: 10,
+                expires_at: None,
+            },
+            TicketTargetDraft {
+                id: "tt1".to_string(),
+                conversation_id: "c-1".to_string(),
+                platform_thread_id: None,
+            },
+            20,
+        )
+        .unwrap();
+        let inputs = vec![
+            TicketInput::trigger("in1", "t1", "tr1", "f1", "画一张机械动力娘", 20).unwrap(),
+            TicketInput::new("in2", "t1", TicketInputKind::Text, "现在试一试", 30).unwrap(),
+            TicketInput::new("note1", "t1", TicketInputKind::Note, "接着上一张", 31).unwrap(),
+        ];
+
+        let text = render_worker_inputs(&ticket, &inputs);
+        let goal_at = text.find("## 工单目标（不可变）").unwrap();
+        let inputs_at = text.find("## 本次输入").unwrap();
+        let note_at = text.find("## 路由备注").unwrap();
+        assert!(goal_at < inputs_at, "{text}");
+        assert!(inputs_at < note_at, "{text}");
+        assert!(text.contains("交付形态: image"), "{text}");
+        // The dispatch input repeats the goal; it is not shown twice.
+        assert_eq!(text.matches("画一张机械动力娘").count(), 1, "{text}");
+        assert!(text.contains("现在试一试"), "{text}");
+        assert!(text.contains("接着上一张"), "{text}");
     }
 }

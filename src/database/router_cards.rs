@@ -223,6 +223,7 @@ mod tests {
                 scope: "chat:1".to_string(),
                 origin_trigger_id: None,
                 initial_thread_id: Some("th-1".to_string()),
+                goal: None,
                 meta: String::new(),
             },
             Mandate {

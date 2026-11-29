@@ -19,8 +19,8 @@ use tokio::sync::Mutex;
 use crate::database::Database;
 use crate::permissions::ToolGroup;
 use crate::ticket::{
-    AppliedBatch, DecisionFailure, MandateIntent, RouterBatch, RouterDecision, RouterOutbound,
-    ThreadChoice,
+    AppliedBatch, DecisionFailure, Deliverable, MandateIntent, RouterBatch, RouterDecision,
+    RouterOutbound, ThreadChoice,
     decision::RouterAction,
     decision_runtime::{apply_decision, next_batch_id, plan_message_target, send_file_and_record},
 };
@@ -387,6 +387,8 @@ impl ThreadArgs {
 struct MandateArgs {
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    expects: Deliverable,
 }
 
 #[derive(Deserialize)]
@@ -466,6 +468,7 @@ impl Tool for MessageAction {
                     text: Some(args.text),
                     acknowledgement: None,
                     mandate: None,
+                    note: None,
                     reason: args.reason,
                 })
                 .await?;
@@ -546,6 +549,7 @@ impl Tool for AttachAction {
                     text: None,
                     acknowledgement: args.acknowledgement,
                     mandate: None,
+                    note: None,
                     reason: args.reason,
                 },
             )
@@ -562,6 +566,9 @@ struct DispatchArgs {
     mandate: MandateArgs,
     #[serde(default)]
     acknowledgement: Option<String>,
+    /// Short routing context the fresh Worker will see. This is not the plan.
+    #[serde(default)]
+    note: Option<String>,
     #[serde(default)]
     reason: Option<String>,
 }
@@ -580,7 +587,7 @@ impl Tool for DispatchAction {
     }
 
     fn system_description(&self) -> &str {
-        "dispatch needs thread and mandate; acknowledgement is the optional user-visible confirmation sent after the Ticket exists."
+        "dispatch needs thread and mandate; acknowledgement is the optional user-visible confirmation sent after the Ticket exists. mandate.expects says what the Ticket must produce (none, image, text, code), and an image Ticket cannot be reported done without a file in report refs. note is a short piece of routing context (at most 30 characters) that the Worker can see; mandate.reason is audit-only and never reaches the Worker."
     }
 
     fn parameters(&self) -> Value {
@@ -600,10 +607,23 @@ impl Tool for DispatchAction {
                 },
                 "mandate": {
                     "type": "object",
-                    "properties": {"reason": {"type": "string"}},
+                    "properties": {
+                        "reason": {"type": "string"},
+                        "expects": {
+                            "type": "string",
+                            "enum": ["none", "image", "text", "code"],
+                            "default": "none",
+                            "description": "What the finished Ticket must produce; image requires an artifact in the done report."
+                        }
+                    },
                     "additionalProperties": false
                 },
                 "acknowledgement": {"type": "string"},
+                "note": {
+                    "type": "string",
+                    "maxLength": 30,
+                    "description": "Routing context for the fresh Worker (at most 30 characters). Not a plan or acceptance criteria."
+                },
                 "reason": {"type": "string"}
             },
             "required": ["event_ids", "thread", "mandate"],
@@ -627,7 +647,9 @@ impl Tool for DispatchAction {
                     acknowledgement: args.acknowledgement,
                     mandate: Some(MandateIntent {
                         reason: args.mandate.reason,
+                        expects: args.mandate.expects,
                     }),
+                    note: args.note,
                     reason: args.reason,
                 },
             )
@@ -691,6 +713,7 @@ impl Tool for IgnoreAction {
                     text: None,
                     acknowledgement: None,
                     mandate: None,
+                    note: None,
                     reason: args.reason,
                 },
             )
@@ -755,6 +778,7 @@ impl Tool for ReplyTicketAction {
                     text: Some(args.text),
                     acknowledgement: None,
                     mandate: None,
+                    note: None,
                     reason: args.reason,
                 },
             )

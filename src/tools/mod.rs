@@ -24,6 +24,7 @@ pub mod resume;
 pub mod router_read;
 pub mod scope_access;
 pub mod send_file;
+pub mod service_status;
 pub mod skill;
 pub mod ticket_cron;
 pub mod watch;

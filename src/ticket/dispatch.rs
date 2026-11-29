@@ -17,8 +17,8 @@ use crate::database::ticket_workers::{load_worker, save_assignment, save_worker}
 use crate::database::tickets::{save_ticket_graph, ticket_by_origin_trigger};
 use crate::ticket::ingest::message_ref_id;
 use crate::ticket::{
-    Mandate, Thread, Ticket, TicketDraft, TicketInput, TicketKind, TicketService,
-    TicketTargetDraft, Worker, reply_chain_id,
+    Deliverable, Mandate, Thread, Ticket, TicketDraft, TicketGoal, TicketInput, TicketInputKind,
+    TicketKind, TicketService, TicketTargetDraft, Worker, reply_chain_id,
 };
 
 /// Whether `dispatch` starts a new Thread or attaches to an existing one.
@@ -41,6 +41,12 @@ pub struct DispatchRequest {
     pub input_id: String,
     pub fanout_id: String,
     pub body: String,
+    /// The artifact the finished Ticket must produce. It becomes part of the
+    /// immutable goal and is checked when the Worker reports done.
+    pub expects: Deliverable,
+    /// Optional short routing context for the fresh Worker. Persisted as a
+    /// TicketInput of kind `note`, not as part of the Mandate.
+    pub note: Option<String>,
     pub now: i64,
 }
 
@@ -180,6 +186,12 @@ fn dispatch_in_tx(
     );
     draft.origin_trigger_id = Some(trigger.id.clone());
     draft.initial_thread_id = Some(thread.id.clone());
+    draft.goal = Some(TicketGoal::new(
+        request.body.clone(),
+        Some(trigger.id.clone()),
+        request.expects,
+        request.now,
+    ));
     let ticket = TicketService::create(
         draft,
         request.mandate.clone(),
@@ -209,6 +221,19 @@ fn dispatch_in_tx(
     save_worker(tx, &worker)?;
     save_assignment(tx, &assignment)?;
     save_input(tx, &input)?;
+    if let Some(note) = request.note.as_deref() {
+        let note = note.trim();
+        if !note.is_empty() {
+            let note = TicketInput::new(
+                format!("input:note:{}", request.ticket_id),
+                &request.ticket_id,
+                TicketInputKind::Note,
+                note,
+                request.now + 1,
+            )?;
+            save_input(tx, &note)?;
+        }
+    }
     if !set_trigger_thread(tx, &trigger.id, &thread.id)? {
         bail!("dispatch trigger {} disappeared", trigger.id);
     }
@@ -252,6 +277,8 @@ mod tests {
             input_id: format!("i-{ticket_id}"),
             fanout_id: "f-1".to_string(),
             body: "please fix this".to_string(),
+            expects: Deliverable::Image,
+            note: None,
             now: 10,
         }
     }
@@ -305,6 +332,11 @@ mod tests {
             .await
             .unwrap();
 
+        let goal = ticket.goal.as_ref().unwrap();
+        assert_eq!(goal.text, "please fix this");
+        assert_eq!(goal.expects, Deliverable::Image);
+        assert_eq!(goal.source_trigger_id.as_deref(), Some("tr1"));
+
         let thread_id = reply_chain_id("tr1");
         assert_eq!(ticket.origin_thread_id.as_deref(), Some(thread_id.as_str()));
         assert_eq!(ticket.subscriptions.len(), 1);
@@ -329,6 +361,23 @@ mod tests {
             db.open_tickets_for_thread(&thread_id).await.unwrap().len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn a_note_reaches_the_worker_as_a_ticket_input() {
+        let db = setup(true).await;
+        let mut request = request("t1", DispatchThread::New);
+        request.note = Some("接着上一张图继续画".to_string());
+        let ticket = db.dispatch_trigger(request).await.unwrap();
+        let note = db
+            .load_ticket_input("input:note:t1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(note.ticket_id, ticket.id);
+        assert_eq!(note.kind, TicketInputKind::Note);
+        assert_eq!(note.body, "接着上一张图继续画");
+        assert_eq!(note.at, 11);
     }
 
     #[tokio::test]

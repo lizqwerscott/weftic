@@ -8,9 +8,10 @@ use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::database::Database;
+use crate::database::ticket_workers::ensure_column;
 use crate::ticket::{
     Follow, FollowOutcome, InputPolicy, Mandate, MandateStrength, Subscription, SubscriptionMode,
-    Ticket, TicketEnd, TicketKind, TicketOutcome, TicketTarget,
+    Ticket, TicketEnd, TicketGoal, TicketKind, TicketOutcome, TicketTarget,
 };
 
 impl Database {
@@ -30,6 +31,7 @@ impl Database {
                      ended_by          TEXT CHECK(ended_by IS NULL OR ended_by = 'executor'),
                      outcome           TEXT CHECK(outcome IS NULL OR outcome IN ('completed', 'merged', 'closed', 'dropped', 'failed')),
                      end_reason        TEXT,
+                     goal              TEXT,
                      meta              TEXT NOT NULL DEFAULT '{}',
                      CHECK (
                          (ended_at IS NULL AND ended_by IS NULL AND outcome IS NULL) OR
@@ -88,6 +90,9 @@ impl Database {
                  );
                  CREATE INDEX IF NOT EXISTS subscriptions_thread ON subscriptions(thread_id);"
             )?;
+            // Existing databases predate the immutable goal column. The
+            // alter is idempotent, so a fresh schema and an upgrade share it.
+            ensure_column(conn, "tickets", "goal", "TEXT")?;
             Ok(())
         })
         .await
@@ -388,12 +393,17 @@ pub(crate) fn save_ticket_graph(conn: &Connection, ticket: &Ticket) -> Result<()
         .ended
         .as_ref()
         .and_then(|ended| ended.reason.as_deref());
+    let goal = ticket
+        .goal
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
 
     conn.execute(
         "INSERT INTO tickets
              (id, title, kind, scope, origin_trigger_id, origin_thread_id,
-              created_at, updated_at, ended_at, ended_by, outcome, end_reason, meta)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+              created_at, updated_at, ended_at, ended_by, outcome, end_reason, goal, meta)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT(id) DO UPDATE SET
              title = excluded.title,
              kind = excluded.kind,
@@ -412,6 +422,8 @@ pub(crate) fn save_ticket_graph(conn: &Connection, ticket: &Ticket) -> Result<()
                             THEN excluded.outcome ELSE tickets.outcome END,
              end_reason = CASE WHEN tickets.ended_at IS NULL
                                THEN excluded.end_reason ELSE tickets.end_reason END,
+             -- goal is insert-only: a later save (attach, report, resume)
+             -- must not rewrite the request the Ticket was opened for.
              meta = excluded.meta",
         params![
             ticket.id,
@@ -426,6 +438,7 @@ pub(crate) fn save_ticket_graph(conn: &Connection, ticket: &Ticket) -> Result<()
             ended_by,
             outcome,
             end_reason,
+            goal,
             ticket.meta,
         ],
     )?;
@@ -526,6 +539,7 @@ struct TicketRow {
     ended_at: Option<i64>,
     outcome: Option<String>,
     end_reason: Option<String>,
+    goal: Option<String>,
     meta: String,
 }
 
@@ -533,7 +547,7 @@ pub(crate) fn load_ticket(conn: &Connection, id: &str) -> Result<Option<Ticket>>
     let row = conn
         .query_row(
             "SELECT id, title, kind, scope, origin_trigger_id, origin_thread_id,
-                    created_at, updated_at, ended_at, outcome, end_reason, meta
+                    created_at, updated_at, ended_at, outcome, end_reason, goal, meta
              FROM tickets WHERE id = ?1",
             [id],
             |row| {
@@ -549,7 +563,8 @@ pub(crate) fn load_ticket(conn: &Connection, id: &str) -> Result<Option<Ticket>>
                     ended_at: row.get(8)?,
                     outcome: row.get(9)?,
                     end_reason: row.get(10)?,
-                    meta: row.get(11)?,
+                    goal: row.get(11)?,
+                    meta: row.get(12)?,
                 })
             },
         )
@@ -559,6 +574,15 @@ pub(crate) fn load_ticket(conn: &Connection, id: &str) -> Result<Option<Ticket>>
     };
 
     let kind = parse_ticket_kind(&row.kind)?;
+    let goal = row
+        .goal
+        .as_deref()
+        .map(|raw| {
+            serde_json::from_str::<TicketGoal>(raw).map_err(|error| {
+                anyhow::anyhow!("ticket {} has invalid goal JSON: {error}", row.id)
+            })
+        })
+        .transpose()?;
     let ended = match (row.ended_at, row.outcome.as_deref()) {
         (None, None) => None,
         (Some(at), Some(outcome)) => Some(TicketEnd {
@@ -693,6 +717,7 @@ pub(crate) fn load_ticket(conn: &Connection, id: &str) -> Result<Option<Ticket>>
         scope: row.scope,
         origin_trigger_id: row.origin_trigger_id,
         origin_thread_id: row.origin_thread_id,
+        goal,
         mandate,
         targets,
         subscriptions,
@@ -759,7 +784,7 @@ fn parse_follow_outcome(raw: &str) -> Result<FollowOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ticket::{TicketDraft, TicketService, TicketTargetDraft};
+    use crate::ticket::{Deliverable, TicketDraft, TicketService, TicketTargetDraft};
 
     fn mandate(ticket_id: &str) -> Mandate {
         Mandate {
@@ -796,6 +821,12 @@ mod tests {
     async fn ticket_round_trips_with_targets_and_follows() {
         let db = Database::in_memory().await.unwrap();
         let mut ticket = conversation();
+        ticket.goal = Some(TicketGoal::new(
+            "fix the build",
+            Some("tr-1".to_string()),
+            Deliverable::Code,
+            25,
+        ));
         ticket.follows.push(Follow::new("t1", "th-pr", true));
         ticket.targets.push(TicketTarget {
             id: "tt-2".to_string(),
@@ -810,6 +841,33 @@ mod tests {
         let loaded = db.load_ticket("t1").await.unwrap().unwrap();
 
         assert_eq!(loaded, ticket);
+    }
+
+    #[tokio::test]
+    async fn a_later_save_cannot_rewrite_the_ticket_goal() {
+        let db = Database::in_memory().await.unwrap();
+        let mut ticket = conversation();
+        ticket.goal = Some(TicketGoal::new(
+            "draw a mechanical girl",
+            Some("tr-1".to_string()),
+            Deliverable::Image,
+            25,
+        ));
+        db.save_ticket(&ticket).await.unwrap();
+
+        let mut loaded = db.load_ticket("t1").await.unwrap().unwrap();
+        loaded.goal = Some(TicketGoal::new(
+            "something else",
+            Some("tr-1".to_string()),
+            Deliverable::Text,
+            30,
+        ));
+        db.save_ticket(&loaded).await.unwrap();
+
+        let reloaded = db.load_ticket("t1").await.unwrap().unwrap();
+        let goal = reloaded.goal.unwrap();
+        assert_eq!(goal.text, "draw a mechanical girl");
+        assert_eq!(goal.expects, Deliverable::Image);
     }
 
     #[tokio::test]

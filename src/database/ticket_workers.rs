@@ -402,7 +402,12 @@ impl Database {
     }
 }
 
-fn ensure_column(conn: &Connection, table: &str, name: &str, ddl: &str) -> rusqlite::Result<()> {
+pub(crate) fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    name: &str,
+    ddl: &str,
+) -> rusqlite::Result<()> {
     let exists: bool = conn.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)"),
         [name],
