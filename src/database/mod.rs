@@ -18,6 +18,7 @@ pub mod jobs;
 pub mod ledger;
 pub mod media;
 pub mod memory;
+pub mod outbound_outbox;
 pub mod persons;
 pub mod quotes;
 pub mod replies;
@@ -113,6 +114,7 @@ impl Database {
         database.init_ticket_cron_schema().await?;
         database.init_route_decision_schema().await?;
         database.init_router_ack_schema().await?;
+        database.init_outbound_outbox_schema().await?;
         let now = crate::event::Timestamp::now().as_millis();
         database.recover_interrupted_ticket_cron_runs(now).await?;
         database.recover_orphaned_assignments(now).await?;

@@ -41,6 +41,11 @@ pub struct DispatchRequest {
     pub input_id: String,
     pub fanout_id: String,
     pub body: String,
+    /// The Router's own statement of the request, when it has one. The Router
+    /// often receives a one-word follow-up ("画吧") while the real subject lives
+    /// in the conversation it just read; this is the only place that subject
+    /// can reach a fresh Worker. Falls back to `body` when absent.
+    pub goal_text: Option<String>,
     /// The artifact the finished Ticket must produce. It becomes part of the
     /// immutable goal and is checked when the Worker reports done.
     pub expects: Deliverable,
@@ -186,8 +191,19 @@ fn dispatch_in_tx(
     );
     draft.origin_trigger_id = Some(trigger.id.clone());
     draft.initial_thread_id = Some(thread.id.clone());
+    // The goal must name the actual request, not merely the trigger that
+    // happened to start the Ticket. A dispatch of "画吧" with the Router's
+    // "画一张机械动力娘" in goal_text used to create a Ticket whose immutable
+    // goal was just "画吧"; the Worker then invented its own subject.
+    let goal_text = request
+        .goal_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| request.body.trim().to_owned());
     draft.goal = Some(TicketGoal::new(
-        request.body.clone(),
+        goal_text,
         Some(trigger.id.clone()),
         request.expects,
         request.now,
@@ -277,6 +293,7 @@ mod tests {
             input_id: format!("i-{ticket_id}"),
             fanout_id: "f-1".to_string(),
             body: "please fix this".to_string(),
+            goal_text: None,
             expects: Deliverable::Image,
             note: None,
             now: 10,
@@ -361,6 +378,22 @@ mod tests {
             db.open_tickets_for_thread(&thread_id).await.unwrap().len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn the_router_goal_beats_a_one_word_trigger() {
+        let db = setup(true).await;
+        let mut request = request("t1", DispatchThread::New);
+        request.body = "画吧".to_string();
+        request.goal_text = Some("画一张 Minecraft 机械动力娘".to_string());
+        let ticket = db.dispatch_trigger(request).await.unwrap();
+
+        assert_eq!(
+            ticket.goal.as_ref().unwrap().text,
+            "画一张 Minecraft 机械动力娘"
+        );
+        let input = db.load_ticket_input("i-t1").await.unwrap().unwrap();
+        assert_eq!(input.body, "画吧");
     }
 
     #[tokio::test]

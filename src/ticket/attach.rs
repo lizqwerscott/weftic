@@ -13,7 +13,7 @@ use crate::database::ticket_threads::{
 };
 use crate::database::tickets::{clear_ticket_ending, load_ticket, save_ticket_graph};
 use crate::ticket::ingest::message_ref_id;
-use crate::ticket::{Ticket, TicketInput, TicketService};
+use crate::ticket::{Ticket, TicketInput, TicketInputKind, TicketService};
 
 /// One Trigger resolved into a Thread by an `attach` decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,11 +75,32 @@ impl Database {
         requests: Vec<AttachRequest>,
         now: i64,
     ) -> Result<Ticket> {
+        self.attach_triggers_with_note(ticket_id, thread_id, requests, None, now)
+            .await
+    }
+
+    /// Attach Triggers and hand the Worker one piece of Router context in the
+    /// same transaction. The Worker does not inherit the conversation, so a
+    /// follow-up like "再试一次" needs the subject in this note; otherwise the
+    /// Worker only sees the new Trigger's text.
+    pub async fn attach_triggers_with_note(
+        &self,
+        ticket_id: &str,
+        thread_id: &str,
+        requests: Vec<AttachRequest>,
+        note: Option<&str>,
+        now: i64,
+    ) -> Result<Ticket> {
         let ticket_id = ticket_id.to_string();
         let thread_id = thread_id.to_string();
+        let note = note
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+            .map(str::to_owned);
         self.write(move |conn| {
             let tx = conn.transaction()?;
-            let ticket = attach_in_tx(&tx, &ticket_id, &thread_id, &requests, now)?;
+            let ticket =
+                attach_in_tx(&tx, &ticket_id, &thread_id, &requests, note.as_deref(), now)?;
             tx.commit()?;
             Ok(ticket)
         })
@@ -92,6 +113,7 @@ fn attach_in_tx(
     ticket_id: &str,
     thread_id: &str,
     requests: &[AttachRequest],
+    note: Option<&str>,
     now: i64,
 ) -> Result<Ticket> {
     let mut ticket = load_ticket(tx, ticket_id)?
@@ -191,6 +213,14 @@ fn attach_in_tx(
             set_message_ref_thread(tx, &trigger.conversation_id, &external_id, &thread.id)?;
         }
     }
+    if let Some(note) = note {
+        let id = requests
+            .first()
+            .map(|request| format!("input:note:{}", request.trigger_id))
+            .unwrap_or_else(|| format!("input:note:{}", ticket.id));
+        let input = TicketInput::new(id, &ticket.id, TicketInputKind::Note, note, now)?;
+        save_input(tx, &input)?;
+    }
     save_ticket_graph(tx, &ticket)?;
     Ok(ticket)
 }
@@ -279,6 +309,28 @@ mod tests {
         assert_eq!(input.body, "hello");
         let trigger = db.load_trigger("tr-1").await.unwrap().unwrap();
         assert_eq!(trigger.thread_id.as_deref(), Some("th-2"));
+    }
+
+    #[tokio::test]
+    async fn a_route_note_is_saved_with_the_attach() {
+        let (db, _) = setup().await;
+        db.attach_triggers_with_note(
+            "t1",
+            "th-2",
+            vec![AttachRequest::new("i1", "tr-1", "f-1", "画吧")],
+            Some("继续画机械动力娘（Create 模组拟人娘）"),
+            30,
+        )
+        .await
+        .unwrap();
+
+        let note = db
+            .load_ticket_input("input:note:tr-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(note.kind, TicketInputKind::Note);
+        assert_eq!(note.body, "继续画机械动力娘（Create 模组拟人娘）");
     }
 
     #[tokio::test]

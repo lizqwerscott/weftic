@@ -76,6 +76,10 @@ pub struct RouterDecision {
     /// acceptance criteria; it exists because a fresh Worker cannot see the
     /// conversation the event came from.
     pub note: Option<String>,
+    /// Save an attach's inputs without claiming an Assignment. The events still
+    /// land on the Ticket (including media), but no Worker turn starts; the next
+    /// attach without defer delivers every undelivered input in one turn.
+    pub defer: bool,
     pub reason: Option<String>,
 }
 
@@ -97,6 +101,7 @@ impl RouterDecision {
                 "acknowledgement",
                 "mandate",
                 "note",
+                "defer",
                 "reason",
             ],
             "decision",
@@ -130,6 +135,7 @@ impl RouterDecision {
                 Some(value) => Some(parse_mandate(value)?),
             },
             note: optional_string(object, "note", "decision")?,
+            defer: optional_bool(object, "defer", "decision")?,
             reason: optional_string(object, "reason", "decision")?,
         };
         decision.validate()?;
@@ -234,6 +240,15 @@ impl RouterDecision {
             }
         }
 
+        if self.defer {
+            if self.action != RouterAction::Attach {
+                bail!("{what} decision cannot defer");
+            }
+            if self.acknowledgement.is_none() {
+                bail!("deferring attach decision needs an acknowledgement");
+            }
+        }
+
         if let Some(acknowledgement) = &self.acknowledgement {
             if !matches!(self.action, RouterAction::Attach | RouterAction::Dispatch) {
                 bail!("{what} decision cannot carry acknowledgement");
@@ -247,14 +262,17 @@ impl RouterDecision {
         }
 
         if let Some(note) = &self.note {
-            if self.action != RouterAction::Dispatch {
+            // Both actions hand work to a fresh Worker: dispatch uses the note
+            // as supplementary context, attach needs it because a follow-up
+            // like "画吧" carries no subject of its own.
+            if !matches!(self.action, RouterAction::Attach | RouterAction::Dispatch) {
                 bail!("{what} decision cannot carry a note");
             }
             if note.trim().is_empty() {
-                bail!("dispatch decision cannot carry an empty note");
+                bail!("{what} decision cannot carry an empty note");
             }
             if note.chars().count() > 30 {
-                bail!("dispatch note must be at most 30 characters");
+                bail!("{what} note must be at most 30 characters");
             }
         }
 
@@ -422,6 +440,14 @@ fn optional_string(object: &Map<String, Value>, key: &str, what: &str) -> Result
     }
 }
 
+fn optional_bool(object: &Map<String, Value>, key: &str, what: &str) -> Result<bool> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => bail!("{what}.{key} must be a boolean"),
+    }
+}
+
 fn id_list(object: &Map<String, Value>, key: &str, what: &str) -> Result<Vec<String>> {
     let Some(value) = object.get(key) else {
         return Ok(Vec::new());
@@ -532,6 +558,42 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "dispatch note must be at most 30 characters"
+        );
+    }
+
+    #[test]
+    fn only_attach_can_defer_and_defer_asks_first() {
+        let set = DecisionSet::parse(
+            r#"{"decisions":[{"action":"attach","thread":{"mode":"existing","thread_id":"th-1"},"ticket_id":"t1","event_ids":["m1"],"acknowledgement":"要拿着重画还是当配色参考？","defer":true}]}"#,
+        )
+        .unwrap();
+        assert!(set.decisions[0].defer);
+
+        let error = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","event_ids":["m1"],"text":"hi","defer":true}]}"#,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "message decision cannot defer");
+
+        let error = DecisionSet::parse(
+            r#"{"decisions":[{"action":"attach","thread":{"mode":"existing","thread_id":"th-1"},"ticket_id":"t1","event_ids":["m1"],"defer":true}]}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "deferring attach decision needs an acknowledgement"
+        );
+    }
+
+    #[test]
+    fn an_attach_note_is_routing_context() {
+        let set = DecisionSet::parse(
+            r#"{"decisions":[{"action":"attach","thread":{"mode":"existing","thread_id":"th-1"},"ticket_id":"t1","event_ids":["m1"],"note":"继续画机械动力娘（Create 模组拟人娘）"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            set.decisions[0].note.as_deref(),
+            Some("继续画机械动力娘（Create 模组拟人娘）")
         );
     }
 

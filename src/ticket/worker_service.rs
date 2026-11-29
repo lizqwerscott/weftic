@@ -8,8 +8,8 @@
 
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 
+use crate::llm::ChatMessage;
 use anyhow::{Context, Result, anyhow};
-use genai::chat::ChatMessage;
 use tracing::{info, warn};
 
 use crate::agent_engine::AgentEngine;
@@ -291,6 +291,8 @@ fn render_worker_inputs(ticket: &Ticket, inputs: &[TicketInput]) -> String {
             prompt.push_str(&format!("来源事件: {source}\n"));
         }
         prompt.push_str("这是本票的固定目标；下面的输入只补充它，不替换它。\n");
+    } else {
+        prompt.push_str("\n（这张票没有记录固定的工单目标；以本次输入和路由备注为准。）\n");
     }
 
     prompt.push_str("\n## 本次输入\n");
@@ -330,7 +332,10 @@ fn render_worker_inputs(ticket: &Ticket, inputs: &[TicketInput]) -> String {
         .filter(|input| matches!(input.kind, TicketInputKind::Note))
         .collect();
     if !notes.is_empty() {
-        prompt.push_str("\n## 路由备注（背景，不是需求）\n");
+        prompt.push_str("\n## 路由备注（背景与补充）\n");
+        prompt.push_str(
+            "这些备注来自 Router。工单目标或本次输入过于笼统时，用它们补全用户真正的要求。\n",
+        );
         for note in notes {
             prompt.push_str(&format!(
                 "\n### Route note {} at {}\n{}\n",
@@ -339,6 +344,9 @@ fn render_worker_inputs(ticket: &Ticket, inputs: &[TicketInput]) -> String {
         }
     }
 
+    prompt.push_str(
+        "\nWork only from the goal, the inputs, and the route notes above. Do not invent a subject from unrelated files in the workspace: old inbox media is not a reference unless the goal or an input names it.\n",
+    );
     prompt.push_str(
         "\nWhen you report done, put every produced file in refs. If the goal says 交付形态: image, a done report with empty refs is rejected: produce the image, or report blocked with the concrete reason instead of claiming the link works.\n",
     );
@@ -558,5 +566,49 @@ mod tests {
         assert_eq!(text.matches("画一张机械动力娘").count(), 1, "{text}");
         assert!(text.contains("现在试一试"), "{text}");
         assert!(text.contains("接着上一张"), "{text}");
+    }
+
+    #[test]
+    fn a_ticket_without_a_goal_still_reads_the_route_note() {
+        let mut draft = TicketDraft::new("t1", "Draw", TicketKind::Conversation, "chat:1");
+        draft.initial_thread_id = Some("th-1".to_string());
+        let ticket = TicketService::create(
+            draft,
+            Mandate {
+                id: "m1".to_string(),
+                ticket_id: "t1".to_string(),
+                actor: "owner".to_string(),
+                source: "telegram".to_string(),
+                basis_trigger_id: None,
+                scope: "chat:1".to_string(),
+                strength: MandateStrength::Explicit,
+                policy_version: "v1".to_string(),
+                created_at: 10,
+                expires_at: None,
+            },
+            TicketTargetDraft {
+                id: "tt1".to_string(),
+                conversation_id: "c-1".to_string(),
+                platform_thread_id: None,
+            },
+            20,
+        )
+        .unwrap();
+        let inputs = vec![
+            TicketInput::trigger("in1", "t1", "tr1", "f1", "画吧", 20).unwrap(),
+            TicketInput::new(
+                "note1",
+                "t1",
+                TicketInputKind::Note,
+                "继续画机械动力娘（Create 模组拟人娘）",
+                30,
+            )
+            .unwrap(),
+        ];
+
+        let text = render_worker_inputs(&ticket, &inputs);
+        assert!(text.contains("这张票没有记录固定的工单目标"), "{text}");
+        assert!(text.contains("继续画机械动力娘"), "{text}");
+        assert!(text.contains("Do not invent a subject"), "{text}");
     }
 }

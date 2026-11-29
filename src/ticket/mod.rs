@@ -4,7 +4,10 @@
 //! identity, and an Assignment connects them for a period of time. Persistence
 //! lives in `src/database/tickets.rs`, `ticket_workers.rs`, and
 //! `ticket_inputs.rs`; deterministic Thread resolution and Fast Path fanout live
-//! here. Router wiring is still pending.
+//! here. The runtime that drives it lives in `router_service.rs` (Fast Path
+//! remainder -> decisions -> action tools) and `worker_service.rs` (delivered
+//! inputs -> Worker turns -> Reports); `SessionManager::with_ticket_mode(true)`
+//! is the only wiring the rest of the gateway needs.
 
 pub mod ack;
 pub mod action_tools;
@@ -24,6 +27,7 @@ pub mod ingest;
 pub mod input;
 pub mod message;
 pub mod outbound;
+pub mod outbox;
 pub mod prompt;
 pub mod recovery;
 pub mod relay;

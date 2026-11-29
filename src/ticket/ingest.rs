@@ -111,6 +111,16 @@ impl Database {
 
         self.save_ingested(&conversation, &trigger, reference.as_ref())
             .await?;
+        // A new inbound message reopens the channel's reply window, so a reply
+        // the channel refused earlier can go out on the next Router tick
+        // instead of waiting out its backoff.
+        if let Err(error) = self.expedite_outbound(&conversation.id, trigger.at).await {
+            warn!(
+                target: "ticket_ingest",
+                "could not expedite queued deliveries for {}: {error:#}",
+                conversation.id
+            );
+        }
 
         if !matches!(trigger.kind, TriggerKind::Work | TriggerKind::Notify) {
             return Ok(None);

@@ -12,8 +12,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::llm::ChatMessage;
 use anyhow::{Context, Result, anyhow, bail};
-use genai::chat::ChatMessage;
 use tracing::{info, warn};
 
 use crate::agent_engine::AgentEngine;
@@ -313,6 +313,14 @@ impl TicketRouterService {
                 "could not flush pending acknowledgements: {error:#}"
             );
         }
+        if let Err(error) =
+            crate::ticket::outbox::flush(&self.database, self.outbound.as_ref(), 10, now).await
+        {
+            warn!(
+                target: "ticket_router",
+                "could not retry queued deliveries: {error:#}"
+            );
+        }
         let scopes = self.database.pending_router_scopes().await?;
         let mut applied = 0;
         for scope in scopes {
@@ -527,7 +535,7 @@ mod tests {
 
     use crate::channel::sender::SentMessage;
     use crate::config::budget::BudgetConfig;
-    use genai::chat::ToolResponse;
+    use crate::llm::ToolResponse;
     use serde_json::json;
 
     use crate::config::model_provider::testing::{ScriptedModel, text_events, tool_call_events};

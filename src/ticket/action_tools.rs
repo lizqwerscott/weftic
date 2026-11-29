@@ -23,6 +23,7 @@ use crate::ticket::{
     RouterOutbound, ThreadChoice,
     decision::RouterAction,
     decision_runtime::{apply_decision, next_batch_id, plan_message_target, send_file_and_record},
+    outbox::{Delivery, FailureKind, failure_kind, queue},
 };
 use crate::tools::{BoxedFuture, DynTool, Tool, ToolContext};
 
@@ -248,18 +249,38 @@ impl RouterTurn {
         let mut sent = Vec::with_capacity(files.len());
         for raw in files {
             let path = file_path(ctx, raw)?;
-            sent.push(
-                send_file_and_record(
-                    &self.database,
-                    self.outbound.as_ref(),
-                    &target.conversation_id,
-                    &path,
-                    None,
-                    target.thread_id.as_deref(),
-                    self.now,
-                )
-                .await?,
-            );
+            match send_file_and_record(
+                &self.database,
+                self.outbound.as_ref(),
+                &target.conversation_id,
+                &path,
+                None,
+                target.thread_id.as_deref(),
+                self.now,
+            )
+            .await
+            {
+                Ok(id) => sent.push(id),
+                Err(error) if failure_kind(&error) != FailureKind::Fatal => {
+                    // The attachment is part of the answer even when the chat
+                    // refuses it now; hold it and let the outbox retry.
+                    queue(
+                        &self.database,
+                        &target.conversation_id,
+                        target.thread_id.as_deref(),
+                        &Delivery::File {
+                            path,
+                            caption: None,
+                        },
+                        &[],
+                        self.now,
+                        &error,
+                    )
+                    .await?;
+                    sent.push(format!("queued:{raw}"));
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(sent)
     }
@@ -469,6 +490,7 @@ impl Tool for MessageAction {
                     acknowledgement: None,
                     mandate: None,
                     note: None,
+                    defer: false,
                     reason: args.reason,
                 })
                 .await?;
@@ -489,6 +511,12 @@ struct AttachArgs {
     thread: ThreadArgs,
     #[serde(default)]
     acknowledgement: Option<String>,
+    /// Short routing context for the fresh Worker.
+    #[serde(default)]
+    note: Option<String>,
+    /// Save the events without claiming an Assignment; ask first, start later.
+    #[serde(default)]
+    defer: bool,
     #[serde(default)]
     reason: Option<String>,
 }
@@ -507,7 +535,7 @@ impl Tool for AttachAction {
     }
 
     fn system_description(&self) -> &str {
-        "attach needs ticket_id and thread; acknowledgement is part of this same decision and is sent after the attach succeeds."
+        "attach needs ticket_id and thread; acknowledgement is part of this same decision and is sent after the attach succeeds. Set defer with an acknowledgement to save the events on the Ticket, ask the user, and start the Worker only on the next attach."
     }
 
     fn parameters(&self) -> Value {
@@ -527,6 +555,15 @@ impl Tool for AttachAction {
                     "additionalProperties": false
                 },
                 "acknowledgement": {"type": "string"},
+                "note": {
+                    "type": "string",
+                    "maxLength": 30,
+                    "description": "Routing context for the fresh Worker (at most 30 characters). Not a plan or acceptance criteria."
+                },
+                "defer": {
+                    "type": "boolean",
+                    "description": "Save the events and media on the Ticket without starting the Worker. Requires acknowledgement; a later attach without defer starts the Worker with all undelivered inputs."
+                },
                 "reason": {"type": "string"}
             },
             "required": ["event_ids", "ticket_id", "thread"],
@@ -549,7 +586,8 @@ impl Tool for AttachAction {
                     text: None,
                     acknowledgement: args.acknowledgement,
                     mandate: None,
-                    note: None,
+                    note: args.note,
+                    defer: args.defer,
                     reason: args.reason,
                 },
             )
@@ -650,6 +688,7 @@ impl Tool for DispatchAction {
                         expects: args.mandate.expects,
                     }),
                     note: args.note,
+                    defer: false,
                     reason: args.reason,
                 },
             )
@@ -714,6 +753,7 @@ impl Tool for IgnoreAction {
                     acknowledgement: None,
                     mandate: None,
                     note: None,
+                    defer: false,
                     reason: args.reason,
                 },
             )
@@ -779,6 +819,7 @@ impl Tool for ReplyTicketAction {
                     acknowledgement: None,
                     mandate: None,
                     note: None,
+                    defer: false,
                     reason: args.reason,
                 },
             )
@@ -959,7 +1000,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(first, r#"{"applied":1,"ok":true}"#);
+        assert_eq!(first.text, r#"{"applied":1,"ok":true}"#);
         let (outcome, finished) = draft.outcome().await;
         assert_eq!(outcome.applied, 1);
         assert!(!finished);
@@ -971,13 +1012,13 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(second, r#"{"applied":2,"ok":true}"#);
+        assert_eq!(second.text, r#"{"applied":2,"ok":true}"#);
 
         let finish = tool(&tools, "finish_batch")
             .call_json(json!({}), ctx("chat:1"))
             .await
             .unwrap();
-        assert_eq!(finish, r#"{"applied":2,"finished":true,"ok":true}"#);
+        assert_eq!(finish.text, r#"{"applied":2,"finished":true,"ok":true}"#);
         let (outcome, finished) = draft.outcome().await;
         assert_eq!(outcome.applied, 2);
         assert!(finished);
@@ -1077,7 +1118,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            result,
+            result.text,
             r#"{"applied":1,"files_sent":["file-sent"],"ok":true}"#
         );
         assert_eq!(

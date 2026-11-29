@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use tokio::time::sleep;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::channel::DeliveryTarget;
 use crate::channel::qqbot::api::{
@@ -143,6 +143,15 @@ impl ChannelSender for QqbotSender {
                 // Take one passive slot per message: each chunk is a reply to
                 // the same inbound message, and QQ allows a handful of those.
                 let passive = self.msgid.take(&self.target).await;
+                if passive.is_none() {
+                    // No inbound message is still answerable: this goes out as
+                    // an active message, which a group must have enabled.
+                    debug!(
+                        target: "qqbot",
+                        "no passive slot for {:?}; sending as an active message",
+                        self.target
+                    );
+                }
                 // The quote belongs to the message as a whole, so only the
                 // first chunk carries it.
                 let anchor = if index == 0 { reply } else { None };
@@ -187,6 +196,13 @@ impl ChannelSender for QqbotSender {
 
             // A media message is one passive reply like any other text one.
             let passive = self.msgid.take(&self.target).await;
+            if passive.is_none() {
+                debug!(
+                    target: "qqbot",
+                    "no passive slot for {:?}; sending the file as an active message",
+                    self.target
+                );
+            }
             let body = media_message_body(&file_info, file.caption, passive.as_ref());
 
             self.post(body).await

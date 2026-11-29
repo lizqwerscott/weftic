@@ -14,6 +14,7 @@ use tracing::warn;
 use crate::database::Database;
 use crate::database::route_decisions::RouteDecisionWrite;
 use crate::database::router_acks::AckDraft;
+use crate::ticket::outbox::{Delivery, FailureKind, failure_kind, queue};
 use crate::ticket::{
     AttachRequest, DecisionSet, DispatchRequest, DispatchThread, Mandate, MandateIntent,
     MandateStrength, RouterAction, RouterBatch, RouterDecision, RouterOutbound, Thread,
@@ -185,12 +186,23 @@ async fn attach(
             )
         })
         .collect();
+    // The Worker is a fresh agent: attach must carry the Router's context
+    // explicitly. The Router historically wrote the subject into `reason`
+    // (audit-only) instead of `note`, so fall back to it rather than losing the
+    // only description of what to continue.
+    let note = decision.note.as_deref().or(decision.reason.as_deref());
     database
-        .attach_triggers(&ticket.id, &thread.id, requests, now)
+        .attach_triggers_with_note(&ticket.id, &thread.id, requests, note, now)
         .await?;
-    // Only claim an executor after the Thread and inputs landed: a failed
-    // attach must not leave a Worker/Assignment on a Ticket with no input.
-    database.ensure_ticket_assignment(&ticket.id, now).await?;
+    // A deferred attach saves the inputs (including media) and asks the user
+    // first: it must not start a Worker turn that guesses what the attachment
+    // means. The next attach without defer claims the Assignment and delivers
+    // every still-undelivered input in one turn.
+    if !decision.defer {
+        // Only claim an executor after the Thread and inputs landed: a failed
+        // attach must not leave a Worker/Assignment on a Ticket with no input.
+        database.ensure_ticket_assignment(&ticket.id, now).await?;
+    }
     Ok(ticket.id)
 }
 
@@ -234,6 +246,10 @@ async fn dispatch(
                 input_id: format!("input:{}", root.id),
                 fanout_id: format!("fanout:{}", root.id),
                 body: root.text.clone().unwrap_or_default(),
+                goal_text: decision
+                    .mandate
+                    .as_ref()
+                    .and_then(|mandate| mandate.reason.clone()),
                 expects: decision
                     .mandate
                     .as_ref()
@@ -340,7 +356,7 @@ async fn message(
         }
     }
 
-    let sent_id = send_and_record(
+    let sent_id = match send_and_record(
         database,
         outbound,
         &target.conversation_id,
@@ -348,7 +364,26 @@ async fn message(
         target.thread_id.as_deref(),
         now,
     )
-    .await?;
+    .await
+    {
+        Ok(sent_id) => sent_id,
+        Err(error) if failure_kind(&error) != FailureKind::Fatal => {
+            // The events and reports are answered even though the channel said
+            // no right now; keep the reply and let the Router service retry it.
+            queue(
+                database,
+                &target.conversation_id,
+                target.thread_id.as_deref(),
+                &Delivery::Text(text.to_string()),
+                &decision.report_ids,
+                now,
+                &error,
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
 
     for report_id in &decision.report_ids {
         let Some(report) = database.load_report(report_id).await? else {
@@ -392,7 +427,7 @@ async fn reply_ticket(
     let target = database
         .plan_event_message(&batch.scope, &decision.event_ids)
         .await?;
-    send_and_record(
+    match send_and_record(
         database,
         outbound,
         &target.conversation_id,
@@ -400,8 +435,24 @@ async fn reply_ticket(
         target.thread_id.as_deref(),
         now,
     )
-    .await?;
-    Ok(())
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(error) if failure_kind(&error) != FailureKind::Fatal => {
+            queue(
+                database,
+                &target.conversation_id,
+                target.thread_id.as_deref(),
+                &Delivery::Text(text.to_string()),
+                &[],
+                now,
+                &error,
+            )
+            .await?;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Where a `message` goes: reports name it through their Ticket, events
@@ -621,21 +672,25 @@ mod tests {
 
     struct FakeOutbound {
         sent: Mutex<Vec<(String, String)>>,
-        fail: bool,
+        error: Option<String>,
     }
 
     impl FakeOutbound {
         fn working() -> Self {
             Self {
                 sent: Mutex::new(Vec::new()),
-                fail: false,
+                error: None,
             }
         }
 
         fn failing() -> Self {
+            Self::failing_with("platform is down")
+        }
+
+        fn failing_with(error: &str) -> Self {
             Self {
                 sent: Mutex::new(Vec::new()),
-                fail: true,
+                error: Some(error.to_string()),
             }
         }
     }
@@ -647,8 +702,8 @@ mod tests {
             text: &'a str,
         ) -> crate::ticket::outbound::OutboundFuture<'a, Result<SentMessage>> {
             Box::pin(async move {
-                if self.fail {
-                    bail!("platform is down");
+                if let Some(error) = &self.error {
+                    bail!("{error}");
                 }
                 self.sent
                     .lock()
@@ -832,7 +887,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_send_stays_queued() {
+    async fn a_refused_send_is_queued_instead_of_failing_the_decision() {
         let db = seeded_database().await;
         db.enqueue_router_event("chat:-100", "m1", 10)
             .await
@@ -844,29 +899,47 @@ mod tests {
         let outcome = apply_decisions(&db, &batch(), &decisions, &FakeOutbound::failing(), 30)
             .await
             .unwrap();
-        assert_eq!(outcome.applied, 0);
-        assert_eq!(outcome.failures.len(), 1);
-        assert!(outcome.failures[0].error.contains("platform is down"));
-        assert_eq!(
+        // The event is answered; only the delivery is outstanding.
+        assert_eq!(outcome.applied, 1);
+        assert!(outcome.failures.is_empty());
+        assert!(
             db.pending_router_batch("chat:-100", 10)
                 .await
                 .unwrap()
-                .event_ids(),
-            vec!["m1".to_string()]
+                .event_ids()
+                .is_empty()
         );
+        assert_eq!(db.pending_outbound_count().await.unwrap(), 1);
         let audit = db
             .route_decisions_for_batch(&outcome.batch_id)
             .await
             .unwrap();
         assert_eq!(audit.len(), 1);
-        assert_eq!(audit[0].status, "failed");
+        assert_eq!(audit[0].status, "applied");
+    }
+
+    #[tokio::test]
+    async fn a_send_that_can_never_work_still_fails_the_decision() {
+        let db = seeded_database().await;
+        db.enqueue_router_event("chat:-100", "m1", 10)
+            .await
+            .unwrap();
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","event_ids":["m1"],"text":"hello"}]}"#,
+        )
+        .unwrap();
+        let outbound = FakeOutbound::failing_with("conversation conv:1 does not exist");
+        let outcome = apply_decisions(&db, &batch(), &decisions, &outbound, 30)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 0);
+        assert_eq!(outcome.failures.len(), 1);
         assert!(
-            audit[0]
+            outcome.failures[0]
                 .error
-                .as_deref()
-                .unwrap()
-                .contains("platform is down")
+                .contains("conversation conv:1 does not exist")
         );
+        assert_eq!(db.pending_outbound_count().await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -971,6 +1044,64 @@ mod tests {
                 "I'll add it to the existing ticket.".to_string()
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn a_deferred_attach_saves_the_inputs_without_starting_a_worker() {
+        let db = seeded_database().await;
+        ticket(&db, "t1").await;
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"attach","ticket_id":"t1","thread":{"mode":"new"},"event_ids":["m1"],"acknowledgement":"这张图是拿着重画还是配色参考？","note":"参考图待确认","defer":true}]}"#,
+        )
+        .unwrap();
+        let outbound = FakeOutbound::working();
+        let outcome = apply_decisions(&db, &batch(), &decisions, &outbound, 30)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 1);
+        assert_eq!(
+            outbound.sent.lock().unwrap().as_slice(),
+            &[(
+                "conv:1".to_string(),
+                "这张图是拿着重画还是配色参考？".to_string()
+            )]
+        );
+        assert!(
+            db.load_assignment("assignment:t1:30")
+                .await
+                .unwrap()
+                .is_none(),
+            "a deferred attach must not claim an Assignment"
+        );
+        let inputs = db.undelivered_inputs("t1").await.unwrap();
+        let ids: Vec<&str> = inputs.iter().map(|input| input.id.as_str()).collect();
+        assert_eq!(ids, vec!["input:m1", "input:note:m1"]);
+
+        // The follow-up reply attaches without defer: the Assignment is
+        // claimed and the Worker receives the deferred media input plus the
+        // new instruction in one turn.
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"attach","ticket_id":"t1","thread":{"mode":"existing","thread_id":"thread:reply:m1"},"event_ids":["m2"]}]}"#,
+        )
+        .unwrap();
+        let follow_up = RouterBatch {
+            scope: "chat:-100".to_string(),
+            events: vec![trigger("m2")],
+            reports: vec![],
+        };
+        apply_decisions(&db, &follow_up, &decisions, &FakeOutbound::working(), 31)
+            .await
+            .unwrap();
+        assert!(
+            db.load_assignment("assignment:t1:31")
+                .await
+                .unwrap()
+                .is_some(),
+            "the next attach must claim the Assignment"
+        );
+        let inputs = db.undelivered_inputs("t1").await.unwrap();
+        let ids: Vec<&str> = inputs.iter().map(|input| input.id.as_str()).collect();
+        assert_eq!(ids, vec!["input:m1", "input:note:m1", "input:m2"]);
     }
 
     #[tokio::test]

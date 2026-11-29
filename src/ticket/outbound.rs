@@ -97,9 +97,20 @@ impl ChannelRouterOutbound {
 
     async fn deliver(&self, conversation_id: &str, text: &str) -> Result<SentMessage> {
         let (_source, channel, target) = self.route(conversation_id).await?;
-        self.sender(channel, &target)?
+        let result = self
+            .sender(channel, &target)?
             .send_message(text, None)
-            .await
+            .await;
+        if let Err(error) = &result
+            && crate::ticket::outbox::failure_kind(error)
+                == crate::ticket::outbox::FailureKind::NoPermission
+        {
+            warn!(
+                target: "outbound",
+                "conversation {conversation_id} refused the message: {error:#}"
+            );
+        }
+        result
     }
 
     async fn deliver_file(
