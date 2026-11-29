@@ -1,0 +1,40 @@
+id = "h3-edit"
+style = "h3-edit"
+when_to_use = "MiniMax H3 改图：按指令修改一张已有图片（换人物、换风格、改构图），参考图由引擎上传。"
+kind = "edit"
+family = "minimax-h3"
+timeout_s = 900
+
+[graph]
+file = "graph.api.json"
+
+[params.prompt]
+node = "43"
+input = "value"
+type = "string"
+required = true
+max_len = 5000
+
+[params.reference]
+node = "45"
+input = "image"
+type = "image"
+required = true
+
+[params.strength]
+# KSampler denoise. 1.0 regenerates from the reference; lower keeps more of
+# the original pixels but the H3 edit graph was tuned at 1.0.
+node = "38"
+input = "denoise"
+type = "float"
+min = 0.0
+max = 1.0
+default = 1.0
+
+[params.seed]
+node = "38"
+input = "seed"
+type = "int"
+
+[outputs]
+images = { node = "9", field = "images" }

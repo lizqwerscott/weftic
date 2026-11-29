@@ -960,6 +960,53 @@ max = 1.0
         );
     }
 
+    /// The workflows this deployment actually ships live in `./draw`; a typo
+    /// in either manifest should fail here instead of at boot. Cargo runs
+    /// tests from the crate root, so the relative path is stable.
+    #[test]
+    fn the_shipped_workflows_load_and_bind() {
+        let registry = Registry::load(Path::new("./draw"), "h3").expect("the shipped workflows");
+
+        let image = registry.get("h3").expect("the h3 style");
+        assert_eq!(image.kind(), WorkflowKind::Image);
+        assert_eq!(image.output_node(), Some("9"));
+        assert_eq!(image.sizes(), vec!["2048x2048", "2720x1536", "1536x2720"]);
+
+        let patch = image
+            .build(&values(&[
+                ("prompt", Value::from("a cat")),
+                ("size", Value::from("2720x1536")),
+            ]))
+            .expect("a valid image argument set");
+        assert_eq!(
+            patch.graph["23:24"]["inputs"]["value"],
+            Value::from("a cat")
+        );
+        assert_eq!(patch.graph["23:5"]["inputs"]["width"], Value::from(2720));
+        assert_eq!(patch.graph["23:5"]["inputs"]["height"], Value::from(1536));
+
+        let edit = registry.get("h3-edit").expect("the h3-edit style");
+        assert_eq!(edit.kind(), WorkflowKind::Edit);
+        assert_eq!(edit.image_param(), Some("reference"));
+        assert_eq!(edit.output_node(), Some("9"));
+
+        let patch = edit
+            .build(&values(&[
+                ("prompt", Value::from("把背景换成海边")),
+                ("reference", Value::from("upload.png")),
+            ]))
+            .expect("a valid edit argument set");
+        assert_eq!(
+            patch.graph["43"]["inputs"]["value"],
+            Value::from("把背景换成海边")
+        );
+        assert_eq!(
+            patch.graph["45"]["inputs"]["image"],
+            Value::from("upload.png")
+        );
+        assert!(patch.ignored.is_empty(), "{:?}", patch.ignored);
+    }
+
     #[test]
     fn a_missing_workflow_directory_is_an_error() {
         let root = scratch("missing-dir");

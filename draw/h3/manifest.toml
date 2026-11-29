@@ -1,0 +1,36 @@
+id = "h3"
+style = "h3"
+when_to_use = "MiniMax H3 文生图：写实人像、照片、通用题材。自带提示词扩写；默认 2048x2048（4MP）。"
+kind = "image"
+family = "minimax-h3"
+timeout_s = 900
+
+[graph]
+file = "graph.api.json"
+
+[params.prompt]
+# The graph pipes this through StringReplace -> TextGenerateV2, which expands
+# it into a detailed caption before conditioning.
+node = "23:24"
+input = "value"
+type = "string"
+required = true
+max_len = 5000
+
+[params.seed]
+node = "23:7"
+input = "seed"
+type = "int"
+
+[params.size]
+# Replaces the ResolutionSelector link (1:1 at 4 MP, i.e. 2048x2048). Both
+# sides must stay multiples of 32; the model is tuned for 4 MP of area.
+node = "23:5"
+input = "width"
+input_height = "height"
+type = "enum"
+enum = ["2048x2048", "2720x1536", "1536x2720"]
+default = "2048x2048"
+
+[outputs]
+images = { node = "9", field = "images" }

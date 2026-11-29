@@ -243,9 +243,11 @@ enabled = false
 # One directory per style, each holding `manifest.toml` and an API-format graph
 # (`Save (API Format)` in the ComfyUI UI, not the UI workflow). The manifest
 # names the nodes and inputs a style exposes, so the model never sees a graph.
+# This repo ships `h3` (text to image) and `h3-edit` (one reference image) for
+# the MiniMax H3 graphs; their model filenames must exist on the ComfyUI host.
 # workflows = "./draw"
 # The style a call gets when it does not name one; must be one of the manifests.
-# default_style = "moss"
+# default_style = "h3"
 # Waiting jobs before new calls are refused as busy.
 # queue_limit = 8
 # How long a draw call waits for its render before answering with the job id, in
