@@ -115,6 +115,7 @@ impl MediaDownloads {
                     size,
                     &path.to_string_lossy(),
                     digest.as_deref(),
+                    super::sniff_file(&path),
                 )
                 .await?;
             return Ok(true);
@@ -210,6 +211,12 @@ impl MediaDownloads {
             }
         };
 
+        // The channel made its claim before the bytes existed; now that they
+        // are on disk the header gets the last word. QQ's file channel labels
+        // every picture `file`, which left the webui without a thumbnail and
+        // `read_media` unable to attach it.
+        let mime = super::sniff_file(&destination);
+
         // A re-sent attachment gets a fresh id (its platform URL carries a new
         // signature) but often the very same bytes. Link it to the copy already
         // stored: the handle stays per-message, the bytes live once.
@@ -241,6 +248,7 @@ impl MediaDownloads {
                 size,
                 &destination.to_string_lossy(),
                 digest.as_deref(),
+                mime,
             )
             .await?;
 
@@ -411,6 +419,44 @@ pub async fn backfill_digests(db: &Database) -> Result<usize> {
     Ok(filled)
 }
 
+/// Correct the mime of rows stored before the ledger kept the channel's claim
+/// and the bytes' verdict apart. Rows this pass has seen carry a `declared_mime`
+/// (possibly empty), so each is looked at once; rows that arrive now are sniffed
+/// when they are committed.
+pub async fn backfill_mimes(db: &Database) -> Result<usize> {
+    let mut relabelled = 0;
+    let records = db.list_media(None, 10_000).await?;
+
+    for record in records {
+        if record.declared_mime.is_some() || !is_available(&record.status) {
+            continue;
+        }
+        let Some(path) = record.path.as_deref().map(Path::new) else {
+            continue;
+        };
+        if !path.is_file() {
+            continue;
+        }
+
+        let sniffed = super::sniff_file(path);
+        if let Some(mime) = sniffed
+            && Some(mime) != record.mime.as_deref()
+        {
+            tracing::info!(
+                target: "media",
+                "relabelled {} from {} to {mime} by its header",
+                record.id,
+                record.mime.as_deref().unwrap_or("-"),
+            );
+            relabelled += 1;
+        }
+        db.set_media_mime(&record.id, record.mime.as_deref().unwrap_or(""), sniffed)
+            .await?;
+    }
+
+    Ok(relabelled)
+}
+
 /// Replace an already-stored file with a link to another row holding the same
 /// bytes, so pre-existing duplicates stop occupying disk. Best-effort.
 async fn link_stored_duplicate(db: &Database, path: &Path, digest: &str) {
@@ -515,6 +561,9 @@ mod tests {
             })
         }
     }
+
+    /// A minimal JPEG: enough of a header for the sniffer to name the type.
+    const JPEG: &[u8] = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
 
     fn request(id: &str, fetcher: Arc<dyn MediaFetcher>) -> DownloadRequest {
         DownloadRequest {
@@ -672,7 +721,7 @@ mod tests {
         })
         .await
         .unwrap();
-        db.mark_media_ready("old.jpg", 12, &path.display().to_string(), None)
+        db.mark_media_ready("old.jpg", 12, &path.display().to_string(), None, None)
             .await
             .unwrap();
 
@@ -705,7 +754,7 @@ mod tests {
             })
             .await
             .unwrap();
-            db.mark_media_ready(id, 21, &path.display().to_string(), None)
+            db.mark_media_ready(id, 21, &path.display().to_string(), None, None)
                 .await
                 .unwrap();
         }
@@ -805,5 +854,137 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn the_bytes_decide_the_mime_when_the_channel_says_file() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let store =
+            Arc::new(MediaStore::new(crate::workspace::temp_base("downloads-mime")).unwrap());
+        let downloads = MediaDownloads::new(Arc::clone(&store), Arc::clone(&db), 1);
+
+        // QQ's file channel labels a JPEG payload `file`, and the gateway used
+        // to keep that claim in the ledger.
+        let mut request = request(
+            "Image_1794986796574_259.jpg",
+            Arc::new(FakeFetcher {
+                bytes: JPEG,
+                calls: AtomicUsize::new(0),
+                fail: false,
+            }),
+        );
+        request.mime = Some("file".to_string());
+        request.kind = "document".to_string();
+
+        downloads.enqueue(request).await.unwrap();
+        let records = downloads
+            .wait_ready(
+                &["Image_1794986796574_259.jpg".to_string()],
+                Duration::from_secs(5),
+            )
+            .await;
+
+        assert_eq!(records[0].status, STATUS_READY);
+        assert_eq!(records[0].mime, Some("image/jpeg".to_string()));
+        assert_eq!(records[0].declared_mime, Some("file".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_row_stored_before_the_claim_was_kept_is_relabelled_at_startup() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let store = Arc::new(
+            MediaStore::new(crate::workspace::temp_base("downloads-mime-backfill")).unwrap(),
+        );
+        let path = store.path("legacy.jpg").unwrap();
+        std::fs::write(&path, JPEG).unwrap();
+
+        db.insert_media_pending(NewMedia {
+            id: "legacy.jpg",
+            event_id: Some(2),
+            thread_id: None,
+            channel: "qq",
+            file_name: None,
+            mime: Some("file"),
+            kind: "document",
+        })
+        .await
+        .unwrap();
+        db.mark_media_ready(
+            "legacy.jpg",
+            JPEG.len() as u64,
+            &path.display().to_string(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // The row predates the column, so it has never been looked at.
+        db.write(|conn| {
+            conn.execute(
+                "UPDATE media SET declared_mime = NULL WHERE id = 'legacy.jpg'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(backfill_mimes(&db).await.unwrap(), 1);
+
+        let record = db.media_record("legacy.jpg").await.unwrap().unwrap();
+        assert_eq!(record.mime, Some("image/jpeg".to_string()));
+        assert_eq!(record.declared_mime, Some("file".to_string()));
+        // A second start has nothing left to look at.
+        assert_eq!(backfill_mimes(&db).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_old_ledger_gains_the_declared_mime_column() {
+        let dir = crate::workspace::temp_base("downloads-legacy-schema");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("weftic.db");
+
+        // The media table as it shipped before this column: a row inserted then
+        // must still read back once the migration adds it.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE media (
+                   id           TEXT PRIMARY KEY,
+                   direction    TEXT NOT NULL,
+                   event_id     INTEGER,
+                   thread_id    TEXT,
+                   channel      TEXT NOT NULL DEFAULT '',
+                   file_name    TEXT,
+                   mime         TEXT,
+                   kind         TEXT NOT NULL DEFAULT 'file',
+                   size         INTEGER NOT NULL DEFAULT 0,
+                   bytes_done   INTEGER NOT NULL DEFAULT 0,
+                   status       TEXT NOT NULL,
+                   path         TEXT,
+                   error        TEXT,
+                   created_at   INTEGER NOT NULL,
+                   ready_at     INTEGER,
+                   last_used_at INTEGER,
+                   digest       TEXT
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO media (id, direction, channel, mime, kind, status, created_at)
+                 VALUES ('old.jpg', 'inbound', 'qq', 'file', 'document', 'failed', 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = Database::new(&path).await.unwrap();
+        let record = db.media_record("old.jpg").await.unwrap().unwrap();
+        assert_eq!(record.mime, Some("file".to_string()));
+        assert_eq!(record.declared_mime, None);
+
+        // The bytes are gone, so the startup pass has nothing to read; the row
+        // keeps its claim until the ledger drops it.
+        assert_eq!(backfill_mimes(&db).await.unwrap(), 0);
     }
 }

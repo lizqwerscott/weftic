@@ -12,6 +12,7 @@
 pub mod download;
 
 use std::future::Future;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -332,6 +333,22 @@ impl InlineMedia for ImageInliner {
 /// Recognise an image format by its magic bytes: a platform's declared mime can
 /// be wrong (QQ stamps JPEG payloads `image/png`), the header cannot.
 fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    sniff_mime(bytes).filter(|mime| mime.starts_with("image/"))
+}
+
+/// How much of a file the sniffer looks at. Every signature below lives in the
+/// first block, so a document at the 200 MiB cap is never read into memory.
+pub const SNIFF_BYTES: usize = 4096;
+
+/// Recognise a media type by its magic bytes.
+///
+/// Deliberately conservative: a stream whose header is not recognised returns
+/// `None`, so whatever the channel claimed stays in place instead of being
+/// replaced by a guess. Covers what the gateway actually carries — pictures,
+/// documents, archives and the audio/video containers the channels pass
+/// through — not the whole mime registry.
+pub fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
+    // Pictures.
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Some("image/jpeg");
     }
@@ -341,14 +358,75 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         return Some("image/gif");
     }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some("image/webp");
-    }
     if bytes.starts_with(b"BM") {
         return Some("image/bmp");
     }
+    // ISO base media: MP4, QuickTime, HEIC and AVIF share the `ftyp` box, the
+    // major brand after it decides which one this is.
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return Some(match &bytes[8..12] {
+            b"avif" | b"avis" => "image/avif",
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" => "image/heic",
+            b"qt  " => "video/quicktime",
+            _ => "video/mp4",
+        });
+    }
+
+    // RIFF containers: WAV and WEBP share the header, the subtype decides.
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" {
+        match &bytes[8..12] {
+            b"WEBP" => return Some("image/webp"),
+            b"WAVE" => return Some("audio/wav"),
+            _ => {}
+        }
+    }
+
+    // Documents and archives.
+    if bytes.starts_with(b"%PDF-") {
+        return Some("application/pdf");
+    }
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+        return Some("application/zip");
+    }
+    if bytes.starts_with(&[0x1F, 0x8B]) {
+        return Some("application/gzip");
+    }
+    if bytes.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+        return Some("application/x-7z-compressed");
+    }
+    if bytes.starts_with(b"Rar!\x1A\x07") {
+        return Some("application/vnd.rar");
+    }
+
+    // Audio.
+    if bytes.starts_with(b"fLaC") {
+        return Some("audio/flac");
+    }
+    if bytes.starts_with(b"OggS") {
+        return Some("audio/ogg");
+    }
+    if bytes.starts_with(b"ID3") {
+        return Some("audio/mpeg");
+    }
+    // A bare MPEG frame sync, without an ID3 tag in front.
+    if bytes.len() >= 2
+        && bytes[0] == 0xFF
+        && matches!(bytes[1], 0xE2 | 0xE3 | 0xF2 | 0xF3 | 0xFA | 0xFB)
+    {
+        return Some("audio/mpeg");
+    }
 
     None
+}
+
+/// `sniff_mime` for a file on disk, reading only its head. `None` when the file
+/// cannot be read or the header is not a signature we know.
+pub fn sniff_file(path: &Path) -> Option<&'static str> {
+    let mut head = [0u8; SNIFF_BYTES];
+    let mut file = std::fs::File::open(path).ok()?;
+    let read = file.read(&mut head).ok()?;
+
+    sniff_mime(&head[..read])
 }
 
 /// A file extension for a mime type, when we know one.
@@ -737,5 +815,46 @@ mod tests {
         ensure_loaded(&events, &FakeFetcher(None), &store).await;
 
         assert!(!store.contains(&MediaStore::id_for(&handle("file"), Some("image/jpeg"))));
+    }
+
+    #[test]
+    fn a_header_names_the_type_a_channel_may_have_misreported() {
+        assert_eq!(
+            sniff_mime(b"\xFF\xD8\xFF\xE0\x00\x10JFIF"),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            sniff_mime(b"\x89PNG\r\n\x1A\n\x00\x00\x00\rIHDR"),
+            Some("image/png")
+        );
+        assert_eq!(sniff_mime(b"GIF89a\x01\x00"), Some("image/gif"));
+        assert_eq!(
+            sniff_mime(b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+            Some("image/webp")
+        );
+        assert_eq!(
+            sniff_mime(b"RIFF\x24\x00\x00\x00WAVEfmt "),
+            Some("audio/wav")
+        );
+        assert_eq!(
+            sniff_mime(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00"),
+            Some("image/heic")
+        );
+        assert_eq!(sniff_mime(b"\x00\x00\x00\x18ftypmp42"), Some("video/mp4"));
+        assert_eq!(sniff_mime(b"%PDF-1.7\n"), Some("application/pdf"));
+        assert_eq!(sniff_mime(b"PK\x03\x04\x14\x00"), Some("application/zip"));
+        assert_eq!(sniff_mime(b"\x1F\x8B\x08\x00"), Some("application/gzip"));
+        assert_eq!(sniff_mime(b"ID3\x04\x00"), Some("audio/mpeg"));
+        assert_eq!(sniff_mime(b"fLaC\x00\x00"), Some("audio/flac"));
+        assert_eq!(sniff_mime(b"OggS\x00\x02"), Some("audio/ogg"));
+    }
+
+    #[test]
+    fn an_unrecognised_header_keeps_the_channel_claim() {
+        assert_eq!(sniff_mime(b""), None);
+        assert_eq!(sniff_mime(b"just some text"), None);
+        assert_eq!(sniff_mime(b"PK"), None);
+        // A WAV is a recognised type, but still not something to inline.
+        assert_eq!(sniff_image_mime(b"RIFF\x24\x00\x00\x00WAVEfmt "), None);
     }
 }

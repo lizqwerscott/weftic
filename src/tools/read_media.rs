@@ -194,7 +194,7 @@ mod tests {
 
         let path = ctx.media.path(id).expect("store path");
         std::fs::write(&path, IMAGE_BYTES).expect("write bytes");
-        db.mark_media_ready(id, size, &path.display().to_string(), None)
+        db.mark_media_ready(id, size, &path.display().to_string(), None, None)
             .await
             .expect("mark ready");
     }

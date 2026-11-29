@@ -27,7 +27,13 @@ pub struct MediaRecord {
     pub thread_id: Option<String>,
     pub channel: String,
     pub file_name: Option<String>,
+    /// What the attachment *is*, as the bytes say — corrected by sniffing the
+    /// stored file when the channel got it wrong (§11.5).
     pub mime: Option<String>,
+    /// What the channel claimed before the bytes were sniffed. Kept so the
+    /// ledger can show "declared file, actually image/jpeg"; empty when the
+    /// channel declared nothing.
+    pub declared_mime: Option<String>,
     pub kind: String,
     pub size: u64,
     pub bytes_done: u64,
@@ -118,7 +124,7 @@ pub struct MediaUsage {
     pub pending: u64,
 }
 
-const COLUMNS: &str = "id, direction, event_id, thread_id, channel, file_name, mime, kind, size, bytes_done, status, path, error, created_at, ready_at, last_used_at, digest";
+const COLUMNS: &str = "id, direction, event_id, thread_id, channel, file_name, mime, declared_mime, kind, size, bytes_done, status, path, error, created_at, ready_at, last_used_at, digest";
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRecord> {
     Ok(MediaRecord {
@@ -129,16 +135,17 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRecord> {
         channel: row.get(4)?,
         file_name: row.get(5)?,
         mime: row.get(6)?,
-        kind: row.get(7)?,
-        size: row.get::<_, i64>(8)? as u64,
-        bytes_done: row.get::<_, i64>(9)? as u64,
-        status: row.get(10)?,
-        path: row.get(11)?,
-        error: row.get(12)?,
-        created_at: row.get::<_, i64>(13)? as u64,
-        ready_at: row.get::<_, Option<i64>>(14)?.map(|at| at as u64),
-        last_used_at: row.get::<_, Option<i64>>(15)?.map(|at| at as u64),
-        digest: row.get(16)?,
+        declared_mime: row.get(7)?,
+        kind: row.get(8)?,
+        size: row.get::<_, i64>(9)? as u64,
+        bytes_done: row.get::<_, i64>(10)? as u64,
+        status: row.get(11)?,
+        path: row.get(12)?,
+        error: row.get(13)?,
+        created_at: row.get::<_, i64>(14)? as u64,
+        ready_at: row.get::<_, Option<i64>>(15)?.map(|at| at as u64),
+        last_used_at: row.get::<_, Option<i64>>(16)?.map(|at| at as u64),
+        digest: row.get(17)?,
     })
 }
 
@@ -158,6 +165,7 @@ impl Database {
                    channel      TEXT NOT NULL DEFAULT '',
                    file_name    TEXT,
                    mime         TEXT,
+                   declared_mime TEXT,
                    kind         TEXT NOT NULL DEFAULT 'file',
                    size         INTEGER NOT NULL DEFAULT 0,
                    bytes_done   INTEGER NOT NULL DEFAULT 0,
@@ -185,6 +193,19 @@ impl Database {
                 .optional()?;
             if digested.is_none() {
                 conn.execute_batch("ALTER TABLE media ADD COLUMN digest TEXT;")?;
+            }
+            // Same for the mime the channel claimed: rows written before this
+            // column exists keep `NULL` as "not looked at yet", which is what
+            // the startup pass keys on; it never rewrites a row that has one.
+            let declared: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM pragma_table_info('media') WHERE name = 'declared_mime'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if declared.is_none() {
+                conn.execute_batch("ALTER TABLE media ADD COLUMN declared_mime TEXT;")?;
             }
             conn.execute_batch("CREATE INDEX IF NOT EXISTS media_digest ON media(digest);")?;
 
@@ -217,9 +238,10 @@ impl Database {
         self.write(move |conn| {
             let changed = conn.execute(
                 "INSERT OR IGNORE INTO media
-                   (id, direction, event_id, thread_id, channel, file_name, mime, kind,
-                    size, bytes_done, status, path, error, created_at, ready_at, last_used_at)
-                 VALUES (?1, 'inbound', ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 'pending', NULL, NULL, ?8, NULL, ?8)",
+                   (id, direction, event_id, thread_id, channel, file_name, mime, declared_mime,
+                    kind, size, bytes_done, status, path, error, created_at, ready_at, last_used_at)
+                 VALUES (?1, 'inbound', ?2, ?3, ?4, ?5, ?6, COALESCE(?6, ''), ?7, 0, 0, 'pending',
+                         NULL, NULL, ?8, NULL, ?8)",
                 params![id, event_id, thread_id, channel, file_name, mime, kind, at],
             )?;
 
@@ -261,26 +283,47 @@ impl Database {
     }
 
     /// Mark a transfer ready. `digest` is the MD5 of the bytes when the caller
-    /// hashed them; `None` keeps whatever the row already carries.
+    /// hashed them, `mime` what the bytes turned out to be when the caller
+    /// sniffed them; `None` keeps whatever the row already carries.
     pub async fn mark_media_ready(
         &self,
         id: &str,
         size: u64,
         path: &str,
         digest: Option<&str>,
+        mime: Option<&str>,
     ) -> Result<()> {
         let id = id.to_owned();
         let path = path.to_owned();
         let digest = digest.map(str::to_owned);
+        let mime = mime.map(str::to_owned);
         let at = now_ms() as i64;
         self.write(move |conn| {
             conn.execute(
                 "UPDATE media
                     SET   status = 'ready', size = ?2, bytes_done = ?2, path = ?3,
                           error = NULL, ready_at = ?4, last_used_at = ?4,
-                          digest = COALESCE(?5, digest)
+                          digest = COALESCE(?5, digest), mime = COALESCE(?6, mime)
                   WHERE  id = ?1",
-                params![id, size as i64, path, at, digest],
+                params![id, size as i64, path, at, digest, mime],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Record what a channel claimed and what the bytes turned out to be, for a
+    /// row stored before the ledger kept both. `declared` is the old claim
+    /// (`""` when the channel made none); `mime` is the sniffed type, `None`
+    /// keeping the old one when the header was not recognised.
+    pub async fn set_media_mime(&self, id: &str, declared: &str, mime: Option<&str>) -> Result<()> {
+        let id = id.to_owned();
+        let declared = declared.to_owned();
+        let mime = mime.map(str::to_owned);
+        self.write(move |conn| {
+            conn.execute(
+                "UPDATE media SET declared_mime = ?2, mime = COALESCE(?3, mime) WHERE id = ?1",
+                params![id, declared, mime],
             )?;
             Ok(())
         })
@@ -338,9 +381,10 @@ impl Database {
         self.write(move |conn| {
             conn.execute(
                 "INSERT OR REPLACE INTO media
-                   (id, direction, event_id, thread_id, channel, file_name, mime, kind,
-                    size, bytes_done, status, path, error, created_at, ready_at, last_used_at)
-                 VALUES (?1, 'outbound', NULL, ?2, ?3, ?4, ?5, 'file', ?6, ?6, 'sent', ?7, NULL, ?8, ?8, ?8)",
+                   (id, direction, event_id, thread_id, channel, file_name, mime, declared_mime,
+                    kind, size, bytes_done, status, path, error, created_at, ready_at, last_used_at)
+                 VALUES (?1, 'outbound', NULL, ?2, ?3, ?4, ?5, COALESCE(?5, ''), 'file',
+                         ?6, ?6, 'sent', ?7, NULL, ?8, ?8, ?8)",
                 params![id, thread_id, channel, file_name, mime, size, path, at],
             )?;
             Ok(())

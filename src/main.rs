@@ -88,6 +88,15 @@ async fn main() -> Result<()> {
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "could not hash the media store"),
     }
+    // A channel's mime is a claim; the bytes are the verdict. Rows stored
+    // before the ledger kept both get read once.
+    match weftic::media::download::backfill_mimes(&database).await {
+        Ok(relabelled) if relabelled > 0 => {
+            info!("relabelled {relabelled} media file(s) from their header")
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "could not read the media headers"),
+    }
     match database.interrupt_orphaned_workers().await {
         Ok(0) => {}
         Ok(count) => info!("closed {count} worker(s) left running by the previous process"),

@@ -189,6 +189,7 @@ fn record_json(record: &MediaRecord) -> Value {
         "progress": record.progress(),
         "file_name": record.file_name,
         "mime": record.mime,
+        "declared_mime": record.declared_mime,
         "kind": record.kind,
         "size": record.size,
         "size_human": human_bytes(record.size),
