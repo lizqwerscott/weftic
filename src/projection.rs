@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use genai::chat::{ChatMessage, ContentPart};
+use crate::llm::{ChatMessage, ContentPart};
 
 use crate::channel::ChannelChatType;
 use crate::clock::Clock;

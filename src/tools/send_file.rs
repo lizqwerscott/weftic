@@ -237,7 +237,7 @@ pub fn mime_for(file_name: &str) -> Option<&'static str> {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use genai::chat::ToolCall;
+    use crate::llm::ToolCall;
     use serde_json::json;
 
     use super::*;

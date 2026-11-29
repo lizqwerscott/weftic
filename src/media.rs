@@ -19,10 +19,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use crate::llm::{Binary, ChatMessage, ContentPart};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use genai::chat::ContentPart;
 
 use crate::database::events::StoredEvent;
 use crate::event::{Event, EventOrigin, Media, MediaHandle, Part};
@@ -37,6 +37,16 @@ pub const MEDIA_MAX_BYTES: usize = 20 * 1024 * 1024;
 /// so the only inbound limit is ours. A document is streamed to disk and
 /// handed to the model as a path, never inlined.
 pub const FILE_MAX_BYTES: usize = 200 * 1024 * 1024;
+/// How many pictures one request may carry inline. History keeps handles, not
+/// bytes, so this is the only place that decides what the wire actually gets.
+pub const REQUEST_IMAGE_COUNT: usize = 4;
+/// Total bytes of inline media one request may carry.
+pub const REQUEST_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// A single picture heavier than this is never inlined: paying 4 MiB per
+/// request for one photo costs more than the look is worth, and the handle
+/// still names the file. `read_media` reports the same limit, so the tool and
+/// the request agree about what the model can actually see.
+pub const REQUEST_IMAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Downloaded media older than this is pruned on startup.
 pub const MEDIA_TTL: Duration = Duration::from_secs(60 * 60 * 24 * 7);
 /// How long a single media download may take before it is abandoned.
@@ -311,27 +321,237 @@ impl InlineMedia for ImageInliner {
             .mime
             .as_deref()
             .is_some_and(|mime| mime.starts_with("image/"));
-        if !claimed_image && sniff_image_mime(&head_of(&path)?).is_none() {
+        let sniffed = sniff_image_mime(&head_of(&path)?);
+        if !claimed_image && sniffed.is_none() {
             return None;
         }
 
-        let bytes = std::fs::read(&path).ok()?;
-
         // The stored extension came from the platform's mime, and platforms are
-        // not always honest about it (QQ labels JPEG payloads `image/png`).
-        // genai derives the data-URL mime from the extension, so label what the
-        // bytes actually are; an unrecognised stream keeps the extension's mime.
-        match sniff_image_mime(&bytes) {
-            Some(mime) => Some(ContentPart::from_binary_base64(
+        // not always honest about it (QQ labels JPEG payloads `image/png`). The
+        // handle carries whatever mime we label it with, so label what the bytes
+        // actually are; an unrecognised stream keeps the extension's mime.
+        match sniffed {
+            Some(mime) => Some(ContentPart::from_binary_media(
                 mime,
-                BASE64.encode(&bytes),
+                uri,
                 path.file_name()
                     .and_then(|name| name.to_str())
                     .map(str::to_string),
             )),
-            None => ContentPart::from_binary_file(&path).ok(),
+            // An image the sniffer does not recognise still travels as a handle:
+            // the request expands it under the budget, and the trace keeps the
+            // reference instead of a copy of the bytes.
+            None => Some(ContentPart::from_binary_media(
+                media.mime.clone()?,
+                uri,
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string),
+            )),
         }
     }
+}
+
+/// How a request spends its inline media budget.
+#[derive(Debug, Clone, Copy)]
+pub struct MediaBudget {
+    /// How many pictures may ride in one request.
+    pub images: usize,
+    /// Total raw bytes of media one request may carry.
+    pub bytes: usize,
+    /// A single picture heavier than this is never inlined.
+    pub per_image: usize,
+}
+
+impl Default for MediaBudget {
+    fn default() -> Self {
+        Self {
+            images: REQUEST_IMAGE_COUNT,
+            bytes: REQUEST_IMAGE_BYTES,
+            per_image: REQUEST_IMAGE_MAX_BYTES,
+        }
+    }
+}
+
+/// Resolve the `media://` references in `messages` into the bytes a provider
+/// needs, newest first, until the budget is spent.
+///
+/// Newest first is the whole point: the picture this turn is working on gets
+/// the budget, and an older one that no longer fits becomes a one-line note
+/// naming its handle instead of riding along a hundred more times. Returns how
+/// many pictures were inlined.
+pub fn materialize_media(
+    messages: &mut [ChatMessage],
+    store: &MediaStore,
+    budget: MediaBudget,
+) -> usize {
+    let (mut inlined, mut spent) = (0usize, 0usize);
+
+    for message in messages.iter_mut().rev() {
+        let parts = std::mem::take(message.content.parts_mut());
+        let mut rebuilt = Vec::with_capacity(parts.len());
+        for part in parts.into_iter().rev() {
+            resolve_part(part, store, budget, &mut spent, &mut inlined, &mut rebuilt);
+        }
+        rebuilt.reverse();
+        *message.content.parts_mut() = rebuilt;
+    }
+
+    inlined
+}
+
+fn resolve_part(
+    part: ContentPart,
+    store: &MediaStore,
+    budget: MediaBudget,
+    spent: &mut usize,
+    inlined: &mut usize,
+    out: &mut Vec<ContentPart>,
+) {
+    match part {
+        ContentPart::Binary(binary) => match inline_media(&binary, store, budget, spent, inlined) {
+            Ok(binary) => out.push(ContentPart::Binary(binary)),
+            Err(note) => out.push(ContentPart::Text(note)),
+        },
+        // A tool result can carry pictures too (that is how `read_media`
+        // answers on a Responses-shaped provider), so the same budget applies
+        // inside the response as at message level.
+        ContentPart::ToolResponse(mut response) => {
+            if response.attachments.iter().any(carries_media) {
+                let attachments = std::mem::take(&mut response.attachments);
+                let mut kept = Vec::with_capacity(attachments.len());
+                for attachment in attachments.into_iter().rev() {
+                    resolve_part(attachment, store, budget, spent, inlined, &mut kept);
+                }
+                kept.reverse();
+                response.attachments = kept;
+            }
+            out.push(ContentPart::ToolResponse(response));
+        }
+        other => out.push(other),
+    }
+}
+
+fn carries_media(part: &ContentPart) -> bool {
+    match part {
+        ContentPart::Binary(binary) => binary.media_uri().is_some(),
+        _ => false,
+    }
+}
+
+fn inline_media(
+    binary: &Binary,
+    store: &MediaStore,
+    budget: MediaBudget,
+    spent: &mut usize,
+    inlined: &mut usize,
+) -> Result<Binary, String> {
+    let Some(uri) = binary.media_uri() else {
+        return Ok(binary.clone());
+    };
+
+    let path = match store.resolve(uri) {
+        Ok(path) => path,
+        Err(error) => {
+            return Err(left_out(
+                binary,
+                uri,
+                None,
+                &format!("the store could not resolve it ({error})"),
+                false,
+            ));
+        }
+    };
+    let size = std::fs::metadata(&path)
+        .ok()
+        .map(|meta| meta.len() as usize);
+    let picture = binary.content_type.starts_with("image/");
+
+    if picture && size.is_some_and(|size| size > budget.per_image) {
+        return Err(left_out(
+            binary,
+            uri,
+            size,
+            &format!(
+                "it is heavier than the {} per-image limit",
+                human_bytes(budget.per_image)
+            ),
+            false,
+        ));
+    }
+    if *spent + size.unwrap_or(0) > budget.bytes || (picture && *inlined >= budget.images) {
+        return Err(left_out(
+            binary,
+            uri,
+            size,
+            "this request already carries its media budget",
+            true,
+        ));
+    }
+
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return Err(left_out(
+                binary,
+                uri,
+                size,
+                &format!("the store could not read it ({error})"),
+                false,
+            ));
+        }
+    };
+
+    *spent += bytes.len();
+    if picture {
+        *inlined += 1;
+    }
+
+    Ok(Binary::from_base64(
+        binary.content_type.clone(),
+        BASE64.encode(&bytes),
+        binary.name.clone(),
+    ))
+}
+
+/// The note that stands in for a picture the request could not carry. It names
+/// the handle so the model knows what it is missing, and says plainly whether
+/// asking again can help.
+fn left_out(
+    binary: &Binary,
+    uri: &str,
+    size: Option<usize>,
+    reason: &str,
+    retryable: bool,
+) -> String {
+    let weight = size
+        .map(|size| format!(", {}", human_bytes(size)))
+        .unwrap_or_default();
+    let advice = if retryable {
+        "It is still in the store: call read_media on the handle to bring it back into view."
+    } else {
+        "The bytes are still in the store, but this request cannot carry them; ask the user for a smaller copy if the picture matters."
+    };
+
+    format!(
+        "[{}{weight}] {uri} was left out of this request: {reason}. {advice}",
+        binary.content_type
+    )
+}
+
+fn human_bytes(bytes: usize) -> String {
+    const UNITS: [&str; 3] = ["KiB", "MiB", "GiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
 }
 
 /// Recognise an image format by its magic bytes: a platform's declared mime can
@@ -907,5 +1127,162 @@ mod tests {
         assert_eq!(sniff_mime(b"PK"), None);
         // A WAV is a recognised type, but still not something to inline.
         assert_eq!(sniff_image_mime(b"RIFF\x24\x00\x00\x00WAVEfmt "), None);
+    }
+
+    fn picture(store: &MediaStore, id: &str, size: usize) -> (String, ContentPart) {
+        let handle = handle(id);
+        let name = MediaStore::id_for(&handle, Some("image/png"));
+        store.save(&name, &vec![0x89u8; size]).unwrap();
+        let uri = MediaStore::uri(&handle, Some("image/png"));
+
+        (
+            uri.clone(),
+            ContentPart::from_binary_media("image/png", uri, None),
+        )
+    }
+
+    fn bytes_of(part: &ContentPart) -> Vec<u8> {
+        let binary = part.as_binary().expect("a binary part");
+        let crate::llm::BinarySource::Base64(payload) = &binary.source else {
+            panic!("expected the bytes on the wire, got {:?}", binary.source);
+        };
+
+        BASE64.decode(payload.as_ref()).expect("valid base64")
+    }
+
+    #[test]
+    fn a_media_handle_becomes_bytes_only_for_the_wire() {
+        let store = store();
+        let (_uri, part) = picture(&store, "wire", 8);
+        let mut messages = vec![ChatMessage::user(crate::llm::MessageContent::from_parts(
+            vec![ContentPart::from_text("look at this"), part],
+        ))];
+
+        let inlined = materialize_media(&mut messages, &store, MediaBudget::default());
+
+        assert_eq!(inlined, 1);
+        let parts = messages[0].content.parts();
+        assert_eq!(parts[0].as_text(), Some("look at this"));
+        assert_eq!(bytes_of(&parts[1]), vec![0x89u8; 8]);
+        assert_eq!(
+            parts[1].as_binary().expect("binary").content_type,
+            "image/png"
+        );
+    }
+
+    #[test]
+    fn the_budget_keeps_the_newest_pictures_and_notes_the_rest() {
+        let store = store();
+        let mut messages = Vec::new();
+        let mut uris = Vec::new();
+        for index in 0..5 {
+            let (uri, part) = picture(&store, &format!("p{index}"), 8);
+            uris.push(uri);
+            messages.push(ChatMessage::user(crate::llm::MessageContent::from_parts(
+                vec![part],
+            )));
+        }
+
+        let budget = MediaBudget {
+            images: 2,
+            bytes: REQUEST_IMAGE_BYTES,
+            per_image: REQUEST_IMAGE_MAX_BYTES,
+        };
+        let inlined = materialize_media(&mut messages, &store, budget);
+
+        assert_eq!(inlined, 2);
+        for (index, message) in messages.iter().enumerate() {
+            let part = &message.content.parts()[0];
+            if index >= 3 {
+                assert_eq!(bytes_of(part), vec![0x89u8; 8], "message {index}");
+                continue;
+            }
+
+            assert_eq!(
+                part.as_text().expect("a note"),
+                format!(
+                    "[image/png, 8 B] {} was left out of this request: this request already carries its media budget. It is still in the store: call read_media on the handle to bring it back into view.",
+                    uris[index]
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_picture_over_the_per_image_limit_is_not_sent_at_all() {
+        let store = store();
+        let (uri, part) = picture(&store, "heavy", 8);
+        let mut messages = vec![ChatMessage::user(crate::llm::MessageContent::from_parts(
+            vec![part],
+        ))];
+
+        let budget = MediaBudget {
+            images: REQUEST_IMAGE_COUNT,
+            bytes: REQUEST_IMAGE_BYTES,
+            per_image: 4,
+        };
+        let inlined = materialize_media(&mut messages, &store, budget);
+
+        assert_eq!(inlined, 0);
+        assert_eq!(
+            messages[0].content.parts()[0].as_text().expect("a note"),
+            format!(
+                "[image/png, 8 B] {uri} was left out of this request: it is heavier than the 4 B per-image limit. The bytes are still in the store, but this request cannot carry them; ask the user for a smaller copy if the picture matters."
+            )
+        );
+    }
+
+    #[test]
+    fn a_tool_result_spends_the_same_budget_as_a_message() {
+        let store = store();
+        let (first_uri, first) = picture(&store, "tool-old", 8);
+        let (_second_uri, second) = picture(&store, "tool-new", 8);
+        let response = crate::llm::ToolResponse::new("call-1", "attached")
+            .with_attachments(vec![first, second]);
+        let mut messages = vec![ChatMessage::tool(crate::llm::MessageContent::from_parts(
+            vec![ContentPart::ToolResponse(response)],
+        ))];
+
+        let budget = MediaBudget {
+            images: 1,
+            bytes: REQUEST_IMAGE_BYTES,
+            per_image: REQUEST_IMAGE_MAX_BYTES,
+        };
+        let inlined = materialize_media(&mut messages, &store, budget);
+
+        assert_eq!(inlined, 1);
+        let ContentPart::ToolResponse(response) = &messages[0].content.parts()[0] else {
+            panic!("expected the tool result to stay a tool result");
+        };
+        assert_eq!(response.attachments.len(), 2, "a note replaces the picture");
+        assert_eq!(
+            response.attachments[0].as_text().expect("a note"),
+            format!(
+                "[image/png, 8 B] {first_uri} was left out of this request: this request already carries its media budget. It is still in the store: call read_media on the handle to bring it back into view."
+            )
+        );
+        assert_eq!(bytes_of(&response.attachments[1]), vec![0x89u8; 8]);
+        assert_eq!(response.content, "attached");
+    }
+
+    #[test]
+    fn a_handle_the_store_cannot_resolve_is_described_instead_of_sent() {
+        let store = store();
+        let uri = "media://inbound/absent.png";
+        let path = store.resolve(uri).expect("the handle still names a path");
+        let error = std::fs::read(&path).expect_err("nothing on disk");
+        let mut messages = vec![ChatMessage::user(crate::llm::MessageContent::from_parts(
+            vec![ContentPart::from_binary_media("image/png", uri, None)],
+        ))];
+
+        let inlined = materialize_media(&mut messages, &store, MediaBudget::default());
+
+        assert_eq!(inlined, 0);
+        assert_eq!(
+            messages[0].content.parts()[0].as_text().expect("a note"),
+            format!(
+                "[image/png] {uri} was left out of this request: the store could not read it ({error}). The bytes are still in the store, but this request cannot carry them; ask the user for a smaller copy if the picture matters."
+            )
+        );
     }
 }

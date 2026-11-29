@@ -1,0 +1,856 @@
+//! Wire transports: our chat types in, OpenAI-shaped JSON out.
+//!
+//! Two APIs are supported: Chat Completions (the portable one) and Responses
+//! (which accepts images inside a tool result, and is what DeepSeek's own
+//! models speak). Everything provider-specific lives in this file.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use async_openai::Client;
+use async_openai::config::OpenAIConfig;
+use async_openai::types::chat::{
+    ChatCompletionRequestMessage, ChatCompletionResponseStream, CreateChatCompletionRequestArgs,
+    CreateChatCompletionStreamResponse,
+};
+use async_openai::types::responses::{
+    CreateResponseArgs, InputItem, InputParam, OutputItem, ResponseStream, ResponseStreamEvent,
+};
+use futures::{Stream, StreamExt, stream};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::types::*;
+use super::{ChatEventStream, Error, Result};
+
+/// Which OpenAI-shaped API a provider speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Api {
+    /// `POST /chat/completions`.
+    #[default]
+    ChatCompletions,
+    /// `POST /responses` — required for images inside tool results.
+    Responses,
+}
+
+/// A configured provider endpoint.
+pub struct Transport {
+    client: Client<OpenAIConfig>,
+    api: Api,
+}
+
+impl Transport {
+    pub fn new(base_url: impl Into<String>, api_key: Option<String>, api: Api) -> Self {
+        let mut config = OpenAIConfig::new().with_api_base(base_url.into());
+        if let Some(api_key) = api_key {
+            config = config.with_api_key(api_key);
+        }
+        Self {
+            client: Client::with_config(config),
+            api,
+        }
+    }
+
+    pub fn api(&self) -> Api {
+        self.api
+    }
+
+    /// Start a streamed completion.
+    pub async fn stream<'a>(
+        &'a self,
+        model: &'a str,
+        request: ChatRequest,
+        options: &ChatOptions,
+    ) -> Result<ChatEventStream<'a>> {
+        let options = options.clone();
+        match self.api {
+            Api::ChatCompletions => {
+                let body = build_chat_request(model, request, &options)?;
+                let inner = self.client.chat().create_stream(body).await?;
+                Ok(Box::pin(chat_events(inner, options)))
+            }
+            Api::Responses => {
+                let body = build_response_request(model, request, &options)?;
+                let inner = self.client.responses().create_stream(body).await?;
+                Ok(Box::pin(response_events(inner, options)))
+            }
+        }
+    }
+}
+
+// region:    --- Chat Completions request
+
+fn build_chat_request(
+    model: &str,
+    request: ChatRequest,
+    options: &ChatOptions,
+) -> Result<async_openai::types::chat::CreateChatCompletionRequest> {
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(system) = &request.system {
+        messages.push(json!({ "role": "system", "content": system }));
+    }
+    for message in request.messages {
+        messages.extend(chat_message_values(message)?);
+    }
+    let messages: Vec<ChatCompletionRequestMessage> =
+        serde_json::from_value(Value::Array(messages))?;
+
+    let mut builder = CreateChatCompletionRequestArgs::default();
+    builder.model(model.to_string());
+    builder.messages(messages);
+    builder.stream(true);
+    builder.stream_options(async_openai::types::chat::ChatCompletionStreamOptions {
+        include_usage: Some(true),
+        ..Default::default()
+    });
+
+    if let Some(temperature) = options.temperature {
+        builder.temperature(temperature as f32);
+    }
+    if let Some(max_tokens) = options.max_tokens {
+        builder.max_completion_tokens(max_tokens);
+    }
+    if let Some(top_p) = options.top_p {
+        builder.top_p(top_p as f32);
+    }
+    if let Some(effort) = options.reasoning_effort {
+        builder.reasoning_effort(chat_effort(effort));
+    }
+    if let Some(tools) = &request.tools {
+        let tools: Vec<async_openai::types::chat::ChatCompletionTools> =
+            serde_json::from_value(Value::Array(tools.iter().map(chat_tool_value).collect()))?;
+        builder.tools(tools);
+    }
+
+    builder
+        .build()
+        .map_err(|error| Error::invalid(error.to_string()))
+}
+
+fn chat_effort(effort: ReasoningEffort) -> async_openai::types::chat::ReasoningEffort {
+    use async_openai::types::chat::ReasoningEffort as ChatEffort;
+    match effort {
+        ReasoningEffort::None => ChatEffort::None,
+        ReasoningEffort::Minimal => ChatEffort::Minimal,
+        ReasoningEffort::Low => ChatEffort::Low,
+        ReasoningEffort::Medium => ChatEffort::Medium,
+        ReasoningEffort::High | ReasoningEffort::XHigh | ReasoningEffort::Max => ChatEffort::High,
+        ReasoningEffort::Budget(_) => ChatEffort::High,
+    }
+}
+
+/// One message may expand into several wire messages: a tool turn carries one
+/// message per tool result.
+fn chat_message_values(message: ChatMessage) -> Result<Vec<Value>> {
+    match message.role {
+        ChatRole::System => Ok(vec![json!({
+            "role": "system",
+            "content": message.content.joined_texts(),
+        })]),
+        ChatRole::User => {
+            let mut parts = Vec::new();
+            for part in message.content {
+                match part {
+                    ContentPart::Text(text) => parts.push(json!({ "type": "text", "text": text })),
+                    ContentPart::Binary(binary) if binary.is_image() => parts.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": binary.into_url() },
+                    })),
+                    ContentPart::Binary(binary) => {
+                        return Err(Error::invalid(format!(
+                            "chat completions cannot carry {} input",
+                            binary.content_type
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(vec![json!({ "role": "user", "content": parts })])
+        }
+        ChatRole::Assistant => {
+            let mut texts = Vec::new();
+            let mut calls = Vec::new();
+            for part in message.content {
+                match part {
+                    ContentPart::Text(text) => texts.push(text),
+                    ContentPart::ToolCall(call) => calls.push(json!({
+                        "id": call.call_id,
+                        "type": "function",
+                        "function": {
+                            "name": call.fn_name,
+                            "arguments": arguments_json(&call.fn_arguments),
+                        },
+                    })),
+                    _ => {}
+                }
+            }
+
+            let content = if texts.is_empty() {
+                Value::Null
+            } else {
+                Value::String(texts.join(""))
+            };
+            let mut value = json!({ "role": "assistant", "content": content });
+            if !calls.is_empty() {
+                value["tool_calls"] = Value::Array(calls);
+            }
+            Ok(vec![value])
+        }
+        ChatRole::Tool => {
+            let mut messages = Vec::new();
+            for response in message.content.into_tool_responses() {
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": response.call_id,
+                    "content": response.content,
+                }));
+            }
+            Ok(messages)
+        }
+    }
+}
+
+fn chat_tool_value(tool: &Tool) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": tool.name.as_str(),
+            "description": tool.description,
+            "parameters": tool.schema.clone().unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+            "strict": tool.strict,
+        },
+    })
+}
+
+fn arguments_json(arguments: &Value) -> String {
+    match arguments {
+        Value::String(text) => text.clone(),
+        other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
+    }
+}
+
+// endregion: --- Chat Completions request
+
+// region:    --- Chat Completions stream
+
+#[derive(Default)]
+struct PendingCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+#[derive(Default)]
+struct ChatAccumulator {
+    text: String,
+    reasoning: String,
+    calls: BTreeMap<u32, PendingCall>,
+    usage: Option<Usage>,
+    stop: Option<StopReason>,
+    response_id: Option<String>,
+}
+
+impl ChatAccumulator {
+    fn absorb(
+        &mut self,
+        chunk: CreateChatCompletionStreamResponse,
+        out: &mut VecDeque<Result<ChatStreamEvent>>,
+    ) {
+        if !chunk.id.is_empty() {
+            self.response_id = Some(chunk.id.clone());
+        }
+        if let Some(usage) = chunk.usage {
+            self.usage = Some(usage_from_chat(usage));
+        }
+
+        for choice in chunk.choices {
+            if let Some(content) = choice.delta.content
+                && !content.is_empty()
+            {
+                self.text.push_str(&content);
+                out.push_back(Ok(ChatStreamEvent::Chunk(StreamChunk { content })));
+            }
+            if let Some(calls) = choice.delta.tool_calls {
+                for call in calls {
+                    let entry = self.calls.entry(call.index).or_default();
+                    if let Some(id) = call.id {
+                        entry.id = id;
+                    }
+                    if let Some(function) = call.function {
+                        if let Some(name) = function.name {
+                            entry.name.push_str(&name);
+                        }
+                        if let Some(arguments) = function.arguments {
+                            entry.arguments.push_str(&arguments);
+                        }
+                    }
+                }
+            }
+            if let Some(reason) = choice.finish_reason {
+                self.stop = Some(stop_from_chat(reason));
+            }
+        }
+    }
+
+    fn finish(&mut self, out: &mut VecDeque<Result<ChatStreamEvent>>) {
+        let calls: Vec<ToolCall> = self
+            .calls
+            .values()
+            .filter(|call| !call.name.is_empty())
+            .map(|call| ToolCall {
+                call_id: call.id.clone(),
+                fn_name: call.name.clone(),
+                fn_arguments: parse_arguments(&call.arguments),
+                thought_signatures: None,
+            })
+            .collect();
+
+        if !calls.is_empty() && !matches!(self.stop, Some(StopReason::ToolCall(_))) {
+            self.stop = Some(StopReason::ToolCall("tool_calls".to_string()));
+        }
+
+        for call in &calls {
+            out.push_back(Ok(ChatStreamEvent::ToolCallChunk(ToolCallChunk {
+                tool_call: call.clone(),
+            })));
+        }
+
+        out.push_back(Ok(ChatStreamEvent::End(StreamEnd {
+            captured_usage: self.usage.clone(),
+            captured_stop_reason: self.stop.clone(),
+            captured_content: (!self.text.is_empty())
+                .then(|| MessageContent::from_text(&self.text)),
+            captured_reasoning_content: (!self.reasoning.is_empty())
+                .then(|| self.reasoning.clone()),
+            captured_response_id: self.response_id.clone(),
+            tool_calls: calls,
+            thought_signatures: Vec::new(),
+        })));
+    }
+}
+
+fn chat_events(
+    inner: ChatCompletionResponseStream,
+    _options: ChatOptions,
+) -> impl Stream<Item = Result<ChatStreamEvent>> {
+    struct State {
+        acc: ChatAccumulator,
+        out: VecDeque<Result<ChatStreamEvent>>,
+        done: bool,
+    }
+
+    let state = State {
+        acc: ChatAccumulator::default(),
+        out: VecDeque::new(),
+        done: false,
+    };
+
+    stream::unfold((inner, state), |(mut inner, mut state)| async move {
+        loop {
+            if let Some(event) = state.out.pop_front() {
+                return Some((event, (inner, state)));
+            }
+            if state.done {
+                return None;
+            }
+            match inner.next().await {
+                Some(Ok(chunk)) => state.acc.absorb(chunk, &mut state.out),
+                Some(Err(error)) => {
+                    state.done = true;
+                    state.out.push_back(Err(Error::from(error)));
+                }
+                None => {
+                    state.done = true;
+                    state.acc.finish(&mut state.out);
+                }
+            }
+        }
+    })
+}
+
+fn usage_from_chat(usage: async_openai::types::chat::CompletionUsage) -> Usage {
+    Usage {
+        prompt_tokens: Some(usage.prompt_tokens as i32),
+        prompt_tokens_details: usage
+            .prompt_tokens_details
+            .map(|details| PromptTokensDetails {
+                cached_tokens: details.cached_tokens.map(|tokens| tokens as i32),
+                audio_tokens: details.audio_tokens.map(|tokens| tokens as i32),
+                ..Default::default()
+            }),
+        completion_tokens: Some(usage.completion_tokens as i32),
+        completion_tokens_details: usage.completion_tokens_details.map(|details| {
+            CompletionTokensDetails {
+                accepted_prediction_tokens: details
+                    .accepted_prediction_tokens
+                    .map(|tokens| tokens as i32),
+                rejected_prediction_tokens: details
+                    .rejected_prediction_tokens
+                    .map(|tokens| tokens as i32),
+                reasoning_tokens: details.reasoning_tokens.map(|tokens| tokens as i32),
+                audio_tokens: details.audio_tokens.map(|tokens| tokens as i32),
+            }
+        }),
+        total_tokens: Some(usage.total_tokens as i32),
+    }
+}
+
+fn stop_from_chat(reason: async_openai::types::chat::FinishReason) -> StopReason {
+    use async_openai::types::chat::FinishReason;
+    match reason {
+        FinishReason::Stop => StopReason::Completed("stop".to_string()),
+        FinishReason::Length => StopReason::MaxTokens("length".to_string()),
+        FinishReason::ToolCalls => StopReason::ToolCall("tool_calls".to_string()),
+        FinishReason::ContentFilter => StopReason::ContentFilter("content_filter".to_string()),
+        FinishReason::FunctionCall => StopReason::ToolCall("function_call".to_string()),
+    }
+}
+
+fn parse_arguments(arguments: &str) -> Value {
+    if arguments.is_empty() {
+        return Value::Object(Default::default());
+    }
+    serde_json::from_str(arguments).unwrap_or_else(|_| Value::String(arguments.to_string()))
+}
+
+// endregion: --- Chat Completions stream
+
+// region:    --- Responses request
+
+fn build_response_request(
+    model: &str,
+    request: ChatRequest,
+    options: &ChatOptions,
+) -> Result<async_openai::types::responses::CreateResponse> {
+    let mut items: Vec<Value> = Vec::new();
+    for message in request.messages {
+        items.extend(response_input_values(message)?);
+    }
+    let input_items: Vec<InputItem> = serde_json::from_value(Value::Array(items))?;
+
+    let mut builder = CreateResponseArgs::default();
+    builder.model(model.to_string());
+    builder.input(InputParam::Items(input_items));
+    builder.stream(true);
+    builder.store(false);
+
+    if let Some(system) = &request.system {
+        builder.instructions(system.clone());
+    }
+    if let Some(max_tokens) = options.max_tokens {
+        builder.max_output_tokens(max_tokens);
+    }
+    if let Some(temperature) = options.temperature {
+        builder.temperature(temperature as f32);
+    }
+    if let Some(effort) = options.reasoning_effort.and_then(response_effort) {
+        let reasoning: async_openai::types::responses::Reasoning =
+            serde_json::from_value(json!({ "effort": effort }))?;
+        builder.reasoning(reasoning);
+    }
+    if let Some(tools) = &request.tools {
+        let tools: Vec<async_openai::types::responses::Tool> = serde_json::from_value(
+            Value::Array(tools.iter().map(response_tool_value).collect()),
+        )?;
+        builder.tools(tools);
+    }
+
+    builder
+        .build()
+        .map_err(|error| Error::invalid(error.to_string()))
+}
+
+fn response_effort(effort: ReasoningEffort) -> Option<&'static str> {
+    match effort {
+        ReasoningEffort::None => Some("none"),
+        ReasoningEffort::Minimal => Some("minimal"),
+        ReasoningEffort::Low => Some("low"),
+        ReasoningEffort::Medium => Some("medium"),
+        ReasoningEffort::High => Some("high"),
+        ReasoningEffort::XHigh => Some("xhigh"),
+        ReasoningEffort::Max => Some("max"),
+        ReasoningEffort::Budget(_) => None,
+    }
+}
+
+fn response_tool_value(tool: &Tool) -> Value {
+    json!({
+        "type": "function",
+        "name": tool.name.as_str(),
+        "description": tool.description,
+        "parameters": tool.schema.clone().unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+        "strict": tool.strict,
+    })
+}
+
+/// One attachment inside a `function_call_output`. The Responses API takes
+/// images and files there, which is why a tool no longer needs a detour
+/// through a synthetic user message.
+fn response_attachment_value(part: ContentPart) -> Option<Value> {
+    match part {
+        ContentPart::Text(text) => Some(json!({ "type": "input_text", "text": text })),
+        ContentPart::Binary(binary) if binary.is_image() => Some(json!({
+            "type": "input_image",
+            "image_url": binary.into_url(),
+            "detail": "auto",
+        })),
+        ContentPart::Binary(binary) => Some(json!({
+            "type": "input_file",
+            "filename": binary.name.clone().unwrap_or_else(|| "attachment".to_string()),
+            "file_data": binary.into_url(),
+        })),
+        _ => None,
+    }
+}
+
+/// A tool turn expands into one `function_call_output` item per result.
+fn response_input_values(message: ChatMessage) -> Result<Vec<Value>> {
+    match message.role {
+        ChatRole::System | ChatRole::User => {
+            let role = if message.role == ChatRole::System {
+                "system"
+            } else {
+                "user"
+            };
+            let mut parts = Vec::new();
+            let mut only_text = true;
+            let mut text = String::new();
+            for part in message.content {
+                match part {
+                    ContentPart::Text(content) => {
+                        text.push_str(&content);
+                        parts.push(json!({ "type": "input_text", "text": content }));
+                    }
+                    ContentPart::Binary(binary) if binary.is_image() => {
+                        only_text = false;
+                        parts.push(json!({
+                            "type": "input_image",
+                            "image_url": binary.into_url(),
+                            "detail": "auto",
+                        }));
+                    }
+                    ContentPart::Binary(binary) => {
+                        only_text = false;
+                        parts.push(json!({
+                            "type": "input_file",
+                            "file_data": binary.into_url(),
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+
+            let content = if only_text {
+                Value::String(text)
+            } else {
+                Value::Array(parts)
+            };
+            Ok(vec![
+                json!({ "type": "message", "role": role, "content": content }),
+            ])
+        }
+        ChatRole::Assistant => {
+            let mut items = Vec::new();
+            let mut text = String::new();
+            for part in message.content {
+                match part {
+                    ContentPart::Text(content) => text.push_str(&content),
+                    ContentPart::ToolCall(call) => items.push(json!({
+                        "type": "function_call",
+                        "call_id": call.call_id,
+                        "name": call.fn_name,
+                        "arguments": arguments_json(&call.fn_arguments),
+                    })),
+                    _ => {}
+                }
+            }
+            if !text.is_empty() {
+                items.insert(
+                    0,
+                    json!({ "type": "message", "role": "assistant", "content": text }),
+                );
+            }
+            Ok(items)
+        }
+        ChatRole::Tool => {
+            let mut items = Vec::new();
+            for response in message.content.into_tool_responses() {
+                let output = if response.attachments.is_empty() {
+                    json!(response.content)
+                } else {
+                    let mut parts = vec![json!({ "type": "input_text", "text": response.content })];
+                    for attachment in response.attachments {
+                        if let Some(value) = response_attachment_value(attachment) {
+                            parts.push(value);
+                        }
+                    }
+                    json!(parts)
+                };
+                items.push(json!({
+                    "type": "function_call_output",
+                    "call_id": response.call_id,
+                    "output": output,
+                }));
+            }
+            Ok(items)
+        }
+    }
+}
+
+// endregion: --- Responses request
+
+// region:    --- Responses stream
+
+#[derive(Default)]
+struct ResponseCall {
+    name: String,
+    arguments: String,
+}
+
+#[derive(Default)]
+struct ResponseAccumulator {
+    text: String,
+    reasoning: String,
+    calls: BTreeMap<u32, ResponseCall>,
+    usage: Option<Usage>,
+    stop: Option<StopReason>,
+    response_id: Option<String>,
+}
+
+impl ResponseAccumulator {
+    fn absorb(&mut self, event: ResponseStreamEvent, out: &mut VecDeque<Result<ChatStreamEvent>>) {
+        match event {
+            ResponseStreamEvent::ResponseOutputItemAdded(event) => {
+                if let OutputItem::FunctionCall(call) = event.item {
+                    let entry = self.calls.entry(event.output_index).or_default();
+                    entry.name = call.name;
+                }
+            }
+            ResponseStreamEvent::ResponseOutputItemDone(event) => match event.item {
+                OutputItem::FunctionCall(call) => {
+                    let entry = self.calls.entry(event.output_index).or_default();
+                    entry.name = call.name;
+                    entry.arguments = call.arguments;
+                }
+                OutputItem::Message(message) if self.text.is_empty() => {
+                    for content in message.content {
+                        if let async_openai::types::responses::OutputMessageContent::OutputText(
+                            text,
+                        ) = content
+                        {
+                            self.text.push_str(&text.text);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            ResponseStreamEvent::ResponseOutputTextDelta(event) => {
+                if !event.delta.is_empty() {
+                    self.text.push_str(&event.delta);
+                    out.push_back(Ok(ChatStreamEvent::Chunk(StreamChunk {
+                        content: event.delta,
+                    })));
+                }
+            }
+            ResponseStreamEvent::ResponseReasoningSummaryTextDelta(event) => {
+                if !event.delta.is_empty() {
+                    self.reasoning.push_str(&event.delta);
+                    out.push_back(Ok(ChatStreamEvent::ReasoningChunk(StreamChunk {
+                        content: event.delta,
+                    })));
+                }
+            }
+            ResponseStreamEvent::ResponseReasoningTextDelta(event) => {
+                if !event.delta.is_empty() {
+                    self.reasoning.push_str(&event.delta);
+                    out.push_back(Ok(ChatStreamEvent::ReasoningChunk(StreamChunk {
+                        content: event.delta,
+                    })));
+                }
+            }
+            ResponseStreamEvent::ResponseFunctionCallArgumentsDelta(event) => {
+                let entry = self.calls.entry(event.output_index).or_default();
+                entry.arguments.push_str(&event.delta);
+            }
+            ResponseStreamEvent::ResponseFunctionCallArgumentsDone(event) => {
+                let entry = self.calls.entry(event.output_index).or_default();
+                entry.arguments = event.arguments;
+            }
+            ResponseStreamEvent::ResponseCompleted(event) => {
+                self.response_id = Some(event.response.id.clone());
+                self.usage = event.response.usage.map(usage_from_response);
+            }
+            ResponseStreamEvent::ResponseIncomplete(event) => {
+                self.response_id = Some(event.response.id.clone());
+                self.usage = event.response.usage.map(usage_from_response);
+                self.stop = Some(StopReason::MaxTokens("incomplete".to_string()));
+            }
+            ResponseStreamEvent::ResponseFailed(event) => {
+                let message = event
+                    .response
+                    .error
+                    .map(|error| error.message)
+                    .unwrap_or_else(|| "response failed".to_string());
+                out.push_back(Err(Error::api(None, None, message)));
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(&mut self, out: &mut VecDeque<Result<ChatStreamEvent>>) {
+        let calls: Vec<ToolCall> = self
+            .calls
+            .values()
+            .filter(|call| !call.name.is_empty())
+            .map(|call| ToolCall {
+                call_id: String::new(),
+                fn_name: call.name.clone(),
+                fn_arguments: parse_arguments(&call.arguments),
+                thought_signatures: None,
+            })
+            .collect();
+
+        if !calls.is_empty() && self.stop.is_none() {
+            self.stop = Some(StopReason::ToolCall("tool_calls".to_string()));
+        }
+
+        for call in &calls {
+            out.push_back(Ok(ChatStreamEvent::ToolCallChunk(ToolCallChunk {
+                tool_call: call.clone(),
+            })));
+        }
+
+        out.push_back(Ok(ChatStreamEvent::End(StreamEnd {
+            captured_usage: self.usage.clone(),
+            captured_stop_reason: self.stop.clone(),
+            captured_content: (!self.text.is_empty())
+                .then(|| MessageContent::from_text(&self.text)),
+            captured_reasoning_content: (!self.reasoning.is_empty())
+                .then(|| self.reasoning.clone()),
+            captured_response_id: self.response_id.clone(),
+            tool_calls: calls,
+            thought_signatures: Vec::new(),
+        })));
+    }
+}
+
+fn response_events(
+    inner: ResponseStream,
+    _options: ChatOptions,
+) -> impl Stream<Item = Result<ChatStreamEvent>> {
+    struct State {
+        acc: ResponseAccumulator,
+        out: VecDeque<Result<ChatStreamEvent>>,
+        done: bool,
+    }
+
+    let state = State {
+        acc: ResponseAccumulator::default(),
+        out: VecDeque::new(),
+        done: false,
+    };
+
+    stream::unfold((inner, state), |(mut inner, mut state)| async move {
+        loop {
+            if let Some(event) = state.out.pop_front() {
+                return Some((event, (inner, state)));
+            }
+            if state.done {
+                return None;
+            }
+            match inner.next().await {
+                Some(Ok(event)) => state.acc.absorb(event, &mut state.out),
+                Some(Err(error)) => {
+                    state.done = true;
+                    state.out.push_back(Err(Error::from(error)));
+                }
+                None => {
+                    state.done = true;
+                    state.acc.finish(&mut state.out);
+                }
+            }
+        }
+    })
+}
+
+fn usage_from_response(usage: async_openai::types::responses::ResponseUsage) -> Usage {
+    Usage {
+        prompt_tokens: Some(usage.input_tokens as i32),
+        prompt_tokens_details: Some(PromptTokensDetails {
+            cached_tokens: Some(usage.input_tokens_details.cached_tokens as i32),
+            ..Default::default()
+        }),
+        completion_tokens: Some(usage.output_tokens as i32),
+        completion_tokens_details: Some(CompletionTokensDetails {
+            reasoning_tokens: Some(usage.output_tokens_details.reasoning_tokens as i32),
+            ..Default::default()
+        }),
+        total_tokens: Some(usage.total_tokens as i32),
+    }
+}
+
+// endregion: --- Responses stream
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image_result(attachments: Vec<ContentPart>) -> ChatMessage {
+        let call = ToolCall {
+            call_id: "call-1".to_string(),
+            fn_name: "read_media".to_string(),
+            fn_arguments: json!({ "media": "in-1.png" }),
+            thought_signatures: None,
+        };
+        let response =
+            ToolResponse::from_tool_call(&call, "attached 64x64.png").with_attachments(attachments);
+        ChatMessage::tool(response)
+    }
+
+    #[test]
+    fn a_tool_image_rides_inside_the_function_call_output() {
+        let image = ContentPart::from_binary_base64("image/png", "ZmFrZQ==", None);
+        let message = image_result(vec![image]);
+
+        let items = response_input_values(message).expect("items");
+
+        assert_eq!(
+            items.len(),
+            1,
+            "one function_call_output expected: {items:?}"
+        );
+        let item = &items[0];
+        assert_eq!(item["type"], "function_call_output");
+        assert_eq!(item["call_id"], "call-1");
+        let output = item["output"]
+            .as_array()
+            .expect("the output is a content array");
+        assert_eq!(output.len(), 2, "text plus one image: {output:?}");
+        assert_eq!(output[0]["type"], "input_text");
+        assert_eq!(output[0]["text"], "attached 64x64.png");
+        assert_eq!(output[1]["type"], "input_image");
+        assert_eq!(output[1]["image_url"], "data:image/png;base64,ZmFrZQ==");
+        assert_eq!(output[1]["detail"], "auto");
+    }
+
+    #[test]
+    fn a_text_only_tool_result_stays_a_plain_string() {
+        let message = image_result(Vec::new());
+
+        let items = response_input_values(message).expect("items");
+
+        assert_eq!(items[0]["output"], "attached 64x64.png");
+    }
+
+    #[test]
+    fn the_chat_completions_path_keeps_tool_results_text_only() {
+        let image = ContentPart::from_binary_base64("image/png", "ZmFrZQ==", None);
+        let message = image_result(vec![image]);
+
+        let values = chat_message_values(message).expect("values");
+
+        assert_eq!(values.len(), 1, "one tool message per call id: {values:?}");
+        assert_eq!(values[0]["role"], "tool");
+        assert_eq!(values[0]["content"], "attached 64x64.png");
+    }
+}

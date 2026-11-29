@@ -16,8 +16,8 @@ use std::{
     time::Duration,
 };
 
+use crate::llm::{ChatMessage, ContentPart};
 use anyhow::{Result, anyhow};
-use genai::chat::{ChatMessage, ContentPart};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};

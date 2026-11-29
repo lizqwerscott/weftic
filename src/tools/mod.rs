@@ -35,7 +35,7 @@ use std::{collections::HashMap, fmt, pin::Pin, sync::Arc};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use genai::chat::{Tool as GenaiTool, ToolCall, ToolResponse};
+use crate::llm::{ContentPart, Tool as GenaiTool, ToolCall, ToolResponse};
 
 use crate::channel::capabilities::ReplyMode;
 use crate::channel::sender::ChannelSender;
@@ -109,10 +109,12 @@ pub struct ToolContext {
     /// The media ledger, when one is wired; `media` and `read` report transfer
     /// state from it instead of guessing from the file system.
     pub db: Option<Arc<crate::database::Database>>,
-    /// Binaries a tool wants the model to see this turn. A tool result is text
-    /// only, so `read_media` queues the image here and the engine delivers it
-    /// as its own user message after the tool results.
-    pub attachments: Arc<std::sync::Mutex<Vec<genai::chat::ContentPart>>>,
+    /// Binaries a tool wants the model to see this turn, for tools that cannot
+    /// put them on their own result. `read_media` returns its image on the
+    /// `ToolOutput` instead; the engine only moves it here when the transport
+    /// cannot carry images inside a tool result, and then delivers one user
+    /// message after the tool results.
+    pub attachments: Arc<std::sync::Mutex<Vec<crate::llm::ContentPart>>>,
     /// Whether the model running this turn accepts image input; `read_media`
     /// refuses instead of sending bytes the provider would reject.
     pub vision: bool,
@@ -124,14 +126,14 @@ pub struct ToolContext {
 
 impl ToolContext {
     /// Queue a binary for the next model step.
-    pub fn attach(&self, part: genai::chat::ContentPart) {
+    pub fn attach(&self, part: crate::llm::ContentPart) {
         if let Ok(mut pending) = self.attachments.lock() {
             pending.push(part);
         }
     }
 
     /// Take everything queued for the next step, leaving the queue empty.
-    pub fn take_attachments(&self) -> Vec<genai::chat::ContentPart> {
+    pub fn take_attachments(&self) -> Vec<crate::llm::ContentPart> {
         match self.attachments.lock() {
             Ok(mut pending) => std::mem::take(&mut *pending),
             Err(_) => Vec::new(),
@@ -213,6 +215,50 @@ pub trait Tool: Send + Sync + 'static {
         args: Self::Args,
         ctx: ToolContext,
     ) -> BoxedFuture<'a, anyhow::Result<String>>;
+
+    /// The full result of a call: the text the model reads, plus any pixels
+    /// or files it should see. Tools that only speak text keep the default.
+    fn call_output<'a>(
+        &'a self,
+        args: Self::Args,
+        ctx: ToolContext,
+    ) -> BoxedFuture<'a, anyhow::Result<ToolOutput>> {
+        Box::pin(async move { self.call(args, ctx).await.map(ToolOutput::from) })
+    }
+}
+
+/// What a tool call produced. `text` is what a text-only transport sends;
+/// `attachments` travel inside the tool result when the API allows it.
+#[derive(Debug, Clone, Default)]
+pub struct ToolOutput {
+    pub text: String,
+    pub attachments: Vec<ContentPart>,
+}
+
+impl ToolOutput {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
+    }
+
+    pub fn with_attachments(mut self, attachments: Vec<ContentPart>) -> Self {
+        self.attachments = attachments;
+        self
+    }
+}
+
+impl From<String> for ToolOutput {
+    fn from(text: String) -> Self {
+        Self::text(text)
+    }
+}
+
+impl From<&str> for ToolOutput {
+    fn from(text: &str) -> Self {
+        Self::text(text)
+    }
 }
 
 pub trait DynTool: Send + Sync {
@@ -224,7 +270,7 @@ pub trait DynTool: Send + Sync {
         &'a self,
         args: Value,
         ctx: ToolContext,
-    ) -> BoxedFuture<'a, Result<String, ToolError>>;
+    ) -> BoxedFuture<'a, Result<ToolOutput, ToolError>>;
 }
 
 impl<T: Tool> DynTool for T {
@@ -250,14 +296,14 @@ impl<T: Tool> DynTool for T {
         &'a self,
         args: Value,
         ctx: ToolContext,
-    ) -> BoxedFuture<'a, Result<String, ToolError>> {
+    ) -> BoxedFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
             let type_args =
                 serde_json::from_value::<T::Args>(args).map_err(|e| ToolError::InvalidArgs {
                     tool: T::NAME.to_string(),
                     message: e.to_string(),
                 })?;
-            match self.call(type_args, ctx).await {
+            match self.call_output(type_args, ctx).await {
                 Ok(res) => Ok(res),
                 Err(e) => Err(ToolError::Execution {
                     tool: T::NAME.to_string(),
@@ -393,19 +439,19 @@ impl ToolRouter {
     }
 
     pub async fn dispatch(&self, ctx: &ToolContext, call: &ToolCall) -> ToolResponse {
-        ToolResponse::from_tool_call(
-            call,
-            match self.get(&call.fn_name) {
-                Some(tool) => match tool.call_json(call.fn_arguments.clone(), ctx.clone()).await {
-                    Ok(res) => res,
-                    Err(e) => e.to_model_payload(),
-                },
-                None => ToolError::UnknownTool {
+        let output = match self.get(&call.fn_name) {
+            Some(tool) => match tool.call_json(call.fn_arguments.clone(), ctx.clone()).await {
+                Ok(res) => res,
+                Err(e) => ToolOutput::text(e.to_model_payload()),
+            },
+            None => ToolOutput::text(
+                ToolError::UnknownTool {
                     name: call.fn_name.clone(),
                 }
                 .to_model_payload(),
-            },
-        )
+            ),
+        };
+        ToolResponse::from_tool_call(call, output.text).with_attachments(output.attachments)
     }
 
     pub async fn dispatch_all(&self, ctx: &ToolContext, calls: &[ToolCall]) -> Vec<ToolResponse> {

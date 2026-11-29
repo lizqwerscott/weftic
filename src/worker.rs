@@ -14,8 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::llm::ChatMessage;
 use anyhow::{Result, anyhow, bail};
-use genai::chat::ChatMessage;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
@@ -1833,8 +1833,8 @@ mod tests {
     }
 
     fn turn_with(calls: &[&str], said: Option<&str>) -> SessionTurn {
+        use crate::llm::{ChatMessage, ChatRequest, MessageContent, ToolCall, ToolResponse};
         use crate::session::history::TurnStatus;
-        use genai::chat::{ChatMessage, ChatRequest, MessageContent, ToolCall, ToolResponse};
 
         let mut chat =
             ChatRequest::default().append_message(ChatMessage::user("[thread event #152] 没钱捏"));
@@ -2579,11 +2579,11 @@ mod tests {
         use crate::config::budget::BudgetConfig;
         use crate::config::model_provider::testing::{ScriptedModel, text_events};
         use crate::config::system_prompt::SystemPromptConfig;
+        use crate::llm::{ChatMessage, ChatRequest, MessageContent};
         use crate::media::MediaStore;
         use crate::session::history::{SessionTurn, TurnStatus};
         use crate::system_prompt::SystemPromptManager;
         use crate::tools::ToolRouter;
-        use genai::chat::{ChatMessage, ChatRequest, MessageContent};
 
         let model = ScriptedModel::new(vec![text_events("好了")]);
         let database = Arc::new(Database::in_memory().await.unwrap());

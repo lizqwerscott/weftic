@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
+use crate::llm::ToolResponse;
 use anyhow::{Result, anyhow};
-use genai::chat::ToolResponse;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -340,7 +340,7 @@ impl Tool for MessageTool {
 mod tests {
     use std::sync::Mutex;
 
-    use genai::chat::{ToolCall, ToolResponse};
+    use crate::llm::{ToolCall, ToolResponse};
     use serde_json::json;
 
     use super::*;

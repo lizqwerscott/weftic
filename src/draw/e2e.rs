@@ -241,7 +241,7 @@ async fn a_turn_draws_through_a_stand_in_card() {
         .call_json(json!({"prompt": "a cat", "seed": 7}), ctx(&home))
         .await
         .expect("the draw answers");
-    let answer: Value = serde_json::from_str(&answer).expect("the answer is JSON");
+    let answer: Value = serde_json::from_str(&answer.text).expect("the answer is JSON");
 
     assert_eq!(answer["state"], "done");
     assert_eq!(answer["seed"], 7);

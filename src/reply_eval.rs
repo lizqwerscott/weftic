@@ -7,8 +7,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::llm::{ChatMessage, ChatRequest, ChatStreamEvent};
 use futures::StreamExt;
-use genai::chat::{ChatMessage, ChatRequest, ChatStreamEvent};
 use serde::Deserialize;
 use tracing::debug;
 
@@ -185,7 +185,7 @@ mod tests {
 
     // Silence the unused helper warning when only the text reply is used.
     #[allow(dead_code)]
-    fn _events(text: &str) -> Vec<genai::chat::ChatStreamEvent> {
+    fn _events(text: &str) -> Vec<crate::llm::ChatStreamEvent> {
         text_events(text)
     }
 }

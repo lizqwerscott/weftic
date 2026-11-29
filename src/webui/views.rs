@@ -3,7 +3,7 @@
 //! Everything here is a pure conversion from database rows / engine types; the
 //! handlers only fetch and assemble.
 
-use genai::chat::{ChatMessage, ChatRole};
+use crate::llm::{ChatMessage, ChatRole};
 use serde::Serialize;
 use serde_json::Value;
 

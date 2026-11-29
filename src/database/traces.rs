@@ -345,7 +345,7 @@ fn truncate(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use genai::chat::ChatMessage;
+    use crate::llm::ChatMessage;
 
     use crate::channel::{Channel, DeliveryTarget};
     use crate::event::EventId;
@@ -359,7 +359,7 @@ mod tests {
         let db = Database::in_memory().await.unwrap();
         let k = key("trace");
         let mut turn = SessionTurn::new(
-            &genai::chat::ChatRequest::from_messages(vec![ChatMessage::user("fix CI")]),
+            &crate::llm::ChatRequest::from_messages(vec![ChatMessage::user("fix CI")]),
             Some(EventId(3)),
             TurnStatus::Complete,
             Vec::new(),

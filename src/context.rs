@@ -1,7 +1,7 @@
 //! The turn-scoped `runtime-context` carrier (§11.2): a hidden, user-role
 //! message inserted before the real user turn and never persisted.
 
-use genai::chat::ChatMessage;
+use crate::llm::ChatMessage;
 
 use crate::channel::ChannelChatType;
 use crate::clock::Clock;

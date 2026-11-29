@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use genai::chat::ChatRequest;
+use crate::llm::ChatRequest;
 
 use crate::budget::UsageAnchor;
 use crate::channel::SessionKey;

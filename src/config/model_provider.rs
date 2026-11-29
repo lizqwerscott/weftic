@@ -11,14 +11,9 @@ use figment::{
     Figment,
     providers::{Format, Toml},
 };
-use futures::Stream;
-use genai::Client;
-use genai::ModelIden;
-use genai::ServiceTarget;
-use genai::adapter::AdapterKind;
-use genai::chat::{ChatOptions, ChatRequest, ChatStreamEvent, ReasoningEffort};
-use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use reqwest::StatusCode;
+
+use crate::llm::{Api, ChatOptions, ChatRequest, ReasoningEffort, Transport};
 use serde::Deserialize;
 
 use anyhow::{Context, Result};
@@ -85,7 +80,7 @@ fn known_model(model_id: &str) -> Option<&'static KnownModel> {
 }
 
 pub struct ResolvedModel {
-    client: Client,
+    transport: Transport,
     model_id: String,
     options: ChatOptions,
     vision: bool,
@@ -95,14 +90,13 @@ pub struct ResolvedModel {
 
 pub type BoxedModelFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-pub type ChatEventStream<'a> =
-    Pin<Box<dyn Stream<Item = genai::Result<ChatStreamEvent>> + Send + 'a>>;
+pub use crate::llm::ChatEventStream;
 
 pub trait ChatModel: Send + Sync {
     fn stream_chat<'a>(
         &'a self,
         request: ChatRequest,
-    ) -> BoxedModelFuture<'a, Result<ChatEventStream<'a>>>;
+    ) -> BoxedModelFuture<'a, crate::llm::Result<ChatEventStream<'a>>>;
 
     /// Whether this model accepts image input (§11.5). Fail-closed: default no.
     fn vision(&self) -> bool {
@@ -117,6 +111,13 @@ pub trait ChatModel: Send + Sync {
 
     /// Tokens reserved for the model's own output.
     fn output_reserve(&self) -> u32;
+
+    /// Whether a tool result may carry pixels. The responses API takes them
+    /// in `function_call_output`; chat completions can only carry text, so the
+    /// engine detours them through a user message there.
+    fn tool_images(&self) -> bool {
+        false
+    }
 }
 
 impl ChatModel for ResolvedModel {
@@ -136,10 +137,14 @@ impl ChatModel for ResolvedModel {
         self.output_reserve
     }
 
+    fn tool_images(&self) -> bool {
+        self.transport.api() == Api::Responses
+    }
+
     fn stream_chat<'a>(
         &'a self,
         request: ChatRequest,
-    ) -> BoxedModelFuture<'a, Result<ChatEventStream<'a>>> {
+    ) -> BoxedModelFuture<'a, crate::llm::Result<ChatEventStream<'a>>> {
         Box::pin(async move {
             let options = self
                 .options
@@ -149,12 +154,10 @@ impl ChatModel for ResolvedModel {
                 .with_capture_reasoning_content(true)
                 .with_capture_content(true);
 
-            let response = self
-                .client
-                .exec_chat_stream(self.model_id.as_str(), request, Some(&options))
+            let stream = self
+                .transport
+                .stream(self.model_id.as_str(), request, &options)
                 .await?;
-
-            let stream: ChatEventStream<'a> = Box::pin(response.stream);
 
             Ok(stream)
         })
@@ -173,6 +176,10 @@ pub enum ProviderConfig {
         name: String,
         base_url: String,
         api_key: Option<String>,
+        /// Which OpenAI-shaped API to speak: `chat_completions` (default) or
+        /// `responses`. The latter is what lets a tool result carry an image.
+        #[serde(default)]
+        api: Api,
         /// Optional probe URL for the startup health check; falls back to
         /// `{base_url}/models`. Point it at e.g. `/health` when the endpoint is
         /// not OpenAI-compatible, or at another host/port.
@@ -225,34 +232,29 @@ impl ProviderConfig {
         models.iter().find(|model| model.name == model_name)
     }
 
-    fn build_client(&self) -> Result<Client> {
+    fn build_transport(&self) -> Result<Transport> {
         match self {
-            Self::Native { .. } => Ok(Client::default()),
-            Self::Openai {
-                base_url, api_key, ..
-            } => {
-                let base_url = endpoint_base_url(base_url);
-                let api_key = api_key.clone();
+            Self::Native { provider, .. } => {
+                let (base_url, api) = match provider {
+                    Provider::Deepseek => ("https://api.deepseek.com", Api::Responses),
+                };
 
-                let target_resolver = ServiceTargetResolver::from_resolver_fn(
-                    move |service_target: ServiceTarget| -> std::result::Result<ServiceTarget, genai::resolver::Error> {
-                        let ServiceTarget { model, .. } = service_target;
-			            let endpoint = Endpoint::from_owned(base_url.clone());
-                        let auth = if let Some(key) = api_key {
-                            AuthData::Key(key.clone())
-                        } else {
-                            AuthData::None
-                        };
-			            let model = ModelIden::new(AdapterKind::OpenAI, model.model_name);
-			            // TODO: point to xai
-			            Ok(ServiceTarget { endpoint, auth, model })
-                    },
-                );
+                // A built-in provider keeps its key in the environment, the
+                // same place the config's `<ENV_NAME>` placeholders read from.
+                let api_key = env::var("DEEPSEEK_API_KEY").ok();
 
-                Ok(Client::builder()
-                    .with_service_target_resolver(target_resolver)
-                    .build())
+                Ok(Transport::new(base_url, api_key, api))
             }
+            Self::Openai {
+                base_url,
+                api_key,
+                api,
+                ..
+            } => Ok(Transport::new(
+                endpoint_base_url(base_url),
+                api_key.clone(),
+                *api,
+            )),
         }
     }
 }
@@ -372,7 +374,7 @@ impl ModelRegister {
             );
         }
 
-        let client = provider.build_client()?;
+        let transport = provider.build_transport()?;
 
         let mut options = ChatOptions::default();
 
@@ -391,7 +393,7 @@ impl ModelRegister {
         }
 
         Ok(ResolvedModel {
-            client,
+            transport,
             model_id: model.model.clone(),
             options,
             vision,
@@ -685,18 +687,12 @@ fn models_url(base_url: &str) -> String {
     format!("{}/models", base_url.trim_end_matches('/'))
 }
 
-/// The base URL handed to genai's OpenAI adapter.
+/// The base URL handed to the OpenAI client.
 ///
-/// The adapter derives the request URL with `Url::join("chat/completions")`,
-/// and `Url::join` *replaces* the last path segment unless the base ends with
-/// `/`. Without the trailing slash `http://host/v1` becomes
-/// `http://host/chat/completions` and every turn 404s.
+/// The client builds each request URL by appending the path to the base, so a
+/// trailing slash would produce `http://host/v1//responses`. Strip it.
 fn endpoint_base_url(base_url: &str) -> String {
-    if base_url.ends_with('/') {
-        base_url.to_string()
-    } else {
-        format!("{base_url}/")
-    }
+    base_url.trim_end_matches('/').to_string()
 }
 
 /// Where the startup probe points: an explicit `health_url` when configured,
@@ -846,7 +842,9 @@ pub mod testing {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
-    use genai::chat::{MessageContent, StopReason, StreamChunk, StreamEnd, ToolCall, Usage};
+    use crate::llm::{
+        ChatStreamEvent, MessageContent, StopReason, StreamChunk, StreamEnd, ToolCall, Usage,
+    };
 
     use super::*;
 
@@ -858,9 +856,9 @@ pub mod testing {
     pub enum ScriptedReply {
         Events(Vec<ChatStreamEvent>),
         /// The request fails before a stream opens.
-        Fail(genai::Error),
+        Fail(crate::llm::Error),
         /// The stream emits these events, then fails.
-        Break(Vec<ChatStreamEvent>, genai::Error),
+        Break(Vec<ChatStreamEvent>, crate::llm::Error),
     }
 
     #[derive(Default)]
@@ -940,6 +938,8 @@ pub mod testing {
             captured_content: Some(MessageContent::from_text(text)),
             captured_reasoning_content: None,
             captured_response_id: None,
+            tool_calls: Vec::new(),
+            thought_signatures: Vec::new(),
         }
     }
 
@@ -956,14 +956,16 @@ pub mod testing {
                 ..Default::default()
             }),
             captured_stop_reason: Some(StopReason::ToolCall("tool_use".to_string())),
-            captured_content: Some(MessageContent::from_tool_calls(vec![ToolCall {
+            captured_content: None,
+            captured_reasoning_content: None,
+            captured_response_id: None,
+            tool_calls: vec![ToolCall {
                 call_id: call_id.to_string(),
                 fn_name: name.to_string(),
                 fn_arguments: arguments,
                 thought_signatures: None,
-            }])),
-            captured_reasoning_content: None,
-            captured_response_id: None,
+            }],
+            thought_signatures: Vec::new(),
         })]
     }
 
@@ -987,7 +989,7 @@ pub mod testing {
         fn stream_chat<'a>(
             &'a self,
             request: ChatRequest,
-        ) -> BoxedModelFuture<'a, Result<ChatEventStream<'a>>> {
+        ) -> BoxedModelFuture<'a, crate::llm::Result<ChatEventStream<'a>>> {
             Box::pin(async move {
                 self.requests.lock().unwrap().push(request);
 
@@ -998,9 +1000,9 @@ pub mod testing {
                     .pop_front()
                     .unwrap_or(ScriptedReply::Events(Vec::new()));
 
-                let events: Vec<genai::Result<ChatStreamEvent>> = match reply {
+                let events: Vec<crate::llm::Result<ChatStreamEvent>> = match reply {
                     ScriptedReply::Events(events) => events.into_iter().map(Ok).collect(),
-                    ScriptedReply::Fail(error) => return Err(error.into()),
+                    ScriptedReply::Fail(error) => return Err(error),
                     ScriptedReply::Break(events, error) => {
                         let mut events: Vec<_> = events.into_iter().map(Ok).collect();
                         events.push(Err(error));
@@ -1044,21 +1046,15 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_base_url_keeps_the_path_prefix_joinable() {
+    fn endpoint_base_url_has_no_trailing_slash() {
         assert_eq!(
             endpoint_base_url("http://127.0.0.1:18200/v1"),
-            "http://127.0.0.1:18200/v1/"
+            "http://127.0.0.1:18200/v1"
         );
         assert_eq!(
             endpoint_base_url("http://127.0.0.1:18200/v1/"),
-            "http://127.0.0.1:18200/v1/"
+            "http://127.0.0.1:18200/v1"
         );
-
-        let joined = reqwest::Url::parse(&endpoint_base_url("http://host/v1"))
-            .unwrap()
-            .join("chat/completions")
-            .unwrap();
-        assert_eq!(joined.as_str(), "http://host/v1/chat/completions");
     }
 
     #[test]
@@ -1110,6 +1106,7 @@ mod tests {
                     base_url: "http://host/v1".to_string(),
                     api_key: None,
                     health_url: None,
+                    api: Api::ChatCompletions,
                     models: vec![Model {
                         name: "bonsai".to_string(),
                         model: "Bonsai-27B-PQ2_0".to_string(),
@@ -1175,6 +1172,7 @@ mod tests {
             base_url: "http://host/v1".to_string(),
             api_key: None,
             health_url: None,
+            api: Api::ChatCompletions,
             models: vec![Model {
                 name: "m".to_string(),
                 model: "custom-1".to_string(),
@@ -1328,6 +1326,7 @@ mod tests {
             base_url: "http://host/v1".to_string(),
             api_key: None,
             health_url: None,
+            api: Api::ChatCompletions,
             models: vec![model("deepseek-flash", None, None, None)],
         };
 

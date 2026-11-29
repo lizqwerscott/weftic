@@ -37,6 +37,7 @@ pub mod event;
 pub mod identity;
 pub mod inbound;
 pub mod jobs;
+pub mod llm;
 pub mod media;
 pub mod memory;
 pub mod migration;

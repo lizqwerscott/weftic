@@ -8,8 +8,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::llm::{ChatMessage, ChatRequest, ChatStreamEvent};
 use futures::StreamExt;
-use genai::chat::{ChatMessage, ChatRequest, ChatStreamEvent};
 use serde::Deserialize;
 use tracing::debug;
 

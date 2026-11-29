@@ -1039,7 +1039,7 @@ pub async fn trajectory(
 
     let tools: Vec<Value> =
         serde_json::from_str(row.tools_json.as_deref().unwrap_or_default()).unwrap_or_default();
-    let assembled: Vec<genai::chat::ChatMessage> =
+    let assembled: Vec<crate::llm::ChatMessage> =
         serde_json::from_str(row.assembled_json.as_deref().unwrap_or_default()).unwrap_or_default();
     let calls: Vec<crate::session::trace::CallTrace> =
         serde_json::from_str(row.calls_json.as_deref().unwrap_or_default()).unwrap_or_default();
@@ -1349,7 +1349,7 @@ async fn session_turns(db: &Arc<Database>, key: &str) -> Result<Vec<TurnView>, A
                 input_preview: turn
                     .steps()
                     .iter()
-                    .find(|step| matches!(step.data().role, genai::chat::ChatRole::User))
+                    .find(|step| matches!(step.data().role, crate::llm::ChatRole::User))
                     .map(|step| clip(&step.data().content.texts().join("\n"), 120))
                     .unwrap_or_default(),
                 step_count: turn.steps().len() as i64,

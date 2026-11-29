@@ -8,8 +8,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::llm::ChatMessage;
 use anyhow::Result;
-use genai::chat::ChatMessage;
 
 use crate::database::Database;
 use crate::database::inbox::{STEP, TURN};

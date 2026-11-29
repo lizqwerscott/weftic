@@ -1,6 +1,6 @@
 use std::fmt;
 
-use genai::chat::{ChatMessage, ChatRequest};
+use crate::llm::{ChatMessage, ChatRequest};
 
 use crate::{
     event::EventId,
@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn a_turn_attaches_its_source_event_to_the_opening_step_only() {
-        use genai::chat::MessageContent;
+        use crate::llm::MessageContent;
 
         let chat = ChatRequest::default()
             .append_message(ChatMessage::user("hi"))

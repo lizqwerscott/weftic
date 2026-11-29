@@ -1,4 +1,4 @@
-use genai::chat::{StopReason, ToolCall, ToolResponse, Usage};
+use crate::llm::{StopReason, ToolCall, ToolResponse, Usage};
 
 pub trait OutputSink: Send + Sync {
     fn on_content(&self, _chunk: &str) {}

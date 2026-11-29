@@ -6,23 +6,24 @@
 //! content part; the engine folds those parts into a user message right after
 //! the tool results, because a tool result itself can only carry text.
 
+use crate::llm::ContentPart;
 use anyhow::{Result, anyhow};
-use genai::chat::ContentPart;
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::database::media::{MediaRecord, human_bytes, is_available};
 use crate::permissions::ToolGroup;
 use crate::tools::scope_access::ScopeAccess;
-use crate::tools::{BoxedFuture, Tool, ToolContext};
+use crate::tools::{BoxedFuture, Tool, ToolContext, ToolOutput};
 
 /// How long a read waits for a download in flight before answering with the
 /// transfer state instead of the picture.
 const READ_MEDIA_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Inlined base64 is re-sent on every later step of the turn, so a bigger
-/// attachment is reported with its path instead of being attached.
-const MAX_INLINE_BYTES: u64 = 8 * 1024 * 1024;
+/// A picture heavier than this never rides in a request: the request assembler
+/// enforces the same per-image limit, so answering with the path here keeps the
+/// tool and the wire telling the model the same thing.
+const MAX_INLINE_BYTES: u64 = crate::media::REQUEST_IMAGE_MAX_BYTES as u64;
 
 #[derive(Debug, Deserialize)]
 pub struct ReadMediaArgs {
@@ -56,11 +57,11 @@ impl Tool for ReadMediaTool {
     const GROUP: ToolGroup = ToolGroup::Media;
 
     fn description(&self) -> &str {
-        "Show an attachment to the model as an image: pass the `media://inbound/<id>` handle from the conversation. Waits up to 30 seconds for a download in flight. A non-image, a file over 8 MiB, or a model without image input answers with an explanation and the local path."
+        "Show an attachment to the model as an image: pass the `media://inbound/<id>` handle from the conversation. The picture rides on this tool result, so the next step already sees it. Waits up to 30 seconds for a download in flight. A non-image, a picture over 4 MiB, or a model without image input answers with an explanation and the local path."
     }
 
     fn system_description(&self) -> &str {
-        "Use read_media when the decision depends on what an attachment shows and you hold only its `media://` handle. It attaches the image to your next step, so the tool text alone is not the picture. Before saying an attachment cannot be read, call this tool: its answer separates a real capability limit (no image input, non-image file, over the size cap) from the content itself."
+        "Use read_media when the decision depends on what an attachment shows and you hold only its `media://` handle. The image comes back with this tool result, so you can look at it in the same step; the text only names the file. Before saying an attachment cannot be read, call this tool: its answer separates a real capability limit (no image input, non-image file, over the 4 MiB per-image limit) from the content itself. A request carries at most four pictures and 8 MiB of them; older ones may arrive as a note naming the handle instead, and calling this tool again brings that one back first."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -78,6 +79,18 @@ impl Tool for ReadMediaTool {
 
     fn call(&self, args: ReadMediaArgs, ctx: ToolContext) -> BoxedFuture<'_, Result<String>> {
         Box::pin(async move {
+            // Text-only callers (a chat-completions transport, tests) still get
+            // the explanation; the pixels ride on `call_output`.
+            self.call_output(args, ctx).await.map(|output| output.text)
+        })
+    }
+
+    fn call_output(
+        &self,
+        args: ReadMediaArgs,
+        ctx: ToolContext,
+    ) -> BoxedFuture<'_, Result<ToolOutput>> {
+        Box::pin(async move {
             let id = Self::ledger_id(&args.media);
             if id.is_empty() {
                 return Err(anyhow!(
@@ -88,9 +101,9 @@ impl Tool for ReadMediaTool {
             let uri = format!("media://inbound/{id}");
 
             let Some(record) = ctx.settle_media(&uri, READ_MEDIA_WAIT).await else {
-                return Ok(format!(
+                return Ok(ToolOutput::text(format!(
                     "no ledger entry for {id}: the gateway keeps no bytes for it, so there is nothing to attach"
-                ));
+                )));
             };
 
             if let Some(db) = ctx.db.as_ref() {
@@ -100,10 +113,10 @@ impl Tool for ReadMediaTool {
             }
 
             if !is_available(&record.status) {
-                return Ok(format!(
+                return Ok(ToolOutput::text(format!(
                     "{uri} is not available yet: {}\nthe gateway is still fetching it; call read_media again in a moment",
                     record.progress()
-                ));
+                )));
             }
 
             if let Some(db) = ctx.db.as_ref() {
@@ -122,39 +135,39 @@ impl Tool for ReadMediaTool {
                 .unwrap_or_else(|| "application/octet-stream".to_string());
 
             if !mime.starts_with("image/") {
-                return Ok(format!(
+                return Ok(ToolOutput::text(format!(
                     "{name} is not an image ({mime}), so it is not attached; it stays a file at {}\nuse read for text, or bash to process it",
                     path.display()
-                ));
+                )));
             }
 
             if !ctx.vision {
-                return Ok(format!(
+                return Ok(ToolOutput::text(format!(
                     "the model for this session does not accept image input, so {name} is not attached; the file is at {}\nthat is a model capability limit, not a judgement about what the image shows",
                     path.display()
-                ));
+                )));
             }
 
             if record.size > MAX_INLINE_BYTES {
-                return Ok(format!(
+                return Ok(ToolOutput::text(format!(
                     "{name} is {}, over the {} inline cap, so it is not attached; the file is at {}\ndownscale a copy first (ffmpeg, for example) and read that, or tell the user where the file is",
                     human_bytes(record.size),
                     human_bytes(MAX_INLINE_BYTES),
                     path.display()
-                ));
+                )));
             }
 
-            let part = {
-                let path = path.clone();
-                tokio::task::spawn_blocking(move || ContentPart::from_binary_file(&path)).await??
-            };
+            // The handle, not the bytes: history keeps this reference and the
+            // engine reads the file once per request, so a picture costs its
+            // size on the wire and a few dozen bytes in the transcript.
+            let part =
+                ContentPart::from_binary_media(mime.clone(), uri.clone(), Some(name.clone()));
 
-            ctx.attach(part);
-
-            Ok(format!(
-                "attached {name} ({mime}, {}); the image arrives in the message right after this tool result",
+            Ok(ToolOutput::text(format!(
+                "attached {name} ({mime}, {}); the image travels with this tool result",
                 human_bytes(record.size)
             ))
+            .with_attachments(vec![part]))
         })
     }
 }
@@ -216,8 +229,8 @@ mod tests {
         )
         .await;
 
-        let text = ReadMediaTool
-            .call(
+        let output = ReadMediaTool
+            .call_output(
                 ReadMediaArgs {
                     media: handle("in-1.jpg"),
                 },
@@ -227,15 +240,19 @@ mod tests {
             .expect("attach");
 
         assert_eq!(
-            text,
-            "attached w1.jpg (image/jpeg, 15 B); the image arrives in the message right after this tool result"
+            output.text,
+            "attached w1.jpg (image/jpeg, 15 B); the image travels with this tool result"
         );
 
-        let parts = ctx.take_attachments();
-        assert_eq!(parts.len(), 1, "one binary part expected: {parts:?}");
+        assert_eq!(output.attachments.len(), 1, "one binary part expected");
         assert!(
-            matches!(parts[0], ContentPart::Binary(_)),
-            "expected a binary part: {parts:?}"
+            matches!(output.attachments[0], ContentPart::Binary(_)),
+            "expected a binary part: {:?}",
+            output.attachments
+        );
+        assert!(
+            ctx.take_attachments().is_empty(),
+            "the pixels belong to the result, not to the context"
         );
     }
 
@@ -334,7 +351,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "w1.jpg is 8.6 MiB, over the 8.0 MiB inline cap, so it is not attached; the file is at {}\ndownscale a copy first (ffmpeg, for example) and read that, or tell the user where the file is",
+                "w1.jpg is 8.6 MiB, over the 4.0 MiB inline cap, so it is not attached; the file is at {}\ndownscale a copy first (ffmpeg, for example) and read that, or tell the user where the file is",
                 path.display()
             )
         );

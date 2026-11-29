@@ -1,4 +1,4 @@
-use genai::chat::{ChatMessage, ChatRequest};
+use crate::llm::{ChatMessage, ChatRequest};
 
 use crate::session::metric::CallMetric;
 

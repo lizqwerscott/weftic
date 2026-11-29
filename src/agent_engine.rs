@@ -25,9 +25,9 @@ use crate::{
     system_prompt::SystemPromptManager,
 };
 
-use genai::chat::{
-    ChatMessage, ChatRequest, ChatStreamEvent, ContentPart, MessageContent, StopReason,
-    Tool as GenaiTool, ToolCall, Usage,
+use crate::llm::{
+    ChatMessage, ChatRequest, ChatStreamEvent, ContentPart, Error as ModelError, MessageContent,
+    StopReason, Tool as GenaiTool, ToolCall, ToolResponse, Usage,
 };
 use tracing::{error, info, warn};
 
@@ -118,17 +118,15 @@ struct CallFailure {
 impl CallFailure {
     /// The request never opened a stream. A provider answer (a 5xx, a dropped
     /// connection) may still succeed later; a rejected request will not.
-    fn request(error: anyhow::Error) -> Self {
+    fn request(error: ModelError) -> Self {
         Self {
-            retryable: error
-                .downcast_ref::<genai::Error>()
-                .is_some_and(retryable_model_error),
+            retryable: retryable_model_error(&error),
             error: TurnError::Request(format!("{error:#}")),
         }
     }
 
     /// The stream itself broke after it opened.
-    fn stream(error: genai::Error) -> Self {
+    fn stream(error: ModelError) -> Self {
         Self {
             retryable: retryable_model_error(&error),
             error: TurnError::Stream(format!("{error:#}")),
@@ -605,6 +603,7 @@ impl AgentEngine {
                 });
             }
             let request_snapshot = chat_req.clone();
+            let wire = self.wire_request(&request_snapshot);
 
             tracing::trace!(
                 target: "engine",
@@ -612,7 +611,7 @@ impl AgentEngine {
                 serde_json::to_string_pretty(&chat_req).unwrap_or_default()
             );
 
-            let call = self.model_call(state, &chat_req, iteration).await?;
+            let call = self.model_call(state, &wire, iteration).await?;
 
             let mut captured_reasoning = call.reasoning;
             let mut assistant_content = call.content;
@@ -677,10 +676,14 @@ impl AgentEngine {
                         .map(|response| estimate_tokens(&response.content))
                         .sum::<usize>();
 
-                // A tool that wants the model to see pixels queued them on the
-                // context: tool results are text only, so they travel as their
-                // own user message right after those results.
-                let attachments = state.ctx.take_attachments();
+                // A tool that wants the model to see pixels put them on its
+                // result. A transport that cannot carry them there gets them
+                // as their own user message right after the results instead.
+                let mut attachments = state.ctx.take_attachments();
+                attachments.extend(route_attachments(
+                    self.model.tool_images(),
+                    &mut tool_responses,
+                ));
 
                 let current = std::mem::take(&mut state.steps);
                 let mut steps = current
@@ -751,6 +754,27 @@ impl AgentEngine {
     /// the turn, so its timeout still bounds them. A retry may repeat part of
     /// an answer in the live preview, but only the successful attempt becomes
     /// the step.
+    /// The request as the wire sees it: `media://` handles replaced by the
+    /// bytes they name, within the request's media budget. History and the
+    /// trace keep the handles, so a picture costs its handle per turn instead
+    /// of its bytes in every step of every turn.
+    fn wire_request(&self, request: &ChatRequest) -> ChatRequest {
+        let mut wire = request.clone();
+        let inlined = crate::media::materialize_media(
+            &mut wire.messages,
+            &self.media,
+            crate::media::MediaBudget::default(),
+        );
+        if inlined > 0 {
+            tracing::trace!(
+                target: "engine",
+                inlined,
+                "resolved media handles for this request"
+            );
+        }
+        wire
+    }
+
     async fn model_call(
         &self,
         state: &mut TurnState<'_>,
@@ -821,8 +845,9 @@ impl AgentEngine {
                     state.sink.on_reasoning(&chunk.content);
                 }
                 Ok(ChatStreamEvent::End(end)) => {
-                    call.reasoning = end.captured_reasoning_content;
-                    call.content = end.captured_content;
+                    let content = end.merged_content();
+                    call.content = (!content.is_empty()).then_some(content);
+                    call.reasoning = end.captured_reasoning_content.clone();
                     state.meta.stop_reason = end.captured_stop_reason;
                     call.prompt_tokens = end
                         .captured_usage
@@ -939,34 +964,8 @@ where
 /// connection, TLS, a stream cut mid-answer), provider 5xx/429 answers, and
 /// empty or malformed responses are worth retrying; a definitive 4xx or a
 /// configuration problem is not.
-fn retryable_model_error(error: &genai::Error) -> bool {
-    match error {
-        genai::Error::WebAdapterCall { webc_error, .. }
-        | genai::Error::WebModelCall { webc_error, .. } => retryable_web_error(webc_error),
-        genai::Error::HttpError { status, .. } => retryable_status(status.as_u16()),
-        genai::Error::NoChatResponse { .. }
-        | genai::Error::ChatResponse { .. }
-        | genai::Error::ChatResponseGeneration { .. }
-        | genai::Error::StreamParse { .. }
-        | genai::Error::WebStream { .. } => true,
-        _ => false,
-    }
-}
-
-fn retryable_web_error(error: &genai::webc::Error) -> bool {
-    match error {
-        genai::webc::Error::ResponseFailedStatus { status, .. } => {
-            retryable_status(status.as_u16())
-        }
-        genai::webc::Error::Reqwest(error) => !error.is_builder(),
-        genai::webc::Error::ResponseFailedNotJson { .. }
-        | genai::webc::Error::ResponseFailedInvalidJson { .. } => true,
-        genai::webc::Error::JsonValueExt(_) => false,
-    }
-}
-
-fn retryable_status(code: u16) -> bool {
-    code == 408 || code == 429 || (500..600).contains(&code)
+fn retryable_model_error(error: &ModelError) -> bool {
+    error.is_retryable()
 }
 
 fn history_floor(turns: usize, idle: bool, keep: usize) -> usize {
@@ -997,8 +996,25 @@ fn total_usage(calls: &[CallMetric]) -> Usage {
     }
 }
 
+/// Take tool attachments off the results when the transport cannot carry
+/// them there, so one user message can hold them instead. A transport that
+/// keeps them in place returns nothing: the pixels travel inside the tool
+/// result and no synthetic message is appended.
+fn route_attachments(tool_images: bool, responses: &mut [ToolResponse]) -> Vec<ContentPart> {
+    if tool_images {
+        return Vec::new();
+    }
+
+    let mut attachments = Vec::new();
+    for response in responses.iter_mut() {
+        attachments.append(&mut response.attachments);
+    }
+    attachments
+}
+
 /// The note that introduces a queued attachment, so the model knows where the
 /// pixels came from instead of finding a stray user message with an image.
+/// Only transports without tool-result images get this message at all.
 const ATTACHMENT_NOTE: &str = "Attachment read_media attached to this turn:";
 
 /// One user message carrying the binaries a tool queued during this step.
@@ -1084,7 +1100,7 @@ mod tests {
 
         let message = attachment_message(vec![image]).expect("a user message");
 
-        assert_eq!(message.role, genai::chat::ChatRole::User);
+        assert_eq!(message.role, crate::llm::ChatRole::User);
         let parts = message.content.parts();
         assert_eq!(parts.len(), 2, "note plus one binary: {parts:?}");
         assert_eq!(parts[0].as_text(), Some(ATTACHMENT_NOTE));
@@ -1097,6 +1113,45 @@ mod tests {
     #[test]
     fn a_step_without_attachments_appends_no_message() {
         assert!(attachment_message(Vec::new()).is_none());
+    }
+
+    #[test]
+    fn a_transport_that_carries_tool_images_keeps_them_on_the_result() {
+        let image = ContentPart::from_binary_base64("image/jpeg", "ZmFrZQ==", None);
+        let call = ToolCall {
+            call_id: "c1".to_string(),
+            fn_name: "read_media".to_string(),
+            fn_arguments: serde_json::json!({}),
+            thought_signatures: None,
+        };
+        let mut responses =
+            vec![ToolResponse::from_tool_call(&call, "attached").with_attachments(vec![image])];
+
+        let moved = route_attachments(true, &mut responses);
+
+        assert!(moved.is_empty(), "nothing may leave the tool result");
+        assert_eq!(responses[0].attachments.len(), 1, "the image stays put");
+    }
+
+    #[test]
+    fn a_text_only_transport_moves_tool_images_to_the_user_message() {
+        let image = ContentPart::from_binary_base64("image/jpeg", "ZmFrZQ==", None);
+        let call = ToolCall {
+            call_id: "c1".to_string(),
+            fn_name: "read_media".to_string(),
+            fn_arguments: serde_json::json!({}),
+            thought_signatures: None,
+        };
+        let mut responses =
+            vec![ToolResponse::from_tool_call(&call, "attached").with_attachments(vec![image])];
+
+        let moved = route_attachments(false, &mut responses);
+
+        assert_eq!(moved.len(), 1, "the image leaves the tool result");
+        assert!(
+            responses[0].attachments.is_empty(),
+            "the result is text only"
+        );
     }
 
     #[test]

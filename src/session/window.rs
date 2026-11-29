@@ -1,4 +1,4 @@
-use genai::chat::{ChatMessage, ContentPart};
+use crate::llm::{ChatMessage, ContentPart};
 
 use crate::budget::{
     self, Action, BudgetPolicy, Component, ComponentKind, CostClass, DISCARD_RATIO, ModelWindow,
@@ -125,7 +125,7 @@ fn prune_message(message: &mut ChatMessage, head: usize, tail: usize) {
 
 #[cfg(test)]
 mod tests {
-    use genai::chat::{ChatRequest, MessageContent, ToolCall, ToolResponse};
+    use crate::llm::{ChatRequest, MessageContent, ToolCall, ToolResponse};
 
     use super::*;
     use crate::budget::PRUNE_MARKER;

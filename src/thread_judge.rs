@@ -10,8 +10,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::llm::{ChatMessage, ChatRequest, ChatStreamEvent};
 use futures::StreamExt;
-use genai::chat::{ChatMessage, ChatRequest, ChatStreamEvent};
 use serde::Deserialize;
 use tracing::debug;
 
