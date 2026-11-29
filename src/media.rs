@@ -301,16 +301,20 @@ impl ImageInliner {
 impl InlineMedia for ImageInliner {
     fn inline(&self, media: &Media) -> Option<ContentPart> {
         let uri = media.uri.as_deref()?;
+        let path = self.store.resolve(uri).ok()?;
 
-        if !media
+        // The event's mime is the platform's claim, made before the bytes
+        // existed, and a picture can be labelled something no one would inline
+        // (QQ's file channel calls a JPEG `file`). Look at the file's head: the
+        // bytes decide, the claim only keeps what the sniffer does not know.
+        let claimed_image = media
             .mime
             .as_deref()
-            .is_some_and(|mime| mime.starts_with("image/"))
-        {
+            .is_some_and(|mime| mime.starts_with("image/"));
+        if !claimed_image && sniff_image_mime(&head_of(&path)?).is_none() {
             return None;
         }
 
-        let path = self.store.resolve(uri).ok()?;
         let bytes = std::fs::read(&path).ok()?;
 
         // The stored extension came from the platform's mime, and platforms are
@@ -422,11 +426,16 @@ pub fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
 /// `sniff_mime` for a file on disk, reading only its head. `None` when the file
 /// cannot be read or the header is not a signature we know.
 pub fn sniff_file(path: &Path) -> Option<&'static str> {
+    sniff_mime(&head_of(path)?)
+}
+
+/// The first `SNIFF_BYTES` of a file.
+fn head_of(path: &Path) -> Option<Vec<u8>> {
     let mut head = [0u8; SNIFF_BYTES];
     let mut file = std::fs::File::open(path).ok()?;
     let read = file.read(&mut head).ok()?;
 
-    sniff_mime(&head[..read])
+    Some(head[..read].to_vec())
 }
 
 /// A file extension for a mime type, when we know one.
@@ -637,6 +646,48 @@ mod tests {
 
         assert_eq!(binary.content_type, "image/jpeg");
         assert_eq!(binary.name.as_deref(), Some(id.as_str()));
+    }
+
+    #[test]
+    fn the_image_inliner_reads_a_picture_the_channel_called_a_file() {
+        let store = Arc::new(store());
+        let inliner = ImageInliner::new(store.clone());
+        let picture = handle("file-channel");
+        let id = MediaStore::id_for(&picture, Some("file"));
+        store
+            .save(
+                &id,
+                &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46],
+            )
+            .unwrap();
+
+        let media = Media {
+            handle: picture.clone(),
+            unique_id: MediaHandle::default(),
+            uri: Some(MediaStore::uri(&picture, Some("file"))),
+            mime: Some("file".to_string()),
+        };
+
+        let part = inliner.inline(&media).expect("inlined");
+        assert_eq!(
+            part.as_binary().expect("a binary part").content_type,
+            "image/jpeg"
+        );
+
+        // A document that claims the same thing stays a text reference.
+        let document = handle("file-channel-doc");
+        let id = MediaStore::id_for(&document, Some("file"));
+        store.save(&id, b"PK\x03\x04archive").unwrap();
+        assert!(
+            inliner
+                .inline(&Media {
+                    handle: document.clone(),
+                    unique_id: MediaHandle::default(),
+                    uri: Some(MediaStore::uri(&document, Some("file"))),
+                    mime: Some("file".to_string()),
+                })
+                .is_none()
+        );
     }
 
     #[test]
