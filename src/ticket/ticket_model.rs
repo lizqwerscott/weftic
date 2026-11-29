@@ -446,7 +446,8 @@ impl TicketService {
 
     /// Attach an existing conversation Ticket to one more Thread. Attaching
     /// is idempotent for a Thread that is already a member; automation
-    /// Tickets have no Threads and ended Tickets do not take new work.
+    /// Tickets have no Threads, and an ended Ticket must be resumed by its
+    /// caller before it can take new work.
     pub fn attach(ticket: &mut Ticket, thread_id: &str, now: i64) -> Result<()> {
         if ticket.kind != TicketKind::Conversation {
             bail!("automation ticket {} cannot attach a thread", ticket.id);
@@ -470,18 +471,18 @@ impl TicketService {
         Ok(())
     }
 
-    /// Reopen only a `dropped` Ticket after a human message. There is no
-    /// `/resume` / `/reopen` command; this is called by the message path.
+    /// Reopen an ended Ticket because a person is still talking to it. There
+    /// is no `/resume` / `/reopen` command; this is called by the message
+    /// path (fanout, attach).
+    ///
+    /// Every outcome is resumable: the MVP has no human `stop`, so no ending
+    /// is an explicit refusal to continue. Resuming keeps the Mandate, the
+    /// Subscriptions and the Worker's own Session history, so the next attempt
+    /// starts where the last one left off. When a `stop` command lands, its
+    /// outcome is the one to exclude here.
     pub fn resume(ticket: &mut Ticket, now: i64) -> Result<()> {
-        let Some(ended) = &ticket.ended else {
+        if ticket.ended.is_none() {
             bail!("ticket {} is not ended", ticket.id);
-        };
-        if ended.outcome != TicketOutcome::Dropped {
-            bail!(
-                "ticket {} ended with {}; only dropped can resume",
-                ticket.id,
-                ended.outcome.as_str()
-            );
         }
 
         ticket.ended = None;
@@ -621,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn only_dropped_tickets_resume() {
+    fn ended_tickets_resume_regardless_of_outcome() {
         let (draft, first_mandate, first_target) = conversation();
         let mut ticket = TicketService::create(draft, first_mandate, first_target, 20).unwrap();
 
@@ -630,22 +631,18 @@ mod tests {
             .to_string();
         assert_eq!(error, "ticket t1 is not ended");
 
-        TicketService::end(&mut ticket, TicketOutcome::Completed, None, 40).unwrap();
-        let error = TicketService::resume(&mut ticket, 50)
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            error,
-            "ticket t1 ended with completed; only dropped can resume"
-        );
-
-        let mut draft = TicketDraft::new("t2", "Retry", TicketKind::Conversation, "chat:1");
-        draft.initial_thread_id = Some("th-2".to_string());
-        let mut dropped = TicketService::create(draft, mandate("t2"), target(), 20).unwrap();
-        TicketService::end(&mut dropped, TicketOutcome::Dropped, None, 40).unwrap();
-        TicketService::resume(&mut dropped, 50).unwrap();
-        assert!(dropped.is_open());
-        assert_eq!(dropped.updated_at, 50);
+        for (outcome, at) in [
+            (TicketOutcome::Completed, 40),
+            (TicketOutcome::Merged, 50),
+            (TicketOutcome::Closed, 60),
+            (TicketOutcome::Failed, 70),
+            (TicketOutcome::Dropped, 80),
+        ] {
+            TicketService::end(&mut ticket, outcome, None, at).unwrap();
+            TicketService::resume(&mut ticket, at + 1).unwrap();
+            assert!(ticket.is_open());
+            assert_eq!(ticket.updated_at, at + 1);
+        }
     }
 
     #[test]

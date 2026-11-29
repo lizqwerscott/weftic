@@ -11,7 +11,7 @@ use crate::database::ticket_inputs::{input_for_trigger, save_input};
 use crate::database::ticket_threads::{
     load_conversation, load_thread, load_trigger, set_message_ref_thread, set_trigger_thread,
 };
-use crate::database::tickets::{load_ticket, save_ticket_graph};
+use crate::database::tickets::{clear_ticket_ending, load_ticket, save_ticket_graph};
 use crate::ticket::ingest::message_ref_id;
 use crate::ticket::{Ticket, TicketInput, TicketService};
 
@@ -42,7 +42,9 @@ impl AttachRequest {
 
 impl Database {
     /// `attach(thread=...)` for an existing conversation Ticket. Idempotent
-    /// for an already subscribed Thread; ended Tickets are rejected.
+    /// for an already subscribed Thread. Attaching to an ended Ticket resumes
+    /// it first when at least one Trigger is from a person; a batch of bot
+    /// Triggers alone cannot reopen it.
     #[allow(clippy::too_many_arguments)]
     pub async fn attach_trigger(
         &self,
@@ -103,7 +105,9 @@ fn attach_in_tx(
             thread.conversation_id
         )
     })?;
-    TicketService::attach(&mut ticket, &thread.id, now)?;
+    // Load every Trigger before touching the Ticket: a bad id must not resume
+    // an ended Ticket or subscribe it to a Thread the decision never used.
+    let mut triggers = Vec::with_capacity(requests.len());
     for request in requests {
         let trigger = load_trigger(tx, &request.trigger_id)?.ok_or_else(|| {
             anyhow::anyhow!(
@@ -111,6 +115,27 @@ fn attach_in_tx(
                 request.trigger_id
             )
         })?;
+        triggers.push(trigger);
+    }
+    // Attach is new work for this Ticket: an ended one comes back to life for
+    // a person's message, keeping its Mandate, Subscriptions and history. A
+    // bot message must not reopen a Ticket by itself.
+    let resumed = ticket.ended.is_some();
+    if resumed {
+        if !triggers.iter().any(|trigger| trigger.human) {
+            bail!(
+                "attach cannot resume ticket {}: no trigger is from a person",
+                ticket.id
+            );
+        }
+        TicketService::resume(&mut ticket, now)?;
+        // `save_ticket_graph` never reopens a row: clear the ending on this
+        // transaction first, or the Ticket stays ended in the database and
+        // `ensure_ticket_assignment` refuses to give the new input a Worker.
+        clear_ticket_ending(tx, &ticket.id, now)?;
+    }
+    TicketService::attach(&mut ticket, &thread.id, now)?;
+    for (request, trigger) in requests.iter().zip(triggers.iter()) {
         if thread.conversation_id != trigger.conversation_id {
             bail!(
                 "attach thread {} belongs to conversation {}, not {}",
@@ -134,14 +159,26 @@ fn attach_in_tx(
         // its own input id. Keep that input rather than creating a second copy
         // under the Router's input id.
         if input_for_trigger(tx, &ticket.id, &trigger.id)?.is_none() {
-            let input = TicketInput::trigger(
-                &request.input_id,
-                &ticket.id,
-                &trigger.id,
-                &request.fanout_id,
-                &request.body,
-                now,
-            )?;
+            // A revived Ticket records the message that woke it as `resumed`;
+            // an open Ticket keeps the ordinary `trigger` input.
+            let input = if resumed {
+                TicketInput::resumed(
+                    &request.input_id,
+                    &ticket.id,
+                    &trigger.id,
+                    &request.body,
+                    now,
+                )?
+            } else {
+                TicketInput::trigger(
+                    &request.input_id,
+                    &ticket.id,
+                    &trigger.id,
+                    &request.fanout_id,
+                    &request.body,
+                    now,
+                )?
+            };
             save_input(tx, &input)?;
         }
         if !set_trigger_thread(tx, &trigger.id, &thread.id)? {
@@ -150,7 +187,7 @@ fn attach_in_tx(
                 trigger.id
             );
         }
-        if let Some(external_id) = message_ref_id(&trigger) {
+        if let Some(external_id) = message_ref_id(trigger) {
             set_message_ref_thread(tx, &trigger.conversation_id, &external_id, &thread.id)?;
         }
     }
@@ -258,20 +295,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ended_ticket_cannot_attach_and_writes_no_input() {
+    async fn a_human_attach_resumes_an_ended_ticket() {
         let (db, mut ticket) = setup().await;
-        TicketService::end(&mut ticket, TicketOutcome::Dropped, None, 25).unwrap();
+        TicketService::end(
+            &mut ticket,
+            TicketOutcome::Completed,
+            Some("done".to_string()),
+            25,
+        )
+        .unwrap();
+        db.save_ticket(&ticket).await.unwrap();
+
+        let ticket = db
+            .attach_trigger("t1", "th-2", "i1", "tr-1", "f-1", "hello", 30)
+            .await
+            .unwrap();
+        assert!(ticket.is_open());
+        assert_eq!(ticket.updated_at, 30);
+        assert_eq!(ticket.subscriptions.len(), 2);
+
+        // `save_ticket_graph` never reopens a row, so the attach must also
+        // clear the ended columns: the database, not just the returned copy,
+        // has to be open before an Assignment can be claimed.
+        let stored = db.load_ticket("t1").await.unwrap().unwrap();
+        assert!(stored.is_open());
+        assert_eq!(stored.updated_at, 30);
+        let assignment = db.ensure_ticket_assignment("t1", 31).await.unwrap();
+        assert!(assignment.is_some());
+
+        let input = db.load_ticket_input("i1").await.unwrap().unwrap();
+        assert_eq!(input.kind, TicketInputKind::Resumed);
+        assert_eq!(input.trigger_id.as_deref(), Some("tr-1"));
+    }
+
+    #[tokio::test]
+    async fn a_bot_attach_cannot_resume_an_ended_ticket() {
+        let (db, mut ticket) = setup().await;
+        let mut bot = db.load_trigger("tr-2").await.unwrap().unwrap();
+        bot.human = false;
+        db.save_trigger(&bot).await.unwrap();
+        TicketService::end(
+            &mut ticket,
+            TicketOutcome::Completed,
+            Some("done".to_string()),
+            25,
+        )
+        .unwrap();
         db.save_ticket(&ticket).await.unwrap();
 
         let error = db
-            .attach_trigger("t1", "th-2", "i1", "tr-1", "f-1", "hello", 30)
+            .attach_trigger("t1", "th-2", "i2", "tr-2", "f-2", "status", 30)
             .await
             .unwrap_err();
         assert_eq!(
-            "ticket t1 has ended and cannot attach a thread",
+            "attach cannot resume ticket t1: no trigger is from a person",
             error.to_string()
         );
-        assert!(db.load_ticket_input("i1").await.unwrap().is_none());
+        assert!(db.load_ticket_input("i2").await.unwrap().is_none());
+        let ticket = db.load_ticket("t1").await.unwrap().unwrap();
+        assert_eq!(
+            ticket.ended.as_ref().map(|end| end.outcome),
+            Some(TicketOutcome::Completed)
+        );
     }
 
     #[tokio::test]

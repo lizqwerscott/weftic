@@ -79,6 +79,11 @@ impl Database {
             addressed,
             route,
         )?;
+        // The Trigger text is the durable body every later reader consumes:
+        // Router event cards, TicketInput and the worker brief. Render it with
+        // the projection's renderer so a media part keeps its media:// handle
+        // instead of degrading to "[photo]" before anyone can call read_media.
+        trigger.text = Some(crate::projection::event_text(event)).filter(|text| !text.is_empty());
         let mut reference = message_ref_for(platform, event_id, &conversation.id)?;
 
         // A bot/service message is context by default. It becomes Work only
@@ -218,8 +223,6 @@ fn trigger_for(
         .as_ref()
         .map(|reply| reply.message_id.clone());
     draft.quote_of = platform.quote_ref.clone();
-    let text = platform_text(platform);
-    draft.text = Some(text).filter(|text| !text.is_empty());
     draft.meta = json!({
         "event_id": event_id.0,
         "channel": platform.target.channel().to_string(),
@@ -274,30 +277,6 @@ pub(crate) fn message_ref_id(trigger: &Trigger) -> Option<String> {
         .or(meta_id)
         .filter(|id| !id.is_empty())
         .map(str::to_string)
-}
-
-fn platform_text(platform: &PlatformEvent) -> String {
-    platform
-        .parts
-        .iter()
-        .map(|part| match part {
-            crate::event::Part::Text { text, .. } => text.clone(),
-            crate::event::Part::Photo { caption, .. } => {
-                caption.clone().unwrap_or_else(|| "[photo]".to_string())
-            }
-            crate::event::Part::Voice { caption, .. } => {
-                caption.clone().unwrap_or_else(|| "[voice]".to_string())
-            }
-            crate::event::Part::Document {
-                file_name, caption, ..
-            } => caption
-                .clone()
-                .or_else(|| file_name.clone())
-                .unwrap_or_else(|| "[document]".to_string()),
-            crate::event::Part::Sticker { .. } => "[sticker]".to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[cfg(test)]
@@ -481,6 +460,34 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_photo_trigger_keeps_its_media_handle() {
+        let db = Database::in_memory().await.unwrap();
+        let mut event = platform_event("", "42");
+        let EventOrigin::Platform(platform) = &mut event.origin else {
+            panic!("expected a platform event");
+        };
+        platform.parts = vec![Part::Photo {
+            media: crate::event::Media {
+                handle: crate::event::MediaHandle("file-id".to_string()),
+                unique_id: crate::event::MediaHandle("unique-id".to_string()),
+                uri: Some("media://inbound/abc".to_string()),
+                mime: Some("image/jpeg".to_string()),
+            },
+            caption: None,
+        }];
+
+        db.record_ingested_event(&event, EventId(12), "chat:-100", true, true)
+            .await
+            .unwrap();
+
+        let trigger = db.load_trigger("trig:12").await.unwrap().unwrap();
+        assert_eq!(
+            trigger.text.as_deref(),
+            Some("[media: media://inbound/abc (image/jpeg) photo]"),
+            "the trigger body keeps the handle read_media needs"
+        );
+    }
     #[tokio::test]
     async fn a_qq_message_ref_uses_the_quote_handle() {
         let db = Database::in_memory().await.unwrap();

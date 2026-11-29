@@ -106,7 +106,7 @@ impl Database {
         let mut report = Report::new(
             format!("report:{}:{now}", assignment.id),
             ticket.id.clone(),
-            assignment.id,
+            assignment.id.clone(),
             state,
             summary.to_string(),
             now,
@@ -114,6 +114,13 @@ impl Database {
         report.question = question.map(str::to_string);
         report.answers = answers.map(str::to_string);
         report.meta = meta.to_string();
+        // A Report answers the Trigger whose conversation the person is
+        // waiting in. The Assignment is the only link back to that Trigger;
+        // without it the Router falls back to the Ticket's origin Target.
+        report.trigger_id = self
+            .latest_delivered_input(&assignment.id)
+            .await?
+            .and_then(|input| input.trigger_id);
         let submission = self.submit_report(report, now).await?;
         Ok(submission.report.id)
     }
@@ -123,7 +130,7 @@ impl Database {
 mod tests {
     use super::*;
     use crate::ticket::{
-        Mandate, MandateStrength, ReportState, TicketDraft, TicketKind, TicketService,
+        Mandate, MandateStrength, ReportState, TicketDraft, TicketInput, TicketKind, TicketService,
         TicketTargetDraft, Worker, WorkerKind,
     };
 
@@ -253,6 +260,30 @@ mod tests {
         assert_eq!(id, "report:a1:50");
         assert!(db.load_ticket("t1").await.unwrap().unwrap().is_ended());
         assert!(db.load_report(&id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_report_names_the_input_its_assignment_answered() {
+        let (db, _) = fixture().await;
+        let mut input =
+            TicketInput::resumed("resume:f-1:t1", "t1", "tr-1", "one more thing", 45).unwrap();
+        input.deliver_to("a1", 46);
+        db.save_ticket_input(&input).await.unwrap();
+
+        let id = db
+            .report_from_session(
+                "agent:worker:1",
+                ReportState::Ready,
+                "done",
+                None,
+                None,
+                "{}",
+                50,
+            )
+            .await
+            .unwrap();
+        let report = db.load_report(&id).await.unwrap().unwrap();
+        assert_eq!(report.trigger_id.as_deref(), Some("tr-1"));
     }
 
     #[tokio::test]

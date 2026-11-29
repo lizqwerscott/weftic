@@ -33,6 +33,9 @@ use crate::workspace::{Room, WorkspaceResolver};
 
 /// How many open Tickets one scope sends to the Router for context.
 const OPEN_TICKET_LIMIT: usize = 50;
+/// Recently ended conversation Tickets offered to the Router so it can resume
+/// finished work instead of dispatching a duplicate.
+const ENDED_TICKET_LIMIT: usize = 10;
 
 /// Keep tool results in the persistent transcript, but cap them: the trace
 /// still has the full result, and the model can read again if needed.
@@ -139,7 +142,10 @@ impl DecisionMaker for AgentDecisionMaker {
                     capabilities: ChannelCapabilities::new(StreamMode::Off, ReplyMode::Automatic),
                     sender: None,
                 },
-                groups: vec![ToolGroup::Router],
+                // Media rides along with the read-only tools: an event body
+                // keeps `[media: media://…]` handles, and `read_media` is the
+                // only way the Router can see what the attachment shows.
+                groups: vec![ToolGroup::Router, ToolGroup::Media],
                 speaker: false,
                 outbound: None,
                 extra_tools,
@@ -388,14 +394,18 @@ impl TicketRouterService {
         if batch.is_empty() {
             return Ok(BatchProgress::default());
         }
-        let tickets = self
+        let open = self
             .database
             .open_tickets_for_scope(scope, OPEN_TICKET_LIMIT)
+            .await?;
+        let ended = self
+            .database
+            .ended_conversation_tickets_for_scope(scope, ENDED_TICKET_LIMIT)
             .await?;
         let contexts = self.conversation_context(&batch, now).await;
         let cards = self.database.router_event_cards(&batch.events).await?;
         let prompt =
-            render_router_batch_with_context_and_cards(&batch, &tickets, &contexts, &cards);
+            render_router_batch_with_context_and_cards(&batch, &open, &ended, &contexts, &cards);
         let result = self
             .maker
             .decide(&batch, &prompt, self.outbound.clone(), now)

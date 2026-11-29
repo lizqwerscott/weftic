@@ -131,21 +131,26 @@ fn render_event_relations(out: &mut String, relations: &EventRelations) {
     }
 }
 
-pub fn render_router_batch(batch: &RouterBatch, tickets: &[Ticket]) -> String {
-    render_router_batch_with_context(batch, tickets, &[])
+pub fn render_router_batch(batch: &RouterBatch, open: &[Ticket]) -> String {
+    render_router_batch_with_context(batch, open, &[])
 }
 
 pub fn render_router_batch_with_context(
     batch: &RouterBatch,
-    tickets: &[Ticket],
+    open: &[Ticket],
     contexts: &[ConversationContext],
 ) -> String {
-    render_router_batch_with_context_and_cards(batch, tickets, contexts, &HashMap::new())
+    render_router_batch_with_context_and_cards(batch, open, &[], contexts, &HashMap::new())
 }
 
+/// Render one Router batch. `open` are the scope's unfinished Tickets;
+/// `ended` are the recently ended conversation Tickets of the same scope,
+/// listed separately so the Router can attach a follow-up to finished work
+/// (which resumes it) instead of dispatching a duplicate.
 pub fn render_router_batch_with_context_and_cards(
     batch: &RouterBatch,
-    tickets: &[Ticket],
+    open: &[Ticket],
+    ended: &[Ticket],
     contexts: &[ConversationContext],
     cards: &HashMap<String, EventRelations>,
 ) -> String {
@@ -185,15 +190,14 @@ pub fn render_router_batch_with_context_and_cards(
             out.push_str("  thread_id: ");
             out.push_str(thread);
             out.push('\n');
-            let candidates: Vec<&Ticket> = tickets
-                .iter()
-                .filter(|ticket| {
-                    ticket
-                        .subscriptions
-                        .iter()
-                        .any(|sub| sub.mode == SubscriptionMode::Member && sub.thread_id == *thread)
-                })
-                .collect();
+            let candidates: Vec<&Ticket> =
+                open.iter()
+                    .filter(|ticket| {
+                        ticket.subscriptions.iter().any(|sub| {
+                            sub.mode == SubscriptionMode::Member && sub.thread_id == *thread
+                        })
+                    })
+                    .collect();
             if !candidates.is_empty() {
                 out.push_str("  candidate_tickets: ");
                 out.push_str(
@@ -311,10 +315,10 @@ pub fn render_router_batch_with_context_and_cards(
     }
 
     out.push_str("\n[open tickets]\n");
-    if tickets.is_empty() {
+    if open.is_empty() {
         out.push_str("(none)\n");
     }
-    for ticket in tickets {
+    for ticket in open {
         out.push_str("- ticket_id: ");
         out.push_str(&ticket.id);
         out.push_str("  kind: ");
@@ -339,6 +343,41 @@ pub fn render_router_batch_with_context_and_cards(
             out.push('\n');
         }
     }
+    out.push_str("\n[ended tickets]\n");
+    if ended.is_empty() {
+        out.push_str("(none)\n");
+    }
+    for ticket in ended {
+        out.push_str("- ticket_id: ");
+        out.push_str(&ticket.id);
+        out.push_str("  kind: ");
+        out.push_str(ticket.kind.as_str());
+        out.push_str("  title: ");
+        out.push_str(&quote(&ticket.title));
+        out.push('\n');
+        if let Some(end) = &ticket.ended {
+            out.push_str("  ended: ");
+            out.push_str(end.outcome.as_str());
+            out.push_str(" at ");
+            out.push_str(&end.at.to_string());
+            out.push('\n');
+        }
+        if let Some(thread) = &ticket.origin_thread_id {
+            out.push_str("  origin_thread_id: ");
+            out.push_str(thread);
+            out.push('\n');
+        }
+        let conversations: Vec<&str> = ticket
+            .targets
+            .iter()
+            .map(|target| target.conversation_id.as_str())
+            .collect();
+        if !conversations.is_empty() {
+            out.push_str("  target_conversations: ");
+            out.push_str(&conversations.join(", "));
+            out.push('\n');
+        }
+    }
     out
 }
 
@@ -359,7 +398,8 @@ mod tests {
     use super::*;
     use crate::ticket::{
         Conversation, ConversationKind, Mandate, MandateStrength, Subscription, TicketDraft,
-        TicketKind, TicketService, TicketTargetDraft, Trigger, TriggerDraft, TriggerKind,
+        TicketKind, TicketOutcome, TicketService, TicketTargetDraft, Trigger, TriggerDraft,
+        TriggerKind,
     };
 
     fn trigger(id: &str, thread: Option<&str>) -> Trigger {
@@ -435,6 +475,31 @@ mod tests {
     }
 
     #[test]
+    fn renders_ended_tickets_as_resumable_candidates() {
+        let batch = RouterBatch {
+            scope: "chat:1".to_string(),
+            events: vec![trigger("m2", None)],
+            reports: vec![],
+        };
+        let mut ended = ticket();
+        TicketService::end(
+            &mut ended,
+            TicketOutcome::Completed,
+            Some("done".to_string()),
+            40,
+        )
+        .unwrap();
+
+        let text =
+            render_router_batch_with_context_and_cards(&batch, &[], &[ended], &[], &HashMap::new());
+        assert!(text.contains("[open tickets]\n(none)"), "{text}");
+        assert!(text.contains("[ended tickets]"), "{text}");
+        assert!(text.contains("ticket_id: ticket:m1"), "{text}");
+        assert!(text.contains("ended: completed at 40"), "{text}");
+        assert!(text.contains("target_conversations: conv:1"), "{text}");
+    }
+
+    #[test]
     fn renders_related_referenced_and_delivered_cards() {
         use crate::ticket::{DeliveredTo, EventRelations, HandedBack, TicketBrief};
 
@@ -474,7 +539,7 @@ mod tests {
             },
         )]);
 
-        let text = render_router_batch_with_context_and_cards(&batch, &[], &[], &cards);
+        let text = render_router_batch_with_context_and_cards(&batch, &[], &[], &[], &cards);
         assert!(text.contains("next_action: message or dispatch"), "{text}");
         assert!(text.contains("related_tickets: 1"), "{text}");
         assert!(text.contains("handed_back: 1"), "{text}");

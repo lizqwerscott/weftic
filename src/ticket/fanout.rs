@@ -1,15 +1,18 @@
 //! Fast-path fanout: a known Thread delivers one TicketInput to every
 //! deliverable member, with no Router call (`docs/design/router-model.md` §5).
 //!
-//! A member is deliverable when its Ticket is open and the Ticket has a
-//! running Assignment on an active Worker. Context subscriptions are read-only
-//! and never receive a TicketInput. A member that cannot be delivered is
-//! reported back to the caller; the caller decides whether the Router runs.
+//! A member is deliverable when its Ticket is open and has a running
+//! Assignment on an active Worker. An ended Ticket is still deliverable when
+//! the message comes from a person: it is resumed in place and the message
+//! becomes the first input of the new attempt. Context subscriptions are
+//! read-only and never receive a TicketInput. A member that cannot be
+//! delivered is reported back to the caller; the caller decides whether the
+//! Router runs.
 
 use anyhow::{Result, bail};
 
 use crate::database::Database;
-use crate::ticket::{TicketInput, TicketInputKind, TicketOutcome, TicketService};
+use crate::ticket::{TicketInput, TicketService};
 
 /// Why a member subscription did not receive the fanout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,15 +119,10 @@ impl Database {
                 continue;
             }
             if ticket.ended.is_some() {
-                // A dropped Ticket is the one ending a human can undo just by
-                // talking to it again. Resume it in place and turn this
-                // message into the first input of the new attempt; every
-                // other outcome needs a new dispatch.
-                let dropped = ticket
-                    .ended
-                    .as_ref()
-                    .is_some_and(|end| end.outcome == TicketOutcome::Dropped);
-                if !human || !dropped {
+                // An ended Ticket is not dead: a person talking to it resumes
+                // it in place, and this message becomes the first input of the
+                // new attempt. Nobody else can reopen a Ticket.
+                if !human {
                     outcome.skipped.push(FanoutSkipRow {
                         ticket_id,
                         reason: FanoutSkip::TicketEnded,
@@ -156,10 +154,10 @@ impl Database {
                     });
                     continue;
                 }
-                let input = TicketInput::new(
+                let input = TicketInput::resumed(
                     input_id.clone(),
                     ticket_id.clone(),
-                    TicketInputKind::Resumed,
+                    trigger_id,
                     body,
                     now,
                 )?;
@@ -227,8 +225,8 @@ impl Database {
 mod tests {
     use super::*;
     use crate::ticket::{
-        InputPolicy, Mandate, MandateStrength, Subscription, Ticket, TicketDraft, TicketKind,
-        TicketOutcome, TicketService, TicketTargetDraft, Worker, WorkerKind,
+        InputPolicy, Mandate, MandateStrength, Subscription, Ticket, TicketDraft, TicketInputKind,
+        TicketKind, TicketOutcome, TicketService, TicketTargetDraft, Worker, WorkerKind,
     };
 
     fn mandate(ticket_id: &str) -> Mandate {
@@ -329,7 +327,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ended_ticket_is_skipped_even_with_a_worker() {
+    async fn a_human_message_resumes_a_completed_ticket() {
         let db = Database::in_memory().await.unwrap();
         let mut ticket = ticket("t1", "th-1");
         db.save_ticket(&ticket).await.unwrap();
@@ -342,14 +340,24 @@ mod tests {
         )
         .unwrap();
         db.save_ticket(&ticket).await.unwrap();
+        db.end_assignment("a1", "ticket_ended", 36).await.unwrap();
 
         let outcome = db
-            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "hello", true, 40)
+            .fanout_trigger("chat:1", "th-1", "tr-1", "f-1", "one more thing", true, 40)
             .await
             .unwrap();
 
-        assert!(outcome.needs_router());
-        assert_eq!(outcome.skipped[0].reason, FanoutSkip::TicketEnded);
+        assert_eq!(outcome.delivered.len(), 1);
+        assert_eq!(outcome.delivered[0].input_id, "resume:f-1:t1");
+        let ticket = db.load_ticket("t1").await.unwrap().unwrap();
+        assert!(ticket.ended.is_none());
+        let input = db
+            .load_ticket_input("resume:f-1:t1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(input.kind, TicketInputKind::Resumed);
+        assert_eq!(input.trigger_id.as_deref(), Some("tr-1"));
     }
 
     #[tokio::test]
@@ -390,7 +398,7 @@ mod tests {
             .unwrap();
         assert_eq!(input.kind, TicketInputKind::Resumed);
         assert_eq!(input.body, "try again");
-        assert_eq!(input.trigger_id, None);
+        assert_eq!(input.trigger_id.as_deref(), Some("tr-1"));
     }
 
     #[tokio::test]

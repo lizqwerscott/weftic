@@ -103,10 +103,12 @@ impl Database {
         self.write(move |conn| save_ticket_tx(conn, &ticket)).await
     }
 
-    /// Clear the ended columns of a Ticket that was ended as `dropped`.
+    /// Clear the ended columns of an ended Ticket.
     ///
     /// `save_ticket` deliberately never reopens a Ticket, so this is the only
-    /// write path that undoes an ending. The caller must also write the
+    /// write path that undoes an ending. Every outcome is resumable: the MVP
+    /// has no human `stop`, and the caller has already checked that a person
+    /// is talking to the Ticket. The caller must also write the
     /// `TicketInput(kind=resumed)` and a fresh Assignment.
     pub async fn resume_ticket(&self, ticket: &Ticket) -> Result<()> {
         if ticket.ended.is_some() {
@@ -118,14 +120,11 @@ impl Database {
                 "UPDATE tickets
                     SET ended_at = NULL, ended_by = NULL, outcome = NULL,
                         end_reason = NULL, updated_at = ?2
-                  WHERE id = ?1 AND ended_at IS NOT NULL AND outcome = 'dropped'",
+                  WHERE id = ?1 AND ended_at IS NOT NULL",
                 params![ticket.id, ticket.updated_at],
             )?;
             if changed == 0 {
-                bail!(
-                    "ticket {} cannot resume: only a dropped Ticket can be resumed",
-                    ticket.id
-                );
+                bail!("ticket {} cannot resume: it is not ended", ticket.id);
             }
             Ok(())
         })
@@ -175,6 +174,40 @@ impl Database {
                 let mut stmt = conn.prepare(
                     "SELECT id FROM tickets
                       WHERE scope = ?1 AND ended_at IS NULL
+                      ORDER BY updated_at DESC, id
+                      LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![scope, limit], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut tickets = Vec::new();
+            for id in ids {
+                if let Some(ticket) = load_ticket(conn, &id)? {
+                    tickets.push(ticket);
+                }
+            }
+            Ok(tickets)
+        })
+        .await
+    }
+
+    /// Recently ended conversation Tickets in one scope, newest first. The
+    /// Router needs them to recognise a follow-up that continues finished
+    /// work in another Conversation of the same scope: attaching to one
+    /// resumes it. Ended automation Tickets are excluded because they have no
+    /// Thread to attach.
+    pub async fn ended_conversation_tickets_for_scope(
+        &self,
+        scope: &str,
+        limit: usize,
+    ) -> Result<Vec<Ticket>> {
+        let scope = scope.to_string();
+        self.read(move |conn| {
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let ids = {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM tickets
+                      WHERE scope = ?1 AND ended_at IS NOT NULL AND kind = 'conversation'
                       ORDER BY updated_at DESC, id
                       LIMIT ?2",
                 )?;
@@ -276,6 +309,25 @@ impl Database {
         })
         .await
     }
+}
+
+/// Clear a Ticket's ended columns on an existing transaction.
+///
+/// `save_ticket_graph` deliberately never reopens a Ticket. The attach
+/// transaction calls this only after a person's message proved the Ticket is
+/// being resumed, so it keeps the one-way guarantee for every other writer.
+pub(crate) fn clear_ticket_ending(conn: &Connection, ticket_id: &str, now: i64) -> Result<()> {
+    let changed = conn.execute(
+        "UPDATE tickets
+            SET ended_at = NULL, ended_by = NULL, outcome = NULL,
+                end_reason = NULL, updated_at = ?2
+          WHERE id = ?1 AND ended_at IS NOT NULL",
+        params![ticket_id, now],
+    )?;
+    if changed == 0 {
+        bail!("ticket {ticket_id} cannot resume: it is not ended");
+    }
+    Ok(())
 }
 
 fn validate_ticket(ticket: &Ticket) -> Result<()> {
@@ -824,19 +876,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_dropped_ticket_can_resume() {
+    async fn any_ended_ticket_resumes_but_an_open_one_does_not() {
         let db = Database::in_memory().await.unwrap();
         let mut ticket = conversation();
         TicketService::end(&mut ticket, TicketOutcome::Completed, None, 40).unwrap();
         db.save_ticket(&ticket).await.unwrap();
-        ticket.ended = None;
-        ticket.updated_at = 50;
 
-        let error = db.resume_ticket(&ticket).await.unwrap_err().to_string();
-        assert_eq!(
-            error,
-            "ticket t1 cannot resume: only a dropped Ticket can be resumed"
-        );
+        TicketService::resume(&mut ticket, 50).unwrap();
+        db.resume_ticket(&ticket).await.unwrap();
+        let loaded = db.load_ticket("t1").await.unwrap().unwrap();
+        assert!(loaded.ended.is_none());
+
+        let error = db.resume_ticket(&loaded).await.unwrap_err().to_string();
+        assert_eq!(error, "ticket t1 cannot resume: it is not ended");
     }
 
     #[tokio::test]
@@ -880,6 +932,62 @@ mod tests {
         .unwrap();
         db.save_ticket(&ticket).await.unwrap();
         assert!(db.open_tickets_for_thread("th-1").await.unwrap().is_empty());
+    }
+
+    fn ticket_in(id: &str, kind: TicketKind, scope: &str) -> Ticket {
+        let mut draft = TicketDraft::new(id, format!("task {id}"), kind, scope);
+        if kind == TicketKind::Conversation {
+            draft.initial_thread_id = Some(format!("th-{id}"));
+        }
+        TicketService::create(
+            draft,
+            mandate(id),
+            TicketTargetDraft {
+                id: format!("tt-{id}"),
+                conversation_id: format!("c-{id}"),
+                platform_thread_id: None,
+            },
+            20,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ended_conversation_tickets_are_listed_per_scope_newest_first() {
+        let db = Database::in_memory().await.unwrap();
+
+        let mut older = conversation();
+        TicketService::end(&mut older, TicketOutcome::Completed, None, 40).unwrap();
+        db.save_ticket(&older).await.unwrap();
+
+        let mut newer = ticket_in("t2", TicketKind::Conversation, "chat:1");
+        TicketService::end(&mut newer, TicketOutcome::Closed, None, 50).unwrap();
+        db.save_ticket(&newer).await.unwrap();
+
+        // Same shape, different scope: not a candidate here.
+        let mut elsewhere = ticket_in("t3", TicketKind::Conversation, "chat:2");
+        TicketService::end(&mut elsewhere, TicketOutcome::Completed, None, 60).unwrap();
+        db.save_ticket(&elsewhere).await.unwrap();
+
+        // Open conversation Tickets are offered by the open list, not this one.
+        let open = ticket_in("t4", TicketKind::Conversation, "chat:1");
+        db.save_ticket(&open).await.unwrap();
+
+        // Ended automation Tickets have no Thread to attach.
+        let mut automation = ticket_in("t5", TicketKind::Automation, "chat:1");
+        TicketService::end(&mut automation, TicketOutcome::Completed, None, 70).unwrap();
+        db.save_ticket(&automation).await.unwrap();
+
+        let listed = db
+            .ended_conversation_tickets_for_scope("chat:1", 10)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = listed.iter().map(|ticket| ticket.id.as_str()).collect();
+        assert_eq!(ids, ["t2", "t1"]);
+        assert_eq!(
+            listed[0].ended.as_ref().unwrap().outcome,
+            TicketOutcome::Closed
+        );
     }
 
     #[tokio::test]

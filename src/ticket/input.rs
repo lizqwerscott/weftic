@@ -92,6 +92,22 @@ impl TicketInput {
         Ok(input)
     }
 
+    /// The first input of a resumed attempt. It names the Trigger that
+    /// reopened the Ticket, so the Report can be routed back to the
+    /// conversation the person used.
+    pub fn resumed(
+        id: impl Into<String>,
+        ticket_id: impl Into<String>,
+        trigger_id: impl Into<String>,
+        body: impl Into<String>,
+        at: i64,
+    ) -> Result<Self> {
+        let mut input = Self::base(id, ticket_id, TicketInputKind::Resumed, body, at);
+        input.trigger_id = Some(trigger_id.into());
+        input.validate()?;
+        Ok(input)
+    }
+
     /// Mark the input as handed to an Assignment. The first delivery is the
     /// one recorded; a redelivery does not move the timestamp backwards.
     pub fn deliver_to(&mut self, assignment_id: impl Into<String>, at: i64) {

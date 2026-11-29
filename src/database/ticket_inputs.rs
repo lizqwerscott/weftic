@@ -100,6 +100,28 @@ impl Database {
         .await
     }
 
+    /// The input this Assignment received most recently. A Worker reporting
+    /// through its active Assignment is answering that input's Trigger.
+    pub async fn latest_delivered_input(&self, assignment_id: &str) -> Result<Option<TicketInput>> {
+        let assignment_id = assignment_id.to_string();
+        self.read(move |conn| {
+            let raw = conn
+                .query_row(
+                    "SELECT id, ticket_id, kind, trigger_id, fanout_id, body, at,
+                            read_at, delivered_to, delivered_at, meta
+                       FROM ticket_inputs
+                      WHERE delivered_to = ?1
+                      ORDER BY delivered_at DESC, at DESC, id DESC
+                      LIMIT 1",
+                    [assignment_id],
+                    input_from_row,
+                )
+                .optional()?;
+            raw.map(input_from_raw).transpose()
+        })
+        .await
+    }
+
     pub async fn mark_ticket_input_delivered(
         &self,
         id: &str,
