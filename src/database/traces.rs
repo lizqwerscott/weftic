@@ -298,6 +298,64 @@ impl Database {
         ))
     }
 
+    /// Rewrite traces stored before messages became digests.
+    ///
+    /// Each rewritten row keeps its content but stops carrying a copy of the
+    /// prompt per call. Returns how many rows were rewritten, so a caller can
+    /// loop until it gets zero.
+    pub async fn compact_legacy_traces(&self, batch: usize) -> Result<usize> {
+        let limit = batch.clamp(1, 1000) as i64;
+        let rows: Vec<(String, i64)> = self
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT session_key, turn_idx FROM turn_traces
+                      WHERE substr(ltrim(assembled), 1, 1) = '['
+                      ORDER BY session_key, turn_idx LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![limit], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await?;
+
+        let mut rewritten = 0;
+        for (key, turn_idx) in rows {
+            let session_key = SessionKey::from(key.as_str());
+            let Some(detail) = self.turn_trace(&session_key, turn_idx).await? else {
+                continue;
+            };
+            let trace = crate::session::trace::TurnTrace {
+                system: detail.system.clone(),
+                carrier: detail.carrier.clone(),
+                tools: detail.tools.clone(),
+                assembled: detail.assembled.clone(),
+                calls: detail.calls.clone(),
+            };
+            let (assembled, calls) = self.store_prompt(&trace).await?;
+            self.write(move |conn| {
+                conn.execute(
+                    "UPDATE turn_traces SET assembled = ?1, calls = ?2
+                      WHERE session_key = ?3 AND turn_idx = ?4",
+                    params![assembled, calls, key, turn_idx],
+                )?;
+                Ok(())
+            })
+            .await?;
+            rewritten += 1;
+        }
+        Ok(rewritten)
+    }
+
+    /// Reclaim the space that rewriting or deleting rows freed.
+    pub async fn vacuum(&self) -> Result<()> {
+        self.write(|conn| {
+            conn.execute_batch("VACUUM")?;
+            Ok(())
+        })
+        .await
+    }
+
     /// A session's turns, oldest first. Payloads stay on disk.
     pub async fn list_turn_traces(&self, session_key: &SessionKey) -> Result<Vec<TurnTraceMeta>> {
         let key = session_key.as_str().to_owned();
@@ -389,8 +447,9 @@ impl Database {
             .as_deref()
             .is_some_and(|json| json.trim_start().starts_with('['));
         if legacy {
-            let assembled: Vec<ChatMessage> = parse_json(row.assembled_json.as_deref());
-            let calls: Vec<CallTrace> = parse_json(row.calls_json.as_deref());
+            let assembled: Vec<ChatMessage> =
+                legacy_json(row.assembled_json.as_deref(), "assembled")?;
+            let calls: Vec<CallTrace> = legacy_json(row.calls_json.as_deref(), "calls")?;
             return Ok(TurnTraceDetail {
                 meta,
                 system,
@@ -579,6 +638,19 @@ fn resolve_lists(lists: &[StoredList]) -> Result<Vec<Vec<String>>> {
         previous = current;
     }
     Ok(resolved)
+}
+
+/// Decode a column written before digests. A row we cannot read is an error,
+/// not an empty trace: silently dropping it would lose the only copy.
+fn legacy_json<T: Default + serde::de::DeserializeOwned>(
+    json: Option<&str>,
+    column: &str,
+) -> Result<T> {
+    let Some(json) = json else {
+        return Ok(T::default());
+    };
+    serde_json::from_str(json)
+        .map_err(|error| anyhow!("legacy trace column {column} does not decode: {error}"))
 }
 
 fn parse_json<T: Default + serde::de::DeserializeOwned>(json: Option<&str>) -> T {
@@ -780,6 +852,109 @@ mod tests {
         assert_eq!(detail.assembled.len(), 1);
         assert_eq!(detail.assembled[0].content.texts(), vec!["legacy prompt"]);
         assert!(detail.calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_trace_from_before_the_transport_swap_still_reads_and_compacts() {
+        // Written by the genai-era build: capitalised roles and tool names as
+        // bare strings. Both must keep decoding, or a deploy would silently
+        // drop the history users can still see in the webui.
+        let db = Database::in_memory().await.unwrap();
+        let k = key("old-shapes");
+        let assembled = r#"[{"role":"User","content":[{"Text":"legacy prompt"}],"options":null}]"#;
+        let calls = r#"[{"call_idx":0,"model":"deepseek-flash","started_at":1,"duration_ms":2,"stop_reason":"tool_call","usage":{"call_idx":0,"prompt_tokens":1,"completion_tokens":1,"cached_tokens":0,"reasoning_tokens":0,"model":"deepseek-flash","stop_reason":"tool_call"},"request":{"system":null,"messages":[{"role":"User","content":[{"Text":"legacy prompt"}],"options":null}],"tools":[{"name":"read_media","description":"d","schema":{}}]},"response":{"role":"Assistant","content":[{"ToolCall":{"call_id":"c1","fn_name":"read_media","fn_arguments":{}}}],"options":null}}]"#;
+        let key = k.as_str().to_owned();
+
+        db.write(move |conn| {
+            conn.execute(
+                "INSERT INTO turn_traces
+                   (session_key, turn_idx, status, started_at, duration_ms, source_event_id,
+                    input_preview, step_count, system, carrier, tools, assembled, calls)
+                 VALUES (?1, 0, 'complete', 1, 2, NULL, 'legacy prompt', 1, 'sys', 'car',
+                         '[]', ?2, ?3)",
+                params![key, assembled, calls],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let detail = db.turn_trace(&k, 0).await.unwrap().unwrap();
+        assert_eq!(detail.assembled[0].role, crate::llm::ChatRole::User);
+        assert_eq!(detail.calls.len(), 1);
+        assert_eq!(
+            detail.calls[0].request.messages[0].role,
+            crate::llm::ChatRole::User
+        );
+        let tool = &detail.calls[0].request.tools.as_ref().unwrap()[0];
+        assert_eq!(tool.name.as_str(), "read_media");
+
+        assert_eq!(db.compact_legacy_traces(10).await.unwrap(), 1);
+        let again = db.turn_trace(&k, 0).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_string(&again.calls).unwrap(),
+            serde_json::to_string(&detail.calls).unwrap(),
+            "compaction keeps the trace it read"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_legacy_row_is_rewritten_in_place() {
+        let db = Database::in_memory().await.unwrap();
+        let k = key("compact");
+        let long = "y".repeat(2000);
+        let assembled = vec![ChatMessage::user(long.as_str())];
+        let calls = vec![
+            call(0, assembled.clone()),
+            call(1, assembled.clone()),
+            call(2, assembled.clone()),
+        ];
+        let full_calls = serde_json::to_string(&calls).unwrap();
+        let legacy_assembled = serde_json::to_string(&assembled).unwrap();
+        let key = k.as_str().to_owned();
+
+        db.write(move |conn| {
+            conn.execute(
+                "INSERT INTO turn_traces
+                   (session_key, turn_idx, status, started_at, duration_ms, source_event_id,
+                    input_preview, step_count, system, carrier, tools, assembled, calls)
+                 VALUES (?1, 0, 'complete', 1, 2, NULL, 'y', 1, 'sys', 'car',
+                         '[]', ?2, ?3)",
+                params![key, legacy_assembled, full_calls],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let (before_assembled, before_calls) = stored(&db, &k).await;
+        assert!(before_assembled.starts_with('['), "the row starts legacy");
+
+        assert_eq!(db.compact_legacy_traces(10).await.unwrap(), 1);
+        let (after_assembled, after_calls) = stored(&db, &k).await;
+        assert!(
+            after_assembled.starts_with('{'),
+            "the row now names its messages by digest: {after_assembled}"
+        );
+        assert!(
+            after_calls.len() < before_calls.len() / 3,
+            "three identical calls shrank from {} to {} bytes",
+            before_calls.len(),
+            after_calls.len()
+        );
+
+        let detail = db.turn_trace(&k, 0).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_string(&detail.calls).unwrap(),
+            serde_json::to_string(&calls).unwrap(),
+            "compaction must not change what the trace says"
+        );
+
+        assert_eq!(
+            db.compact_legacy_traces(10).await.unwrap(),
+            0,
+            "a compacted row is not picked up again"
+        );
     }
 
     #[test]
