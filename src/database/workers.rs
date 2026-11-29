@@ -1339,7 +1339,7 @@ mod tests {
         assert_eq!(db.history_size(&key).await.unwrap(), (0, 0));
 
         let turn = SessionTurn::from_steps(vec![SessionStep::new(
-            genai::chat::ChatMessage::user("查一下黄仁勋"),
+            crate::llm::ChatMessage::user("查一下黄仁勋"),
             None,
         )]);
         db.append_turn(&key, 0, &turn).await.unwrap();

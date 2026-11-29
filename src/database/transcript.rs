@@ -9,7 +9,7 @@
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, params};
 
-use genai::chat::ChatMessage;
+use crate::llm::ChatMessage;
 
 use crate::channel::SessionKey;
 use crate::database::Database;
@@ -128,8 +128,8 @@ impl Database {
 
     /// Rebuild a session's turn history from the transcript, oldest first.
     ///
-    /// A step whose payload no longer deserializes (schema drift, a genai
-    /// upgrade, …) degrades the whole session to an empty history instead of
+    /// A step whose payload no longer deserializes (schema drift, a model
+    /// client upgrade, …) degrades the whole session to an empty history instead of
     /// panicking: the turn boundary is the authority, and a half-loaded prefix
     /// would be worse than starting fresh.
     pub async fn load_history(&self, session_key: &SessionKey) -> Result<SessionHistory> {
@@ -227,7 +227,7 @@ fn sent_message_id_of(step: &SessionStep) -> Option<String> {
 mod tests {
     use super::*;
 
-    use genai::chat::{ToolCall, ToolResponse};
+    use crate::llm::{ToolCall, ToolResponse};
 
     use crate::channel::{Channel, DeliveryTarget};
 
