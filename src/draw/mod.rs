@@ -4,6 +4,7 @@
 //! this order: client (here), workflow registry, scheduler, tools.
 
 pub mod comfy;
+pub mod health;
 pub mod images;
 pub mod scheduler;
 pub mod workflow;

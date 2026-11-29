@@ -142,13 +142,29 @@ async fn main() -> Result<()> {
             config.draw.clone(),
             Some(receiver),
         );
+        // Ask once at boot so the very first turn already knows whether the
+        // painter answers, then keep asking in the background: ComfyUI is
+        // started and stopped by hand, and a tool that would only fail is left
+        // out of the catalog instead.
+        let prober = weftic::draw::health::Prober::new(&config.draw.base_url)?;
+        let health = Arc::new(weftic::draw::health::DrawHealth::new(prober.check().await));
+        let reachable = health.is_up();
+        tokio::spawn({
+            let health = health.clone();
+            async move { weftic::draw::health::watch(prober, health).await }
+        });
         info!(
-            "drawing: {} workflow(s) from {}, comfy at {}",
+            "drawing: {} workflow(s) from {}, comfy at {} ({})",
             registry.styles().len(),
             config.draw.workflows.display(),
-            config.draw.base_url
+            config.draw.base_url,
+            if reachable {
+                "answering"
+            } else {
+                "not answering; the draw tools stay out of the catalog until it does"
+            }
         );
-        Some((handle, registry, client))
+        Some((handle, registry, client, health))
     } else {
         None
     };
@@ -184,7 +200,7 @@ async fn main() -> Result<()> {
             tool_router.register(WebFetchTool::new(web))?;
         }
     }
-    if let Some((handle, registry, client)) = drawing {
+    if let Some((handle, registry, client, _)) = &drawing {
         tool_router.register(DrawImageTool::new(
             handle.clone(),
             registry.clone(),
@@ -192,11 +208,11 @@ async fn main() -> Result<()> {
         ))?;
         tool_router.register(EditImageTool::new(
             handle.clone(),
-            registry,
+            registry.clone(),
             config.draw.clone(),
-            client,
+            client.clone(),
         ))?;
-        tool_router.register(ImageJobTool::new(handle))?;
+        tool_router.register(ImageJobTool::new(handle.clone()))?;
     }
     if !skills.is_empty() {
         tool_router.register(SkillTool::new(skills.clone()))?;
@@ -215,22 +231,24 @@ async fn main() -> Result<()> {
     let system_prompt_manager =
         SystemPromptManager::new(&config.system_prompt, template_names)?.with_skills(&skills);
 
-    let engine = Arc::new(
-        AgentEngine::new(
-            model,
-            media.clone(),
-            tool_router,
-            system_prompt_manager,
-            config.engine.max_iterations,
-            config.budget.clone(),
-        )
-        .with_spill(config.spill.settings())
-        .with_turn_timeout(config.engine.turn_timeout())
-        .with_stream_idle(config.engine.stream_idle())
-        .with_retries(config.engine.max_retries)
-        .with_retry_backoff(config.engine.retry_backoff())
-        .with_database(database.clone()),
-    );
+    let mut engine = AgentEngine::new(
+        model,
+        media.clone(),
+        tool_router,
+        system_prompt_manager,
+        config.engine.max_iterations,
+        config.budget.clone(),
+    )
+    .with_spill(config.spill.settings())
+    .with_turn_timeout(config.engine.turn_timeout())
+    .with_stream_idle(config.engine.stream_idle())
+    .with_retries(config.engine.max_retries)
+    .with_retry_backoff(config.engine.retry_backoff())
+    .with_database(database.clone());
+    if let Some((_, _, _, health)) = &drawing {
+        engine = engine.with_draw(health.clone());
+    }
+    let engine = Arc::new(engine);
     engine.init()?;
 
     // One background service closes every scope's pending window into a

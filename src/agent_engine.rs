@@ -10,6 +10,7 @@ use crate::{
         UsageAnchor, cap_tool_result, estimate_tokens, overhead_fits, plan, tool_result_cap,
     },
     config::{budget::BudgetConfig, model_provider::ChatModel},
+    draw::health::{DrawHealth, DrawStatus, visible_groups},
     event::{EventId, Timestamp},
     media::MediaStore,
     output::OutputSink,
@@ -31,6 +32,7 @@ use genai::chat::{
 use tracing::{error, info, warn};
 
 use crate::channel::capabilities::ReplyMode;
+use crate::permissions::ToolGroup;
 use crate::tools::Tool;
 use crate::tools::ToolContext;
 use crate::tools::ToolRouter;
@@ -181,6 +183,9 @@ pub struct AgentEngine {
     /// The media ledger, when one is wired; tools use it to report transfer
     /// state for a `media://` handle that has not landed yet.
     database: Option<Arc<crate::database::Database>>,
+    /// Whether the painter answers, when this process has one at all. A drawing
+    /// tool that would fail is left out of the catalog instead (§draw).
+    draw: Option<Arc<DrawHealth>>,
 }
 
 impl AgentEngine {
@@ -208,12 +213,21 @@ impl AgentEngine {
             retry_backoff: DEFAULT_RETRY_BACKOFF,
             spill: crate::spill::SpillSettings::default(),
             database: None,
+            draw: None,
         }
     }
 
     /// Let tools read the media ledger (download progress, sent files).
     pub fn with_database(mut self, database: Arc<crate::database::Database>) -> Self {
         self.database = Some(database);
+        self
+    }
+
+    /// Watch the drawing endpoint, so a turn does not offer a tool that cannot
+    /// answer right now. Without this the drawing tools behave as if the
+    /// endpoint were always up.
+    pub fn with_draw(mut self, health: Arc<DrawHealth>) -> Self {
+        self.draw = Some(health);
         self
     }
 
@@ -249,6 +263,21 @@ impl AgentEngine {
     pub fn with_spill(mut self, spill: crate::spill::SpillSettings) -> Self {
         self.spill = spill;
         self
+    }
+
+    /// What this turn may promise about drawing: the endpoint answered, it did
+    /// not, or the question does not apply (no drawer in this process, or this
+    /// role may not draw at all -- then the prompt stays quiet, because a
+    /// member who asks for a picture needs "not allowed", not "not running").
+    fn draw_status(&self, groups: &[ToolGroup]) -> DrawStatus {
+        if !groups.contains(&ToolGroup::Draw) {
+            return DrawStatus::Off;
+        }
+        match &self.draw {
+            None => DrawStatus::Off,
+            Some(health) if health.is_up() => DrawStatus::Up,
+            Some(_) => DrawStatus::Down,
+        }
     }
 
     /// Whether the active model accepts image input (§11.5).
@@ -292,8 +321,9 @@ impl AgentEngine {
         now: Timestamp,
         inbox: Option<&SharedInbox>,
     ) -> Result<SessionTurn, TurnStartError> {
+        let draw = self.draw_status(session.groups());
         let mut router = self.tool_router.for_session(
-            session.groups(),
+            &visible_groups(session.groups(), draw),
             session.binding().capabilities.reply,
             session.binding().sender.clone(),
             session.speaker(),
@@ -307,6 +337,7 @@ impl AgentEngine {
                 session.get_template(),
                 &router.get_tool_system_descriptions(),
                 session.binding().capabilities.markdown,
+                draw,
             )
             .map_err(|e| TurnStartError::Render(format!("{e:#}")))?;
 
