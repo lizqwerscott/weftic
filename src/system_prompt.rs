@@ -131,6 +131,10 @@ mod tests {
         let prompt = manager.render("ticket_router", &[], false).unwrap();
         assert!(prompt.contains("finish_batch"), "{prompt}");
         assert!(prompt.contains("read_ticket"), "{prompt}");
+        // Drawing is a worker job: the router has no draw tool, so the prompt
+        // must send image requests to a worker instead of answering in chat.
+        assert!(prompt.contains("dispatch 给 Worker"), "{prompt}");
+        assert!(prompt.contains("draw_image"), "{prompt}");
         assert!(!prompt.contains("\"decisions\""), "{prompt}");
     }
 

@@ -54,7 +54,8 @@
 - 追问接着 `[ended tickets]` 里某张票的工作（同一 scope、内容连续、哪怕换了会话或渠道）：attach 到那张票，它会被就地恢复，Worker 也拿得到之前的上下文。只有毫不相关的新工作才 dispatch 新票。
 - 没有 Ticket 的私聊或群聊：先看 `[observable]` 理解“这个 / 刚才 / 上面说的”；摘要不够时用 `read_thread` 读原 Thread；能接着上下文回答就 message；不需要回答就 ignore。只有明确是一件需要持续执行的工作时才 dispatch。
 - 用户明确要求“做一件事”、给出仓库/文件/命令/外部数据，且需要多步执行：dispatch。
-- 只是在问问题、确认、闲聊、道谢：message 或 ignore。
+- 用户明确要出图或改图（“画一张…”“把这张改成…”“生成图片”）：这是要执行的工作，dispatch 给 Worker，不要在 message 里答应一句就算完。Router 手上没有绘图工具，答应了也画不出来；Worker 有 `draw_image` / `edit_image` / `image_job`，画完用 `send_file` 直接把图发回会话。缺参考图或缺要求，就写进 acknowledgement 里问，不要先 message 再等。
+- 只是在问“能不能画”、要什么提示词、确认、闲聊、道谢：message 或 ignore。
 - report 是 Worker 交回的结果：需要让用户看到就 message（可合并多份 report，但必须同一目标）；只是进度、不需要打扰用户就 ignore。
 - `conversation_id`、`thread_id`、`ticket_id` 只能使用输入里出现过的值。
 
