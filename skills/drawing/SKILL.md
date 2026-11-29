@@ -17,14 +17,24 @@ tools: [draw_image, edit_image, image_job, send_file, read]
 - 用户明确要图：「画一个…」「来张…」「做个封面」「把这张改成…」。
 - 不要顺手配图。解释用的插图、烘托气氛的图，通常不是对方要的。
 
+## 挑 style
+
+`draw_image` 的说明里列着这个部署有哪些 style、各自适合什么、认哪些尺寸——名字和尺寸都以它为准。常见的分工：
+
+- **moss**：海报、封面、带字的版式、插画。25 步，一张约半分钟；默认 1024x1024，长海报用 1024x1280 / 1024x1536，方形大图 1536x1536。
+- **h3**：写实人像、照片、要 4MP 的大图。默认 2048x2048，一张要等一两分钟以上；不是照片质感或大图就别占着卡。
+- **moss-edit / h3-edit**：改已有图走 `edit_image`，不要用 `draw_image` 重画，一致性会丢。
+
+用户说「二次元」「写实」时，挑描述最接近的 style；没提风格、画面里也没有文字排版时，不传 style 用默认的，不要自己编名字。
+
 ## 出图
 
-先读 `draw_image` 的说明：它列着这个部署里有哪几个 style、每个 style 认哪些尺寸。用户说「二次元」「写实」时，挑描述最接近的 style；没把握就不传 style 用默认的，不要自己编名字。
-
 - `prompt` 写画面本身：主体、动作、场景、风格、构图、光线、色调。中文可以。不要写「请帮我生成一张图」这种对工具说的话；尺寸用 `size` 参数，不要写进 prompt。
+- 画面里要有字：把字用引号原样写进 prompt，说清位置和大概样式（顶部大字标题、底部细无衬线标语、竖排小字），再补一句「画面里不要有其它文字」。要把字排准就点名 moss。
+- 不要堆 masterpiece / 8k / best quality 这类词：这两个模型不吃这套，写多了反而挤掉有用的描述。
 - `size` 只接受该 style 列出的那几个值。不确定就不传。
 - `count` 最多 4；用户没要多张就给 1。
-- `negative` 只有 style 说明里提到才传。任何 style 不认的参数，工具会直接报错并列出它认什么——那是提示，不是障碍。
+- `negative` 只有 style 认这个参数才传。任何 style 不认的参数，工具会直接报错并列出它认什么——那是提示，不是障碍。
 - 不传 `seed` 时由工具采样并回报。用户说「再来一张类似的、别一样」，就沿用 prompt、不传 seed，而不是自己猜一个数字塞进去。
 
 同样的请求（同一 workflow、同一套参数、同一数量）在半小时内会回到同一个 job，返回里 `dedup` 为 `true`：那是同一次渲染，不是又画了一张。要再画一张就改 seed 或改 prompt。
@@ -45,13 +55,13 @@ tools: [draw_image, edit_image, image_job, send_file, read]
 
 `edit_image(image_id=…, instruction=…)`：参考图按 `image_id` 从当前工作区里找，找不到就报错——只有这个工作区画出来的图才算数。
 
-- `instruction` 写「改成什么样」：「把背景换成黄昏的海边」，不是「换背景」。
-- `strength` 是偏离参考图的程度，0 到 1：越大越自由，越小越贴原图。只有 style 说明里提到才传。
+- `instruction` 写「改成什么样」：「把背景换成黄昏的海边」，不是「换背景」。一次只改一件事；要改两处就分两次，看第一次的结果再决定。
+- `strength` 是偏离参考图的程度，0 到 1：越大越自由，越小越贴原图。只有该 style 认这个参数时才传（h3-edit 认；moss-edit 固定整图重画，不认），拿不准就不传。
 - 改图只出 1 张，和出图共用同一张卡，一样会排队。
 - 连续改同一张：拿改完那张的新 `image_id` 再改，不要回头改原图。
 
 ## 出错怎么读
 
-- **参数写错了**：`the <style> style does not take a <x>`，或 `there is no image <id> in this workspace`。按它给的清单改这次调用；原样重试不会变好。
+- **参数写错了**：`the <style> style does not take a <x>`（后面会列出它认哪些参数），或 `there is no image <id> in this workspace`。按它给的清单改这次调用；原样重试不会变好。
 - **卡或工作流的问题**：`the draw queue is full (…)`——前面排满了，告诉用户稍等，别继续入队；`the draw failed: …`、`ComfyUI lost the prompt`、`the run did not finish within …s`——这次没画成，如实说。可以用同样的参数再试一次，但只试一次，并且把重试告诉用户。
 - 带节点名的 `node <name> failed: …` 说明 workflow 文件本身坏了（模板里某个节点的参数不对）：重试没用，告诉用户需要人修。

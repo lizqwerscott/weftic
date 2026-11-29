@@ -1,0 +1,40 @@
+id = "moss"
+style = "moss"
+when_to_use = "MOSS-Image 文生图：海报、封面、版式与中英文文字排版，插画和写实通用；25 步出图，默认 1024x1024。"
+kind = "image"
+family = "moss"
+timeout_s = 300
+
+[graph]
+file = "graph.api.json"
+
+[params.prompt]
+node = "4"
+input = "text"
+type = "string"
+required = true
+max_len = 6000
+
+[params.negative]
+node = "5"
+input = "text"
+type = "string"
+max_len = 1000
+
+[params.seed]
+node = "7"
+input = "seed"
+type = "int"
+
+[params.size]
+# EmptyFlux2LatentImage; both sides stay multiples of 16. The model is tuned
+# for 1 to 2 MP, and extrapolates outside it.
+node = "6"
+input = "width"
+input_height = "height"
+type = "enum"
+enum = ["1024x1024", "1024x1280", "1280x1024", "1024x1536", "1536x1024", "1536x1536"]
+default = "1024x1024"
+
+[outputs]
+images = { node = "9", field = "images" }

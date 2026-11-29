@@ -1005,6 +1005,55 @@ max = 1.0
             Value::from("upload.png")
         );
         assert!(patch.ignored.is_empty(), "{:?}", patch.ignored);
+
+        let registry = Registry::load(Path::new("./draw"), "moss").expect("moss is a style");
+
+        let image = registry.get("moss").expect("the moss style");
+        assert_eq!(image.kind(), WorkflowKind::Image);
+        assert_eq!(image.output_node(), Some("9"));
+        assert_eq!(
+            image.sizes(),
+            vec![
+                "1024x1024",
+                "1024x1280",
+                "1280x1024",
+                "1024x1536",
+                "1536x1024",
+                "1536x1536"
+            ]
+        );
+        let patch = image
+            .build(&values(&[
+                ("prompt", Value::from("山野茶事")),
+                ("size", Value::from("1024x1280")),
+            ]))
+            .expect("a valid image argument set");
+        assert_eq!(patch.graph["4"]["inputs"]["text"], Value::from("山野茶事"));
+        assert_eq!(patch.graph["6"]["inputs"]["width"], Value::from(1024));
+        assert_eq!(patch.graph["6"]["inputs"]["height"], Value::from(1280));
+
+        let edit = registry.get("moss-edit").expect("the moss-edit style");
+        assert_eq!(edit.kind(), WorkflowKind::Edit);
+        assert_eq!(edit.image_param(), Some("reference"));
+        assert_eq!(edit.output_node(), Some("14"));
+        let patch = edit
+            .build(&values(&[
+                (
+                    "prompt",
+                    Value::from("Change the background to a studio wall"),
+                ),
+                ("reference", Value::from("upload.png")),
+            ]))
+            .expect("a valid edit argument set");
+        assert_eq!(
+            patch.graph["9"]["inputs"]["prompt"],
+            Value::from("Change the background to a studio wall")
+        );
+        assert_eq!(
+            patch.graph["5"]["inputs"]["image"],
+            Value::from("upload.png")
+        );
+        assert!(patch.ignored.is_empty(), "{:?}", patch.ignored);
     }
 
     #[test]

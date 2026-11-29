@@ -1,0 +1,30 @@
+id = "moss-edit"
+style = "moss-edit"
+when_to_use = "MOSS-Image 改图：按指令修改一张已有图片（换背景、换衣服、改画面里的文字），保留人物、构图和画面细节；参考图由引擎上传。"
+kind = "edit"
+family = "moss"
+timeout_s = 300
+
+[graph]
+file = "graph.api.json"
+
+[params.prompt]
+node = "9"
+input = "prompt"
+type = "string"
+required = true
+max_len = 6000
+
+[params.reference]
+node = "5"
+input = "image"
+type = "image"
+required = true
+
+[params.seed]
+node = "12"
+input = "seed"
+type = "int"
+
+[outputs]
+images = { node = "14", field = "images" }
