@@ -265,6 +265,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_step_saved_before_the_transport_swap_still_loads() {
+        // The genai-era build wrote capitalised roles and named tools as bare
+        // strings. A step that does not decode drops the whole session's
+        // history, so both shapes must keep working.
+        let db = database().await;
+        let k = key("legacy-step");
+        let key = k.as_str().to_owned();
+        let content = r#"{"role":"Assistant","content":[{"ToolCall":{"call_id":"call_1","fn_name":"read_media","fn_arguments":{}}}],"options":null}"#;
+
+        db.write(move |conn| {
+            conn.execute(
+                "INSERT INTO messages
+                     (session_key, turn_idx, step_idx, role, content,
+                      source_event_id, sent_message_id, created_at)
+                 VALUES (?1, 0, 0, 'Assistant', ?2, NULL, NULL, 1)",
+                params![key, content],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let history = db.load_history(&k).await.unwrap();
+        assert_eq!(
+            history.turns.len(),
+            1,
+            "one old step must not cost the session its history"
+        );
+        assert_eq!(history.turns[0].steps().len(), 1);
+        assert_eq!(
+            history.turns[0].steps()[0].data().role,
+            crate::llm::ChatRole::Assistant
+        );
+    }
+
+    #[tokio::test]
     async fn a_turn_roundtrips_through_the_transcript() {
         let db = database().await;
         let k = key("roundtrip");

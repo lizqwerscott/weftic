@@ -855,9 +855,16 @@ impl From<Vec<ToolResponse>> for MessageContent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChatRole {
+    // Roles saved before the transport swap were written in the old casing.
+    // Transcripts and traces are read back long after they were written, so a
+    // stored history must keep decoding.
+    #[serde(alias = "System")]
     System,
+    #[serde(alias = "User")]
     User,
+    #[serde(alias = "Assistant")]
     Assistant,
+    #[serde(alias = "Tool")]
     Tool,
 }
 
@@ -989,10 +996,42 @@ impl From<Vec<ToolResponse>> for ChatMessage {
 
 // region:    --- Tools
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub enum ToolName {
     Custom(String),
     WebSearch,
+}
+
+/// Stored histories name a tool with a plain string, which is also the wire
+/// shape; only a provider tool keeps a tag. Reading accepts both, so traces and
+/// transcripts written either way stay readable.
+impl Serialize for ToolName {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolName {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Bare(String),
+            Tagged(Tag),
+        }
+
+        #[derive(Deserialize)]
+        enum Tag {
+            Custom(String),
+            WebSearch,
+        }
+
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::Bare(name) => ToolName::Custom(name),
+            Repr::Tagged(Tag::Custom(name)) => ToolName::Custom(name),
+            Repr::Tagged(Tag::WebSearch) => ToolName::WebSearch,
+        })
+    }
 }
 
 impl ToolName {
