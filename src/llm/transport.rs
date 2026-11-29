@@ -37,22 +37,35 @@ pub enum Api {
 pub struct Transport {
     client: Client<OpenAIConfig>,
     api: Api,
+    base_url: String,
+    api_key: Option<String>,
 }
 
 impl Transport {
     pub fn new(base_url: impl Into<String>, api_key: Option<String>, api: Api) -> Self {
-        let mut config = OpenAIConfig::new().with_api_base(base_url.into());
-        if let Some(api_key) = api_key {
-            config = config.with_api_key(api_key);
+        let base_url = base_url.into();
+        let mut config = OpenAIConfig::new().with_api_base(base_url.clone());
+        if let Some(api_key) = &api_key {
+            config = config.with_api_key(api_key.clone());
         }
         Self {
             client: Client::with_config(config),
             api,
+            base_url,
+            api_key,
         }
     }
 
     pub fn api(&self) -> Api {
         self.api
+    }
+
+    /// The provider's file store, when this API has one. Chat Completions cannot
+    /// address an uploaded file, so only Responses answers `Some`.
+    pub fn files_client(&self) -> Option<crate::llm::files::FilesClient> {
+        (self.api == Api::Responses).then(|| {
+            crate::llm::files::FilesClient::new(self.base_url.clone(), self.api_key.clone())
+        })
     }
 
     /// Start a streamed completion.
@@ -152,10 +165,19 @@ fn chat_message_values(message: ChatMessage) -> Result<Vec<Value>> {
             for part in message.content {
                 match part {
                     ContentPart::Text(text) => parts.push(json!({ "type": "text", "text": text })),
-                    ContentPart::Binary(binary) if binary.is_image() => parts.push(json!({
-                        "type": "image_url",
-                        "image_url": { "url": binary.into_url() },
-                    })),
+                    ContentPart::Binary(binary) if binary.is_image() => {
+                        // An upload is named by id, which this API cannot do;
+                        // the engine keeps uploads on the Responses path.
+                        if binary.file_id().is_some() {
+                            return Err(Error::invalid(
+                                "chat completions cannot address an uploaded file; send the bytes",
+                            ));
+                        }
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": binary.into_url() },
+                        }))
+                    }
                     ContentPart::Binary(binary) => {
                         return Err(Error::invalid(format!(
                             "chat completions cannot carry {} input",
@@ -483,17 +505,31 @@ fn response_tool_value(tool: &Tool) -> Value {
     })
 }
 
+/// One image the provider should look at. An upload is named by `file_id`; the
+/// bytes are named by `image_url`, which is either the original URL or a data
+/// URL. The two are mutually exclusive on the wire, so exactly one goes out.
+fn response_image_value(binary: Binary) -> Value {
+    if let Some(file_id) = binary.file_id().map(str::to_string) {
+        return json!({
+            "type": "input_image",
+            "file_id": file_id,
+            "detail": "auto",
+        });
+    }
+    json!({
+        "type": "input_image",
+        "image_url": binary.into_url(),
+        "detail": "auto",
+    })
+}
+
 /// One attachment inside a `function_call_output`. The Responses API takes
 /// images and files there, which is why a tool no longer needs a detour
 /// through a synthetic user message.
 fn response_attachment_value(part: ContentPart) -> Option<Value> {
     match part {
         ContentPart::Text(text) => Some(json!({ "type": "input_text", "text": text })),
-        ContentPart::Binary(binary) if binary.is_image() => Some(json!({
-            "type": "input_image",
-            "image_url": binary.into_url(),
-            "detail": "auto",
-        })),
+        ContentPart::Binary(binary) if binary.is_image() => Some(response_image_value(binary)),
         ContentPart::Binary(binary) => Some(json!({
             "type": "input_file",
             "filename": binary.name.clone().unwrap_or_else(|| "attachment".to_string()),
@@ -523,11 +559,7 @@ fn response_input_values(message: ChatMessage) -> Result<Vec<Value>> {
                     }
                     ContentPart::Binary(binary) if binary.is_image() => {
                         only_text = false;
-                        parts.push(json!({
-                            "type": "input_image",
-                            "image_url": binary.into_url(),
-                            "detail": "auto",
-                        }));
+                        parts.push(response_image_value(binary));
                     }
                     ContentPart::Binary(binary) => {
                         only_text = false;
@@ -852,5 +884,53 @@ mod tests {
         assert_eq!(values.len(), 1, "one tool message per call id: {values:?}");
         assert_eq!(values[0]["role"], "tool");
         assert_eq!(values[0]["content"], "attached 64x64.png");
+    }
+    #[test]
+    fn an_uploaded_image_is_named_by_its_file_id() {
+        let image = ContentPart::from_binary_file_id("image/png", "file-api-abc", None);
+        let message = image_result(vec![image]);
+
+        let items = response_input_values(message).expect("items");
+
+        let output = items[0]["output"]
+            .as_array()
+            .expect("the output is a content array");
+        assert_eq!(output[1]["type"], "input_image");
+        assert_eq!(output[1]["file_id"], "file-api-abc");
+        assert_eq!(output[1]["detail"], "auto");
+        assert_eq!(
+            output[1].get("image_url"),
+            None,
+            "file_id and image_url are mutually exclusive: {output:?}"
+        );
+    }
+
+    #[test]
+    fn a_user_message_can_name_an_upload_too() {
+        let image = ContentPart::from_binary_file_id("image/png", "file-api-abc", None);
+        let message = ChatMessage::user(MessageContent::from_parts(vec![
+            ContentPart::from_text("what is this"),
+            image,
+        ]));
+
+        let items = response_input_values(message).expect("items");
+
+        let content = items[0]["content"].as_array().expect("parts");
+        assert_eq!(content[0]["type"], "input_text");
+        assert_eq!(content[1]["type"], "input_image");
+        assert_eq!(content[1]["file_id"], "file-api-abc");
+    }
+
+    #[test]
+    fn chat_completions_refuses_an_upload_it_cannot_address() {
+        let image = ContentPart::from_binary_file_id("image/png", "file-api-abc", None);
+        let message = ChatMessage::user(MessageContent::from_parts(vec![image]));
+
+        let error = chat_message_values(message).expect_err("no file ids on this API");
+
+        assert_eq!(
+            error.to_string(),
+            "invalid request: chat completions cannot address an uploaded file; send the bytes"
+        );
     }
 }

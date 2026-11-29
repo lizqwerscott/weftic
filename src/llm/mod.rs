@@ -5,6 +5,7 @@
 //! OpenAI-shaped JSON.
 
 pub mod error;
+pub mod files;
 pub mod transport;
 pub mod types;
 

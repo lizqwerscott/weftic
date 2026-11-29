@@ -38,6 +38,10 @@ pub enum BinarySource {
     /// this string alone, so one 8 MiB picture costs 60 bytes per turn instead
     /// of being copied into every step.
     Media(String),
+    /// The provider's own id for bytes it already holds (`file-api-...`). The
+    /// request names the file instead of carrying it, which is the cheapest
+    /// form a picture can take on the wire.
+    FileId(String),
 }
 
 impl Binary {
@@ -80,6 +84,24 @@ impl Binary {
         Self::new(content_type, BinarySource::Media(uri.into()), name)
     }
 
+    /// Point at an upload the provider already holds. Only a Responses-shaped
+    /// provider has one, and only after `media::materialize_media` uploaded it.
+    pub fn from_file_id(
+        content_type: impl Into<String>,
+        file_id: impl Into<String>,
+        name: Option<String>,
+    ) -> Self {
+        Self::new(content_type, BinarySource::FileId(file_id.into()), name)
+    }
+
+    /// The provider's file id, when the bytes were uploaded rather than inlined.
+    pub fn file_id(&self) -> Option<&str> {
+        match &self.source {
+            BinarySource::FileId(file_id) => Some(file_id),
+            _ => None,
+        }
+    }
+
     /// The `media://` handle, when this binary has not been read back yet.
     pub fn media_uri(&self) -> Option<&str> {
         match &self.source {
@@ -112,6 +134,9 @@ impl Binary {
             // first; reaching here means the request skipped that step, and a
             // `media://` string must never be sent to a provider as a URL.
             BinarySource::Media(uri) => format!("media://unresolved/{uri}"),
+            // A file id is named in a field of its own; it is not a URL, and no
+            // caller should reach here with one.
+            BinarySource::FileId(file_id) => format!("file-api://{file_id}"),
         }
     }
 
@@ -122,6 +147,7 @@ impl Binary {
                 BinarySource::Url(url) => url.len(),
                 BinarySource::Base64(base64) => base64.len(),
                 BinarySource::Media(uri) => uri.len(),
+                BinarySource::FileId(file_id) => file_id.len(),
             }
             + self.name.as_ref().map(String::len).unwrap_or_default()
     }
@@ -180,6 +206,16 @@ impl ContentPart {
         name: Option<String>,
     ) -> ContentPart {
         ContentPart::Binary(Binary::from_media(content_type, uri, name))
+    }
+
+    /// A reference to an upload the provider already holds; see
+    /// [`BinarySource::FileId`].
+    pub fn from_binary_file_id(
+        content_type: impl Into<String>,
+        file_id: impl Into<String>,
+        name: Option<String>,
+    ) -> ContentPart {
+        ContentPart::Binary(Binary::from_file_id(content_type, file_id, name))
     }
 
     pub fn as_text(&self) -> Option<&str> {
