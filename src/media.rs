@@ -352,6 +352,73 @@ impl InlineMedia for ImageInliner {
     }
 }
 
+/// One upload, as the request needs it: the bytes stay in the store, and only
+/// the provider's id travels back.
+pub type UploadFuture<'a> = Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>>;
+
+/// A provider's file store, as the request path sees it. A Responses-shaped
+/// provider can name an upload instead of carrying its bytes, which is what
+/// keeps one 8 MiB picture from being paid for in every step of every turn.
+pub trait MediaUploader: Send + Sync {
+    /// Upload one media handle and return the provider's file id. Repeating the
+    /// call for the same handle returns the same id without uploading again.
+    fn upload<'a>(
+        &'a self,
+        media_id: &'a str,
+        mime: &'a str,
+        bytes: &'a [u8],
+        name: Option<&'a str>,
+    ) -> UploadFuture<'a>;
+}
+
+/// The provider's file store with the `media_files` table as its cache: an
+/// upload is permanent, so a picture is uploaded once and then named by id.
+pub struct FilesUploader {
+    files: crate::llm::files::FilesClient,
+    database: Arc<crate::database::Database>,
+}
+
+impl FilesUploader {
+    pub fn new(
+        files: crate::llm::files::FilesClient,
+        database: Arc<crate::database::Database>,
+    ) -> Self {
+        Self { files, database }
+    }
+}
+
+impl MediaUploader for FilesUploader {
+    fn upload<'a>(
+        &'a self,
+        media_id: &'a str,
+        mime: &'a str,
+        bytes: &'a [u8],
+        name: Option<&'a str>,
+    ) -> UploadFuture<'a> {
+        Box::pin(async move {
+            let now = crate::event::Timestamp::now().as_millis();
+            if let Some(cached) = self.database.media_file(media_id, now).await? {
+                return Ok(cached.file_id);
+            }
+
+            let uploaded = self
+                .files
+                .upload(name.unwrap_or("media"), mime, bytes)
+                .await?;
+            self.database
+                .remember_media_file(crate::database::media_files::MediaFile {
+                    media_id: media_id.to_string(),
+                    file_id: uploaded.id.clone(),
+                    bytes: uploaded.bytes,
+                    purpose: crate::llm::files::FILES_PURPOSE.to_string(),
+                    uploaded_at: now,
+                    expires_at: uploaded.expires_at,
+                })
+                .await?;
+            Ok(uploaded.id)
+        })
+    }
+}
 /// How a request spends its inline media budget.
 #[derive(Debug, Clone, Copy)]
 pub struct MediaBudget {
@@ -380,10 +447,11 @@ impl Default for MediaBudget {
 /// the budget, and an older one that no longer fits becomes a one-line note
 /// naming its handle instead of riding along a hundred more times. Returns how
 /// many pictures were inlined.
-pub fn materialize_media(
+pub async fn materialize_media(
     messages: &mut [ChatMessage],
     store: &MediaStore,
     budget: MediaBudget,
+    uploader: Option<&dyn MediaUploader>,
 ) -> usize {
     let (mut inlined, mut spent) = (0usize, 0usize);
 
@@ -391,7 +459,8 @@ pub fn materialize_media(
         let parts = std::mem::take(message.content.parts_mut());
         let mut rebuilt = Vec::with_capacity(parts.len());
         for part in parts.into_iter().rev() {
-            resolve_part(part, store, budget, &mut spent, &mut inlined, &mut rebuilt);
+            rebuilt
+                .push(resolve_part(part, store, budget, &mut spent, &mut inlined, uploader).await);
         }
         rebuilt.reverse();
         *message.content.parts_mut() = rebuilt;
@@ -400,19 +469,21 @@ pub fn materialize_media(
     inlined
 }
 
-fn resolve_part(
+async fn resolve_part(
     part: ContentPart,
     store: &MediaStore,
     budget: MediaBudget,
     spent: &mut usize,
     inlined: &mut usize,
-    out: &mut Vec<ContentPart>,
-) {
+    uploader: Option<&dyn MediaUploader>,
+) -> ContentPart {
     match part {
-        ContentPart::Binary(binary) => match inline_media(&binary, store, budget, spent, inlined) {
-            Ok(binary) => out.push(ContentPart::Binary(binary)),
-            Err(note) => out.push(ContentPart::Text(note)),
-        },
+        ContentPart::Binary(binary) => {
+            match inline_media(&binary, store, budget, spent, inlined, uploader).await {
+                Ok(binary) => ContentPart::Binary(binary),
+                Err(note) => ContentPart::Text(note),
+            }
+        }
         // A tool result can carry pictures too (that is how `read_media`
         // answers on a Responses-shaped provider), so the same budget applies
         // inside the response as at message level.
@@ -421,14 +492,27 @@ fn resolve_part(
                 let attachments = std::mem::take(&mut response.attachments);
                 let mut kept = Vec::with_capacity(attachments.len());
                 for attachment in attachments.into_iter().rev() {
-                    resolve_part(attachment, store, budget, spent, inlined, &mut kept);
+                    // Attachments are one level deep: a tool result cannot
+                    // hold another result, so no recursion is needed here.
+                    let attachment = match attachment {
+                        ContentPart::Binary(binary) => {
+                            match inline_media(&binary, store, budget, spent, inlined, uploader)
+                                .await
+                            {
+                                Ok(binary) => ContentPart::Binary(binary),
+                                Err(note) => ContentPart::Text(note),
+                            }
+                        }
+                        other => other,
+                    };
+                    kept.push(attachment);
                 }
                 kept.reverse();
                 response.attachments = kept;
             }
-            out.push(ContentPart::ToolResponse(response));
+            ContentPart::ToolResponse(response)
         }
-        other => out.push(other),
+        other => other,
     }
 }
 
@@ -439,12 +523,13 @@ fn carries_media(part: &ContentPart) -> bool {
     }
 }
 
-fn inline_media(
+async fn inline_media(
     binary: &Binary,
     store: &MediaStore,
     budget: MediaBudget,
     spent: &mut usize,
     inlined: &mut usize,
+    uploader: Option<&dyn MediaUploader>,
 ) -> Result<Binary, String> {
     let Some(uri) = binary.media_uri() else {
         return Ok(binary.clone());
@@ -479,7 +564,22 @@ fn inline_media(
             false,
         ));
     }
-    if *spent + size.unwrap_or(0) > budget.bytes || (picture && *inlined >= budget.images) {
+    if picture && *inlined >= budget.images {
+        return Err(left_out(
+            binary,
+            uri,
+            size,
+            "this request already carries its media budget",
+            true,
+        ));
+    }
+
+    // A picture the provider already holds costs a request nothing: name it by
+    // id and skip both the size budget and the base64 payload. Anything the
+    // store cannot upload falls back to the bytes, which is why the budget is
+    // checked again below.
+    let uploads = picture && uploader.is_some();
+    if !uploads && *spent + size.unwrap_or(0) > budget.bytes {
         return Err(left_out(
             binary,
             uri,
@@ -501,6 +601,46 @@ fn inline_media(
             ));
         }
     };
+
+    if uploads && let Some(uploader) = uploader {
+        match uploader
+            .upload(uri, &binary.content_type, &bytes, binary.name.as_deref())
+            .await
+        {
+            Ok(file_id) => {
+                *inlined += 1;
+                tracing::trace!(
+                    target: "media",
+                    uri,
+                    file_id = %file_id,
+                    "the request names the uploaded picture by id"
+                );
+                return Ok(Binary::from_file_id(
+                    binary.content_type.clone(),
+                    file_id,
+                    binary.name.clone(),
+                ));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "media",
+                    uri,
+                    %error,
+                    "the provider refused the upload; sending the bytes inline"
+                );
+            }
+        }
+    }
+
+    if *spent + bytes.len() > budget.bytes {
+        return Err(left_out(
+            binary,
+            uri,
+            Some(bytes.len()),
+            "this request already carries its media budget",
+            true,
+        ));
+    }
 
     *spent += bytes.len();
     if picture {
@@ -1150,15 +1290,15 @@ mod tests {
         BASE64.decode(payload.as_ref()).expect("valid base64")
     }
 
-    #[test]
-    fn a_media_handle_becomes_bytes_only_for_the_wire() {
+    #[tokio::test]
+    async fn a_media_handle_becomes_bytes_only_for_the_wire() {
         let store = store();
         let (_uri, part) = picture(&store, "wire", 8);
         let mut messages = vec![ChatMessage::user(crate::llm::MessageContent::from_parts(
             vec![ContentPart::from_text("look at this"), part],
         ))];
 
-        let inlined = materialize_media(&mut messages, &store, MediaBudget::default());
+        let inlined = materialize_media(&mut messages, &store, MediaBudget::default(), None).await;
 
         assert_eq!(inlined, 1);
         let parts = messages[0].content.parts();
@@ -1170,8 +1310,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_budget_keeps_the_newest_pictures_and_notes_the_rest() {
+    #[tokio::test]
+    async fn the_budget_keeps_the_newest_pictures_and_notes_the_rest() {
         let store = store();
         let mut messages = Vec::new();
         let mut uris = Vec::new();
@@ -1188,7 +1328,7 @@ mod tests {
             bytes: REQUEST_IMAGE_BYTES,
             per_image: REQUEST_IMAGE_MAX_BYTES,
         };
-        let inlined = materialize_media(&mut messages, &store, budget);
+        let inlined = materialize_media(&mut messages, &store, budget, None).await;
 
         assert_eq!(inlined, 2);
         for (index, message) in messages.iter().enumerate() {
@@ -1208,8 +1348,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_picture_over_the_per_image_limit_is_not_sent_at_all() {
+    #[tokio::test]
+    async fn a_picture_over_the_per_image_limit_is_not_sent_at_all() {
         let store = store();
         let (uri, part) = picture(&store, "heavy", 8);
         let mut messages = vec![ChatMessage::user(crate::llm::MessageContent::from_parts(
@@ -1221,7 +1361,7 @@ mod tests {
             bytes: REQUEST_IMAGE_BYTES,
             per_image: 4,
         };
-        let inlined = materialize_media(&mut messages, &store, budget);
+        let inlined = materialize_media(&mut messages, &store, budget, None).await;
 
         assert_eq!(inlined, 0);
         assert_eq!(
@@ -1232,8 +1372,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_tool_result_spends_the_same_budget_as_a_message() {
+    #[tokio::test]
+    async fn a_tool_result_spends_the_same_budget_as_a_message() {
         let store = store();
         let (first_uri, first) = picture(&store, "tool-old", 8);
         let (_second_uri, second) = picture(&store, "tool-new", 8);
@@ -1248,7 +1388,7 @@ mod tests {
             bytes: REQUEST_IMAGE_BYTES,
             per_image: REQUEST_IMAGE_MAX_BYTES,
         };
-        let inlined = materialize_media(&mut messages, &store, budget);
+        let inlined = materialize_media(&mut messages, &store, budget, None).await;
 
         assert_eq!(inlined, 1);
         let ContentPart::ToolResponse(response) = &messages[0].content.parts()[0] else {
@@ -1265,8 +1405,8 @@ mod tests {
         assert_eq!(response.content, "attached");
     }
 
-    #[test]
-    fn a_handle_the_store_cannot_resolve_is_described_instead_of_sent() {
+    #[tokio::test]
+    async fn a_handle_the_store_cannot_resolve_is_described_instead_of_sent() {
         let store = store();
         let uri = "media://inbound/absent.png";
         let path = store.resolve(uri).expect("the handle still names a path");
@@ -1275,7 +1415,7 @@ mod tests {
             vec![ContentPart::from_binary_media("image/png", uri, None)],
         ))];
 
-        let inlined = materialize_media(&mut messages, &store, MediaBudget::default());
+        let inlined = materialize_media(&mut messages, &store, MediaBudget::default(), None).await;
 
         assert_eq!(inlined, 0);
         assert_eq!(
@@ -1284,5 +1424,152 @@ mod tests {
                 "[image/png] {uri} was left out of this request: the store could not read it ({error}). The bytes are still in the store, but this request cannot carry them; ask the user for a smaller copy if the picture matters."
             )
         );
+    }
+    struct FakeUploads {
+        uploads: std::sync::Mutex<Vec<String>>,
+        refuse: bool,
+    }
+
+    impl FakeUploads {
+        fn new(refuse: bool) -> Self {
+            Self {
+                uploads: std::sync::Mutex::new(Vec::new()),
+                refuse,
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.uploads.lock().expect("not poisoned").clone()
+        }
+    }
+
+    impl MediaUploader for FakeUploads {
+        fn upload<'a>(
+            &'a self,
+            media_id: &'a str,
+            _mime: &'a str,
+            _bytes: &'a [u8],
+            _name: Option<&'a str>,
+        ) -> UploadFuture<'a> {
+            Box::pin(async move {
+                self.uploads
+                    .lock()
+                    .expect("not poisoned")
+                    .push(media_id.to_string());
+                if self.refuse {
+                    return Err(anyhow!("the provider said no"));
+                }
+                Ok(format!(
+                    "file-api-{}",
+                    media_id.replace(|c: char| !c.is_alphanumeric(), "-")
+                ))
+            })
+        }
+    }
+
+    fn one_picture(store: &MediaStore, id: &str) -> (String, Vec<ChatMessage>) {
+        let (uri, part) = picture(store, id, 8);
+        let messages = vec![ChatMessage::user(crate::llm::MessageContent::from_parts(
+            vec![part],
+        ))];
+        (uri, messages)
+    }
+
+    #[tokio::test]
+    async fn an_uploaded_picture_travels_as_a_file_id() {
+        let store = store();
+        let (uri, mut messages) = one_picture(&store, "upload");
+        let uploads = FakeUploads::new(false);
+
+        let inlined = materialize_media(
+            &mut messages,
+            &store,
+            MediaBudget::default(),
+            Some(&uploads),
+        )
+        .await;
+
+        assert_eq!(inlined, 1);
+        let binary = messages[0].content.parts()[0]
+            .as_binary()
+            .expect("a binary part");
+        assert_eq!(
+            uploads.calls(),
+            vec![uri],
+            "the handle is uploaded, not bytes"
+        );
+        let expected = format!(
+            "file-api-{}",
+            uploads.calls()[0].replace(|c: char| !c.is_alphanumeric(), "-")
+        );
+        assert_eq!(binary.file_id(), Some(expected.as_str()));
+        assert_eq!(
+            binary.clone().into_url(),
+            format!("file-api://{expected}"),
+            "an upload has no data URL to send"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_fails_falls_back_to_the_bytes() {
+        let store = store();
+        let (uri, mut messages) = one_picture(&store, "refused");
+        let uploads = FakeUploads::new(true);
+
+        let inlined = materialize_media(
+            &mut messages,
+            &store,
+            MediaBudget::default(),
+            Some(&uploads),
+        )
+        .await;
+
+        assert_eq!(inlined, 1);
+        assert_eq!(uploads.calls(), vec![uri]);
+        assert_eq!(bytes_of(&messages[0].content.parts()[0]), vec![0x89u8; 8]);
+    }
+
+    #[tokio::test]
+    async fn an_upload_does_not_spend_the_byte_budget() {
+        let store = store();
+        let (_uri, mut messages) = one_picture(&store, "cheap");
+        let uploads = FakeUploads::new(false);
+        let budget = MediaBudget {
+            images: REQUEST_IMAGE_COUNT,
+            bytes: 1,
+            per_image: REQUEST_IMAGE_MAX_BYTES,
+        };
+
+        let inlined = materialize_media(&mut messages, &store, budget, Some(&uploads)).await;
+
+        assert_eq!(
+            inlined, 1,
+            "a named upload costs the request nothing, so the byte budget never sees it"
+        );
+        assert_eq!(uploads.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_picture_over_the_count_budget_is_never_uploaded() {
+        let store = store();
+        let (_old_uri, old) = picture(&store, "old", 8);
+        let (_new_uri, new) = picture(&store, "new", 8);
+        let mut messages = vec![
+            ChatMessage::user(crate::llm::MessageContent::from_parts(vec![old])),
+            ChatMessage::user(crate::llm::MessageContent::from_parts(vec![new])),
+        ];
+        let uploads = FakeUploads::new(false);
+        let budget = MediaBudget {
+            images: 1,
+            bytes: REQUEST_IMAGE_BYTES,
+            per_image: REQUEST_IMAGE_MAX_BYTES,
+        };
+
+        let inlined = materialize_media(&mut messages, &store, budget, Some(&uploads)).await;
+
+        assert_eq!(inlined, 1);
+        assert_eq!(uploads.calls().len(), 1, "the note never spends an upload");
+        assert!(messages[0].content.parts()[0].as_text().is_some());
+        assert!(messages[1].content.parts()[0].as_binary().is_some());
     }
 }

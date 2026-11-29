@@ -118,6 +118,12 @@ pub trait ChatModel: Send + Sync {
     fn tool_images(&self) -> bool {
         false
     }
+
+    /// The provider's file store, when it has one. A picture can then travel as
+    /// an upload id instead of its bytes.
+    fn files_client(&self) -> Option<crate::llm::files::FilesClient> {
+        None
+    }
 }
 
 impl ChatModel for ResolvedModel {
@@ -139,6 +145,10 @@ impl ChatModel for ResolvedModel {
 
     fn tool_images(&self) -> bool {
         self.transport.api() == Api::Responses
+    }
+
+    fn files_client(&self) -> Option<crate::llm::files::FilesClient> {
+        self.transport.files_client()
     }
 
     fn stream_chat<'a>(

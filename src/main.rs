@@ -247,6 +247,7 @@ async fn main() -> Result<()> {
     let system_prompt_manager =
         SystemPromptManager::new(&config.system_prompt, template_names)?.with_skills(&skills);
 
+    let files = model.files_client();
     let mut engine = AgentEngine::new(
         model,
         media.clone(),
@@ -263,6 +264,14 @@ async fn main() -> Result<()> {
     .with_database(database.clone());
     if let Some((_, _, _, health)) = &drawing {
         engine = engine.with_draw(health.clone());
+    }
+    // A provider with a file store can take a picture by id: upload once, then
+    // name it, instead of paying its base64 payload in every request.
+    if let Some(files) = files {
+        engine = engine.with_media_uploader(Arc::new(weftic::media::FilesUploader::new(
+            files,
+            database.clone(),
+        )));
     }
     let engine = Arc::new(engine);
     engine.init()?;

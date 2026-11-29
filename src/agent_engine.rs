@@ -183,6 +183,10 @@ pub struct AgentEngine {
     /// Whether the painter answers, when this process has one at all. A drawing
     /// tool that would fail is left out of the catalog instead (§draw).
     draw: Option<Arc<DrawHealth>>,
+    /// The provider's file store, when it has one. A picture then travels as an
+    /// upload id instead of its bytes, so one photo costs one upload rather
+    /// than a base64 payload in every request that mentions it.
+    files: Option<Arc<dyn crate::media::MediaUploader>>,
 }
 
 impl AgentEngine {
@@ -211,6 +215,7 @@ impl AgentEngine {
             spill: crate::spill::SpillSettings::default(),
             database: None,
             draw: None,
+            files: None,
         }
     }
 
@@ -225,6 +230,13 @@ impl AgentEngine {
     /// endpoint were always up.
     pub fn with_draw(mut self, health: Arc<DrawHealth>) -> Self {
         self.draw = Some(health);
+        self
+    }
+
+    /// Name pictures by the provider's own file id instead of sending their
+    /// bytes, when the provider has a file store to name them in.
+    pub fn with_media_uploader(mut self, files: Arc<dyn crate::media::MediaUploader>) -> Self {
+        self.files = Some(files);
         self
     }
 
@@ -603,7 +615,7 @@ impl AgentEngine {
                 });
             }
             let request_snapshot = chat_req.clone();
-            let wire = self.wire_request(&request_snapshot);
+            let wire = self.wire_request(&request_snapshot).await;
 
             tracing::trace!(
                 target: "engine",
@@ -758,13 +770,15 @@ impl AgentEngine {
     /// bytes they name, within the request's media budget. History and the
     /// trace keep the handles, so a picture costs its handle per turn instead
     /// of its bytes in every step of every turn.
-    fn wire_request(&self, request: &ChatRequest) -> ChatRequest {
+    async fn wire_request(&self, request: &ChatRequest) -> ChatRequest {
         let mut wire = request.clone();
         let inlined = crate::media::materialize_media(
             &mut wire.messages,
             &self.media,
             crate::media::MediaBudget::default(),
-        );
+            self.files.as_deref(),
+        )
+        .await;
         if inlined > 0 {
             tracing::trace!(
                 target: "engine",
