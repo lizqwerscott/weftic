@@ -17,6 +17,7 @@ pub mod inbox;
 pub mod jobs;
 pub mod ledger;
 pub mod media;
+pub mod media_files;
 pub mod memory;
 pub mod outbound_outbox;
 pub mod persons;
@@ -122,6 +123,7 @@ impl Database {
         database.init_traces_schema().await?;
         database.init_jobs_schema().await?;
         database.init_media_schema().await?;
+        database.init_media_files_schema().await?;
         database.init_watch_schema().await?;
         database.init_reply_decision_schema().await?;
         database.init_reply_eval_schema().await?;
