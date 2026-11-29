@@ -8,6 +8,10 @@ use crate::config::system_prompt::SystemPromptConfig;
 pub struct SystemPromptManager {
     env: Environment<'static>,
     character: String,
+    /// The skill catalog exactly as the prompt shows it; empty when no skill is
+    /// installed. Static for the process: it is part of the cached prefix, so a
+    /// per-turn reload would move tokens around for nothing.
+    skills: String,
 }
 
 impl SystemPromptManager {
@@ -60,7 +64,18 @@ impl SystemPromptManager {
                 .with_context(|| format!("compiling prompt template {}", base_path.display()))?;
         }
 
-        Ok(Self { env, character })
+        Ok(Self {
+            env,
+            character,
+            skills: String::new(),
+        })
+    }
+
+    /// Installs the skill catalog the prompt lists. Without it the `## 技能`
+    /// section is skipped, which is what a namespace with no skill gets.
+    pub fn with_skills(mut self, catalog: &crate::skills::SkillCatalog) -> Self {
+        self.skills = catalog.catalog();
+        self
     }
 
     pub fn render(&self, name: &str, tools: &[String], markdown: bool) -> Result<String> {
@@ -71,6 +86,7 @@ impl SystemPromptManager {
         let prompt = prompt_template.render(context! {
             character_card => self.character,
             tool_description => tool_description,
+            skills => self.skills.as_str(),
             markdown => markdown,
         })?;
 
@@ -138,5 +154,36 @@ mod tests {
         assert!(group.contains("media://inbound"), "{group}");
         assert!(direct.contains("media://inbound"), "{direct}");
         assert_ne!(group, direct);
+    }
+
+    #[test]
+    fn the_skill_catalog_rides_in_the_prompt_only_when_installed() {
+        let config = SystemPromptConfig {
+            character_path: std::path::PathBuf::from("./characters/default.md"),
+        };
+
+        let without = SystemPromptManager::new(&config, ["telegram_direct".to_string()])
+            .unwrap()
+            .render("telegram_direct", &[], false)
+            .unwrap();
+        assert!(!without.contains("## 技能"), "{without}");
+
+        let dir = crate::workspace::temp_base("skills-prompt");
+        std::fs::create_dir_all(dir.join("drawing")).unwrap();
+        std::fs::write(
+            dir.join("drawing").join("SKILL.md"),
+            "---\ndescription: 画图\n---\nbody\n",
+        )
+        .unwrap();
+        let catalog = crate::skills::SkillCatalog::load(&dir, 4096).unwrap();
+
+        let with = SystemPromptManager::new(&config, ["telegram_direct".to_string()])
+            .unwrap()
+            .with_skills(&catalog)
+            .render("telegram_direct", &[], false)
+            .unwrap();
+
+        assert!(with.contains("## 技能"), "{with}");
+        assert!(with.contains("- `drawing` -- 画图"), "{with}");
     }
 }

@@ -29,6 +29,10 @@ pub enum ToolGroup {
     Report,
     /// Attachment bytes on demand: `read_media` hands an image to the model.
     Media,
+    /// Renders on the local ComfyUI: `draw_image`, `edit_image`, `image_job`.
+    Draw,
+    /// The skill catalog: `skill` hands over one markdown document on demand.
+    Skill,
     /// The model's web tools: `web_search` and `web_fetch`.
     Web,
     /// Host-level escape hatch: admin_bash, only when [admin].enabled.
@@ -45,6 +49,8 @@ pub fn allowed_groups(mode: Mode, role: Role) -> Vec<ToolGroup> {
                 ToolGroup::File,
                 ToolGroup::Exec,
                 ToolGroup::Media,
+                ToolGroup::Draw,
+                ToolGroup::Skill,
                 ToolGroup::Web,
             ],
         },
@@ -99,6 +105,8 @@ mod tests {
                 ToolGroup::File,
                 ToolGroup::Exec,
                 ToolGroup::Media,
+                ToolGroup::Draw,
+                ToolGroup::Skill,
                 ToolGroup::Web,
             ]
         );

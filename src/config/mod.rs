@@ -13,9 +13,11 @@ use crate::config::{
     budget::BudgetConfig,
     channel::{ChannelConfig, ChannelTemplates},
     clock::ClockConfig,
+    draw::DrawConfig,
     engine::EngineConfig,
     memory::MemoryConfig,
     model_provider::{ModelRegister, load_model_config},
+    skills::SkillsConfig,
     spill::SpillConfig,
     storage::StorageConfig,
     system_prompt::SystemPromptConfig,
@@ -32,10 +34,12 @@ pub mod budget;
 pub mod channel;
 pub mod clock;
 pub mod cron;
+pub mod draw;
 pub mod engine;
 pub mod memory;
 pub mod model_provider;
 pub mod reply_decision;
+pub mod skills;
 pub mod spill;
 pub mod storage;
 pub mod super_agent;
@@ -64,6 +68,8 @@ pub struct Config {
     pub clock: Clock,
     pub ticket: TicketConfig,
     pub memory: MemoryConfig,
+    pub skills: SkillsConfig,
+    pub draw: DrawConfig,
     pub web: WebConfig,
     pub webui: WebuiConfig,
     pub admin: AdminConfig,
@@ -134,6 +140,20 @@ impl Config {
             MemoryConfig::default()
         };
         memory.validate()?;
+
+        let draw = if app_config.contains("draw") {
+            app_config.extract_inner("draw")?
+        } else {
+            DrawConfig::default()
+        };
+        draw.validate()?;
+
+        let skills = if app_config.contains("skills") {
+            app_config.extract_inner("skills")?
+        } else {
+            SkillsConfig::default()
+        };
+        skills.validate()?;
 
         let mut web = if app_config.contains("web") {
             app_config.extract_inner("web")?
@@ -227,6 +247,8 @@ impl Config {
             clock,
             ticket,
             memory,
+            skills,
+            draw,
             web,
             webui,
             admin,

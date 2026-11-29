@@ -9,14 +9,20 @@ use weftic::access::AccessStore;
 use weftic::agent_engine::AgentEngine;
 use weftic::config::{Config, model_provider::ChatModel};
 use weftic::database::Database;
+use weftic::draw::comfy::{Comfy, ComfyClient};
+use weftic::draw::scheduler::DrawHandle;
+use weftic::draw::workflow::Registry;
 use weftic::media::MediaStore;
 use weftic::memory::MemoryService;
 use weftic::registry_channels;
 use weftic::session::manager::SessionManager;
 use weftic::session::resolver::SessionResolver;
+use weftic::skills::SkillCatalog;
 use weftic::system_prompt::SystemPromptManager;
 use weftic::tools::ToolRouter;
+use weftic::tools::draw::{DrawImageTool, EditImageTool, ImageJobTool};
 use weftic::tools::report::ReportTool;
+use weftic::tools::skill::SkillTool;
 use weftic::tools::ticket_cron::TicketCronTool;
 use weftic::tools::web::{WebClient, WebFetchTool, WebSearchTool};
 
@@ -117,6 +123,54 @@ async fn main() -> Result<()> {
             }
         })
     });
+    // The draw queue is one long-lived actor, not a per-call render: a ComfyUI
+    // run outlives any turn, so the tools enqueue a job and read it back.
+    let drawing = if config.draw.enabled {
+        let registry = Arc::new(Registry::load(
+            &config.draw.workflows,
+            &config.draw.default_style,
+        )?);
+        let client: Arc<dyn Comfy> = Arc::new(ComfyClient::new(&config.draw.base_url)?);
+        let (events, receiver) = tokio::sync::mpsc::channel(64);
+        let base = config.draw.base_url.clone();
+        tokio::spawn(async move {
+            weftic::draw::comfy::watch(&base, events).await;
+        });
+        let handle = DrawHandle::spawn(
+            client.clone(),
+            registry.clone(),
+            config.draw.clone(),
+            Some(receiver),
+        );
+        info!(
+            "drawing: {} workflow(s) from {}, comfy at {}",
+            registry.styles().len(),
+            config.draw.workflows.display(),
+            config.draw.base_url
+        );
+        Some((handle, registry, client))
+    } else {
+        None
+    };
+
+    // Read once at boot: the prompt lists the catalog, so it is part of the
+    // prefix the model caches. A missing directory is an empty catalog.
+    let skills = if config.skills.enabled {
+        Arc::new(SkillCatalog::load(
+            &config.skills.dir,
+            config.skills.max_bytes,
+        )?)
+    } else {
+        Arc::new(SkillCatalog::empty())
+    };
+    if !skills.is_empty() {
+        info!(
+            "skills: {} from {}",
+            skills.len(),
+            config.skills.dir.display()
+        );
+    }
+
     let mut tool_router = ToolRouter::new();
     tool_router.register_builtin_tools()?;
     tool_router.register(ReportTool::for_tickets(database.clone()))?;
@@ -130,6 +184,23 @@ async fn main() -> Result<()> {
             tool_router.register(WebFetchTool::new(web))?;
         }
     }
+    if let Some((handle, registry, client)) = drawing {
+        tool_router.register(DrawImageTool::new(
+            handle.clone(),
+            registry.clone(),
+            config.draw.clone(),
+        ))?;
+        tool_router.register(EditImageTool::new(
+            handle.clone(),
+            registry,
+            config.draw.clone(),
+            client,
+        ))?;
+        tool_router.register(ImageJobTool::new(handle))?;
+    }
+    if !skills.is_empty() {
+        tool_router.register(SkillTool::new(skills.clone()))?;
+    }
 
     let channel_templates = config.channel_templates()?;
 
@@ -141,7 +212,8 @@ async fn main() -> Result<()> {
     // The Ticket Router is a separate decision session with one history per scope.
     template_names.push("ticket_router".to_string());
 
-    let system_prompt_manager = SystemPromptManager::new(&config.system_prompt, template_names)?;
+    let system_prompt_manager =
+        SystemPromptManager::new(&config.system_prompt, template_names)?.with_skills(&skills);
 
     let engine = Arc::new(
         AgentEngine::new(
