@@ -448,6 +448,7 @@ fn build_response_request(
     for message in request.messages {
         items.extend(response_input_values(message)?);
     }
+    repair_legacy_call_ids(&mut items);
     let input_items: Vec<InputItem> = serde_json::from_value(Value::Array(items))?;
 
     let mut builder = CreateResponseArgs::default();
@@ -480,6 +481,43 @@ fn build_response_request(
     builder
         .build()
         .map_err(|error| Error::invalid(error.to_string()))
+}
+
+/// Transcripts written before the stream accumulator kept the provider's
+/// `call_id` hold tool calls with an empty id. The Responses API rejects an
+/// empty `call_id`, which would poison every later request that replays such a
+/// history, so pair each legacy call with its output using a stable synthetic
+/// id. Calls that already have an id are left untouched.
+fn repair_legacy_call_ids(items: &mut [Value]) {
+    let mut pending: VecDeque<String> = VecDeque::new();
+    let mut seq = 0usize;
+    for item in items {
+        match item.get("type").and_then(Value::as_str) {
+            Some("function_call") => {
+                if item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                {
+                    seq += 1;
+                    let id = format!("call_legacy_{seq}");
+                    item["call_id"] = Value::String(id.clone());
+                    pending.push_back(id);
+                }
+            }
+            Some("function_call_output") => {
+                if item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                    && let Some(id) = pending.pop_front()
+                {
+                    item["call_id"] = Value::String(id);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn response_effort(effort: ReasoningEffort) -> Option<&'static str> {
@@ -635,6 +673,7 @@ fn response_input_values(message: ChatMessage) -> Result<Vec<Value>> {
 
 #[derive(Default)]
 struct ResponseCall {
+    call_id: String,
     name: String,
     arguments: String,
 }
@@ -655,12 +694,14 @@ impl ResponseAccumulator {
             ResponseStreamEvent::ResponseOutputItemAdded(event) => {
                 if let OutputItem::FunctionCall(call) = event.item {
                     let entry = self.calls.entry(event.output_index).or_default();
+                    entry.call_id = call.call_id;
                     entry.name = call.name;
                 }
             }
             ResponseStreamEvent::ResponseOutputItemDone(event) => match event.item {
                 OutputItem::FunctionCall(call) => {
                     let entry = self.calls.entry(event.output_index).or_default();
+                    entry.call_id = call.call_id;
                     entry.name = call.name;
                     entry.arguments = call.arguments;
                 }
@@ -734,8 +775,17 @@ impl ResponseAccumulator {
             .calls
             .values()
             .filter(|call| !call.name.is_empty())
-            .map(|call| ToolCall {
-                call_id: String::new(),
+            .enumerate()
+            .map(|(index, call)| ToolCall {
+                // The provider's call id is what ties the next request's
+                // `function_call_output` to this call; dropping it makes the
+                // follow-up request invalid. Only synthesize one when the
+                // stream never supplied it.
+                call_id: if call.call_id.is_empty() {
+                    format!("call_{index}")
+                } else {
+                    call.call_id.clone()
+                },
                 fn_name: call.name.clone(),
                 fn_arguments: parse_arguments(&call.arguments),
                 thought_signatures: None,
@@ -932,5 +982,61 @@ mod tests {
             error.to_string(),
             "invalid request: chat completions cannot address an uploaded file; send the bytes"
         );
+    }
+
+    #[test]
+    fn a_streamed_tool_call_keeps_the_provider_call_id() {
+        let mut acc = ResponseAccumulator::default();
+        let mut out = VecDeque::new();
+        acc.absorb(
+            ResponseStreamEvent::ResponseOutputItemDone(
+                async_openai::types::responses::ResponseOutputItemDoneEvent {
+                    sequence_number: 1,
+                    output_index: 0,
+                    item: OutputItem::FunctionCall(
+                        async_openai::types::responses::FunctionToolCall {
+                            arguments: "{\"command\":\"ls\"}".to_string(),
+                            call_id: "call_00_abc".to_string(),
+                            namespace: None,
+                            name: "bash".to_string(),
+                            id: Some("fc_1".to_string()),
+                            status: None,
+                            caller: None,
+                            r#async: None,
+                        },
+                    ),
+                },
+            ),
+            &mut out,
+        );
+        acc.finish(&mut out);
+
+        let calls: Vec<ToolCall> = out
+            .into_iter()
+            .filter_map(|event| match event.expect("event") {
+                ChatStreamEvent::ToolCallChunk(chunk) => Some(chunk.tool_call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1, "one tool call expected: {calls:?}");
+        assert_eq!(calls[0].call_id, "call_00_abc");
+        assert_eq!(calls[0].fn_name, "bash");
+    }
+
+    #[test]
+    fn legacy_empty_call_ids_are_paired_with_their_outputs() {
+        let mut items = vec![
+            json!({ "type": "function_call", "call_id": "", "name": "bash", "arguments": "{}" }),
+            json!({ "type": "function_call_output", "call_id": "", "output": "ok" }),
+            json!({ "type": "function_call", "call_id": "call_real", "name": "bash", "arguments": "{}" }),
+            json!({ "type": "function_call_output", "call_id": "call_real", "output": "ok" }),
+        ];
+
+        repair_legacy_call_ids(&mut items);
+
+        assert_eq!(items[0]["call_id"], "call_legacy_1");
+        assert_eq!(items[1]["call_id"], "call_legacy_1");
+        assert_eq!(items[2]["call_id"], "call_real");
+        assert_eq!(items[3]["call_id"], "call_real");
     }
 }
