@@ -5,6 +5,7 @@
 //! models speak). Everything provider-specific lives in this file.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::pin::Pin;
 
 use async_openai::Client;
 use async_openai::config::OpenAIConfig;
@@ -13,8 +14,9 @@ use async_openai::types::chat::{
     CreateChatCompletionStreamResponse,
 };
 use async_openai::types::responses::{
-    CreateResponseArgs, InputItem, InputParam, OutputItem, ResponseStream, ResponseStreamEvent,
+    CreateResponse, CreateResponseArgs, InputItem, InputParam, OutputItem, ResponseStreamEvent,
 };
+use async_openai::types::stream::StreamResponse;
 use futures::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -84,8 +86,18 @@ impl Transport {
             }
             Api::Responses => {
                 let body = build_response_request(model, request, &options)?;
-                let inner = self.client.responses().create_stream(body).await?;
-                Ok(Box::pin(response_events(inner, options)))
+                // Raw JSON events: a type the pinned SDK does not know about
+                // must not fail the call, so decoding happens in
+                // `lenient_events` where an unreadable event can be skipped.
+                let inner = self
+                    .client
+                    .responses()
+                    .create_stream_byot::<CreateResponse, Value>(body)
+                    .await?;
+                Ok(Box::pin(response_events(
+                    Box::pin(lenient_events(inner)),
+                    options,
+                )))
             }
         }
     }
@@ -766,6 +778,16 @@ impl ResponseAccumulator {
                     .unwrap_or_else(|| "response failed".to_string());
                 out.push_back(Err(Error::api(None, None, message)));
             }
+            ResponseStreamEvent::ResponseError(event) => {
+                // The provider reported a problem mid-stream. Reporting it as
+                // a stream error (retryable) keeps the real reason instead of
+                // letting the answer end empty and be read as "said nothing".
+                let code = event.code.as_deref().unwrap_or("unknown");
+                out.push_back(Err(Error::stream(format!(
+                    "provider reported a stream error ({code}): {}",
+                    event.message
+                ))));
+            }
             _ => {}
         }
     }
@@ -816,8 +838,37 @@ impl ResponseAccumulator {
     }
 }
 
+/// Decode the provider's stream one event at a time, skipping what this SDK
+/// version cannot read. The event vocabulary is the provider's to grow: an
+/// unknown event type (or a known type whose payload drifted) is logged and
+/// dropped instead of failing the whole call, which is what the typed stream
+/// from the SDK does.
+fn lenient_events(inner: StreamResponse<Value>) -> impl Stream<Item = Result<ResponseStreamEvent>> {
+    inner.filter_map(|event| async move {
+        let value = match event {
+            Ok(value) => value,
+            Err(error) => return Some(Err(Error::from(error))),
+        };
+        match serde_json::from_value::<ResponseStreamEvent>(value.clone()) {
+            Ok(event) => Some(Ok(event)),
+            Err(error) => {
+                let kind = value
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<no type>");
+                tracing::warn!(
+                    target: "llm",
+                    event = kind,
+                    "skipping an unreadable response stream event: {error}"
+                );
+                None
+            }
+        }
+    })
+}
+
 fn response_events(
-    inner: ResponseStream,
+    inner: Pin<Box<dyn Stream<Item = Result<ResponseStreamEvent>> + Send>>,
     _options: ChatOptions,
 ) -> impl Stream<Item = Result<ChatStreamEvent>> {
     struct State {
@@ -844,7 +895,7 @@ fn response_events(
                 Some(Ok(event)) => state.acc.absorb(event, &mut state.out),
                 Some(Err(error)) => {
                     state.done = true;
-                    state.out.push_back(Err(Error::from(error)));
+                    state.out.push_back(Err(error));
                 }
                 None => {
                     state.done = true;
@@ -1021,6 +1072,59 @@ mod tests {
         assert_eq!(calls.len(), 1, "one tool call expected: {calls:?}");
         assert_eq!(calls[0].call_id, "call_00_abc");
         assert_eq!(calls[0].fn_name, "bash");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_stream_event_is_skipped_not_fatal() {
+        let inner: StreamResponse<Value> = Box::pin(stream::iter(vec![
+            Ok(json!({ "type": "response.future.anything", "sequence_number": 1 })),
+            Ok(json!({
+                "type": "response.output_text.delta",
+                "sequence_number": 2,
+                "item_id": "msg_1",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "hi",
+            })),
+        ]));
+
+        let events: Vec<Result<ResponseStreamEvent>> = lenient_events(inner).collect().await;
+
+        assert_eq!(events.len(), 1, "the unknown event is dropped: {events:?}");
+        match events.into_iter().next().expect("one event") {
+            Ok(ResponseStreamEvent::ResponseOutputTextDelta(delta)) => {
+                assert_eq!(delta.delta, "hi")
+            }
+            other => panic!("expected a text delta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_provider_error_event_is_a_retryable_stream_error() {
+        let mut acc = ResponseAccumulator::default();
+        let mut out = VecDeque::new();
+
+        acc.absorb(
+            ResponseStreamEvent::ResponseError(
+                async_openai::types::responses::ResponseErrorEvent {
+                    sequence_number: 1,
+                    code: Some("server_error".to_string()),
+                    message: "upstream exploded".to_string(),
+                    param: None,
+                },
+            ),
+            &mut out,
+        );
+
+        let error = out
+            .pop_front()
+            .expect("one event")
+            .expect_err("a mid-stream error event must not be dropped");
+        assert_eq!(
+            error.to_string(),
+            "stream error: provider reported a stream error (server_error): upstream exploded"
+        );
+        assert!(error.is_retryable(), "a broken stream is worth retrying");
     }
 
     #[test]

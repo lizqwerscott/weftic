@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.104"
 arc-swap = "1.9.2"
-async-openai = { version = "0.43.0", features = ["responses", "chat-completion"] }
+async-openai = { version = "0.43.0", features = ["responses", "chat-completion", "byot"] }
 base64 = "0.22"
 libc = "0.2"
 md-5 = "0.10"
