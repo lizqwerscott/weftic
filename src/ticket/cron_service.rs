@@ -335,6 +335,7 @@ impl TicketCronService {
         self.database
             .enqueue_router_event(&job.scope, &trigger.id, scheduled)
             .await?;
+        crate::ticket::wake::wake_router();
         Ok(id)
     }
 

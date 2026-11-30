@@ -59,13 +59,16 @@ impl Database {
     /// Create a conversation Ticket and claim a Worker for it. Repeating the
     /// same Trigger returns the existing Ticket instead of duplicating work.
     pub async fn dispatch_trigger(&self, request: DispatchRequest) -> Result<Ticket> {
-        self.write(move |conn| {
-            let tx = conn.transaction()?;
-            let ticket = dispatch_in_tx(&tx, request, None)?;
-            tx.commit()?;
-            Ok(ticket)
-        })
-        .await
+        let ticket = self
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                let ticket = dispatch_in_tx(&tx, request, None)?;
+                tx.commit()?;
+                Ok(ticket)
+            })
+            .await?;
+        crate::ticket::wake::wake_workers();
+        Ok(ticket)
     }
 
     /// Same as `dispatch_trigger`, but the Worker row is inserted in the same
@@ -76,13 +79,16 @@ impl Database {
         request: DispatchRequest,
         worker: Worker,
     ) -> Result<Ticket> {
-        self.write(move |conn| {
-            let tx = conn.transaction()?;
-            let ticket = dispatch_in_tx(&tx, request, Some(&worker))?;
-            tx.commit()?;
-            Ok(ticket)
-        })
-        .await
+        let ticket = self
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                let ticket = dispatch_in_tx(&tx, request, Some(&worker))?;
+                tx.commit()?;
+                Ok(ticket)
+            })
+            .await?;
+        crate::ticket::wake::wake_workers();
+        Ok(ticket)
     }
 }
 

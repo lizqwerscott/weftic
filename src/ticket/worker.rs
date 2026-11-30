@@ -75,7 +75,14 @@ pub struct Assignment {
     pub ended_reason: Option<String>,
     pub delivered_at: Option<i64>,
     pub idle_at: Option<i64>,
+    /// Last sign of actual work from the agent, as opposed to the lease
+    /// heartbeat, which only proves the process is alive.
+    pub progress_at: Option<i64>,
     pub meta: String,
+    /// Time until which another process must leave this Assignment alone.
+    pub lease_until: Option<i64>,
+    /// The process that currently holds the lease.
+    pub lease_owner: Option<String>,
 }
 
 impl Assignment {
@@ -179,7 +186,10 @@ impl Worker {
             ended_reason: None,
             delivered_at: None,
             idle_at: None,
+            progress_at: None,
             meta: "{}".to_string(),
+            lease_until: None,
+            lease_owner: None,
         };
         self.last_active_at = now;
         self.active_assignment = Some(assignment.clone());
@@ -232,6 +242,8 @@ impl Worker {
             );
         }
         assignment.idle_at = Some(now);
+        assignment.lease_until = None;
+        assignment.lease_owner = None;
         self.last_active_at = now;
         Ok(())
     }
@@ -250,6 +262,8 @@ impl Worker {
         assignment.state = AssignmentState::Ended;
         assignment.ended_at = Some(now);
         assignment.ended_reason = Some(reason.into());
+        assignment.lease_until = None;
+        assignment.lease_owner = None;
         self.last_active_at = now;
         self.active_assignment = None;
         Ok(assignment)

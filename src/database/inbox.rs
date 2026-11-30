@@ -30,6 +30,13 @@ pub struct PendingMessage {
     pub body: String,
     pub source: String,
     pub event_id: Option<EventId>,
+    /// The durable row this message stands for, when the producer can name one
+    /// (a `TicketInput` id, for example). It lets the consumer mark exactly the
+    /// rows it actually saw.
+    pub source_key: Option<String>,
+    /// Whether this row may start a turn on its own. `false` is an injection
+    /// that only the running (or next) turn should see.
+    pub wake: bool,
 }
 
 impl Database {
@@ -43,6 +50,8 @@ impl Database {
                      body        TEXT NOT NULL,
                      source      TEXT NOT NULL,
                      event_id    INTEGER,
+                     source_key  TEXT,
+                     wake        INTEGER NOT NULL DEFAULT 1,
                      created_at  INTEGER NOT NULL,
                      claimed_at  INTEGER
                  );
@@ -53,6 +62,17 @@ impl Database {
                  CREATE UNIQUE INDEX IF NOT EXISTS inbox_event
                      ON inbox(session_key, event_id) WHERE event_id IS NOT NULL;",
             )?;
+            crate::database::ticket_workers::ensure_column(
+                conn,
+                "inbox",
+                "wake",
+                "INTEGER NOT NULL DEFAULT 1",
+            )?;
+            crate::database::ticket_workers::ensure_column(conn, "inbox", "source_key", "TEXT")?;
+            conn.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS inbox_source
+                     ON inbox(session_key, source_key) WHERE source_key IS NOT NULL;",
+            )?;
             Ok(())
         })
         .await
@@ -60,6 +80,7 @@ impl Database {
 
     /// Queue one rendered message. False when this event is already queued for
     /// the session (the unique index rejects it).
+    #[allow(clippy::too_many_arguments)]
     pub async fn enqueue_message(
         &self,
         session_key: &str,
@@ -67,23 +88,28 @@ impl Database {
         body: &str,
         source: &str,
         event_id: Option<EventId>,
+        source_key: Option<&str>,
+        wake: bool,
         now: i64,
     ) -> Result<bool> {
         let session_key = session_key.to_string();
         let target = target.to_string();
         let body = body.to_string();
         let source = source.to_string();
+        let source_key = source_key.map(str::to_string);
         self.write(move |conn| {
             let rows = conn.execute(
                 "INSERT OR IGNORE INTO inbox
-                     (session_key, target, body, source, event_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                     (session_key, target, body, source, event_id, source_key, wake, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     session_key,
                     target,
                     body,
                     source,
                     event_id.map(|id| id.0 as i64),
+                    source_key,
+                    if wake { 1 } else { 0 },
                     now
                 ],
             )?;
@@ -100,6 +126,7 @@ impl Database {
         target: &str,
         limit: usize,
         now: i64,
+        require_wake: bool,
     ) -> Result<Vec<PendingMessage>> {
         let session_key = session_key.to_string();
         let target = target.to_string();
@@ -107,19 +134,32 @@ impl Database {
             let tx = conn.transaction()?;
             let rows: Vec<PendingMessage> = {
                 let mut statement = tx.prepare(
-                    "SELECT id, body, source, event_id FROM inbox
+                    "SELECT id, body, source, event_id, source_key, wake FROM inbox
                      WHERE session_key = ?1 AND target = ?2 AND claimed_at IS NULL
+                       AND (?4 = 0 OR wake = 1)
                      ORDER BY id LIMIT ?3",
                 )?;
                 statement
-                    .query_map(params![session_key, target, limit as i64], |row| {
-                        Ok(PendingMessage {
-                            id: row.get(0)?,
-                            body: row.get(1)?,
-                            source: row.get(2)?,
-                            event_id: row.get::<_, Option<i64>>(3)?.map(|id| EventId(id as u64)),
-                        })
-                    })?
+                    .query_map(
+                        params![
+                            session_key,
+                            target,
+                            limit as i64,
+                            if require_wake { 1 } else { 0 }
+                        ],
+                        |row| {
+                            Ok(PendingMessage {
+                                id: row.get(0)?,
+                                body: row.get(1)?,
+                                source: row.get(2)?,
+                                event_id: row
+                                    .get::<_, Option<i64>>(3)?
+                                    .map(|id| EventId(id as u64)),
+                                source_key: row.get::<_, Option<String>>(4)?,
+                                wake: row.get::<_, i64>(5)? != 0,
+                            })
+                        },
+                    )?
                     .collect::<rusqlite::Result<Vec<_>>>()?
             };
             for row in &rows {
@@ -221,5 +261,84 @@ impl Database {
             Ok(removed)
         })
         .await
+    }
+
+    /// Drop queued rows that stand for these durable sources and were never
+    /// claimed. A turn that starts with the same inputs renders them itself, so
+    /// a leftover steer row must not make the model see them twice.
+    pub async fn clear_messages_by_sources(
+        &self,
+        session_key: &str,
+        sources: &[String],
+    ) -> Result<usize> {
+        if sources.is_empty() {
+            return Ok(0);
+        }
+        let session_key = session_key.to_string();
+        let sources = sources.to_vec();
+        self.write(move |conn| {
+            let tx = conn.transaction()?;
+            let mut removed = 0;
+            for source in &sources {
+                removed += tx.execute(
+                    "DELETE FROM inbox WHERE session_key = ?1 AND source_key = ?2 AND claimed_at IS NULL",
+                    params![session_key, source],
+                )?;
+            }
+            tx.commit()?;
+            Ok(removed)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_source_key_dedupes_and_a_discard_only_removes_unclaimed_rows() {
+        let database = Database::in_memory().await.unwrap();
+        assert!(
+            database
+                .enqueue_message("s", STEP, "first", "message", None, Some("in1"), true, 1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !database
+                .enqueue_message("s", STEP, "second", "message", None, Some("in1"), true, 2)
+                .await
+                .unwrap()
+        );
+        let claimed = database
+            .claim_messages("s", STEP, 10, 3, false)
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].source_key.as_deref(), Some("in1"));
+        assert_eq!(
+            database
+                .clear_messages_by_sources("s", &["in1".to_string()])
+                .await
+                .unwrap(),
+            0,
+            "a claimed row belongs to the running turn",
+        );
+        database.restore_messages(&[claimed[0].id]).await.unwrap();
+        assert_eq!(
+            database
+                .clear_messages_by_sources("s", &["in1".to_string()])
+                .await
+                .unwrap(),
+            1,
+        );
+        assert!(
+            database
+                .claim_messages("s", STEP, 10, 4, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

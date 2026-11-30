@@ -7,7 +7,10 @@
 
 use std::collections::HashMap;
 
-use crate::ticket::{ConversationContext, EventRelations, RouterBatch, SubscriptionMode, Ticket};
+use crate::ticket::{
+    ConversationContext, EventRelations, Question, QuestionSource, RouterBatch, SubscriptionMode,
+    Ticket,
+};
 
 /// How much of one message body the Router sees. A longer body is still
 /// stored; the Router can read the Ticket or ask for the rest later.
@@ -49,7 +52,7 @@ fn event_next_action(event: &crate::ticket::Trigger) -> &'static str {
     } else if event.addressed {
         "message or dispatch; attach if an open Ticket already owns this Thread"
     } else if event.thread_id.is_some() && (event.reply_to.is_some() || event.quote_of.is_some()) {
-        "attach or reply_ticket; message only if no Ticket owns it"
+        "attach; message only if no Ticket owns it"
     } else {
         "attach only if clearly related; otherwise ignore"
     }
@@ -160,6 +163,20 @@ pub fn render_router_batch_with_context_and_cards(
     ended: &[Ticket],
     contexts: &[ConversationContext],
     cards: &HashMap<String, EventRelations>,
+) -> String {
+    render_router_batch_full(batch, open, ended, contexts, cards, &[], &[])
+}
+
+/// Like `render_router_batch_with_context_and_cards`, plus the scope's open
+/// Questions so the Router can answer a person's reply to a Worker question.
+pub fn render_router_batch_full(
+    batch: &RouterBatch,
+    open: &[Ticket],
+    ended: &[Ticket],
+    contexts: &[ConversationContext],
+    cards: &HashMap<String, EventRelations>,
+    questions: &[Question],
+    answered: &[Question],
 ) -> String {
     let mut out = String::new();
     out.push_str("scope: ");
@@ -301,6 +318,11 @@ pub fn render_router_batch_with_context_and_cards(
         out.push_str("  at: ");
         out.push_str(&report.at.to_string());
         out.push('\n');
+        if let Some(worker_reply) = report.worker_reply() {
+            out.push_str("  worker_reply: ");
+            out.push_str(&worker_reply);
+            out.push('\n');
+        }
         if let Some(trigger) = &report.trigger_id {
             out.push_str("  trigger_id: ");
             out.push_str(trigger);
@@ -316,6 +338,9 @@ pub fn render_router_batch_with_context_and_cards(
             out.push('\n');
         }
         if let Some(question) = &report.question {
+            out.push_str("  question_id: q:");
+            out.push_str(&report.id);
+            out.push('\n');
             out.push_str("  question: ");
             out.push_str(&quote(question));
             out.push('\n');
@@ -325,6 +350,70 @@ pub fn render_router_batch_with_context_and_cards(
             out.push_str(&quote(answers));
             out.push('\n');
         }
+    }
+
+    out.push_str("\n[open questions]\n");
+    if questions.is_empty() {
+        out.push_str("(none)\n");
+    }
+    for question in questions {
+        out.push_str("- question_id: ");
+        out.push_str(&question.id);
+        out.push_str("  source: ");
+        out.push_str(question.source.as_str());
+        out.push('\n');
+        if let Some(ticket) = &question.ticket_id {
+            out.push_str("  ticket_id: ");
+            out.push_str(ticket);
+            out.push('\n');
+        }
+        if let Some(assignment) = &question.assignment_id {
+            out.push_str("  assignment_id: ");
+            out.push_str(assignment);
+            out.push('\n');
+        }
+        if let Some(report) = &question.report_id {
+            out.push_str("  report_id: ");
+            out.push_str(report);
+            out.push('\n');
+        }
+        if let Some(asked) = &question.asked_message_ref {
+            out.push_str("  asked_message_ref: ");
+            out.push_str(asked);
+            out.push('\n');
+        }
+        out.push_str("  text: ");
+        out.push_str(&quote(&question.text));
+        out.push('\n');
+    }
+
+    out.push_str("\n[answered questions]\n");
+    let mut any_answered = false;
+    for question in answered
+        .iter()
+        .filter(|question| question.source == QuestionSource::Router)
+    {
+        let Some(answer) = &question.answer_text else {
+            continue;
+        };
+        any_answered = true;
+        out.push_str("- question_id: ");
+        out.push_str(&question.id);
+        out.push_str("  conversation_id: ");
+        out.push_str(&question.conversation_id);
+        out.push('\n');
+        out.push_str("  question: ");
+        out.push_str(&quote(&question.text));
+        out.push('\n');
+        out.push_str("  answer: ");
+        out.push_str(&quote(answer));
+        out.push('\n');
+        out.push_str(
+            "  note: the original events are back in this batch; attach or dispatch them now.\n",
+        );
+    }
+    if !any_answered {
+        out.push_str("(none)\n");
     }
 
     out.push_str("\n[open tickets]\n");
@@ -410,9 +499,9 @@ fn quote_with_limit(text: &str, limit: usize) -> String {
 mod tests {
     use super::*;
     use crate::ticket::{
-        Conversation, ConversationKind, Mandate, MandateStrength, Subscription, TicketDraft,
-        TicketKind, TicketOutcome, TicketService, TicketTargetDraft, Trigger, TriggerDraft,
-        TriggerKind,
+        Conversation, ConversationKind, Mandate, MandateStrength, Question, Subscription,
+        TicketDraft, TicketKind, TicketOutcome, TicketService, TicketTargetDraft, Trigger,
+        TriggerDraft, TriggerKind,
     };
 
     fn trigger(id: &str, thread: Option<&str>) -> Trigger {
@@ -469,6 +558,69 @@ mod tests {
             .subscriptions
             .push(Subscription::member(ticket.id.clone(), "thread:reply:m1", 10).unwrap());
         ticket
+    }
+
+    #[test]
+    fn renders_report_questions_and_open_questions() {
+        let mut report = crate::ticket::Report::new(
+            "r1",
+            "ticket:m1",
+            "a1",
+            crate::ticket::ReportState::Waiting,
+            "need a choice",
+            10,
+        );
+        report.question = Some("which one?".to_string());
+        let batch = RouterBatch {
+            scope: "chat:1".to_string(),
+            events: vec![],
+            reports: vec![report],
+        };
+        let question = Question::worker(
+            "q:r1",
+            "chat:1",
+            "conv:1",
+            None,
+            "ticket:m1",
+            "a1",
+            "r1",
+            "which one?",
+            10,
+        )
+        .unwrap();
+        let text =
+            render_router_batch_full(&batch, &[], &[], &[], &HashMap::new(), &[question], &[]);
+        assert!(text.contains("question_id: q:r1"), "{text}");
+        assert!(text.contains("[open questions]"), "{text}");
+        assert!(text.contains("- question_id: q:r1"), "{text}");
+        assert!(text.contains("text: \"which one?\""), "{text}");
+    }
+
+    #[test]
+    fn renders_answered_router_questions() {
+        let batch = RouterBatch {
+            scope: "chat:1".to_string(),
+            events: vec![],
+            reports: vec![],
+        };
+        let mut question = Question::router(
+            "q:clarify:m1",
+            "chat:1",
+            "conv:1",
+            None,
+            "which ticket?",
+            10,
+        )
+        .unwrap();
+        question.event_ids = vec!["m1".to_string()];
+        question.answer_router("m2", "the t78 one", 20).unwrap();
+        let text =
+            render_router_batch_full(&batch, &[], &[], &[], &HashMap::new(), &[], &[question]);
+        assert!(text.contains("[answered questions]"), "{text}");
+        assert!(text.contains("question_id: q:clarify:m1"), "{text}");
+        assert!(text.contains("question: \"which ticket?\""), "{text}");
+        assert!(text.contains("answer: \"the t78 one\""), "{text}");
+        assert!(text.contains("the original events are back"), "{text}");
     }
 
     #[test]
@@ -578,7 +730,8 @@ mod tests {
             "画好了",
             20,
         );
-        report.meta = r#"{"refs":["images/6f3a.png","ab12"]}"#.to_string();
+        report.meta =
+            r#"{"refs":["images/6f3a.png","ab12"],"worker_reply":"handback"}"#.to_string();
         let batch = RouterBatch {
             scope: "chat:1".to_string(),
             events: vec![],
@@ -586,6 +739,7 @@ mod tests {
         };
         let text = render_router_batch(&batch, &[]);
         assert!(text.contains("  refs: images/6f3a.png, ab12\n"), "{text}");
+        assert!(text.contains("  worker_reply: handback\n"), "{text}");
     }
 
     #[test]

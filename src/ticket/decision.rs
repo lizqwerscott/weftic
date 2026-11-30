@@ -32,6 +32,8 @@ pub enum RouterAction {
     Message,
     Ignore,
     ReplyTicket,
+    AnswerQuestion,
+    Clarify,
 }
 
 impl RouterAction {
@@ -42,6 +44,8 @@ impl RouterAction {
             Self::Message => "message",
             Self::Ignore => "ignore",
             Self::ReplyTicket => "reply_ticket",
+            Self::AnswerQuestion => "answer_question",
+            Self::Clarify => "clarify",
         }
     }
 }
@@ -66,6 +70,7 @@ pub struct RouterDecision {
     pub event_ids: Vec<String>,
     pub report_ids: Vec<String>,
     pub target_id: Option<String>,
+    pub question_id: Option<String>,
     pub text: Option<String>,
     /// A short user-visible acknowledgement carried by attach/dispatch. It is
     /// part of the same decision that consumes the event, so acknowledging a
@@ -97,6 +102,7 @@ impl RouterDecision {
                 "event_ids",
                 "report_ids",
                 "target_id",
+                "question_id",
                 "text",
                 "acknowledgement",
                 "mandate",
@@ -113,8 +119,10 @@ impl RouterDecision {
             "message" => RouterAction::Message,
             "ignore" => RouterAction::Ignore,
             "reply_ticket" => RouterAction::ReplyTicket,
+            "answer_question" => RouterAction::AnswerQuestion,
+            "clarify" => RouterAction::Clarify,
             other => bail!(
-                "decision.action must be attach, dispatch, message, ignore, or reply_ticket, not {other}"
+                "decision.action must be attach, dispatch, message, ignore, reply_ticket, answer_question, or clarify, not {other}"
             ),
         };
 
@@ -128,6 +136,7 @@ impl RouterDecision {
             event_ids: id_list(object, "event_ids", "decision")?,
             report_ids: id_list(object, "report_ids", "decision")?,
             target_id: optional_string(object, "target_id", "decision")?,
+            question_id: optional_string(object, "question_id", "decision")?,
             text: optional_string(object, "text", "decision")?,
             acknowledgement: optional_string(object, "acknowledgement", "decision")?,
             mandate: match object.get("mandate") {
@@ -236,6 +245,68 @@ impl RouterDecision {
                 }
                 if self.mandate.is_some() {
                     bail!("reply_ticket decision cannot carry a mandate");
+                }
+            }
+            RouterAction::AnswerQuestion => {
+                if self.question_id.is_none() {
+                    bail!("answer_question decision needs a question_id");
+                }
+                if self.thread.is_some() {
+                    bail!("answer_question decision cannot carry a thread");
+                }
+                if self.ticket_id.is_some() {
+                    bail!("answer_question decision cannot carry a ticket_id");
+                }
+                if !self.report_ids.is_empty() {
+                    bail!("answer_question decision cannot carry report_ids");
+                }
+                if self.target_id.is_some() {
+                    bail!("answer_question decision cannot carry target_id");
+                }
+                if self.text.is_some() {
+                    bail!("answer_question decision cannot carry text");
+                }
+                if self.acknowledgement.is_some() {
+                    bail!("answer_question decision cannot carry acknowledgement");
+                }
+                if self.mandate.is_some() {
+                    bail!("answer_question decision cannot carry a mandate");
+                }
+                if self.note.is_some() {
+                    bail!("answer_question decision cannot carry a note");
+                }
+            }
+            RouterAction::Clarify => {
+                if self.question_id.is_some() {
+                    bail!("clarify decision creates a question and cannot name question_id");
+                }
+                if self.thread.is_some() {
+                    bail!("clarify decision cannot carry a thread");
+                }
+                if self.ticket_id.is_some() {
+                    bail!("clarify decision cannot carry a ticket_id");
+                }
+                if !self.report_ids.is_empty() {
+                    bail!("clarify decision cannot carry report_ids");
+                }
+                if self.target_id.is_some() {
+                    bail!("clarify decision cannot carry target_id");
+                }
+                if self
+                    .text
+                    .as_deref()
+                    .is_none_or(|text| text.trim().is_empty())
+                {
+                    bail!("clarify decision needs a question in text");
+                }
+                if self.acknowledgement.is_some() {
+                    bail!("clarify decision cannot carry acknowledgement");
+                }
+                if self.mandate.is_some() {
+                    bail!("clarify decision cannot carry a mandate");
+                }
+                if self.note.is_some() {
+                    bail!("clarify decision cannot carry a note");
                 }
             }
         }

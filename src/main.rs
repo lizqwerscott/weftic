@@ -327,18 +327,39 @@ async fn main() -> Result<()> {
     ));
     tokio::spawn(router.run());
 
+    if config.ticket.burst.enabled {
+        let bursts = Arc::new(weftic::ticket::BurstService::new(
+            database.clone(),
+            config.ticket.burst.settings(),
+            config.ticket.burst.tick_ms,
+            config.ticket.burst.batch_limit,
+        ));
+        tokio::spawn(bursts.run());
+        info!(
+            "ticket: bursts every {}ms (text settle {}ms, media settle {}ms)",
+            config.ticket.burst.tick_ms,
+            config.ticket.burst.text_settle_ms,
+            config.ticket.burst.media_settle_ms
+        );
+    } else {
+        info!("ticket: burst grouping is disabled by [ticket.burst].enabled");
+    }
+
     let runner = Arc::new(weftic::ticket::AgentWorkerRunner::new(
         database.clone(),
         engine.clone(),
         config.workspace.base.clone(),
         config.ticket.worker_template.clone(),
     ));
-    let workers = Arc::new(weftic::ticket::TicketWorkerService::new(
-        database.clone(),
-        runner,
-        config.ticket.batch_limit,
-        std::time::Duration::from_secs(config.ticket.worker_interval_secs),
-    ));
+    let workers = Arc::new(
+        weftic::ticket::TicketWorkerService::new(
+            database.clone(),
+            runner,
+            config.ticket.batch_limit,
+            std::time::Duration::from_secs(config.ticket.worker_interval_secs),
+        )
+        .with_turn_timeout(config.ticket.worker_turn_timeout()),
+    );
     tokio::spawn(workers.run());
     info!(
         "ticket: router every {}s, workers every {}s",
@@ -378,6 +399,9 @@ async fn main() -> Result<()> {
     manager = manager
         .with_downloads(downloads.clone())
         .with_bot_names(config.ticket.bot_names.clone());
+    if config.ticket.burst.enabled {
+        manager = manager.with_burst(config.ticket.burst.settings());
+    }
     manager = manager.with_ticket_mode(true);
     let manager = Arc::new(manager);
 

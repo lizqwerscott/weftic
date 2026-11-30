@@ -14,6 +14,7 @@ pub mod action_tools;
 pub mod assignment_runtime;
 pub mod attach;
 pub mod batch;
+pub mod burst_service;
 pub mod cards;
 pub mod context;
 pub mod conversation;
@@ -29,6 +30,7 @@ pub mod message;
 pub mod outbound;
 pub mod outbox;
 pub mod prompt;
+pub mod question;
 pub mod recovery;
 pub mod relay;
 pub mod report;
@@ -40,13 +42,16 @@ pub mod subscription;
 pub mod thread;
 pub mod ticket_model;
 pub mod trigger;
+pub mod wake;
 pub mod worker;
+pub mod worker_mode;
 pub mod worker_service;
 
 pub use ack::flush_pending_acks;
 pub use action_tools::{RouterTurn, action_tools};
 pub use attach::AttachRequest;
 pub use batch::RouterBatch;
+pub use burst_service::BurstService;
 pub use cards::{DeliveredTo, EventRelations, HandedBack, TicketBrief};
 pub use context::{ContextRole, ContextTurn, ConversationContext};
 pub use conversation::{Conversation, ConversationKind};
@@ -59,9 +64,10 @@ pub use input::{TicketInput, TicketInputKind};
 pub use message::MessageTarget;
 pub use outbound::{ChannelRouterOutbound, RouterOutbound, outbound_ref};
 pub use prompt::{
-    render_router_batch, render_router_batch_with_context,
+    render_router_batch, render_router_batch_full, render_router_batch_with_context,
     render_router_batch_with_context_and_cards,
 };
+pub use question::{Question, QuestionSource, QuestionStatus};
 pub use relay::RelayBatch;
 pub use report::{Report, ReportState};
 pub use resolve::{ThreadResolution, UnresolvedReason};
@@ -78,4 +84,5 @@ pub use ticket_model::{
 };
 pub use trigger::{MessageDirection, MessageRef, Trigger, TriggerDraft, TriggerKind};
 pub use worker::{Assignment, AssignmentState, Worker, WorkerKind, WorkerLifecycle};
+pub use worker_mode::WorkerMode;
 pub use worker_service::{AgentWorkerRunner, TicketWorkerService, WorkerRunner, WorkerTurnFuture};

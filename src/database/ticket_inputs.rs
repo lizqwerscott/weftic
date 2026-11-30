@@ -10,33 +10,93 @@ use rusqlite::{OptionalExtension, params};
 use crate::database::Database;
 use crate::ticket::{TicketInput, TicketInputKind};
 
+const CREATE_TICKET_INPUTS: &str = "CREATE TABLE IF NOT EXISTS ticket_inputs (
+     id           TEXT PRIMARY KEY,
+     ticket_id    TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+     kind         TEXT NOT NULL CHECK(kind IN
+                  ('trigger', 'note', 'text', 'policy_changed', 'resumed', 'answer')),
+     trigger_id   TEXT,
+     fanout_id    TEXT,
+     question_id  TEXT,
+     body         TEXT NOT NULL,
+     at           INTEGER NOT NULL,
+     read_at      INTEGER,
+     delivered_to TEXT,
+     delivered_at INTEGER,
+     meta         TEXT NOT NULL DEFAULT '{}',
+     CHECK (kind <> 'trigger' OR (trigger_id IS NOT NULL AND fanout_id IS NOT NULL)),
+     CHECK (kind = 'trigger' OR fanout_id IS NULL),
+     CHECK (kind <> 'answer' OR question_id IS NOT NULL),
+     CHECK (kind = 'answer' OR question_id IS NULL)
+ )";
+
+const CREATE_TICKET_INPUT_INDEXES: &str = "
+     CREATE INDEX IF NOT EXISTS ticket_inputs_ticket_at
+         ON ticket_inputs(ticket_id, at, id);
+     CREATE INDEX IF NOT EXISTS ticket_inputs_undelivered
+         ON ticket_inputs(ticket_id, at, id) WHERE delivered_at IS NULL;
+     CREATE UNIQUE INDEX IF NOT EXISTS ticket_inputs_trigger_once
+         ON ticket_inputs(ticket_id, trigger_id) WHERE kind = 'trigger';
+     CREATE UNIQUE INDEX IF NOT EXISTS ticket_inputs_answer_once
+         ON ticket_inputs(question_id) WHERE kind = 'answer';
+";
+
+fn column_exists(conn: &rusqlite::Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// SQLite cannot change a CHECK constraint in place. Rebuild the table once,
+/// preserving every column that existed before `question_id`.
+fn migrate_ticket_inputs(conn: &mut rusqlite::Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS ticket_inputs_ticket_at;
+         DROP INDEX IF EXISTS ticket_inputs_undelivered;
+         DROP INDEX IF EXISTS ticket_inputs_trigger_once;
+         DROP INDEX IF EXISTS ticket_inputs_answer_once;
+         ALTER TABLE ticket_inputs RENAME TO ticket_inputs_old;",
+    )?;
+    tx.execute_batch(CREATE_TICKET_INPUTS)?;
+    tx.execute(
+        "INSERT INTO ticket_inputs
+             (id, ticket_id, kind, trigger_id, fanout_id, question_id, body, at,
+              read_at, delivered_to, delivered_at, meta)
+         SELECT id, ticket_id, kind, trigger_id, fanout_id, NULL, body, at,
+                read_at, delivered_to, delivered_at, meta
+           FROM ticket_inputs_old",
+        [],
+    )?;
+    tx.execute_batch(
+        "DROP TABLE ticket_inputs_old;
+         CREATE INDEX IF NOT EXISTS ticket_inputs_ticket_at
+             ON ticket_inputs(ticket_id, at, id);
+         CREATE INDEX IF NOT EXISTS ticket_inputs_undelivered
+             ON ticket_inputs(ticket_id, at, id) WHERE delivered_at IS NULL;
+         CREATE UNIQUE INDEX IF NOT EXISTS ticket_inputs_trigger_once
+             ON ticket_inputs(ticket_id, trigger_id) WHERE kind = 'trigger';
+         CREATE UNIQUE INDEX IF NOT EXISTS ticket_inputs_answer_once
+             ON ticket_inputs(question_id) WHERE kind = 'answer';",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 impl Database {
     pub(crate) async fn init_ticket_input_schema(&self) -> Result<()> {
         self.write(|conn| {
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS ticket_inputs (
-                     id           TEXT PRIMARY KEY,
-                     ticket_id    TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
-                     kind         TEXT NOT NULL CHECK(kind IN
-                                  ('trigger', 'note', 'text', 'policy_changed', 'resumed')),
-                     trigger_id   TEXT,
-                     fanout_id    TEXT,
-                     body         TEXT NOT NULL,
-                     at           INTEGER NOT NULL,
-                     read_at      INTEGER,
-                     delivered_to TEXT,
-                     delivered_at INTEGER,
-                     meta         TEXT NOT NULL DEFAULT '{}',
-                     CHECK (kind <> 'trigger' OR (trigger_id IS NOT NULL AND fanout_id IS NOT NULL)),
-                     CHECK (kind = 'trigger' OR fanout_id IS NULL)
-                 );
-                 CREATE INDEX IF NOT EXISTS ticket_inputs_ticket_at
-                     ON ticket_inputs(ticket_id, at, id);
-                 CREATE INDEX IF NOT EXISTS ticket_inputs_undelivered
-                     ON ticket_inputs(ticket_id, at, id) WHERE delivered_at IS NULL;
-                 CREATE UNIQUE INDEX IF NOT EXISTS ticket_inputs_trigger_once
-                     ON ticket_inputs(ticket_id, trigger_id) WHERE kind = 'trigger';"
-            )?;
+            conn.execute_batch(CREATE_TICKET_INPUTS)?;
+            if !column_exists(conn, "ticket_inputs", "question_id")? {
+                migrate_ticket_inputs(conn)?;
+            }
+            conn.execute_batch(CREATE_TICKET_INPUT_INDEXES)?;
             Ok(())
         })
         .await
@@ -65,7 +125,7 @@ impl Database {
         self.read(move |conn| {
             let raw = conn
                 .query_row(
-                    "SELECT id, ticket_id, kind, trigger_id, fanout_id, body, at,
+                    "SELECT id, ticket_id, kind, trigger_id, fanout_id, question_id, body, at,
                             read_at, delivered_to, delivered_at, meta
                        FROM ticket_inputs
                       WHERE ticket_id = ?1 AND trigger_id = ?2 AND kind = 'trigger'
@@ -84,7 +144,7 @@ impl Database {
         let ticket_id = ticket_id.to_string();
         self.read(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, ticket_id, kind, trigger_id, fanout_id, body, at,
+                "SELECT id, ticket_id, kind, trigger_id, fanout_id, question_id, body, at,
                         read_at, delivered_to, delivered_at, meta
                  FROM ticket_inputs
                  WHERE ticket_id = ?1 AND delivered_at IS NULL
@@ -108,7 +168,7 @@ impl Database {
         self.read(move |conn| {
             let raw = conn
                 .query_row(
-                    "SELECT id, ticket_id, kind, trigger_id, fanout_id, body, at,
+                    "SELECT id, ticket_id, kind, trigger_id, fanout_id, question_id, body, at,
                             read_at, delivered_to, delivered_at, meta
                        FROM ticket_inputs
                       WHERE delivered_to = ?1 AND trigger_id IS NOT NULL
@@ -177,9 +237,9 @@ pub(crate) fn input_for_trigger(
 pub(crate) fn save_input(conn: &rusqlite::Connection, input: &TicketInput) -> Result<()> {
     conn.execute(
         "INSERT INTO ticket_inputs
-             (id, ticket_id, kind, trigger_id, fanout_id, body, at,
+             (id, ticket_id, kind, trigger_id, fanout_id, question_id, body, at,
               read_at, delivered_to, delivered_at, meta)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(id) DO UPDATE SET
              read_at = excluded.read_at,
              delivered_to = excluded.delivered_to,
@@ -190,6 +250,7 @@ pub(crate) fn save_input(conn: &rusqlite::Connection, input: &TicketInput) -> Re
             input.kind.as_str(),
             input.trigger_id,
             input.fanout_id,
+            input.question_id,
             input.body,
             input.at,
             input.read_at,
@@ -201,7 +262,7 @@ pub(crate) fn save_input(conn: &rusqlite::Connection, input: &TicketInput) -> Re
     Ok(())
 }
 
-fn validate_input(input: &TicketInput) -> Result<()> {
+pub(crate) fn validate_input(input: &TicketInput) -> Result<()> {
     if input.kind == TicketInputKind::Trigger && input.trigger_id.is_none() {
         bail!("trigger input {} must name a trigger", input.id);
     }
@@ -211,6 +272,12 @@ fn validate_input(input: &TicketInput) -> Result<()> {
     if input.kind != TicketInputKind::Trigger && input.fanout_id.is_some() {
         bail!("only trigger input {} may name a fanout", input.id);
     }
+    if input.kind == TicketInputKind::Answer && input.question_id.is_none() {
+        bail!("answer input {} must name a question", input.id);
+    }
+    if input.kind != TicketInputKind::Answer && input.question_id.is_some() {
+        bail!("only answer input {} may name a question", input.id);
+    }
     Ok(())
 }
 
@@ -218,6 +285,7 @@ type InputRow = (
     String,
     String,
     String,
+    Option<String>,
     Option<String>,
     Option<String>,
     String,
@@ -241,6 +309,7 @@ fn input_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InputRow> {
         row.get(8)?,
         row.get(9)?,
         row.get(10)?,
+        row.get(11)?,
     ))
 }
 
@@ -251,6 +320,7 @@ fn input_from_raw(row: InputRow) -> Result<TicketInput> {
         kind,
         trigger_id,
         fanout_id,
+        question_id,
         body,
         at,
         read_at,
@@ -264,6 +334,7 @@ fn input_from_raw(row: InputRow) -> Result<TicketInput> {
         kind: parse_input_kind(&kind)?,
         trigger_id,
         fanout_id,
+        question_id,
         body,
         at,
         read_at,
@@ -276,7 +347,7 @@ fn input_from_raw(row: InputRow) -> Result<TicketInput> {
 fn load_input(conn: &rusqlite::Connection, id: &str) -> Result<Option<TicketInput>> {
     let row = conn
         .query_row(
-            "SELECT id, ticket_id, kind, trigger_id, fanout_id, body, at,
+            "SELECT id, ticket_id, kind, trigger_id, fanout_id, question_id, body, at,
                     read_at, delivered_to, delivered_at, meta
              FROM ticket_inputs WHERE id = ?1",
             [id],
@@ -293,6 +364,7 @@ fn parse_input_kind(raw: &str) -> Result<TicketInputKind> {
         "text" => Ok(TicketInputKind::Text),
         "policy_changed" => Ok(TicketInputKind::PolicyChanged),
         "resumed" => Ok(TicketInputKind::Resumed),
+        "answer" => Ok(TicketInputKind::Answer),
         other => bail!("unknown ticket input kind {other}"),
     }
 }

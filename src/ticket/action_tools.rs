@@ -273,6 +273,8 @@ impl RouterTurn {
                             caption: None,
                         },
                         &[],
+                        &[],
+                        None,
                         self.now,
                         &error,
                     )
@@ -318,7 +320,10 @@ pub fn action_tools(draft: Arc<RouterTurn>) -> Vec<Arc<dyn DynTool>> {
         Arc::new(IgnoreAction {
             draft: draft.clone(),
         }),
-        Arc::new(ReplyTicketAction {
+        Arc::new(AnswerQuestionAction {
+            draft: draft.clone(),
+        }),
+        Arc::new(ClarifyAction {
             draft: draft.clone(),
         }),
         Arc::new(FinishAction { draft }),
@@ -486,6 +491,7 @@ impl Tool for MessageAction {
                     event_ids: args.event_ids,
                     report_ids: args.report_ids,
                     target_id: args.target_id,
+                    question_id: None,
                     text: Some(args.text),
                     acknowledgement: None,
                     mandate: None,
@@ -583,6 +589,7 @@ impl Tool for AttachAction {
                     event_ids: args.event_ids,
                     report_ids: Vec::new(),
                     target_id: None,
+                    question_id: None,
                     text: None,
                     acknowledgement: args.acknowledgement,
                     mandate: None,
@@ -681,6 +688,7 @@ impl Tool for DispatchAction {
                     event_ids: args.event_ids,
                     report_ids: Vec::new(),
                     target_id: None,
+                    question_id: None,
                     text: None,
                     acknowledgement: args.acknowledgement,
                     mandate: Some(MandateIntent {
@@ -749,6 +757,7 @@ impl Tool for IgnoreAction {
                     event_ids: args.event_ids,
                     report_ids: args.report_ids,
                     target_id: None,
+                    question_id: None,
                     text: None,
                     acknowledgement: None,
                     mandate: None,
@@ -764,41 +773,39 @@ impl Tool for IgnoreAction {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReplyTicketArgs {
+struct AnswerQuestionArgs {
+    question_id: String,
     event_ids: Vec<String>,
-    ticket_id: String,
-    text: String,
     #[serde(default)]
     reason: Option<String>,
 }
 
-struct ReplyTicketAction {
+struct AnswerQuestionAction {
     draft: Arc<RouterTurn>,
 }
 
-impl Tool for ReplyTicketAction {
-    type Args = ReplyTicketArgs;
-    const NAME: &'static str = "reply_ticket";
+impl Tool for AnswerQuestionAction {
+    type Args = AnswerQuestionArgs;
+    const NAME: &'static str = "answer_question";
     const GROUP: ToolGroup = ToolGroup::Router;
 
     fn description(&self) -> &str {
-        "Reply to the conversation of an existing Ticket. Read it with read_ticket first if needed."
+        "Answer an open Question with this batch's user events. The answer body is the user's original message, not Router-written."
     }
 
     fn system_description(&self) -> &str {
-        "reply_ticket needs ticket_id, event_ids and text. It does not create or attach anything."
+        "answer_question needs question_id and event_ids. Use it when a user message answers an open Question from a Worker; it closes the Question and writes a TicketInput(answer) from the user's original text, then wakes the Worker. Do not use it for a new request: attach or dispatch that instead."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
+                "question_id": {"type": "string"},
                 "event_ids": {"type": "array", "items": {"type": "string"}},
-                "ticket_id": {"type": "string"},
-                "text": {"type": "string"},
                 "reason": {"type": "string"}
             },
-            "required": ["event_ids", "ticket_id", "text"],
+            "required": ["question_id", "event_ids"],
             "additionalProperties": false
         })
     }
@@ -809,13 +816,80 @@ impl Tool for ReplyTicketAction {
             applied(
                 &self.draft,
                 RouterDecision {
-                    action: RouterAction::ReplyTicket,
+                    action: RouterAction::AnswerQuestion,
                     thread: None,
-                    ticket_id: Some(args.ticket_id),
+                    ticket_id: None,
                     event_ids: args.event_ids,
                     report_ids: Vec::new(),
                     target_id: None,
-                    text: Some(args.text),
+                    question_id: Some(args.question_id),
+                    text: None,
+                    acknowledgement: None,
+                    mandate: None,
+                    note: None,
+                    defer: false,
+                    reason: args.reason,
+                },
+            )
+            .await
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClarifyArgs {
+    question: String,
+    #[serde(default)]
+    event_ids: Vec<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+struct ClarifyAction {
+    draft: Arc<RouterTurn>,
+}
+
+impl Tool for ClarifyAction {
+    type Args = ClarifyArgs;
+    const NAME: &'static str = "clarify";
+    const GROUP: ToolGroup = ToolGroup::Router;
+
+    fn description(&self) -> &str {
+        "Ask the user which Thread or Ticket an unresolved input belongs to. The question becomes an open Question; the original events wait for the answer."
+    }
+
+    fn system_description(&self) -> &str {
+        "clarify needs a question and event_ids. Use it when several Tickets/Threads are plausible or ownership is genuinely unclear; do not guess. It creates a Router Question (no Ticket), sends the question, and holds the original events. When the user answers, answer_question puts those events back in the batch so you can attach or dispatch them."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                "event_ids": {"type": "array", "items": {"type": "string"}},
+                "reason": {"type": "string"}
+            },
+            "required": ["question", "event_ids"],
+            "additionalProperties": false
+        })
+    }
+
+    fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
+        Box::pin(async move {
+            check_scope(&self.draft, &ctx)?;
+            applied(
+                &self.draft,
+                RouterDecision {
+                    action: RouterAction::Clarify,
+                    thread: None,
+                    ticket_id: None,
+                    event_ids: args.event_ids,
+                    report_ids: Vec::new(),
+                    target_id: None,
+                    question_id: None,
+                    text: Some(args.question),
                     acknowledgement: None,
                     mandate: None,
                     note: None,
@@ -1241,7 +1315,8 @@ mod tests {
                 "attach",
                 "dispatch",
                 "ignore",
-                "reply_ticket",
+                "answer_question",
+                "clarify",
                 "finish_batch"
             ]
         );

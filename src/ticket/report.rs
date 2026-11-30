@@ -93,6 +93,19 @@ impl Report {
         self.meta_strings("evidence")
     }
 
+    /// Which worker-side action produced this report, when the report is a
+    /// query reply rather than a work update. `answer` / `ask` / `handback`
+    /// need different Router handling, so the value must reach the prompt.
+    pub fn worker_reply(&self) -> Option<String> {
+        serde_json::from_str::<serde_json::Value>(&self.meta)
+            .ok()
+            .and_then(|meta| {
+                meta.get("worker_reply")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            })
+    }
+
     fn meta_strings(&self, key: &str) -> Vec<String> {
         serde_json::from_str::<serde_json::Value>(&self.meta)
             .ok()

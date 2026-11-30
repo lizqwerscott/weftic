@@ -217,6 +217,9 @@ impl Database {
             }
         }
 
+        if !outcome.delivered.is_empty() {
+            crate::ticket::wake::wake_workers();
+        }
         Ok(outcome)
     }
 }

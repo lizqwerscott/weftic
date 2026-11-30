@@ -45,6 +45,20 @@ impl Database {
         .await
     }
 
+    /// Record model/tool progress for an Assignment. The lease heartbeat only
+    /// proves the process is alive; this timestamp proves the turn is moving.
+    pub async fn mark_assignment_progress(&self, assignment_id: &str, at: i64) -> Result<bool> {
+        let assignment_id = assignment_id.to_string();
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "UPDATE assignments SET progress_at = ?2 WHERE id = ?1 AND state != 'ended'",
+                rusqlite::params![assignment_id, at],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
     /// Record that input was handed to the Assignment's Worker.
     pub async fn mark_assignment_delivered(
         &self,

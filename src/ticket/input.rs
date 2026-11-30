@@ -13,6 +13,7 @@ pub enum TicketInputKind {
     Text,
     PolicyChanged,
     Resumed,
+    Answer,
 }
 
 impl TicketInputKind {
@@ -23,6 +24,7 @@ impl TicketInputKind {
             Self::Text => "text",
             Self::PolicyChanged => "policy_changed",
             Self::Resumed => "resumed",
+            Self::Answer => "answer",
         }
     }
 }
@@ -34,6 +36,7 @@ pub struct TicketInput {
     pub kind: TicketInputKind,
     pub trigger_id: Option<String>,
     pub fanout_id: Option<String>,
+    pub question_id: Option<String>,
     pub body: String,
     pub at: i64,
     pub read_at: Option<i64>,
@@ -68,6 +71,7 @@ impl TicketInput {
             kind,
             trigger_id: None,
             fanout_id: None,
+            question_id: None,
             body: body.into(),
             at,
             read_at: None,
@@ -108,6 +112,24 @@ impl TicketInput {
         Ok(input)
     }
 
+    /// A reply to a Question. The body is the person's original text; the
+    /// Router must not rewrite it. The question is closed in the same
+    /// transaction by `Database::answer_question`.
+    pub fn answer(
+        id: impl Into<String>,
+        ticket_id: impl Into<String>,
+        question_id: impl Into<String>,
+        trigger_id: impl Into<String>,
+        body: impl Into<String>,
+        at: i64,
+    ) -> Result<Self> {
+        let mut input = Self::base(id, ticket_id, TicketInputKind::Answer, body, at);
+        input.question_id = Some(question_id.into());
+        input.trigger_id = Some(trigger_id.into());
+        input.validate()?;
+        Ok(input)
+    }
+
     /// Mark the input as handed to an Assignment. The first delivery is the
     /// one recorded; a redelivery does not move the timestamp backwards.
     pub fn deliver_to(&mut self, assignment_id: impl Into<String>, at: i64) {
@@ -139,6 +161,12 @@ impl TicketInput {
         }
         if self.kind != TicketInputKind::Trigger && self.fanout_id.is_some() {
             bail!("only trigger input {} may name a fanout", self.id);
+        }
+        if self.kind == TicketInputKind::Answer && self.question_id.is_none() {
+            bail!("answer input {} must name a question", self.id);
+        }
+        if self.kind != TicketInputKind::Answer && self.question_id.is_some() {
+            bail!("only answer input {} may name a question", self.id);
         }
         Ok(())
     }

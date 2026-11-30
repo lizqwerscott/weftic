@@ -226,6 +226,30 @@ impl Database {
         .await
     }
 
+    /// Write a Conversation, Trigger and every message ref in one transaction.
+    /// A burst owns several platform messages but produces one Trigger.
+    pub async fn save_ingested_with_refs(
+        &self,
+        conversation: &Conversation,
+        trigger: &Trigger,
+        references: &[MessageRef],
+    ) -> Result<()> {
+        let conversation = conversation.clone();
+        let trigger = trigger.clone();
+        let references = references.to_vec();
+        self.write(move |conn| {
+            let tx = conn.transaction()?;
+            save_conversation_row(&tx, &conversation)?;
+            save_trigger_row(&tx, &trigger)?;
+            for reference in &references {
+                save_message_ref_row(&tx, reference)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn load_conversation(&self, id: &str) -> Result<Option<Conversation>> {
         let id = id.to_string();
         self.read(move |conn| load_conversation(conn, &id)).await

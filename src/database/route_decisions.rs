@@ -323,6 +323,7 @@ mod tests {
             event_ids: vec!["m1".to_string()],
             report_ids: vec![],
             target_id: None,
+            question_id: None,
             text: None,
             acknowledgement: None,
             mandate: None,

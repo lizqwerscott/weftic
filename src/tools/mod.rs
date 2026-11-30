@@ -29,6 +29,7 @@ pub mod skill;
 pub mod ticket_cron;
 pub mod watch;
 pub mod web;
+pub mod worker_control;
 
 use std::{collections::HashMap, fmt, pin::Pin, sync::Arc};
 

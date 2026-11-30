@@ -6,19 +6,23 @@
 //! the Ticket graph; outbound replies write a `message_ref` after the platform
 //! accepted the message.
 
+use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::database::Database;
+use crate::database::outbound_outbox::{DeliveryDraft, DeliveryKind};
 use crate::database::route_decisions::RouteDecisionWrite;
 use crate::database::router_acks::AckDraft;
-use crate::ticket::outbox::{Delivery, FailureKind, failure_kind, queue};
+use crate::ticket::outbox::{FailureKind, failure_kind};
 use crate::ticket::{
     AttachRequest, DecisionSet, DispatchRequest, DispatchThread, Mandate, MandateIntent,
-    MandateStrength, RouterAction, RouterBatch, RouterDecision, RouterOutbound, Thread,
-    ThreadChoice, Ticket, Trigger, Worker, WorkerKind, outbound_ref, reply_chain_id,
+    MandateStrength, Question, RouterAction, RouterBatch, RouterDecision, RouterOutbound, Thread,
+    ThreadChoice, Ticket, TicketInput, Trigger, Worker, WorkerKind, outbound_ref, reply_chain_id,
 };
 
 /// One decision that could not be applied. The items it covers stay queued.
@@ -90,7 +94,7 @@ pub async fn apply_decision(
 ) -> Result<()> {
     let result = apply_one(database, batch, decision, outbound, now).await;
     let error = result.as_ref().err().map(|error| format!("{error:#}"));
-    database
+    let audit = database
         .record_route_decision(RouteDecisionWrite {
             batch_id,
             decision_index: index,
@@ -100,7 +104,17 @@ pub async fn apply_decision(
             applied: error.is_none(),
             now,
         })
-        .await?;
+        .await;
+    if audit.is_ok()
+        && let Ok(Some(key)) = &result
+        && let Err(finish_error) = database.finish_outbound(key).await
+    {
+        warn!(
+            target: "ticket_router",
+            "could not remove delivered outbox row {key} after audit: {finish_error:#}"
+        );
+    }
+    audit?;
     if error.is_none()
         && let Err(flush_error) =
             crate::ticket::flush_pending_acks(database, outbound, 20, now).await
@@ -111,7 +125,7 @@ pub async fn apply_decision(
             decision.action.as_str()
         );
     }
-    result
+    result.map(|_| ())
 }
 
 async fn apply_one(
@@ -120,19 +134,29 @@ async fn apply_one(
     decision: &RouterDecision,
     outbound: &dyn RouterOutbound,
     now: i64,
-) -> Result<()> {
+) -> Result<Option<String>> {
     match decision.action {
         RouterAction::Attach => {
             let ticket_id = attach(database, batch, decision, now).await?;
-            acknowledge(database, batch, decision, &ticket_id, now).await
+            acknowledge(database, batch, decision, &ticket_id, now).await?;
+            Ok(None)
         }
         RouterAction::Dispatch => {
             let ticket = dispatch(database, batch, decision, now).await?;
-            acknowledge(database, batch, decision, &ticket.id, now).await
+            acknowledge(database, batch, decision, &ticket.id, now).await?;
+            Ok(None)
         }
         RouterAction::Message => message(database, batch, decision, outbound, now).await,
+        RouterAction::Clarify => clarify(database, batch, decision, outbound, now).await,
         RouterAction::ReplyTicket => reply_ticket(database, batch, decision, outbound, now).await,
-        RouterAction::Ignore => ignore(database, decision, now).await,
+        RouterAction::AnswerQuestion => {
+            answer_question(database, batch, decision, now).await?;
+            Ok(None)
+        }
+        RouterAction::Ignore => {
+            ignore(database, decision, now).await?;
+            Ok(None)
+        }
     }
 }
 
@@ -145,6 +169,93 @@ async fn ignore(database: &Database, decision: &RouterDecision, now: i64) -> Res
             bail!("ignore names report {report_id} which does not exist");
         };
         database.silence_report(report_id, now).await?;
+    }
+    Ok(())
+}
+
+/// Close an open Question with the person's original message. The body is
+/// copied from the inbound Trigger, never from the Router's text; the Router
+/// only decides which Question the event answers.
+async fn answer_question(
+    database: &Database,
+    batch: &RouterBatch,
+    decision: &RouterDecision,
+    now: i64,
+) -> Result<()> {
+    let question_id = decision
+        .question_id
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("answer_question decision needs a question_id"))?;
+    let mut question = database.load_question(question_id).await?.ok_or_else(|| {
+        anyhow::anyhow!("answer_question names question {question_id} which does not exist")
+    })?;
+    if question.scope != batch.scope {
+        bail!(
+            "answer_question question {} belongs to scope {}, not {}",
+            question.id,
+            question.scope,
+            batch.scope
+        );
+    }
+    if !question.is_open() {
+        bail!(
+            "question {} is already {}",
+            question.id,
+            question.status.as_str()
+        );
+    }
+    let events = events_of(decision, batch)?;
+    let mut texts = Vec::new();
+    for event in &events {
+        if event.conversation_id != question.conversation_id {
+            bail!(
+                "answer_question event {} belongs to conversation {}, not {}",
+                event.id,
+                event.conversation_id,
+                question.conversation_id
+            );
+        }
+        if let Some(text) = event.text.as_deref()
+            && !text.trim().is_empty()
+        {
+            texts.push(text);
+        }
+    }
+    if texts.is_empty() {
+        bail!("answer_question events have no text");
+    }
+    let trigger_id = events
+        .last()
+        .map(|event| event.id.clone())
+        .expect("events_of rejects an empty batch");
+    match question.ticket_id.clone() {
+        Some(ticket_id) => {
+            let input = TicketInput::answer(
+                format!("answer:{}:{trigger_id}", question.id),
+                &ticket_id,
+                &question.id,
+                &trigger_id,
+                texts.join("\n"),
+                now,
+            )?;
+            question.answer(&trigger_id, &input.id, now)?;
+            database.answer_question(&question, &input).await?;
+            database.ensure_ticket_assignment(&ticket_id, now).await?;
+            crate::ticket::wake::wake_workers();
+        }
+        None => {
+            // A Router clarification owns the original events. Answering it
+            // only resolves ownership: put those events back in the batch and
+            // let the Router attach/dispatch them, now with the answer visible.
+            question.answer_router(&trigger_id, texts.join("\n"), now)?;
+            database.answer_router_question(&question).await?;
+            for event_id in &question.event_ids {
+                database
+                    .enqueue_router_event(&batch.scope, event_id, now)
+                    .await?;
+            }
+            crate::ticket::wake::wake_router();
+        }
     }
     Ok(())
 }
@@ -305,22 +416,130 @@ async fn acknowledge(
     let origin = root_event(decision, &events)?;
     // Do not acknowledge bots, services, or a message nobody addressed to us.
     if !origin.human {
+        info!(
+            target: "ticket_router",
+            "skipping acknowledgement for non-human trigger {}",
+            origin.id
+        );
         return Ok(());
     }
-    let target = database
-        .plan_event_message(&batch.scope, &decision.event_ids)
-        .await?;
-    database
-        .enqueue_ack(AckDraft {
-            trigger_id: &origin.id,
-            ticket_id,
-            conversation_id: &target.conversation_id,
-            thread_id: target.thread_id.as_deref(),
-            text,
+    // A batch may carry events from more than one conversation. Each one gets
+    // its own acknowledgement row; otherwise the first target silently wins.
+    let mut targets: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    for event in &events {
+        targets
+            .entry(event.conversation_id.as_str())
+            .and_modify(|thread| {
+                if thread.is_none() {
+                    *thread = event.thread_id.as_deref();
+                }
+            })
+            .or_insert(event.thread_id.as_deref());
+    }
+    for (conversation_id, thread_id) in targets {
+        database
+            .enqueue_ack(AckDraft {
+                trigger_id: &origin.id,
+                ticket_id,
+                conversation_id,
+                thread_id,
+                text,
+                now,
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+enum TextSend {
+    Delivered {
+        sent_id: String,
+        sent_ref: String,
+    },
+    /// A retry will deliver it; the decision may be audited now.
+    Queued,
+    /// A previous attempt already delivered it; only the audit is missing.
+    AlreadySent,
+}
+
+fn outbox_key(prefix: &str, scope: &str, ids: &[String], extra: &str, text: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    format!(
+        "{prefix}:{scope}:{}:{extra}:{:x}",
+        ids.join(","),
+        hasher.finish()
+    )
+}
+
+/// Reserve the outbox row before touching the channel, then send only when this
+/// call inserted it. The row stays until the decision audit commits, so a retry
+/// after a failed audit sees `sent_at` and does not send again.
+#[allow(clippy::too_many_arguments)]
+async fn send_text_once(
+    database: &Database,
+    outbound: &dyn RouterOutbound,
+    conversation_id: &str,
+    thread_id: Option<&str>,
+    text: &str,
+    report_ids: &[String],
+    question_ids: &[String],
+    key: &str,
+    now: i64,
+) -> Result<TextSend> {
+    let reserved = database
+        .reserve_outbound(DeliveryDraft {
+            conversation_id,
+            thread_id,
+            kind: DeliveryKind::Text,
+            text: Some(text),
+            path: None,
+            caption: None,
+            report_ids,
+            question_ids,
+            idempotency_key: Some(key),
+            attempts: 0,
+            next_attempt_at: now,
+            last_error: None,
             now,
         })
         .await?;
-    Ok(())
+    let Some((row_id, inserted)) = reserved else {
+        // An equivalent report delivery is already waiting.
+        return Ok(TextSend::Queued);
+    };
+    if !inserted {
+        if let Some(state) = database.outbound_by_key(key).await? {
+            if state.dead_at.is_some() {
+                bail!("outbound delivery {key} is already dead");
+            }
+            if state.sent_at.is_some() {
+                return Ok(TextSend::AlreadySent);
+            }
+        }
+        return Ok(TextSend::Queued);
+    }
+
+    match send_and_record_ref(database, outbound, conversation_id, text, thread_id, now).await {
+        Ok((sent_id, sent_ref)) => {
+            database.mark_outbound_sent(row_id, now).await?;
+            Ok(TextSend::Delivered { sent_id, sent_ref })
+        }
+        Err(error) if failure_kind(&error) != FailureKind::Fatal => {
+            let delay = failure_kind(&error).backoff(1);
+            database
+                .mark_outbound_retry(row_id, &format!("{error:#}"), now + delay)
+                .await?;
+            Ok(TextSend::Queued)
+        }
+        Err(error) => {
+            database
+                .mark_outbound_dead(row_id, &format!("{error:#}"), now)
+                .await?;
+            Err(error)
+        }
+    }
 }
 
 async fn message(
@@ -329,7 +548,7 @@ async fn message(
     decision: &RouterDecision,
     outbound: &dyn RouterOutbound,
     now: i64,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let text = decision
         .text
         .as_deref()
@@ -342,6 +561,13 @@ async fn message(
         decision.target_id.as_deref(),
     )
     .await?;
+    let key = outbox_key(
+        "message",
+        &batch.scope,
+        &decision.event_ids,
+        &decision.report_ids.join(","),
+        text,
+    );
 
     if !decision.report_ids.is_empty() {
         let mut already_relayed = true;
@@ -352,50 +578,135 @@ async fn message(
             already_relayed &= report.relayed_at.is_some();
         }
         if already_relayed {
-            return Ok(());
+            // A previous attempt may have sent but failed to audit; returning
+            // the key lets apply_decision delete that delivered row.
+            if database
+                .outbound_by_key(&key)
+                .await?
+                .is_some_and(|state| state.sent_at.is_some())
+            {
+                return Ok(Some(key));
+            }
+            return Ok(None);
         }
     }
 
-    let sent_id = match send_and_record(
+    let mut question_ids = Vec::new();
+    for report_id in &decision.report_ids {
+        if let Some(question) = database.open_question_for_report(report_id).await? {
+            question_ids.push(question.id);
+        }
+    }
+
+    match send_text_once(
         database,
         outbound,
         &target.conversation_id,
-        text,
         target.thread_id.as_deref(),
+        text,
+        &decision.report_ids,
+        &question_ids,
+        &key,
         now,
     )
-    .await
+    .await?
     {
-        Ok(sent_id) => sent_id,
-        Err(error) if failure_kind(&error) != FailureKind::Fatal => {
-            // The events and reports are answered even though the channel said
-            // no right now; keep the reply and let the Router service retry it.
-            queue(
-                database,
-                &target.conversation_id,
-                target.thread_id.as_deref(),
-                &Delivery::Text(text.to_string()),
-                &decision.report_ids,
-                now,
-                &error,
-            )
-            .await?;
-            return Ok(());
+        TextSend::Delivered { sent_id, sent_ref } => {
+            for report_id in &decision.report_ids {
+                let Some(report) = database.load_report(report_id).await? else {
+                    bail!("message names report {report_id} which does not exist");
+                };
+                if report.relayed_at.is_none() {
+                    database
+                        .mark_report_relayed(report_id, &sent_id, now)
+                        .await?;
+                }
+                if let Some(question) = database.open_question_for_report(report_id).await? {
+                    database
+                        .mark_question_asked(&question.id, &sent_ref)
+                        .await?;
+                }
+            }
+            Ok(Some(key))
         }
-        Err(error) => return Err(error),
-    };
-
-    for report_id in &decision.report_ids {
-        let Some(report) = database.load_report(report_id).await? else {
-            bail!("message names report {report_id} which does not exist");
-        };
-        if report.relayed_at.is_none() {
-            database
-                .mark_report_relayed(report_id, &sent_id, now)
-                .await?;
-        }
+        TextSend::AlreadySent => Ok(Some(key)),
+        TextSend::Queued => Ok(None),
     }
-    Ok(())
+}
+
+/// Ask the person which Thread/Ticket an unresolved input belongs to. The
+/// original events move out of `router_pending` and are held by the Question;
+/// answering it puts them back for a fresh ownership decision.
+async fn clarify(
+    database: &Database,
+    batch: &RouterBatch,
+    decision: &RouterDecision,
+    outbound: &dyn RouterOutbound,
+    now: i64,
+) -> Result<Option<String>> {
+    let text = decision
+        .text
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("clarify decision needs a question in text"))?;
+    let target = database
+        .plan_event_message(&batch.scope, &decision.event_ids)
+        .await?;
+    let first = decision
+        .event_ids
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("clarify decision needs at least one event"))?;
+    let question_id = format!("q:clarify:{first}");
+    if let Some(existing) = database.load_question(&question_id).await?
+        && !existing.is_open()
+    {
+        bail!(
+            "clarify question {} is already {}",
+            existing.id,
+            existing.status.as_str()
+        );
+    }
+    let mut question = Question::router(
+        &question_id,
+        &batch.scope,
+        &target.conversation_id,
+        target.thread_id.clone(),
+        text,
+        now,
+    )?;
+    question.event_ids = decision.event_ids.clone();
+    database.save_question(&question).await?;
+
+    let key = outbox_key(
+        "clarify",
+        &batch.scope,
+        &decision.event_ids,
+        &question_id,
+        text,
+    );
+    let question_ids = vec![question_id.clone()];
+    match send_text_once(
+        database,
+        outbound,
+        &target.conversation_id,
+        target.thread_id.as_deref(),
+        text,
+        &[],
+        &question_ids,
+        &key,
+        now,
+    )
+    .await?
+    {
+        TextSend::Delivered { sent_ref, .. } => {
+            database
+                .mark_question_asked(&question_id, &sent_ref)
+                .await?;
+            Ok(Some(key))
+        }
+        TextSend::AlreadySent => Ok(Some(key)),
+        TextSend::Queued => Ok(None),
+    }
 }
 
 async fn reply_ticket(
@@ -404,7 +715,7 @@ async fn reply_ticket(
     decision: &RouterDecision,
     outbound: &dyn RouterOutbound,
     now: i64,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let ticket_id = decision
         .ticket_id
         .as_deref()
@@ -427,31 +738,22 @@ async fn reply_ticket(
     let target = database
         .plan_event_message(&batch.scope, &decision.event_ids)
         .await?;
-    match send_and_record(
+    let key = outbox_key("reply", &batch.scope, &decision.event_ids, ticket_id, text);
+    match send_text_once(
         database,
         outbound,
         &target.conversation_id,
-        text,
         target.thread_id.as_deref(),
+        text,
+        &[],
+        &[],
+        &key,
         now,
     )
-    .await
+    .await?
     {
-        Ok(_) => Ok(()),
-        Err(error) if failure_kind(&error) != FailureKind::Fatal => {
-            queue(
-                database,
-                &target.conversation_id,
-                target.thread_id.as_deref(),
-                &Delivery::Text(text.to_string()),
-                &[],
-                now,
-                &error,
-            )
-            .await?;
-            Ok(())
-        }
-        Err(error) => Err(error),
+        TextSend::Delivered { .. } | TextSend::AlreadySent => Ok(Some(key)),
+        TextSend::Queued => Ok(None),
     }
 }
 
@@ -500,13 +802,29 @@ pub(crate) async fn send_and_record(
     thread_id: Option<&str>,
     now: i64,
 ) -> Result<String> {
+    Ok(
+        send_and_record_ref(database, outbound, conversation_id, text, thread_id, now)
+            .await?
+            .0,
+    )
+}
+
+/// Send text and return `(message id, platform reference id)`. The reference
+/// is what a later reply names; QQ returns it separately from the passive
+/// reply message id.
+pub(crate) async fn send_and_record_ref(
+    database: &Database,
+    outbound: &dyn RouterOutbound,
+    conversation_id: &str,
+    text: &str,
+    thread_id: Option<&str>,
+    now: i64,
+) -> Result<(String, String)> {
     let sent = outbound.send(conversation_id, text).await?;
-    // The platform's quote handle is what a later reply names; QQ returns it
-    // separately from the passive-reply message id.
     let reference_id = sent.ref_key.clone().unwrap_or_else(|| sent.id.clone());
     let reference = outbound_ref(conversation_id, &reference_id, thread_id, now)?;
     database.save_message_ref(&reference).await?;
-    Ok(sent.id)
+    Ok((sent.id, reference_id))
 }
 
 async fn thread_for(
@@ -666,8 +984,9 @@ mod tests {
 
     use crate::channel::sender::SentMessage;
     use crate::ticket::{
-        Conversation, ConversationKind, MessageDirection, Report, ReportState, TicketDraft,
-        TicketKind, TicketService, TicketTargetDraft, TriggerDraft, TriggerKind,
+        Conversation, ConversationKind, MessageDirection, Question, Report, ReportState,
+        TicketDraft, TicketInputKind, TicketKind, TicketService, TicketTargetDraft, TriggerDraft,
+        TriggerKind,
     };
 
     struct FakeOutbound {
@@ -862,6 +1181,154 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn answer_question_closes_the_question_and_writes_the_users_text() {
+        let db = seeded_database().await;
+        ticket(&db, "t1").await;
+        let question = Question::worker(
+            "q1",
+            "chat:-100",
+            "conv:1",
+            None,
+            "t1",
+            "a1",
+            "r1",
+            "which one?",
+            10,
+        )
+        .unwrap();
+        db.save_question(&question).await.unwrap();
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"answer_question","question_id":"q1","event_ids":["m1"]}]}"#,
+        )
+        .unwrap();
+        let outcome = apply_decisions(&db, &batch(), &decisions, &FakeOutbound::working(), 30)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 1);
+        assert!(outcome.is_complete());
+
+        let answered = db.load_question("q1").await.unwrap().unwrap();
+        assert_eq!(answered.status, crate::ticket::QuestionStatus::Answered);
+        assert_eq!(answered.answer_trigger_id.as_deref(), Some("m1"));
+        let input = db
+            .load_ticket_input("answer:q1:m1")
+            .await
+            .unwrap()
+            .expect("the answer must be a TicketInput");
+        assert_eq!(input.kind, TicketInputKind::Answer);
+        assert_eq!(input.question_id.as_deref(), Some("q1"));
+        assert_eq!(input.body, "body m1");
+        assert_eq!(answered.answer_input_id.as_deref(), Some(input.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn clarify_holds_the_events_until_the_answer_puts_them_back() {
+        let db = seeded_database().await;
+        db.enqueue_router_event("chat:-100", "m1", 10)
+            .await
+            .unwrap();
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"clarify","event_ids":["m1"],"text":"t78 or t81?"}]}"#,
+        )
+        .unwrap();
+        let outcome = apply_decisions(&db, &batch(), &decisions, &FakeOutbound::working(), 30)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 1);
+        assert!(outcome.is_complete());
+
+        let question = db
+            .load_question("q:clarify:m1")
+            .await
+            .unwrap()
+            .expect("clarify must create a Question");
+        assert_eq!(question.status, crate::ticket::QuestionStatus::Open);
+        assert_eq!(question.source, crate::ticket::QuestionSource::Router);
+        assert_eq!(question.event_ids, vec!["m1".to_string()]);
+        assert_eq!(question.asked_message_ref.as_deref(), Some("sent-conv:1"));
+        assert!(
+            db.pending_router_batch("chat:-100", 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the held event must leave the pending batch"
+        );
+
+        let answer = DecisionSet::parse(
+            r#"{"decisions":[{"action":"answer_question","question_id":"q:clarify:m1","event_ids":["m2"]}]}"#,
+        )
+        .unwrap();
+        let answer_batch = RouterBatch {
+            scope: "chat:-100".to_string(),
+            events: vec![trigger("m2")],
+            reports: vec![],
+        };
+        let outcome = apply_decisions(&db, &answer_batch, &answer, &FakeOutbound::working(), 40)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 1);
+        assert!(outcome.is_complete());
+
+        let answered = db.load_question("q:clarify:m1").await.unwrap().unwrap();
+        assert_eq!(answered.status, crate::ticket::QuestionStatus::Answered);
+        assert_eq!(answered.answer_text.as_deref(), Some("body m2"));
+        assert_eq!(answered.answer_trigger_id.as_deref(), Some("m2"));
+        assert!(answered.answer_input_id.is_none());
+        let pending = db.pending_router_batch("chat:-100", 10).await.unwrap();
+        assert_eq!(pending.events.len(), 1);
+        assert_eq!(pending.events[0].id, "m1");
+    }
+
+    #[tokio::test]
+    async fn a_message_records_the_question_it_asks() {
+        let db = seeded_database().await;
+        ticket(&db, "t1").await;
+        let assignment = db
+            .ensure_ticket_assignment("t1", 10)
+            .await
+            .unwrap()
+            .expect("an open ticket gets an assignment");
+        let mut report = Report::new(
+            "r1",
+            "t1",
+            assignment.id.clone(),
+            ReportState::Waiting,
+            "need a choice",
+            10,
+        );
+        report.question = Some("which one?".to_string());
+        db.save_report(&report).await.unwrap();
+        let question = Question::worker(
+            "q:r1",
+            "chat:-100",
+            "conv:1",
+            None,
+            "t1",
+            assignment.id,
+            "r1",
+            "which one?",
+            10,
+        )
+        .unwrap();
+        db.save_question(&question).await.unwrap();
+        let batch = RouterBatch {
+            scope: "chat:-100".to_string(),
+            events: vec![],
+            reports: vec![report],
+        };
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","report_ids":["r1"],"text":"which one?"}]}"#,
+        )
+        .unwrap();
+        let outcome = apply_decisions(&db, &batch, &decisions, &FakeOutbound::working(), 30)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 1);
+        let answered = db.load_question("q:r1").await.unwrap().unwrap();
+        assert_eq!(answered.asked_message_ref.as_deref(), Some("sent-conv:1"));
+    }
+
+    #[tokio::test]
     async fn message_sends_and_records_an_outbound_ref() {
         let db = seeded_database().await;
         db.enqueue_router_event("chat:-100", "m1", 10)
@@ -884,6 +1351,78 @@ mod tests {
             .unwrap();
         assert_eq!(reference.direction, MessageDirection::Outbound);
         assert_eq!(reference.thread_id, None);
+    }
+
+    #[tokio::test]
+    async fn a_keyed_send_is_delivered_once_before_its_audit_commits() {
+        let db = seeded_database().await;
+        let outbound = FakeOutbound::working();
+        let key = "message:test";
+        let first = send_text_once(&db, &outbound, "conv:1", None, "hello", &[], &[], key, 30)
+            .await
+            .unwrap();
+        assert!(matches!(first, TextSend::Delivered { .. }));
+        let second = send_text_once(&db, &outbound, "conv:1", None, "hello", &[], &[], key, 31)
+            .await
+            .unwrap();
+        assert!(
+            matches!(second, TextSend::AlreadySent),
+            "second was {second:?}"
+        );
+        assert_eq!(outbound.sent.lock().unwrap().len(), 1);
+        assert_eq!(
+            db.outbound_by_key(key).await.unwrap().unwrap().sent_at,
+            Some(30)
+        );
+        assert_eq!(db.finish_outbound(key).await.unwrap(), 1);
+        assert!(db.outbound_by_key(key).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_delivered_message_is_not_sent_again_when_the_decision_is_retried() {
+        use crate::database::outbound_outbox::{DeliveryDraft, DeliveryKind};
+
+        let db = seeded_database().await;
+        db.enqueue_router_event("chat:-100", "m1", 10)
+            .await
+            .unwrap();
+        let text = "hello";
+        let key = outbox_key("message", "chat:-100", &["m1".to_string()], "", text);
+        let (row_id, inserted) = db
+            .reserve_outbound(DeliveryDraft {
+                conversation_id: "conv:1",
+                thread_id: None,
+                kind: DeliveryKind::Text,
+                text: Some(text),
+                path: None,
+                caption: None,
+                report_ids: &[],
+                question_ids: &[],
+                idempotency_key: Some(&key),
+                attempts: 0,
+                next_attempt_at: 20,
+                last_error: None,
+                now: 20,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(inserted);
+        db.mark_outbound_sent(row_id, 20).await.unwrap();
+
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","event_ids":["m1"],"text":"hello"}]}"#,
+        )
+        .unwrap();
+        let outbound = FakeOutbound::working();
+        let outcome = apply_decisions(&db, &batch(), &decisions, &outbound, 30)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 1);
+        assert!(outcome.failures.is_empty());
+        assert!(outbound.sent.lock().unwrap().is_empty());
+        let leftover = db.outbound_by_key(&key).await.unwrap();
+        assert!(leftover.is_none(), "leftover was {leftover:?}");
     }
 
     #[tokio::test]

@@ -172,6 +172,15 @@ pub fn router(
         .route("/api/ticket/tickets", get(ticket_api::tickets))
         .route("/api/ticket/tickets/{id}", get(ticket_api::ticket_detail))
         .route("/api/ticket/router", get(ticket_api::router))
+        .route("/api/ticket/outbox/dead", get(ticket_api::dead_outbox))
+        .route(
+            "/api/ticket/outbox/dead/{id}/requeue",
+            post(ticket_api::requeue_outbox),
+        )
+        .route(
+            "/api/ticket/outbox/dead/requeue",
+            post(ticket_api::requeue_all_outbox),
+        )
         .route("/api/media", get(media::list))
         .route("/api/media/prune", axum::routing::post(media::prune))
         .route("/api/media/{id}", axum::routing::delete(media::delete))

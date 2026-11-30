@@ -102,10 +102,12 @@ impl Database {
         quote_of: Option<&str>,
     ) -> Result<Option<String>> {
         for parent in [reply_to, quote_of].into_iter().flatten() {
-            if let Some(reference) = self.lookup_message_ref(conversation_id, parent).await?
-                && let Some(thread_id) = reference.thread_id
-            {
-                return Ok(Some(thread_id));
+            if let Some(reference) = self.lookup_message_ref(conversation_id, parent).await? {
+                // Match resolve_thread: the first parent that exists decides,
+                // even when it has no thread yet. Falling through to quote_of
+                // here made the gate admit a message the Router later saw as
+                // unresolved.
+                return Ok(reference.thread_id);
             }
         }
         Ok(None)
@@ -215,6 +217,10 @@ mod tests {
             Some("t1".to_string())
         );
         assert_eq!(db.reply_thread("c1", Some("11"), None).await.unwrap(), None);
+        assert_eq!(
+            db.reply_thread("c1", Some("11"), Some("10")).await.unwrap(),
+            None
+        );
         assert_eq!(
             db.reply_thread("c1", Some("missing"), None).await.unwrap(),
             None

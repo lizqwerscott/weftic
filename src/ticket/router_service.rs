@@ -9,12 +9,15 @@
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::StreamExt;
+
 use crate::llm::ChatMessage;
 use anyhow::{Context, Result, anyhow, bail};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::agent_engine::AgentEngine;
 use crate::channel::SessionKey;
@@ -24,11 +27,14 @@ use crate::event::Timestamp;
 use crate::output::{NullSink, OutputSink};
 use crate::permissions::{Mode, Role, ToolGroup};
 use crate::session::history::{SessionStep, SessionTurn, TurnStatus};
+use crate::session::inbox::SharedInbox;
 use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::ticket::{
     AppliedBatch, ConversationContext, DecisionSet, RouterBatch, RouterOutbound, RouterTurn,
-    action_tools, apply_decisions, flush_pending_acks, render_router_batch_with_context_and_cards,
+    action_tools, apply_decisions, flush_pending_acks, render_router_batch_full,
 };
+use crate::tools::DynTool;
+use crate::tools::memory::MemoryRecallTool;
 use crate::workspace::{Room, WorkspaceResolver};
 
 /// How many open Tickets one scope sends to the Router for context.
@@ -36,6 +42,12 @@ const OPEN_TICKET_LIMIT: usize = 50;
 /// Recently ended conversation Tickets offered to the Router so it can resume
 /// finished work instead of dispatching a duplicate.
 const ENDED_TICKET_LIMIT: usize = 10;
+/// Re-alert about dead deliveries at most once an hour while they stay dead.
+const DEAD_OUTBOUND_ALERT_INTERVAL_MS: i64 = 60 * 60 * 1000;
+/// A slow model turn for one scope must not block every other scope.
+const MAX_CONCURRENT_SCOPES: usize = 4;
+/// Open Questions offered to the Router so a reply can close the right one.
+const OPEN_QUESTION_LIMIT: usize = 20;
 
 /// Keep tool results in the persistent transcript, but cap them: the trace
 /// still has the full result, and the model can read again if needed.
@@ -43,6 +55,14 @@ const MAX_STORED_TOOL_RESULT: usize = 4_000;
 
 /// How many earlier turns of each Conversation the Router sees.
 const CONTEXT_TURNS: usize = 12;
+
+/// How long a Router owns a claimed batch. Long enough for one model turn;
+/// short enough that a crashed Router does not strand the scope for long.
+const ROUTER_LEASE_MS: i64 = 120_000;
+/// Renew a live Router claim before its lease expires.
+const ROUTER_LEASE_HEARTBEAT_MS: u64 = 30_000;
+
+static NEXT_OWNER: AtomicU64 = AtomicU64::new(0);
 
 pub type DecisionFuture<'a> = Pin<Box<dyn Future<Output = Result<DecisionResult>> + Send + 'a>>;
 
@@ -125,7 +145,11 @@ impl DecisionMaker for AgentDecisionMaker {
                 outbound,
                 now,
             ));
-            let extra_tools = action_tools(draft.clone());
+            let mut extra_tools = action_tools(draft.clone());
+            // The Router owns the scope-wide view: let it query folded memory
+            // instead of treating the current batch as the whole history.
+            extra_tools
+                .push(Arc::new(MemoryRecallTool::new(self.database.clone())) as Arc<dyn DynTool>);
             let view = self
                 .workspaces
                 .for_scope(scope, Room::Router)
@@ -160,18 +184,28 @@ impl DecisionMaker for AgentDecisionMaker {
             let session = Session::new_with_history(spec, history)?;
             session.set_scope(scope);
             let sink: Arc<dyn OutputSink> = Arc::new(NullSink);
-            let turn = self
+            let inbox = SharedInbox::new(self.database.clone(), key.as_str());
+            let turn = match self
                 .engine
-                .run_turn(
+                .run_turn_with_inbox(
                     &session,
                     ChatMessage::user(prompt),
                     None,
                     None,
                     &sink,
                     Timestamp::now(),
+                    Some(inbox.as_ref()),
                 )
                 .await
-                .map_err(|error| anyhow!("ticket router turn failed: {error}"))?;
+            {
+                Ok(turn) => turn,
+                Err(error) => {
+                    if let Err(restore) = inbox.restore().await {
+                        warn!(target: "ticket_router", "restoring router inbox for scope {scope} failed: {restore:#}");
+                    }
+                    return Err(anyhow!("ticket router turn failed: {error}"));
+                }
+            };
             let text = turn
                 .steps()
                 .iter()
@@ -204,7 +238,13 @@ impl DecisionMaker for AgentDecisionMaker {
             // trace is persisted; the batch itself did not get decided, so keep
             // it queued for the backoff retry instead of treating it as applied.
             if let TurnStatus::Failed(error) = turn.status() {
+                if let Err(restore) = inbox.restore().await {
+                    warn!(target: "ticket_router", "restoring router inbox for scope {scope} failed: {restore:#}");
+                }
                 bail!("ticket router turn failed: {error}");
+            }
+            if let Err(error) = inbox.commit().await {
+                warn!(target: "ticket_router", "committing router inbox for scope {scope} failed: {error:#}");
             }
             if batch.is_empty() {
                 return Ok(DecisionResult::Decisions(text));
@@ -254,6 +294,8 @@ fn transcript_turn(turn: &SessionTurn) -> SessionTurn {
 struct BatchProgress {
     applied: usize,
     failed: usize,
+    /// Decisions applied but the batch was not explicitly finished.
+    partial: bool,
 }
 
 /// How a scope that failed a batch is retried.
@@ -273,6 +315,11 @@ pub struct TicketRouterService {
     retry_base: Duration,
     retry_max: Duration,
     retries: Mutex<HashMap<String, ScopeRetry>>,
+    wake: Arc<crate::ticket::wake::TicketWake>,
+    owner: String,
+    /// Last dead-outbound count and alert time, so the aggregate alert is not
+    /// repeated on every one-second tick.
+    dead_alert: Mutex<(i64, i64)>,
 }
 
 impl TicketRouterService {
@@ -292,7 +339,21 @@ impl TicketRouterService {
             retry_base: Duration::from_secs(2),
             retry_max: Duration::from_secs(300),
             retries: Mutex::new(HashMap::new()),
+            wake: crate::ticket::wake::router_wake(),
+            dead_alert: Mutex::new((0, 0)),
+            owner: format!(
+                "router:{}:{}:{}",
+                std::process::id(),
+                now(),
+                NEXT_OWNER.fetch_add(1, Ordering::Relaxed)
+            ),
         }
+    }
+
+    /// Replace the process-wide wake, for a test or an embedded scheduler.
+    pub fn with_wake(mut self, wake: Arc<crate::ticket::wake::TicketWake>) -> Self {
+        self.wake = wake;
+        self
     }
 
     /// Set the exponential backoff used when a scope fails a batch.
@@ -327,29 +388,65 @@ impl TicketRouterService {
                 "could not retry queued deliveries: {error:#}"
             );
         }
+        if let Err(error) = self.database.expire_questions(now).await {
+            warn!(target: "ticket_router", "could not expire questions: {error:#}");
+        }
+        if let Err(error) = self.alert_dead_outbound(now).await {
+            warn!(target: "ticket_router", "checking dead outbound deliveries failed: {error:#}");
+        }
         let scopes = self.database.pending_router_scopes().await?;
+        let results = futures::stream::iter(scopes)
+            .map(|scope| async move {
+                if self.retry_at(&scope).is_some_and(|retry_at| retry_at > now) {
+                    return (scope, None);
+                }
+                let result = self.route_scope(&scope, now).await;
+                (scope, Some(result))
+            })
+            .buffer_unordered(MAX_CONCURRENT_SCOPES)
+            .collect::<Vec<_>>()
+            .await;
         let mut applied = 0;
-        for scope in scopes {
-            if self.retry_at(&scope).is_some_and(|retry_at| retry_at > now) {
+        for (scope, result) in results {
+            let Some(result) = result else {
                 continue;
-            }
-            match self.route_scope(&scope, now).await {
+            };
+            match result {
                 Ok(progress) => {
                     applied += progress.applied;
-                    if progress.failed == 0 {
+                    if progress.failed == 0 && !progress.partial {
                         self.retries.lock().unwrap().remove(&scope);
                     } else {
                         let retry = self.record_failure(&scope, now);
-                        warn!(
-                            target: "ticket_router",
-                            "scope {scope} left {} decision(s) queued after {} failure(s), next retry in {}s",
-                            progress.failed,
-                            retry.failures,
-                            (retry.retry_at - now) / 1000
-                        );
+                        if progress.partial {
+                            warn!(
+                                target: "ticket_router",
+                                "scope {scope} applied {} decision(s) without finishing its batch, next retry in {}s",
+                                progress.applied,
+                                (retry.retry_at - now) / 1000
+                            );
+                        } else {
+                            warn!(
+                                target: "ticket_router",
+                                "scope {scope} left {} decision(s) queued after {} failure(s), next retry in {}s",
+                                progress.failed,
+                                retry.failures,
+                                (retry.retry_at - now) / 1000
+                            );
+                        }
                     }
                 }
                 Err(error) => {
+                    if let Err(release_error) = self
+                        .database
+                        .release_router_claim(&scope, &self.owner)
+                        .await
+                    {
+                        warn!(
+                            target: "ticket_router",
+                            "could not release scope {scope} after a failed batch: {release_error:#}"
+                        );
+                    }
                     let retry = self.record_failure(&scope, now);
                     warn!(
                         target: "ticket_router",
@@ -361,6 +458,30 @@ impl TicketRouterService {
             }
         }
         Ok(applied)
+    }
+
+    /// A dead delivery is user-visible output that will never be sent. Log one
+    /// aggregate error when the count grows (or once an hour while it stays
+    /// non-zero); the operator APIs are the recovery path, not an automatic
+    /// resend of a possibly stale message.
+    async fn alert_dead_outbound(&self, now: i64) -> Result<()> {
+        let count = self.database.dead_outbound_count().await?;
+        let mut state = self
+            .dead_alert
+            .lock()
+            .map_err(|_| anyhow!("dead outbound alert state is poisoned"))?;
+        if count == 0 {
+            *state = (0, 0);
+            return Ok(());
+        }
+        if count > state.0 || now.saturating_sub(state.1) >= DEAD_OUTBOUND_ALERT_INTERVAL_MS {
+            error!(
+                target: "outbound",
+                "{count} dead outbound deliver(ies) need attention; inspect GET /api/ticket/outbox/dead and requeue with POST /api/ticket/outbox/dead/{{id}}/requeue or POST /api/ticket/outbox/dead/requeue"
+            );
+            *state = (count, now);
+        }
+        Ok(())
     }
 
     fn retry_at(&self, scope: &str) -> Option<i64> {
@@ -396,18 +517,69 @@ impl TicketRouterService {
                     warn!(target: "ticket_router", "router batch sweep failed: {error:#}")
                 }
             }
-            tokio::time::sleep(self.interval).await;
+            tokio::select! {
+                _ = self.wake.notified() => {}
+                _ = tokio::time::sleep(self.interval) => {}
+            }
         }
     }
 
     async fn route_scope(&self, scope: &str, now: i64) -> Result<BatchProgress> {
         let batch = self
             .database
-            .pending_router_batch(scope, self.batch_limit)
+            .claim_router_batch(
+                scope,
+                self.batch_limit,
+                &self.owner,
+                now,
+                now.saturating_add(ROUTER_LEASE_MS),
+            )
             .await?;
         if batch.is_empty() {
             return Ok(BatchProgress::default());
         }
+        // A model turn can run longer than the initial lease. Renew while this
+        // task owns the batch; a second Router must not claim the same rows.
+        let heartbeat = self.spawn_router_heartbeat(scope);
+        let result = self.route_claimed_scope(scope, now, &batch).await;
+        heartbeat.abort();
+        result
+    }
+
+    fn spawn_router_heartbeat(&self, scope: &str) -> tokio::task::JoinHandle<()> {
+        let database = self.database.clone();
+        let scope = scope.to_string();
+        let owner = self.owner.clone();
+        tokio::spawn(async move {
+            let mut ticker =
+                tokio::time::interval(Duration::from_millis(ROUTER_LEASE_HEARTBEAT_MS));
+            ticker.tick().await; // consume the immediate first tick
+            loop {
+                ticker.tick().await;
+                let now = now();
+                match database
+                    .renew_router_claim(&scope, &owner, now.saturating_add(ROUTER_LEASE_MS))
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => {
+                        warn!(
+                            target: "ticket_router",
+                            "renewing router lease for scope {scope} failed: {error:#}"
+                        );
+                    }
+                }
+            }
+        })
+    }
+
+    async fn route_claimed_scope(
+        &self,
+        scope: &str,
+        now: i64,
+        batch: &crate::ticket::RouterBatch,
+    ) -> Result<BatchProgress> {
         let open = self
             .database
             .open_tickets_for_scope(scope, OPEN_TICKET_LIMIT)
@@ -416,20 +588,30 @@ impl TicketRouterService {
             .database
             .ended_conversation_tickets_for_scope(scope, ENDED_TICKET_LIMIT)
             .await?;
-        let contexts = self.conversation_context(&batch, now).await;
+        let contexts = self.conversation_context(batch, now).await;
         let cards = self.database.router_event_cards(&batch.events).await?;
-        let prompt =
-            render_router_batch_with_context_and_cards(&batch, &open, &ended, &contexts, &cards);
+        let questions = self
+            .database
+            .open_questions_for_scope(scope, OPEN_QUESTION_LIMIT)
+            .await?;
+        let answered = self
+            .database
+            .recent_answered_questions_for_scope(scope, 10)
+            .await?;
+        let prompt = render_router_batch_full(
+            batch, &open, &ended, &contexts, &cards, &questions, &answered,
+        );
         let result = self
             .maker
-            .decide(&batch, &prompt, self.outbound.clone(), now)
+            .decide(batch, &prompt, self.outbound.clone(), now)
             .await?;
+        let mut unfinished = false;
         let outcome = match result {
             DecisionResult::Decisions(raw) => {
                 let decisions = DecisionSet::parse(&clean_decision_json(&raw))?;
                 apply_decisions(
                     &self.database,
-                    &batch,
+                    batch,
                     &decisions,
                     self.outbound.as_ref(),
                     now,
@@ -442,6 +624,7 @@ impl TicketRouterService {
                         "ticket router applied no decision and did not finish the batch for scope {scope}"
                     );
                 }
+                unfinished = !finished;
                 outcome
             }
         };
@@ -454,9 +637,15 @@ impl TicketRouterService {
                 failure.error
             );
         }
+        if !outcome.failures.is_empty() || unfinished {
+            self.database
+                .release_router_claim(scope, &self.owner)
+                .await?;
+        }
         Ok(BatchProgress {
             applied: outcome.applied,
             failed: outcome.failures.len(),
+            partial: unfinished && outcome.failures.is_empty(),
         })
     }
 
@@ -1189,6 +1378,66 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_router_wake_runs_the_next_batch_without_the_interval() {
+        let db = Arc::new(queued().await);
+        let maker = Arc::new(SequenceMaker::new(vec![
+            Ok("{\"decisions\":[{\"action\":\"ignore\",\"event_ids\":[\"m1\"]}]}".to_string()),
+            Ok("{\"decisions\":[{\"action\":\"ignore\",\"event_ids\":[\"m2\"]}]}".to_string()),
+        ]));
+        let wake = crate::ticket::wake::TicketWake::new();
+        let router = Arc::new(
+            TicketRouterService::new(
+                db.clone(),
+                Arc::new(FakeOutbound),
+                maker.clone(),
+                10,
+                Duration::from_secs(3_600),
+            )
+            .with_wake(wake.clone()),
+        );
+        let running = tokio::spawn(router.run());
+
+        for _ in 0..100 {
+            if maker.calls() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(maker.calls(), 1, "the first queued batch must run");
+
+        let mut draft = TriggerDraft::new(
+            "m2",
+            "conv:1",
+            "chat:-100",
+            "telegram",
+            TriggerKind::Work,
+            20,
+        );
+        draft.human = true;
+        draft.addressed = true;
+        draft.text = Some("follow up".to_string());
+        db.save_trigger(&Trigger::new(draft).unwrap())
+            .await
+            .unwrap();
+        db.enqueue_router_event("chat:-100", "m2", 20)
+            .await
+            .unwrap();
+        wake.wake();
+
+        for _ in 0..100 {
+            if maker.calls() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            maker.calls(),
+            2,
+            "a wake must run the next batch before the one-hour interval"
+        );
+        running.abort();
+    }
     #[test]
     fn clean_json_keeps_only_the_object() {
         assert_eq!(

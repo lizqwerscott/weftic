@@ -6,7 +6,10 @@
 //! puts them back when it is not. Restarting the process un-claims whatever was
 //! in flight — at-least-once beats a silent loss.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use tokio::sync::Notify;
 
 use crate::llm::ChatMessage;
 use anyhow::Result;
@@ -23,21 +26,46 @@ pub const MAX_STEP_QUEUE: usize = 32;
 /// a chatty group keeps a worker running forever.
 pub const MAX_INJECTIONS_PER_TURN: usize = 10;
 
+/// One waker per session key, shared by every `SharedInbox` handle so a
+/// follow-up written by another task can wake the session that owns the queue.
+fn waker_for(session_key: &str) -> Arc<Notify> {
+    static WAKERS: OnceLock<Mutex<HashMap<String, Weak<Notify>>>> = OnceLock::new();
+    let mut wakers = WAKERS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("inbox waker registry mutex poisoned");
+    wakers.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(waker) = wakers.get(session_key).and_then(Weak::upgrade) {
+        return waker;
+    }
+    let waker = Arc::new(Notify::new());
+    wakers.insert(session_key.to_string(), Arc::downgrade(&waker));
+    waker
+}
+
 /// A session's queue, shared by the host that fills it and the turn that drains
 /// it.
 pub struct SharedInbox {
     database: Arc<Database>,
     session_key: String,
+    /// Wakes an idle `run_session` when a message may start a turn.
+    waker: Arc<Notify>,
     /// Rows this turn has claimed but not committed yet.
     held: Mutex<Vec<i64>>,
+    /// Durable source keys carried by the rows this turn claimed (for example,
+    /// `TicketInput` ids) so the caller can mark exactly what it saw.
+    held_keys: Mutex<Vec<String>>,
 }
 
 impl SharedInbox {
     pub fn new(database: Arc<Database>, session_key: impl Into<String>) -> Arc<Self> {
+        let session_key = session_key.into();
         Arc::new(Self {
             database,
-            session_key: session_key.into(),
+            waker: waker_for(&session_key),
+            session_key,
             held: Mutex::new(Vec::new()),
+            held_keys: Mutex::new(Vec::new()),
         })
     }
 
@@ -45,30 +73,71 @@ impl SharedInbox {
         &self.session_key
     }
 
-    /// A message that belongs to the turn already running.
+    /// Resolves when a message that may start a turn is queued by any handle
+    /// for this session. `inject` never fires it.
+    pub async fn notified(&self) {
+        self.waker.notified().await;
+    }
+
+    /// A message for the turn already running; when the session is idle it
+    /// starts the next turn.
     pub async fn steer(&self, body: impl Into<String>, event_id: Option<EventId>) -> Result<bool> {
-        self.queue(STEP, body.into(), event_id).await
+        self.queue(STEP, body.into(), event_id, None, true).await
     }
 
-    /// An asynchronous result (a finished job, a timer) for the running turn.
+    /// A steered message that stands for a durable row. The queue deduplicates
+    /// it by `key`, and the turn can later report exactly which keys it claimed.
+    pub async fn steer_keyed(
+        &self,
+        body: impl Into<String>,
+        key: impl Into<String>,
+    ) -> Result<bool> {
+        self.queue(STEP, body.into(), None, Some(key.into()), true)
+            .await
+    }
+
+    /// Context for the running or next turn. It never wakes an idle session;
+    /// the row stays parked until something else opens a turn.
     pub async fn inject(&self, body: impl Into<String>, event_id: Option<EventId>) -> Result<bool> {
-        self.queue(STEP, body.into(), event_id).await
+        self.queue(STEP, body.into(), event_id, None, false).await
     }
 
-    /// A message that starts the next turn.
+    /// A message that starts the next turn; it never joins the turn already in
+    /// flight.
     pub async fn followup(
         &self,
         body: impl Into<String>,
         event_id: Option<EventId>,
     ) -> Result<bool> {
-        self.queue(TURN, body.into(), event_id).await
+        self.queue(TURN, body.into(), event_id, None, true).await
     }
 
-    async fn queue(&self, target: &str, body: String, event_id: Option<EventId>) -> Result<bool> {
+    async fn queue(
+        &self,
+        target: &str,
+        body: String,
+        event_id: Option<EventId>,
+        source_key: Option<String>,
+        wake: bool,
+    ) -> Result<bool> {
         let now = crate::database::inbox::now_ms();
-        self.database
-            .enqueue_message(&self.session_key, target, &body, "message", event_id, now)
-            .await
+        let inserted = self
+            .database
+            .enqueue_message(
+                &self.session_key,
+                target,
+                &body,
+                "message",
+                event_id,
+                source_key.as_deref(),
+                wake,
+                now,
+            )
+            .await?;
+        if inserted && wake {
+            self.waker.notify_one();
+        }
+        Ok(inserted)
     }
 
     /// Take the step messages for the next model request.
@@ -76,7 +145,7 @@ impl SharedInbox {
         let now = crate::database::inbox::now_ms();
         let rows = self
             .database
-            .claim_messages(&self.session_key, STEP, MAX_STEP_QUEUE, now)
+            .claim_messages(&self.session_key, STEP, MAX_STEP_QUEUE, now, false)
             .await?;
         self.remember(&rows);
         Ok(rows
@@ -92,7 +161,7 @@ impl SharedInbox {
         for target in [TURN, STEP] {
             let rows = self
                 .database
-                .claim_messages(&self.session_key, target, 1, now)
+                .claim_messages(&self.session_key, target, 1, now, true)
                 .await?;
             if let Some(row) = rows.into_iter().next() {
                 self.remember(std::slice::from_ref(&row));
@@ -116,24 +185,44 @@ impl SharedInbox {
     /// The turn is written: forget what it claimed.
     pub async fn commit(&self) -> Result<()> {
         let ids = std::mem::take(&mut *self.held.lock().unwrap());
+        self.held_keys.lock().unwrap().clear();
         self.database.ack_messages(&ids).await
     }
 
     /// The turn did not finish: let the next one see the same messages.
     pub async fn restore(&self) -> Result<()> {
         let ids = std::mem::take(&mut *self.held.lock().unwrap());
+        self.held_keys.lock().unwrap().clear();
         self.database.restore_messages(&ids).await.map(|_| ())
     }
 
     /// Drop everything queued for this session (its worker is gone).
     pub async fn clear(&self) -> Result<usize> {
         self.held.lock().unwrap().clear();
+        self.held_keys.lock().unwrap().clear();
         self.database.clear_messages(&self.session_key).await
+    }
+
+    /// The durable source keys this turn actually claimed. Call before `commit`.
+    pub fn claimed_keys(&self) -> Vec<String> {
+        self.held_keys.lock().unwrap().clone()
+    }
+
+    /// Drop unclaimed queue rows that stand for inputs the caller is about to
+    /// render itself. Without this, a failed turn leaves a steer row behind and
+    /// the next turn sees the same input twice.
+    pub async fn discard_sources(&self, keys: impl IntoIterator<Item = String>) -> Result<usize> {
+        let keys: Vec<String> = keys.into_iter().collect();
+        self.database
+            .clear_messages_by_sources(&self.session_key, &keys)
+            .await
     }
 
     fn remember(&self, rows: &[crate::database::inbox::PendingMessage]) {
         let mut held = self.held.lock().unwrap();
         held.extend(rows.iter().map(|row| row.id));
+        let mut keys = self.held_keys.lock().unwrap();
+        keys.extend(rows.iter().filter_map(|row| row.source_key.clone()));
     }
 }
 #[cfg(test)]
@@ -199,11 +288,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_injected_message_does_not_wake_an_idle_session() {
+        let inbox = queue().await;
+        inbox.inject("日志", None).await.unwrap();
+        assert!(
+            inbox.take_one().await.unwrap().is_none(),
+            "an injection is context, not a wake-up"
+        );
+        assert_eq!(inbox.claim().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_steered_message_wakes_an_idle_session() {
+        let inbox = queue().await;
+        inbox.steer("插一句", None).await.unwrap();
+        let next = inbox.take_one().await.unwrap().expect("a steer wakes");
+        assert_eq!(next.content.texts(), vec!["插一句"]);
+    }
+
+    #[tokio::test]
+    async fn a_followup_from_another_handle_wakes_the_owner() {
+        let first = queue().await;
+        let second = SharedInbox::new(first.database.clone(), first.session_key().to_string());
+        let waiter = first.notified();
+        tokio::pin!(waiter);
+        second.followup("下一件事", None).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut waiter)
+            .await
+            .expect("a follow-up from another handle must wake the owner");
+    }
+
+    #[tokio::test]
     async fn clearing_a_session_drops_what_was_queued() {
         let inbox = queue().await;
         inbox.steer("插一句", None).await.unwrap();
         inbox.followup("下一件事", None).await.unwrap();
         assert_eq!(inbox.clear().await.unwrap(), 2);
+        assert!(inbox.claim().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_keyed_steer_reports_the_source_it_claimed() {
+        let inbox = queue().await;
+        assert!(inbox.steer_keyed("输入", "in1").await.unwrap());
+        assert!(
+            !inbox.steer_keyed("输入", "in1").await.unwrap(),
+            "the same durable source must queue once",
+        );
+        assert_eq!(inbox.claim().await.unwrap().len(), 1);
+        assert_eq!(inbox.claimed_keys(), vec!["in1".to_string()]);
+        inbox.commit().await.unwrap();
+        assert!(inbox.claimed_keys().is_empty());
+    }
+
+    #[tokio::test]
+    async fn discarding_sources_removes_only_unclaimed_rows() {
+        let inbox = queue().await;
+        inbox.steer_keyed("输入", "in1").await.unwrap();
+        assert_eq!(
+            inbox
+                .discard_sources(vec!["in1".to_string()])
+                .await
+                .unwrap(),
+            1,
+        );
         assert!(inbox.claim().await.unwrap().is_empty());
     }
 }

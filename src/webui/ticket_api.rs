@@ -55,12 +55,76 @@ pub struct WorkerParams {
     limit: Option<usize>,
 }
 
+pub async fn dead_outbox(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let rows = state
+        .db
+        .dead_outbound(50)
+        .await
+        .map_err(ApiError::internal)?;
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "conversation_id": row.conversation_id,
+                "kind": row.kind,
+                "text": row.text,
+                "path": row.path,
+                "report_ids": row.report_ids,
+                "question_ids": row.question_ids,
+                "attempts": row.attempts,
+                "last_error": row.last_error,
+                "dead_at": row.dead_at.map(iso),
+            })
+        })
+        .collect();
+    let total = state
+        .db
+        .dead_outbound_count()
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(
+        json!({ "count": items.len(), "total": total, "items": items }),
+    ))
+}
+
+pub async fn requeue_outbox(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let now = crate::event::Timestamp::now().as_millis();
+    let changed = state
+        .db
+        .requeue_dead_outbound(id, now)
+        .await
+        .map_err(ApiError::internal)?;
+    if !changed {
+        return Err(ApiError::not_found(format!("dead outbound {id} not found")));
+    }
+    Ok(Json(json!({ "requeued": id })))
+}
+
+pub async fn requeue_all_outbox(
+    State(state): State<AppState>,
+    Query(params): Query<TicketParams>,
+) -> Result<Json<Value>, ApiError> {
+    let now = crate::event::Timestamp::now().as_millis();
+    let limit = params.limit.unwrap_or(50).clamp(1, 500);
+    let requeued = state
+        .db
+        .requeue_dead_outbound_bulk(limit, now)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({ "requeued": requeued })))
+}
+
 pub async fn flow(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let db = &state.db;
     let counts = db
         .ticket_console_counts()
         .await
         .map_err(ApiError::internal)?;
+    let dead_outbound = db.dead_outbound_count().await.map_err(ApiError::internal)?;
     let conversations = db
         .ticket_conversations(FLOW_CONVERSATIONS)
         .await
@@ -92,6 +156,7 @@ pub async fn flow(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             "pending_reports": counts.pending_reports,
             "running_assignments": counts.running_assignments,
             "active_workers": counts.active_workers,
+            "dead_outbound": dead_outbound,
         },
         "channels": channels.iter().map(|(source, (conversations, open_tickets, pending))| json!({
             "source": source,

@@ -4,13 +4,22 @@
 //! rules decide whether the Ticket ends (`TicketService::end_for_report`).
 //! A Report never creates a TicketInput or writes a Thread.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use anyhow::{Result, bail};
 
 use crate::database::Database;
+use crate::database::questions::save_question;
 use crate::database::router_pending::enqueue_router_item;
+use crate::database::ticket_threads::load_trigger;
 use crate::database::ticket_workers::{end_assignment_in_conn, load_assignment, save_report};
 use crate::database::tickets::save_ticket_graph;
-use crate::ticket::{Deliverable, Report, ReportState, Ticket, TicketEnd, TicketService};
+use crate::ticket::{Deliverable, Question, Report, ReportState, Ticket, TicketEnd, TicketService};
+
+/// A plain `progress` report is visible at most once per this window.
+const PROGRESS_RELAY_INTERVAL_MS: i64 = 120_000;
+
+static REPORT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportSubmission {
@@ -43,53 +52,108 @@ impl Database {
         if report.id.is_empty() {
             bail!("report id must not be empty");
         }
-        self.write(move |conn| {
-            let tx = conn.transaction()?;
-            let assignment = load_assignment(&tx, &report.assignment_id)?.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "report {} names assignment {} which does not exist",
-                    report.id,
-                    report.assignment_id
-                )
-            })?;
-            if assignment.ticket_id != report.ticket_id {
-                bail!(
-                    "report {} names ticket {}, but assignment {} belongs to ticket {}",
-                    report.id,
-                    report.ticket_id,
-                    report.assignment_id,
-                    assignment.ticket_id
-                );
+        let progress_due = if report.state == ReportState::Progress {
+            match self.last_progress_at(&report.ticket_id).await? {
+                Some(last) => now.saturating_sub(last) >= PROGRESS_RELAY_INTERVAL_MS,
+                None => true,
             }
-            let mut ticket = crate::database::tickets::load_ticket(&tx, &report.ticket_id)?
-                .ok_or_else(|| {
+        } else {
+            false
+        };
+        let visible = report.should_relay() || progress_due;
+        let submission = self
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                let assignment = load_assignment(&tx, &report.assignment_id)?.ok_or_else(|| {
                     anyhow::anyhow!(
-                        "report {} names ticket {} which does not exist",
+                        "report {} names assignment {} which does not exist",
                         report.id,
-                        report.ticket_id
+                        report.assignment_id
                     )
                 })?;
-            require_artifacts(&ticket, &report)?;
-            let ended = TicketService::end_for_report(&mut ticket, &report, now)?;
-            if ended.is_some() {
-                save_ticket_graph(&tx, &ticket)?;
-            }
-            save_report(&tx, &report)?;
-            if ended.is_some() {
-                end_assignment_in_conn(&tx, &report.assignment_id, "ticket_ended", now)?;
-            }
-            // Visible reports wait for the Router in the same transaction, so a
-            // crash cannot leave a Report that nobody will ever relay.
-            if report.should_relay() {
-                enqueue_router_item(&tx, &ticket.scope, "report", &report.id, now)?;
-            }
-            tx.commit()?;
-            Ok(ReportSubmission {
-                report,
-                ticket_ended: ended,
+                if assignment.ticket_id != report.ticket_id {
+                    bail!(
+                        "report {} names ticket {}, but assignment {} belongs to ticket {}",
+                        report.id,
+                        report.ticket_id,
+                        report.assignment_id,
+                        assignment.ticket_id
+                    );
+                }
+                let mut ticket = crate::database::tickets::load_ticket(&tx, &report.ticket_id)?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "report {} names ticket {} which does not exist",
+                            report.id,
+                            report.ticket_id
+                        )
+                    })?;
+                require_artifacts(&ticket, &report)?;
+                let ended = TicketService::end_for_report(&mut ticket, &report, now)?;
+                if ended.is_some() {
+                    save_ticket_graph(&tx, &ticket)?;
+                }
+                save_report(&tx, &report)?;
+                if matches!(report.state, ReportState::Waiting | ReportState::Blocked)
+                    && report
+                        .question
+                        .as_deref()
+                        .is_some_and(|question| !question.trim().is_empty())
+                {
+                    let trigger = match report.trigger_id.as_deref() {
+                        Some(trigger_id) => load_trigger(&tx, trigger_id)?,
+                        None => None,
+                    };
+                    let conversation_id = trigger
+                        .as_ref()
+                        .map(|trigger| trigger.conversation_id.clone())
+                        .or_else(|| {
+                            ticket
+                                .origin_target()
+                                .map(|target| target.conversation_id.clone())
+                        })
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "report {} asks a question but its ticket has no conversation",
+                                report.id
+                            )
+                        })?;
+                    let thread_id = trigger
+                        .as_ref()
+                        .and_then(|trigger| trigger.thread_id.clone())
+                        .or_else(|| ticket.origin_thread_id.clone());
+                    let question = Question::worker(
+                        format!("q:{}", report.id),
+                        ticket.scope.clone(),
+                        conversation_id,
+                        thread_id,
+                        report.ticket_id.clone(),
+                        report.assignment_id.clone(),
+                        report.id.clone(),
+                        report.question.clone().unwrap_or_default(),
+                        now,
+                    )?;
+                    save_question(&tx, &question)?;
+                }
+                if ended.is_some() {
+                    end_assignment_in_conn(&tx, &report.assignment_id, "ticket_ended", now)?;
+                }
+                // Visible reports wait for the Router in the same transaction, so a
+                // crash cannot leave a Report that nobody will ever relay.
+                if visible {
+                    enqueue_router_item(&tx, &ticket.scope, "report", &report.id, now)?;
+                }
+                tx.commit()?;
+                Ok(ReportSubmission {
+                    report,
+                    ticket_ended: ended,
+                })
             })
-        })
-        .await
+            .await?;
+        if visible {
+            crate::ticket::wake::wake_router();
+        }
+        Ok(submission)
     }
 
     /// Submit a Report from the Worker session that owns an active
@@ -123,8 +187,9 @@ impl Database {
                     assignment.ticket_id
                 )
             })?;
+        let seq = REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut report = Report::new(
-            format!("report:{}:{now}", assignment.id),
+            format!("report:{}:{now}:{seq}", assignment.id),
             ticket.id.clone(),
             assignment.id.clone(),
             state,
@@ -257,20 +322,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_silent_progress_report_does_not_wake_the_router() {
+    async fn progress_is_relayed_at_most_once_per_window() {
         let (db, assignment) = fixture().await;
         db.submit_report(
-            Report::new("r1", "t1", assignment, ReportState::Progress, "working", 40),
+            Report::new(
+                "r1",
+                "t1",
+                assignment.clone(),
+                ReportState::Progress,
+                "working",
+                40,
+            ),
             41,
         )
         .await
         .unwrap();
+        assert_eq!(
+            db.pending_router_batch("chat:1", 10)
+                .await
+                .unwrap()
+                .report_ids(),
+            vec!["r1"]
+        );
+        db.mark_report_relayed("r1", "m1", 50).await.unwrap();
+        db.resolve_router_report("chat:1", "r1").await.unwrap();
 
+        db.submit_report(
+            Report::new(
+                "r2",
+                "t1",
+                assignment.clone(),
+                ReportState::Progress,
+                "still working",
+                60,
+            ),
+            61,
+        )
+        .await
+        .unwrap();
         assert!(
             db.pending_router_batch("chat:1", 10)
                 .await
                 .unwrap()
                 .is_empty()
+        );
+
+        db.submit_report(
+            Report::new(
+                "r3",
+                "t1",
+                assignment,
+                ReportState::Progress,
+                "progress again",
+                200_000,
+            ),
+            200_001,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.pending_router_batch("chat:1", 10)
+                .await
+                .unwrap()
+                .report_ids(),
+            vec!["r3"]
         );
     }
 
@@ -289,7 +404,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(id, "report:a1:50");
+        assert!(id.starts_with("report:a1:50"));
         assert!(db.load_ticket("t1").await.unwrap().unwrap().is_ended());
         assert!(db.load_report(&id).await.unwrap().is_some());
     }
@@ -400,6 +515,38 @@ mod tests {
             error.to_string(),
             "session agent:main:worker:missing is not a ticket worker"
         );
+    }
+
+    #[tokio::test]
+    async fn a_waiting_report_carries_its_question_and_wakes_the_router() {
+        let (db, _) = fixture().await;
+        let id = db
+            .report_from_session(
+                "agent:worker:1",
+                ReportState::Waiting,
+                "I need the reference image",
+                Some("  which image should I use?  "),
+                None,
+                "{}",
+                50,
+            )
+            .await
+            .unwrap();
+        let report = db.load_report(&id).await.unwrap().unwrap();
+        assert_eq!(report.state, ReportState::Waiting);
+        assert_eq!(
+            report.question.as_deref(),
+            Some("  which image should I use?  ")
+        );
+        assert!(report.should_relay());
+        let question = db
+            .open_question_for_report(&id)
+            .await
+            .unwrap()
+            .expect("a waiting report must open a question");
+        assert_eq!(question.id, format!("q:{id}"));
+        assert_eq!(question.text.trim(), "which image should I use?");
+        assert_eq!(question.conversation_id, "c-1");
     }
 
     #[tokio::test]

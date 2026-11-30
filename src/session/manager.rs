@@ -16,6 +16,7 @@ use crate::clock::Clock;
 use crate::command;
 use crate::context;
 use crate::database::Database;
+use crate::database::bursts::{BurstAppend, BurstSettings};
 use crate::database::events::{AppendOutcome, StoredEvent};
 use crate::event::{Event, EventId, EventOrigin, Timestamp};
 use crate::identity::ObservedIdentity;
@@ -26,6 +27,7 @@ use crate::projection::{self, InlineMedia, Projected, Roster};
 use crate::scope::ScopeChoice;
 use crate::session::Session;
 use crate::session::history::{SessionTurn, TurnStatus};
+use crate::session::inbox::SharedInbox;
 use crate::session::resolver::SessionResolver;
 use crate::thread::{ChatDescriptor, ChatId};
 use crate::workspace::{Room, WorkspaceResolver};
@@ -111,6 +113,9 @@ pub struct SessionManager {
     downloads: Option<Arc<crate::media::download::MediaDownloads>>,
     /// Names that count as an address when they open a group message.
     bot_names: Vec<String>,
+    /// When set, short runs of messages from one sender are grouped before
+    /// routing. `None` keeps the old one-event-at-a-time path.
+    burst: Option<BurstSettings>,
 }
 
 impl SessionManager {
@@ -137,6 +142,7 @@ impl SessionManager {
             ticket_mode: false,
             downloads: None,
             bot_names: Vec::new(),
+            burst: None,
         }
     }
 
@@ -162,6 +168,13 @@ impl SessionManager {
     /// reach the envelope (for example a QQ bot with no bot identity).
     pub fn with_bot_names(mut self, names: Vec<String>) -> Self {
         self.bot_names = names;
+        self
+    }
+
+    /// Group short runs of messages from one sender before ingest. The service
+    /// that seals and flushes them is started separately by main.
+    pub fn with_burst(mut self, settings: BurstSettings) -> Self {
+        self.burst = Some(settings);
         self
     }
 
@@ -276,19 +289,45 @@ impl SessionManager {
                 // tables alone. A failure here is logged, not fatal: the event
                 // itself is already durable.
                 let addressed = self.resolver.addressed(&stored.event, &self.bot_names);
-                if self.ticket_mode
-                    && let Err(error) = self
-                        .database
-                        .record_ingested_event(
-                            &stored.event,
-                            event_id,
-                            &scope,
-                            addressed,
-                            admission != Admission::Denied,
-                        )
-                        .await
-                {
-                    warn!(target: "ticket", "recording the event in the ticket model failed: {error:#}");
+                if self.ticket_mode {
+                    let mut buffered = false;
+                    if let Some(settings) = &self.burst {
+                        match self
+                            .database
+                            .append_to_burst(
+                                &stored.event,
+                                event_id,
+                                &scope,
+                                addressed,
+                                settings,
+                                Timestamp::now().as_millis(),
+                            )
+                            .await
+                        {
+                            Ok(BurstAppend::Buffered { burst_id }) => {
+                                buffered = true;
+                                tracing::debug!(target: "ticket_burst", "event {event_id:?} joined {burst_id}");
+                            }
+                            Ok(BurstAppend::NotBurstable) => {}
+                            Err(error) => {
+                                warn!(target: "ticket_burst", "burst grouping failed; ingesting event immediately: {error:#}");
+                            }
+                        }
+                    }
+                    if !buffered
+                        && let Err(error) = self
+                            .database
+                            .record_ingested_event(
+                                &stored.event,
+                                event_id,
+                                &scope,
+                                addressed,
+                                admission != Admission::Denied,
+                            )
+                            .await
+                    {
+                        warn!(target: "ticket", "recording the event in the ticket model failed: {error:#}");
+                    }
                 }
 
                 // Record and start fetching attachments before anyone routes
@@ -835,17 +874,29 @@ async fn run_session(
 ) {
     // Finished jobs are reported on a session-private bus; a notice opens a
     // turn of its own, so a long command never holds the model in one step.
-    let mut events = crate::jobs::global().subscribe();
+    let mut notices = crate::jobs::global().subscribe();
     let session_key = session.key().as_str().to_owned();
+    let inbox = SharedInbox::new(database.clone(), session_key.clone());
     let mut subscribed = true;
+    let mut rx_open = true;
 
     loop {
+        if !rx_open && !subscribed {
+            break;
+        }
+        // A follow-up or a steer may have been queued by another handle while
+        // this loop waited for the mpsc channel; run it before blocking again.
+        drain_inbox_turns(&engine, &mut session, &inbox, &database).await;
         let input = tokio::select! {
-            maybe = rx.recv() => match maybe {
+            _ = inbox.notified() => continue,
+            maybe = rx.recv(), if rx_open => match maybe {
                 Some(input) => input,
-                None => break,
+                None => {
+                    rx_open = false;
+                    continue;
+                }
             },
-            event = events.recv(), if subscribed => match event {
+            event = notices.recv(), if subscribed => match event {
                 Ok(event) if event.session_key == session_key => {
                     SessionInput::Notice { text: event.text }
                 }
@@ -933,46 +984,231 @@ async fn run_session(
                     })
                     .unwrap_or_else(Timestamp::now);
 
-                match engine
-                    .run_turn(
+                let turn_result = {
+                    let turn = engine.run_turn_with_inbox(
                         &session,
                         message,
                         carrier,
                         Some(source_event_id),
                         &sink,
                         now,
-                    )
-                    .await
-                {
+                        Some(&inbox),
+                    );
+                    tokio::pin!(turn);
+                    loop {
+                        tokio::select! {
+                            result = &mut turn => break result,
+                            maybe = rx.recv(), if rx_open => match maybe {
+                                Some(SessionInput::Turn {
+                                    events,
+                                    roster,
+                                    reply,
+                                    ..
+                                }) => {
+                                    if let Some((text, id)) =
+                                        project_for_steer(&events, &roster, &clock)
+                                        && let Err(error) =
+                                            inbox.steer(text, Some(id)).await
+                                    {
+                                        tracing::warn!(
+                                            target: "inbox",
+                                            "steering into {} failed: {error:#}",
+                                            session.key().as_str()
+                                        );
+                                    }
+                                    let _ = reply.send(Ok(()));
+                                }
+                                Some(SessionInput::Notice { text }) => {
+                                    if let Err(error) = inbox.inject(text, None).await {
+                                        tracing::warn!(
+                                            target: "inbox",
+                                            "injecting into {} failed: {error:#}",
+                                            session.key().as_str()
+                                        );
+                                    }
+                                }
+                                None => rx_open = false,
+                            },
+                            event = notices.recv(), if subscribed => match event {
+                                Ok(event) if event.session_key == session_key => {
+                                    if let Err(error) = inbox.inject(event.text, None).await {
+                                        tracing::warn!(
+                                            target: "inbox",
+                                            "injecting a job notice into {} failed: {error:#}",
+                                            session.key().as_str()
+                                        );
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    subscribed = false;
+                                }
+                            }
+                        }
+                    }
+                };
+
+                let outcome = match &turn_result {
+                    Ok(turn) => match turn.status() {
+                        TurnStatus::Failed(err) => Err(anyhow::Error::new(err.clone())),
+                        _ => Ok(()),
+                    },
+                    Err(error) => Err(anyhow!("{error}")),
+                };
+                let failed_turn = outcome.is_err();
+                match turn_result {
                     Ok(turn) => {
-                        let outcome = match turn.status() {
-                            TurnStatus::Failed(err) => Err(anyhow::Error::new(err.clone())),
-                            _ => Ok(()),
-                        };
-
                         persist_turn(&database, &mut session, turn).await;
-
+                        if failed_turn {
+                            let _ = inbox.restore().await;
+                        } else if let Err(error) = inbox.commit().await {
+                            tracing::warn!(
+                                target: "inbox",
+                                "forgetting delivered messages for {} failed: {error:#}",
+                                session.key().as_str()
+                            );
+                        }
                         let _ = reply.send(outcome);
                     }
-                    Err(error) => {
-                        let _ = reply.send(Err(anyhow::Error::new(error)));
+                    Err(_) => {
+                        let _ = inbox.restore().await;
+                        let _ = reply.send(outcome);
                     }
+                }
+                if !failed_turn {
+                    drain_inbox_turns(&engine, &mut session, &inbox, &database).await;
                 }
             }
             SessionInput::Notice { text } => {
                 let now = Timestamp::now();
                 let sink: Arc<dyn OutputSink> = Arc::new(crate::output::NullSink);
                 match engine
-                    .run_turn(&session, ChatMessage::user(text), None, None, &sink, now)
+                    .run_turn_with_inbox(
+                        &session,
+                        ChatMessage::user(text),
+                        None,
+                        None,
+                        &sink,
+                        now,
+                        Some(&inbox),
+                    )
                     .await
                 {
-                    Ok(turn) => persist_turn(&database, &mut session, turn).await,
-                    Err(error) => tracing::warn!(
-                        target: "jobs",
-                        "notice turn for `{}` failed: {error:#}",
-                        session.key().as_str()
-                    ),
+                    Ok(turn) => {
+                        let failed = matches!(turn.status(), TurnStatus::Failed(_));
+                        persist_turn(&database, &mut session, turn).await;
+                        if failed {
+                            let _ = inbox.restore().await;
+                        } else {
+                            if let Err(error) = inbox.commit().await {
+                                tracing::warn!(
+                                    target: "inbox",
+                                    "forgetting delivered messages for {} failed: {error:#}",
+                                    session.key().as_str()
+                                );
+                            }
+                            drain_inbox_turns(&engine, &mut session, &inbox, &database).await;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = inbox.restore().await;
+                        tracing::warn!(
+                            target: "jobs",
+                            "notice turn for {} failed: {error:#}",
+                            session.key().as_str()
+                        );
+                    }
                 }
+            }
+        }
+    }
+}
+
+/// Project one inbound batch for steering: no media wait and no preview sink.
+/// The live turn is already running; the message joins its next step.
+fn project_for_steer(
+    events: &[StoredEvent],
+    roster: &Roster,
+    clock: &Clock,
+) -> Option<(String, EventId)> {
+    let Projected {
+        message,
+        source_event_id,
+    } = projection::project_with(events, roster, None, clock);
+    let source_event_id = source_event_id?;
+    let mut text = message.content.texts().join("\n");
+    if text.trim().is_empty() {
+        // An image-only message has no projected text; keep the media handle so
+        // the running turn (or its next step) can still read it.
+        text = events
+            .iter()
+            .map(|stored| projection::event_text(&stored.event))
+            .filter(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some((text, source_event_id))
+}
+
+/// Run queued follow-ups and steered messages after a turn. take_one only
+/// claims rows that may wake the session, so an injected row stays parked.
+async fn drain_inbox_turns(
+    engine: &AgentEngine,
+    session: &mut Session,
+    inbox: &SharedInbox,
+    database: &Database,
+) {
+    loop {
+        let message = match inbox.take_one().await {
+            Ok(Some(message)) => message,
+            Ok(None) => break,
+            Err(error) => {
+                tracing::warn!(
+                    target: "inbox",
+                    "taking the next queued message for {} failed: {error:#}",
+                    session.key().as_str()
+                );
+                break;
+            }
+        };
+        let now = Timestamp::now();
+        let sink: Arc<dyn OutputSink> = Arc::new(crate::output::NullSink);
+        match engine
+            .run_turn_with_inbox(session, message, None, None, &sink, now, Some(inbox))
+            .await
+        {
+            Ok(turn) => {
+                let failed = matches!(turn.status(), TurnStatus::Failed(_));
+                persist_turn(database, session, turn).await;
+                if failed {
+                    let _ = inbox.restore().await;
+                    tracing::warn!(
+                        target: "inbox",
+                        "a queued turn for {} failed; restoring its messages",
+                        session.key().as_str()
+                    );
+                    break;
+                }
+                if let Err(error) = inbox.commit().await {
+                    tracing::warn!(
+                        target: "inbox",
+                        "forgetting delivered messages for {} failed: {error:#}",
+                        session.key().as_str()
+                    );
+                }
+            }
+            Err(error) => {
+                let _ = inbox.restore().await;
+                tracing::warn!(
+                    target: "inbox",
+                    "a queued turn for {} failed: {error:#}",
+                    session.key().as_str()
+                );
+                break;
             }
         }
     }

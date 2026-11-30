@@ -4,6 +4,8 @@
 //! running Assignment is orphaned. It is ended with `worker_lost`; the Worker
 //! stays active and can take new work.
 
+use std::collections::BTreeSet;
+
 use anyhow::Result;
 
 use crate::database::Database;
@@ -12,14 +14,22 @@ use crate::database::ticket_workers::{load_worker, save_assignment, save_worker}
 impl Database {
     /// End every pending/running Assignment. Returns how many were ended.
     pub async fn recover_orphaned_assignments(&self, now: i64) -> Result<usize> {
-        self.write(move |conn| {
-            let tx = conn.transaction()?;
+        let (ended, ticket_ids) = self
+            .write(move |conn| {
+                let tx = conn.transaction()?;
             let ids = {
                 let mut stmt = tx.prepare(
                     "SELECT id FROM assignments WHERE state IN ('pending', 'running') ORDER BY created_at, id",
                 )?;
                 let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let ticket_ids = {
+                let mut stmt = tx.prepare(
+                    "SELECT DISTINCT ticket_id FROM assignments WHERE state IN ('pending', 'running')",
+                )?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<BTreeSet<_>>>()?
             };
             let mut ended = 0;
             for id in ids {
@@ -33,9 +43,75 @@ impl Database {
                 ended += 1;
             }
             tx.commit()?;
-            Ok(ended)
+            Ok((ended, ticket_ids))
         })
-        .await
+        .await?;
+        // The inputs the lost Assignment had not delivered are still in
+        // `ticket_inputs`. Re-create one Assignment per affected Ticket so they
+        // are not stranded until a human sends another message.
+        for ticket_id in ticket_ids {
+            if !self.undelivered_inputs(&ticket_id).await?.is_empty() {
+                self.ensure_ticket_assignment(&ticket_id, now).await?;
+            }
+        }
+        Ok(ended)
+    }
+
+    /// End Assignments whose lease expired without a heartbeat, then give
+    /// their undelivered inputs a fresh Assignment. This is the periodic
+    /// counterpart to startup recovery: a crashed worker no longer strands
+    /// inputs until the next gateway restart.
+    pub async fn recover_expired_assignments(&self, now: i64) -> Result<usize> {
+        let (ended, ticket_ids) = self
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                let candidates = {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, ticket_id FROM assignments
+                          WHERE state IN ('pending', 'running')
+                            AND lease_until IS NOT NULL
+                            AND lease_until <= ?1
+                          ORDER BY created_at, id",
+                    )?;
+                    let rows = stmt.query_map([now], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                let mut ended = 0;
+                let mut ticket_ids = BTreeSet::new();
+                for (id, ticket_id) in candidates {
+                    let changed = tx.execute(
+                        "UPDATE assignments
+                            SET lease_until = NULL, lease_owner = NULL
+                          WHERE id = ?1
+                            AND lease_until IS NOT NULL
+                            AND lease_until <= ?2",
+                        rusqlite::params![&id, now],
+                    )?;
+                    if changed == 0 {
+                        continue;
+                    }
+                    let assignment = crate::database::ticket_workers::load_assignment(&tx, &id)?
+                        .expect("selected assignment exists");
+                    let mut worker =
+                        load_worker(&tx, &assignment.worker_id)?.expect("assignment has a worker");
+                    let lost = worker.end_assignment(&id, "lease_expired", now)?;
+                    save_worker(&tx, &worker)?;
+                    save_assignment(&tx, &lost)?;
+                    ticket_ids.insert(ticket_id);
+                    ended += 1;
+                }
+                tx.commit()?;
+                Ok((ended, ticket_ids))
+            })
+            .await?;
+        for ticket_id in ticket_ids {
+            if !self.undelivered_inputs(&ticket_id).await?.is_empty() {
+                self.ensure_ticket_assignment(&ticket_id, now).await?;
+            }
+        }
+        Ok(ended)
     }
 }
 
@@ -116,9 +192,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_redelivers_inputs_that_were_not_delivered() {
+        use crate::ticket::TicketInput;
+
+        let (db, _) = worker_with_assignment().await;
+        db.save_ticket_input(&TicketInput::trigger("in1", "t1", "tr1", "f1", "do it", 5).unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(db.recover_orphaned_assignments(10).await.unwrap(), 1);
+
+        let ready = db.assignments_ready_for_turn(10).await.unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].ticket_id, "t1");
+        assert_ne!(ready[0].id, "a1");
+    }
+
+    #[tokio::test]
     async fn recovery_is_a_no_op_when_nothing_is_active() {
         let (db, _) = worker_with_assignment().await;
         db.recover_orphaned_assignments(10).await.unwrap();
         assert_eq!(db.recover_orphaned_assignments(20).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_expired_lease_is_recovered_without_a_restart() {
+        use crate::ticket::TicketInput;
+
+        let (db, _) = worker_with_assignment().await;
+        db.save_ticket_input(&TicketInput::trigger("in1", "t1", "tr1", "f1", "do it", 5).unwrap())
+            .await
+            .unwrap();
+
+        let claimed = db.claim_assignments(10, "p1", 20, 100).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, "a1");
+
+        assert_eq!(db.recover_expired_assignments(101).await.unwrap(), 1);
+        let old = db.load_assignment("a1").await.unwrap().unwrap();
+        assert_eq!(old.state, AssignmentState::Ended);
+        assert_eq!(old.ended_reason.as_deref(), Some("lease_expired"));
+
+        let ready = db.assignments_ready_for_turn(10).await.unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_ne!(ready[0].id, "a1");
     }
 }

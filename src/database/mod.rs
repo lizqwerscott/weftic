@@ -7,6 +7,7 @@ use rusqlite::Connection;
 
 pub mod access;
 pub mod admin;
+pub mod bursts;
 pub mod call_metrics;
 pub mod chats;
 pub mod crons;
@@ -21,6 +22,8 @@ pub mod media_files;
 pub mod memory;
 pub mod outbound_outbox;
 pub mod persons;
+pub mod prune;
+pub mod questions;
 pub mod quotes;
 pub mod replies;
 pub mod route_decisions;
@@ -111,7 +114,9 @@ impl Database {
         database.init_threads_schema().await?;
         database.init_ticket_schema().await?;
         database.init_ticket_thread_schema().await?;
+        database.init_burst_schema().await?;
         database.init_ticket_input_schema().await?;
+        database.init_question_schema().await?;
         database.init_ticket_worker_schema().await?;
         database.init_ticket_cron_schema().await?;
         database.init_route_decision_schema().await?;

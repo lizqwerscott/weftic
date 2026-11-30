@@ -114,6 +114,9 @@ character_path = "./characters/default.md"
 router_interval_secs = 1
 # How often the Worker scheduler looks for deliverable Assignments.
 worker_interval_secs = 1
+# Outer deadline for one Worker delivery, including triage and the work turn.
+# A stuck model/tool call is abandoned and reported as a failed turn.
+worker_turn_timeout_secs = 1800
 # Upper bound on one Router batch.
 batch_limit = 20
 # Prompt template under prompts/ for task workers (no character, no message).
@@ -122,6 +125,25 @@ worker_template = "worker_task"
 # The platform bot username always works; add names the platform does not
 # expose (for example a QQ bot or a Chinese character name).
 bot_names = []
+
+[ticket.burst]
+# A short run of messages from one sender in one conversation/topic is held
+# briefly and routed as one input. This is transport grouping, not routing.
+# Off means every event is ingested immediately.
+enabled = true
+# How often sealed bursts are flushed, in milliseconds.
+tick_ms = 250
+# How many due bursts one tick may flush.
+batch_limit = 20
+# Idle time after the last text message before the burst seals.
+text_settle_ms = 8000
+# Idle time after the last message containing media.
+media_settle_ms = 15000
+# A burst also has a hard lifetime even if messages keep arriving.
+text_hard_cap_ms = 30000
+media_hard_cap_ms = 60000
+# Reaching this many events seals the burst and starts a new one.
+max_events = 50
 
 [ticket.cron]
 # The host ticker that fires the jobs the Router stores with the cron tool.

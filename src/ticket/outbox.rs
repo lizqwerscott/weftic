@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Result, anyhow};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::database::Database;
 use crate::database::outbound_outbox::{DeliveryDraft, DeliveryKind, QueuedDelivery};
@@ -37,7 +37,7 @@ pub enum FailureKind {
 
 impl FailureKind {
     /// First retry delay, and the cap for later attempts.
-    fn backoff(self, attempts: i64) -> i64 {
+    pub(crate) fn backoff(self, attempts: i64) -> i64 {
         let attempt = attempts.clamp(1, 8) as u32;
         let seconds: i64 = match self {
             Self::NoPermission => 300,
@@ -75,12 +75,15 @@ pub enum Delivery {
 }
 
 /// Queue a reply the channel refused, so the Router service retries it.
+#[allow(clippy::too_many_arguments)]
 pub async fn queue(
     database: &Database,
     conversation_id: &str,
     thread_id: Option<&str>,
     delivery: &Delivery,
     report_ids: &[String],
+    question_ids: &[String],
+    idempotency_key: Option<&str>,
     now: i64,
     error: &anyhow::Error,
 ) -> Result<()> {
@@ -106,6 +109,8 @@ pub async fn queue(
             path,
             caption,
             report_ids,
+            question_ids,
+            idempotency_key,
             attempts: 0,
             next_attempt_at: now.saturating_add(delay),
             last_error: Some(&last_error),
@@ -153,12 +158,15 @@ pub async fn flush(
                 };
                 if expired {
                     database.mark_outbound_dead(row.id, &text, now).await?;
-                    warn!(
+                    error!(
                         target: "outbound",
-                        "dropping the queued {} delivery to {} after {} attempt(s): {text}",
+                        "parking queued {} delivery {} to {} as dead after {} attempt(s); reports [{}], questions [{}]: {text}",
                         row.kind.as_str(),
+                        row.id,
                         row.conversation_id,
-                        row.attempts + 1
+                        row.attempts + 1,
+                        row.report_ids.join(", "),
+                        row.question_ids.join(", ")
                     );
                 } else {
                     let delay = kind.backoff(row.attempts + 1);
@@ -220,7 +228,18 @@ async fn attempt(
             .mark_report_relayed(report_id, &sent.id, now)
             .await?;
     }
-    database.mark_outbound_sent(row.id).await?;
+    for question_id in &row.question_ids {
+        if !database
+            .mark_question_asked(question_id, &reference_id)
+            .await?
+        {
+            warn!(
+                target: "outbound",
+                "question {question_id} was no longer open when its message was retried"
+            );
+        }
+    }
+    database.mark_outbound_sent(row.id, now).await?;
     info!(
         target: "outbound",
         "queued {} delivery to {} delivered after {} retry(ies)",
@@ -309,6 +328,8 @@ mod tests {
             None,
             &Delivery::Text("画好了。".to_string()),
             &[],
+            &[],
+            None,
             1_000,
             &error,
         )
@@ -337,6 +358,8 @@ mod tests {
             None,
             &Delivery::Text("hi".to_string()),
             &[],
+            &[],
+            None,
             1_000,
             &error,
         )
@@ -364,6 +387,8 @@ mod tests {
             None,
             &Delivery::Text("hi".to_string()),
             &[],
+            &[],
+            None,
             1_000,
             &error,
         )
@@ -389,6 +414,8 @@ mod tests {
             None,
             &Delivery::Text("画好了。".to_string()),
             &[],
+            &[],
+            None,
             1_000,
             &error,
         )
@@ -422,6 +449,8 @@ mod tests {
             None,
             &Delivery::Text("画好了。".to_string()),
             &[],
+            &[],
+            None,
             1_000,
             &error,
         )

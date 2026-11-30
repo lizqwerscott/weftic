@@ -19,6 +19,10 @@ use crate::tools::message::MessageTool;
 
 const TRANSCRIPT_SCHEMA_VERSION: i64 = 1;
 
+/// How many recent turns a session replays into its prompt. Older turns stay
+/// in SQLite for audit/pruning; they are not sent to the model on every turn.
+const MAX_REPLAYED_TURNS: i64 = 50;
+
 /// One step read back from the table, before it is deserialized.
 struct StoredStep {
     turn_idx: i64,
@@ -141,9 +145,12 @@ impl Database {
                     "SELECT turn_idx, content, source_event_id
                      FROM messages
                      WHERE session_key = ?1
+                       AND turn_idx > COALESCE(
+                           (SELECT MAX(turn_idx) FROM messages WHERE session_key = ?1), 0
+                       ) - ?2
                      ORDER BY turn_idx, step_idx, id",
                 )?;
-                let rows = stmt.query_map(params![query_key], |row| {
+                let rows = stmt.query_map(params![query_key, MAX_REPLAYED_TURNS], |row| {
                     Ok(StoredStep {
                         turn_idx: row.get(0)?,
                         content: row.get(1)?,

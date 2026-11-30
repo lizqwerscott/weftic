@@ -74,52 +74,115 @@ impl Database {
                   ORDER BY enqueued_at, item_id
                   LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![scope, limit], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            let mut events = Vec::new();
-            let mut reports = Vec::new();
-            for row in rows {
-                let (kind, item_id) = row?;
-                match kind.as_str() {
-                    "event" => {
-                        let trigger = load_trigger(conn, &item_id)?.ok_or_else(|| {
-                            anyhow::anyhow!("router pending event {item_id} does not exist")
-                        })?;
-                        if trigger.scope != scope {
-                            bail!(
-                                "router pending event {item_id} belongs to scope {}, not {scope}",
-                                trigger.scope
-                            );
-                        }
-                        events.push(trigger);
-                    }
-                    "report" => {
-                        let report = load_report(conn, &item_id)?.ok_or_else(|| {
-                            anyhow::anyhow!("router pending report {item_id} does not exist")
-                        })?;
-                        let ticket = load_ticket(conn, &report.ticket_id)?.ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "router pending report {item_id} names missing ticket {}",
-                                report.ticket_id
-                            )
-                        })?;
-                        if ticket.scope != scope {
-                            bail!(
-                                "router pending report {item_id} belongs to scope {}, not {scope}",
-                                ticket.scope
-                            );
-                        }
-                        reports.push(report);
-                    }
-                    other => bail!("router pending item {item_id} has unknown kind {other}"),
+            let rows = stmt
+                .query_map(params![scope, limit], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let (batch, _) = load_router_batch(conn, &scope, rows)?;
+            Ok(batch)
+        })
+        .await
+    }
+
+    /// Claim at most `limit` unleased items for one scope and load them. The
+    /// lease is committed with the loaded batch, so a second Router cannot see
+    /// the same rows. A failed batch must release the lease; otherwise it
+    /// expires on its own.
+    pub async fn claim_router_batch(
+        &self,
+        scope: &str,
+        limit: usize,
+        owner: &str,
+        now: i64,
+        lease_until: i64,
+    ) -> Result<RouterBatch> {
+        let scope = scope.to_string();
+        let owner = owner.to_string();
+        self.write(move |conn| {
+            let tx = conn.transaction()?;
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let rows = {
+                let mut stmt = tx.prepare(
+                    "SELECT kind, item_id FROM router_pending
+                      WHERE scope = ?1
+                        AND (lease_until IS NULL OR lease_until <= ?2)
+                      ORDER BY enqueued_at, item_id
+                      LIMIT ?3",
+                )?;
+                stmt.query_map(params![scope, now, limit], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (kind, item_id) in &rows {
+                let changed = tx.execute(
+                    "UPDATE router_pending
+                        SET lease_until = ?1, lease_owner = ?2
+                      WHERE scope = ?3 AND kind = ?4 AND item_id = ?5
+                        AND (lease_until IS NULL OR lease_until <= ?6)",
+                    params![lease_until, owner, scope, kind, item_id, now],
+                )?;
+                if changed == 0 {
+                    bail!("router item {item_id} was claimed by another worker");
                 }
             }
-            Ok(RouterBatch {
-                scope,
-                events,
-                reports,
-            })
+            let (batch, bad) = load_router_batch(&tx, &scope, rows)?;
+            for item in bad {
+                tracing::warn!(
+                    target: "ticket_router",
+                    "quarantining router pending {} {}: {}",
+                    item.kind,
+                    item.item_id,
+                    item.reason
+                );
+                tx.execute(
+                    "DELETE FROM router_pending
+                      WHERE scope = ?1 AND kind = ?2 AND item_id = ?3",
+                    params![scope, item.kind, item.item_id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(batch)
+        })
+        .await
+    }
+
+    /// Extend a live claim before its lease expires. A Router turn can outlast
+    /// the initial lease (a slow model call); only the owner may renew it.
+    pub async fn renew_router_claim(
+        &self,
+        scope: &str,
+        owner: &str,
+        lease_until: i64,
+    ) -> Result<bool> {
+        let scope = scope.to_string();
+        let owner = owner.to_string();
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "UPDATE router_pending
+                    SET lease_until = ?3
+                  WHERE scope = ?1 AND lease_owner = ?2",
+                params![scope, owner, lease_until],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// Give a scope's failed batch back to the next tick without waiting for
+    /// the lease to expire.
+    pub async fn release_router_claim(&self, scope: &str, owner: &str) -> Result<()> {
+        let scope = scope.to_string();
+        let owner = owner.to_string();
+        self.write(move |conn| {
+            conn.execute(
+                "UPDATE router_pending
+                    SET lease_until = NULL, lease_owner = NULL
+                  WHERE scope = ?1 AND lease_owner = ?2",
+                params![scope, owner],
+            )?;
+            Ok(())
         })
         .await
     }
@@ -146,6 +209,97 @@ impl Database {
         })
         .await
     }
+}
+
+struct BadRouterItem {
+    kind: String,
+    item_id: String,
+    reason: String,
+}
+
+/// Load a batch and collect rows that can never resolve. A bad row must not
+/// block every good row in the scope behind a permanent error; the caller
+/// (the claim transaction) deletes the bad rows.
+fn load_router_batch(
+    conn: &Connection,
+    scope: &str,
+    rows: Vec<(String, String)>,
+) -> Result<(RouterBatch, Vec<BadRouterItem>)> {
+    let mut events = Vec::new();
+    let mut reports = Vec::new();
+    let mut bad = Vec::new();
+    for (kind, item_id) in rows {
+        match kind.as_str() {
+            "event" => {
+                let Some(trigger) = load_trigger(conn, &item_id)? else {
+                    bad.push(BadRouterItem {
+                        kind,
+                        item_id: item_id.clone(),
+                        reason: format!("event {item_id} does not exist"),
+                    });
+                    continue;
+                };
+                if trigger.scope != scope {
+                    bad.push(BadRouterItem {
+                        kind,
+                        item_id: item_id.clone(),
+                        reason: format!(
+                            "event {item_id} belongs to scope {}, not {scope}",
+                            trigger.scope
+                        ),
+                    });
+                    continue;
+                }
+                events.push(trigger);
+            }
+            "report" => {
+                let Some(report) = load_report(conn, &item_id)? else {
+                    bad.push(BadRouterItem {
+                        kind,
+                        item_id: item_id.clone(),
+                        reason: format!("report {item_id} does not exist"),
+                    });
+                    continue;
+                };
+                let Some(ticket) = load_ticket(conn, &report.ticket_id)? else {
+                    bad.push(BadRouterItem {
+                        kind,
+                        item_id: item_id.clone(),
+                        reason: format!(
+                            "report {item_id} names missing ticket {}",
+                            report.ticket_id
+                        ),
+                    });
+                    continue;
+                };
+                if ticket.scope != scope {
+                    bad.push(BadRouterItem {
+                        kind,
+                        item_id: item_id.clone(),
+                        reason: format!(
+                            "report {item_id} belongs to scope {}, not {scope}",
+                            ticket.scope
+                        ),
+                    });
+                    continue;
+                }
+                reports.push(report);
+            }
+            other => bad.push(BadRouterItem {
+                kind: kind.clone(),
+                item_id: item_id.clone(),
+                reason: format!("unknown kind {other}"),
+            }),
+        }
+    }
+    Ok((
+        RouterBatch {
+            scope: scope.to_string(),
+            events,
+            reports,
+        },
+        bad,
+    ))
 }
 
 #[cfg(test)]
@@ -250,6 +404,104 @@ mod tests {
         assert_eq!(batch.reports.len(), 1);
         assert_eq!(batch.events[0].id, "trig:1");
         assert_eq!(batch.reports[0].id, "r1");
+    }
+
+    #[tokio::test]
+    async fn a_claim_is_exclusive_until_it_is_released() {
+        let db = Database::in_memory().await.unwrap();
+        conversation(&db).await;
+        let event = trigger("trig:1");
+        db.save_trigger(&event).await.unwrap();
+        db.enqueue_router_event("chat:1", &event.id, 10)
+            .await
+            .unwrap();
+
+        let first = db
+            .claim_router_batch("chat:1", 10, "router-a", 100, 200)
+            .await
+            .unwrap();
+        assert_eq!(first.events.len(), 1);
+
+        let second = db
+            .claim_router_batch("chat:1", 10, "router-b", 100, 200)
+            .await
+            .unwrap();
+        assert!(second.events.is_empty());
+        assert!(second.reports.is_empty());
+
+        db.release_router_claim("chat:1", "router-a").await.unwrap();
+        let third = db
+            .claim_router_batch("chat:1", 10, "router-b", 101, 201)
+            .await
+            .unwrap();
+        assert_eq!(third.events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_can_renew_a_claim() {
+        let db = Database::in_memory().await.unwrap();
+        conversation(&db).await;
+        let event = trigger("trig:1");
+        db.save_trigger(&event).await.unwrap();
+        db.enqueue_router_event("chat:1", &event.id, 10)
+            .await
+            .unwrap();
+
+        let first = db
+            .claim_router_batch("chat:1", 10, "router-a", 100, 200)
+            .await
+            .unwrap();
+        assert_eq!(first.events.len(), 1);
+
+        assert!(
+            !db.renew_router_claim("chat:1", "router-b", 300)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.renew_router_claim("chat:1", "router-a", 300)
+                .await
+                .unwrap()
+        );
+
+        let still_leased = db
+            .claim_router_batch("chat:1", 10, "router-b", 250, 300)
+            .await
+            .unwrap();
+        assert!(still_leased.events.is_empty());
+
+        db.release_router_claim("chat:1", "router-a").await.unwrap();
+        let next = db
+            .claim_router_batch("chat:1", 10, "router-b", 301, 400)
+            .await
+            .unwrap();
+        assert_eq!(next.events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_bad_pending_row_does_not_block_the_good_rows() {
+        let db = Database::in_memory().await.unwrap();
+        conversation(&db).await;
+        let event = trigger("trig:1");
+        db.save_trigger(&event).await.unwrap();
+        db.enqueue_router_event("chat:1", &event.id, 10)
+            .await
+            .unwrap();
+        db.enqueue_router_event("chat:1", "trig:missing", 11)
+            .await
+            .unwrap();
+
+        let batch = db
+            .claim_router_batch("chat:1", 10, "router-a", 100, 200)
+            .await
+            .unwrap();
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.events[0].id, "trig:1");
+
+        db.release_router_claim("chat:1", "router-a").await.unwrap();
+        let pending = db.pending_router_batch("chat:1", 10).await.unwrap();
+        assert_eq!(pending.events.len(), 1);
+        assert_eq!(pending.events[0].id, "trig:1");
     }
 
     #[tokio::test]

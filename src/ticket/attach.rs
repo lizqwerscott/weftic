@@ -97,14 +97,17 @@ impl Database {
             .map(str::trim)
             .filter(|note| !note.is_empty())
             .map(str::to_owned);
-        self.write(move |conn| {
-            let tx = conn.transaction()?;
-            let ticket =
-                attach_in_tx(&tx, &ticket_id, &thread_id, &requests, note.as_deref(), now)?;
-            tx.commit()?;
-            Ok(ticket)
-        })
-        .await
+        let ticket = self
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                let ticket =
+                    attach_in_tx(&tx, &ticket_id, &thread_id, &requests, note.as_deref(), now)?;
+                tx.commit()?;
+                Ok(ticket)
+            })
+            .await?;
+        crate::ticket::wake::wake_workers();
+        Ok(ticket)
     }
 }
 

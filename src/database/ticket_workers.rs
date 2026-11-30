@@ -101,6 +101,15 @@ impl Database {
                      ON router_pending(scope, enqueued_at);"
             )?;
             ensure_column(conn, "assignments", "delivered_at", "INTEGER")?;
+            ensure_column(conn, "assignments", "lease_until", "INTEGER")?;
+            ensure_column(conn, "assignments", "lease_owner", "TEXT")?;
+            ensure_column(conn, "assignments", "progress_at", "INTEGER")?;
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS assignments_lease ON assignments(lease_until)",
+                [],
+            )?;
+            ensure_column(conn, "router_pending", "lease_until", "INTEGER")?;
+            ensure_column(conn, "router_pending", "lease_owner", "TEXT")?;
             Ok(())
         })
         .await
@@ -155,7 +164,8 @@ impl Database {
         self.read(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT a.id, a.ticket_id, a.worker_id, a.state, a.created_at,
-                        a.started_at, a.ended_at, a.ended_reason, a.delivered_at, a.idle_at, a.meta
+                        a.started_at, a.ended_at, a.ended_reason, a.delivered_at, a.idle_at, a.meta,
+                        a.lease_until, a.lease_owner, a.progress_at
                    FROM assignments a
                    JOIN tickets t ON t.id = a.ticket_id
                    JOIN workers w ON w.id = a.worker_id
@@ -181,6 +191,106 @@ impl Database {
         .await
     }
 
+    /// Claim up to `limit` runnable Assignments for this process. A claim is
+    /// recorded as a lease: another process must not pick the same Assignment
+    /// until the lease expires. The candidate query and the per-row update are
+    /// one transaction so two claimers cannot both win.
+    pub async fn claim_assignments(
+        &self,
+        limit: usize,
+        owner: &str,
+        now: i64,
+        lease_until: i64,
+    ) -> Result<Vec<Assignment>> {
+        let owner = owner.to_string();
+        self.write(move |conn| {
+            let tx = conn.transaction()?;
+            let ids = {
+                let mut stmt = tx.prepare(
+                    "SELECT a.id
+                       FROM assignments a
+                       JOIN tickets t ON t.id = a.ticket_id
+                       JOIN workers w ON w.id = a.worker_id
+                      WHERE t.ended_at IS NULL
+                        AND w.lifecycle = 'active'
+                        AND w.scope = t.scope
+                        AND a.state IN ('pending', 'running')
+                        AND (a.lease_until IS NULL OR a.lease_until <= ?2)
+                        AND EXISTS (
+                            SELECT 1 FROM ticket_inputs i
+                             WHERE i.ticket_id = a.ticket_id
+                               AND i.delivered_at IS NULL
+                        )
+                      ORDER BY a.created_at, a.id
+                      LIMIT ?1",
+                )?;
+                let rows =
+                    stmt.query_map(params![limit as i64, now], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut claimed = Vec::new();
+            for id in ids {
+                let changed = tx.execute(
+                    "UPDATE assignments
+                        SET lease_until = ?2, lease_owner = ?3
+                      WHERE id = ?1
+                        AND state IN ('pending', 'running')
+                        AND (lease_until IS NULL OR lease_until <= ?4)",
+                    params![&id, lease_until, owner.as_str(), now],
+                )?;
+                if changed == 1 {
+                    let assignment = load_assignment(&tx, &id)?.ok_or_else(|| {
+                        anyhow::anyhow!("assignment {id} disappeared while claiming")
+                    })?;
+                    claimed.push(assignment);
+                }
+            }
+            tx.commit()?;
+            Ok(claimed)
+        })
+        .await
+    }
+
+    /// Extend a lease only while this process still owns it.
+    pub async fn renew_assignment_lease(
+        &self,
+        assignment_id: &str,
+        owner: &str,
+        lease_until: i64,
+    ) -> Result<bool> {
+        let assignment_id = assignment_id.to_string();
+        let owner = owner.to_string();
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "UPDATE assignments
+                    SET lease_until = ?3
+                  WHERE id = ?1
+                    AND lease_owner = ?2
+                    AND state IN ('pending', 'running')",
+                params![assignment_id, owner, lease_until],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
+    /// Drop a lease held by this process. A stale owner cannot release a newer
+    /// claim because the owner comparison is part of the update.
+    pub async fn release_assignment_lease(&self, assignment_id: &str, owner: &str) -> Result<bool> {
+        let assignment_id = assignment_id.to_string();
+        let owner = owner.to_string();
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "UPDATE assignments
+                    SET lease_until = NULL, lease_owner = NULL
+                  WHERE id = ?1 AND lease_owner = ?2",
+                params![assignment_id, owner],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
     /// The most recent Assignment for a Ticket, ended or not. Attach uses it
     /// to give the Ticket another turn without inventing a fresh Worker when
     /// the previous one is still usable.
@@ -189,7 +299,8 @@ impl Database {
         self.read(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, ticket_id, worker_id, state, created_at, started_at,
-                        ended_at, ended_reason, delivered_at, idle_at, meta
+                        ended_at, ended_reason, delivered_at, idle_at, meta, lease_until, lease_owner,
+                        progress_at
                    FROM assignments
                   WHERE ticket_id = ?1
                   ORDER BY created_at DESC, id DESC
@@ -271,7 +382,8 @@ impl Database {
             let row = conn
                 .query_row(
                     "SELECT a.id, a.ticket_id, a.worker_id, a.state, a.created_at,
-                            a.started_at, a.ended_at, a.ended_reason, a.delivered_at, a.idle_at, a.meta
+                            a.started_at, a.ended_at, a.ended_reason, a.delivered_at, a.idle_at, a.meta,
+                            a.lease_until, a.lease_owner, a.progress_at
                        FROM assignments a
                        JOIN workers w ON w.id = a.worker_id
                       WHERE a.ticket_id = ?1 AND a.state = 'running'
@@ -328,9 +440,38 @@ impl Database {
         self.write(move |conn| save_report(conn, &report)).await
     }
 
+    pub async fn report_count_for_assignment(&self, assignment_id: &str) -> Result<usize> {
+        let assignment_id = assignment_id.to_string();
+        self.read(move |conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM reports WHERE assignment_id = ?1",
+                [assignment_id],
+                |row| row.get(0),
+            )?;
+            Ok(usize::try_from(count).unwrap_or(usize::MAX))
+        })
+        .await
+    }
+
     pub async fn load_report(&self, id: &str) -> Result<Option<Report>> {
         let id = id.to_string();
         self.read(move |conn| load_report(conn, &id)).await
+    }
+
+    /// The newest progress report already recorded for a ticket. Used to
+    /// throttle progress relays: a Worker may report progress often, but the
+    /// Router should only wake the user once per window.
+    pub async fn last_progress_at(&self, ticket_id: &str) -> Result<Option<i64>> {
+        let ticket_id = ticket_id.to_string();
+        self.read(move |conn| {
+            let at = conn.query_row(
+                "SELECT MAX(at) FROM reports WHERE ticket_id = ?1 AND state = 'progress'",
+                [ticket_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )?;
+            Ok(at)
+        })
+        .await
     }
 
     /// Visible Reports that have not been relayed yet, oldest first.
@@ -556,8 +697,8 @@ pub(crate) fn end_assignment_in_conn(
 pub(crate) fn save_assignment(conn: &Connection, assignment: &Assignment) -> Result<()> {
     conn.execute(
         "INSERT INTO assignments
-             (id, ticket_id, worker_id, state, created_at, started_at, ended_at, ended_reason, delivered_at, idle_at, meta)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             (id, ticket_id, worker_id, state, created_at, started_at, ended_at, ended_reason, delivered_at, idle_at, meta, lease_until, lease_owner, progress_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT(id) DO UPDATE SET
              state = excluded.state,
              started_at = excluded.started_at,
@@ -565,7 +706,10 @@ pub(crate) fn save_assignment(conn: &Connection, assignment: &Assignment) -> Res
              ended_reason = excluded.ended_reason,
              delivered_at = excluded.delivered_at,
              idle_at = excluded.idle_at,
-             meta = excluded.meta",
+             meta = excluded.meta,
+             lease_until = excluded.lease_until,
+             lease_owner = excluded.lease_owner,
+             progress_at = excluded.progress_at",
         params![
             assignment.id,
             assignment.ticket_id,
@@ -578,6 +722,9 @@ pub(crate) fn save_assignment(conn: &Connection, assignment: &Assignment) -> Res
             assignment.delivered_at,
             assignment.idle_at,
             assignment.meta,
+            assignment.lease_until,
+            assignment.lease_owner,
+            assignment.progress_at,
         ],
     )?;
     Ok(())
@@ -587,7 +734,8 @@ pub(crate) fn load_assignment(conn: &Connection, id: &str) -> Result<Option<Assi
     let row = conn
         .query_row(
             "SELECT id, ticket_id, worker_id, state, created_at, started_at,
-                    ended_at, ended_reason, delivered_at, idle_at, meta
+                    ended_at, ended_reason, delivered_at, idle_at, meta, lease_until, lease_owner,
+                    progress_at
              FROM assignments WHERE id = ?1",
             [id],
             assignment_from_row,
@@ -600,7 +748,8 @@ fn active_assignment_for_worker(conn: &Connection, worker_id: &str) -> Result<Op
     let row = conn
         .query_row(
             "SELECT id, ticket_id, worker_id, state, created_at, started_at,
-                    ended_at, ended_reason, delivered_at, idle_at, meta
+                    ended_at, ended_reason, delivered_at, idle_at, meta, lease_until, lease_owner,
+                    progress_at
              FROM assignments
              WHERE worker_id = ?1 AND state IN ('pending', 'running')
              ORDER BY created_at DESC, id DESC LIMIT 1",
@@ -623,6 +772,9 @@ struct RawAssignment {
     delivered_at: Option<i64>,
     idle_at: Option<i64>,
     meta: String,
+    lease_until: Option<i64>,
+    lease_owner: Option<String>,
+    progress_at: Option<i64>,
 }
 
 fn assignment_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawAssignment> {
@@ -638,6 +790,9 @@ fn assignment_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawAssignmen
         delivered_at: row.get(8)?,
         idle_at: row.get(9)?,
         meta: row.get(10)?,
+        lease_until: row.get(11)?,
+        lease_owner: row.get(12)?,
+        progress_at: row.get(13)?,
     })
 }
 
@@ -654,6 +809,9 @@ fn assignment_from_raw(raw: RawAssignment) -> Result<Assignment> {
         delivered_at: raw.delivered_at,
         idle_at: raw.idle_at,
         meta: raw.meta,
+        lease_until: raw.lease_until,
+        lease_owner: raw.lease_owner,
+        progress_at: raw.progress_at,
     })
 }
 
@@ -669,8 +827,8 @@ pub(crate) fn save_report(conn: &Connection, report: &Report) -> Result<()> {
              question = excluded.question,
              answers = excluded.answers,
              at = excluded.at,
-             relayed_at = excluded.relayed_at,
-             user_message_id = excluded.user_message_id,
+             relayed_at = COALESCE(reports.relayed_at, excluded.relayed_at),
+             user_message_id = COALESCE(reports.user_message_id, excluded.user_message_id),
              meta = excluded.meta",
         params![
             report.id,
@@ -1099,5 +1257,34 @@ mod tests {
         assert!(db.load_worker("missing").await.unwrap().is_none());
         assert!(db.load_assignment("missing").await.unwrap().is_none());
         assert!(db.load_report("missing").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_lease_is_exclusive_until_its_owner_releases_it() {
+        let db = db_with_ticket().await;
+        let mut worker = worker();
+        let assignment = worker.claim("a1", "t1", 11).unwrap();
+        db.save_worker(&worker).await.unwrap();
+        db.save_assignment(&assignment).await.unwrap();
+        db.save_ticket_input(
+            &crate::ticket::TicketInput::trigger("i1", "t1", "tr1", "f1", "work", 12).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let first = db.claim_assignments(10, "p1", 20, 120).await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].lease_owner.as_deref(), Some("p1"));
+        assert_eq!(first[0].lease_until, Some(120));
+
+        let second = db.claim_assignments(10, "p2", 21, 121).await.unwrap();
+        assert!(second.is_empty());
+        assert!(!db.renew_assignment_lease("a1", "p2", 200).await.unwrap());
+        assert!(db.renew_assignment_lease("a1", "p1", 200).await.unwrap());
+        assert!(db.release_assignment_lease("a1", "p1").await.unwrap());
+
+        let third = db.claim_assignments(10, "p2", 22, 122).await.unwrap();
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].lease_owner.as_deref(), Some("p2"));
     }
 }

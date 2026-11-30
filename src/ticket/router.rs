@@ -24,6 +24,9 @@ pub enum SlowPathReason {
     NoDelivery,
     /// Some members accepted the input and at least one write failed.
     PartialFailure,
+    /// The message was not addressed to the bot. It is context for the Router,
+    /// not work for a Ticket, even when its Thread is known.
+    Unaddressed,
 }
 
 /// The deterministic outcome of routing one Trigger.
@@ -70,6 +73,14 @@ impl Database {
                 }
             },
         };
+
+        if !trigger.addressed {
+            return Ok(RouteOutcome {
+                thread_id: Some(thread_id),
+                path: RoutePath::SlowPath(SlowPathReason::Unaddressed),
+                fanout: None,
+            });
+        }
 
         let fanout_id = format!("fanout:{}", trigger.id);
         let body = trigger.text.as_deref().unwrap_or_default();
@@ -205,6 +216,7 @@ mod tests {
     async fn trigger(db: &Database, id: &str, reply_to: Option<&str>) {
         let mut draft = TriggerDraft::new(id, "c-1", "chat:1", "telegram", TriggerKind::Work, 40);
         draft.text = Some("hello".to_string());
+        draft.addressed = true;
         draft.reply_to = reply_to.map(str::to_string);
         db.save_trigger(&Trigger::new(draft).unwrap())
             .await
@@ -274,6 +286,34 @@ mod tests {
         assert_eq!(
             outcome.path,
             RoutePath::SlowPath(SlowPathReason::NoMemberSubscription)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unaddressed_message_never_fans_out() {
+        let db = Database::in_memory().await.unwrap();
+        conversation(&db).await;
+        let thread = thread(&db).await;
+        ticket(&db, &thread).await;
+        live_worker(&db).await;
+        trigger(&db, "tr-1", None).await;
+        db.set_trigger_thread("tr-1", &thread.id).await.unwrap();
+        let mut trigger = db.load_trigger("tr-1").await.unwrap().unwrap();
+        trigger.addressed = false;
+        db.save_trigger(&trigger).await.unwrap();
+
+        let outcome = db.route_trigger("tr-1", 50).await.unwrap();
+
+        assert_eq!(
+            outcome.path,
+            RoutePath::SlowPath(SlowPathReason::Unaddressed)
+        );
+        assert!(outcome.fanout.is_none());
+        assert!(
+            db.load_ticket_input("fanout:tr-1:t1")
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 
