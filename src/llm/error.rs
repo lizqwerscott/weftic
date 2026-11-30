@@ -62,8 +62,15 @@ impl Error {
         match self {
             Error::Transport(_) | Error::Stream(_) => true,
             Error::Api(failure) => match failure.status {
-                Some(status) => status == 408 || status == 429 || status >= 500,
-                None => true,
+                // The HTTP layer below already retried a 429 — honouring the
+                // provider's `Retry-After` — before handing this error over.
+                // Retrying here would ignore that wait and multiply the requests.
+                Some(429) => false,
+                Some(status) => status == 408 || status >= 500,
+                // No status means the provider failed the response mid-stream
+                // and named a reason. Only its transient classes are worth
+                // repeating; a bad prompt or image fails the same way again.
+                None => failure.code.as_deref().is_none_or(transient_code),
             },
             Error::Io(_) | Error::Config(_) | Error::Invalid(_) | Error::Decode(_) => false,
         }
@@ -120,6 +127,28 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Provider error codes that name a transient condition: the service itself
+/// failed or asked us to slow down, rather than a defect in the request.
+fn transient_code(code: &str) -> bool {
+    matches!(
+        code,
+        "server_error" | "rate_limit_exceeded" | "vector_store_timeout"
+    )
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(error: serde_json::Error) -> Self {
+        Error::decode(error.to_string())
+    }
+}
+
+fn truncate(text: &str, limit: usize) -> &str {
+    match text.char_indices().nth(limit) {
+        Some((index, _)) => &text[..index],
+        None => text,
+    }
+}
+
 impl From<async_openai::error::OpenAIError> for Error {
     fn from(error: async_openai::error::OpenAIError) -> Self {
         use async_openai::error::OpenAIError;
@@ -127,7 +156,13 @@ impl From<async_openai::error::OpenAIError> for Error {
         match error {
             OpenAIError::ApiError(response) => Error::api(
                 Some(response.status_code.as_u16()),
-                response.api_error.code.clone(),
+                // `code` is the machine-readable id; some providers put it in
+                // `type` instead, and losing it would erase the retry class.
+                response
+                    .api_error
+                    .code
+                    .clone()
+                    .or_else(|| response.api_error.r#type.clone()),
                 response.api_error.message,
             ),
             OpenAIError::Reqwest(error) => {
@@ -148,15 +183,39 @@ impl From<async_openai::error::OpenAIError> for Error {
     }
 }
 
-impl From<serde_json::Error> for Error {
-    fn from(error: serde_json::Error) -> Self {
-        Error::decode(error.to_string())
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn truncate(text: &str, limit: usize) -> &str {
-    match text.char_indices().nth(limit) {
-        Some((index, _)) => &text[..index],
-        None => text,
+    fn api(status: Option<u16>, code: Option<&str>) -> Error {
+        Error::api(status, code.map(str::to_string), "provider said no")
+    }
+
+    #[test]
+    fn a_rate_limited_request_is_left_to_the_http_layer() {
+        // The HTTP layer below already retried it, honouring `Retry-After`.
+        assert!(!api(Some(429), Some("insufficient_quota")).is_retryable());
+        assert!(!api(Some(429), None).is_retryable());
+    }
+
+    #[test]
+    fn a_failed_response_is_retried_only_for_transient_codes() {
+        assert!(api(None, Some("server_error")).is_retryable());
+        assert!(api(None, Some("rate_limit_exceeded")).is_retryable());
+        assert!(!api(None, Some("invalid_prompt")).is_retryable());
+        assert!(!api(None, Some("invalid_image")).is_retryable());
+        assert!(!api(None, Some("something_new")).is_retryable());
+        assert!(
+            api(None, None).is_retryable(),
+            "an unexplained failure may be a fluke"
+        );
+    }
+
+    #[test]
+    fn server_errors_and_timeouts_are_retried_but_rejections_are_not() {
+        assert!(api(Some(503), None).is_retryable());
+        assert!(api(Some(408), None).is_retryable());
+        assert!(!api(Some(400), None).is_retryable());
+        assert!(!api(Some(401), None).is_retryable());
     }
 }

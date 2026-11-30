@@ -14,7 +14,8 @@ use async_openai::types::chat::{
     CreateChatCompletionStreamResponse,
 };
 use async_openai::types::responses::{
-    CreateResponse, CreateResponseArgs, InputItem, InputParam, OutputItem, ResponseStreamEvent,
+    CreateResponse, CreateResponseArgs, InputItem, InputParam, OutputItem, ResponseError,
+    ResponseErrorCode, ResponseStreamEvent,
 };
 use async_openai::types::stream::StreamResponse;
 use futures::{Stream, StreamExt, stream};
@@ -771,12 +772,7 @@ impl ResponseAccumulator {
                 self.stop = Some(StopReason::MaxTokens("incomplete".to_string()));
             }
             ResponseStreamEvent::ResponseFailed(event) => {
-                let message = event
-                    .response
-                    .error
-                    .map(|error| error.message)
-                    .unwrap_or_else(|| "response failed".to_string());
-                out.push_back(Err(Error::api(None, None, message)));
+                out.push_back(Err(response_failure(event.response.error)));
             }
             ResponseStreamEvent::ResponseError(event) => {
                 // The provider reported a problem mid-stream. Reporting it as
@@ -835,6 +831,24 @@ impl ResponseAccumulator {
             tool_calls: calls,
             thought_signatures: Vec::new(),
         })));
+    }
+}
+
+/// The error for a `response.failed` event. The provider names a reason and
+/// that reason decides whether repeating the request could help (see
+/// `Error::is_retryable`); dropping it would make every failure look transient.
+fn response_failure(error: Option<ResponseError>) -> Error {
+    match error {
+        Some(error) => Error::api(None, Some(provider_code(&error.code)), error.message),
+        None => Error::api(None, None, "response failed"),
+    }
+}
+
+/// The provider's code in the spelling it uses on the wire.
+fn provider_code(code: &ResponseErrorCode) -> String {
+    match serde_json::to_value(code) {
+        Ok(Value::String(code)) => code,
+        _ => "unknown".to_string(),
     }
 }
 
@@ -1125,6 +1139,48 @@ mod tests {
             "stream error: provider reported a stream error (server_error): upstream exploded"
         );
         assert!(error.is_retryable(), "a broken stream is worth retrying");
+    }
+
+    #[test]
+    fn a_failed_response_names_the_provider_code() {
+        let error = response_failure(Some(ResponseError {
+            code: ResponseErrorCode::InvalidPrompt,
+            message: "prompt rejected".to_string(),
+            misalignment: None,
+            param: None,
+            r#type: None,
+        }));
+
+        assert_eq!(
+            error.to_string(),
+            "api error (code invalid_prompt): prompt rejected"
+        );
+        assert!(!error.is_retryable(), "a rejected prompt fails again");
+    }
+
+    #[test]
+    fn a_transient_failed_response_stays_retryable() {
+        let error = response_failure(Some(ResponseError {
+            code: ResponseErrorCode::ServerError,
+            message: "upstream died".to_string(),
+            misalignment: None,
+            param: None,
+            r#type: None,
+        }));
+
+        assert_eq!(
+            error.to_string(),
+            "api error (code server_error): upstream died"
+        );
+        assert!(error.is_retryable());
+    }
+
+    #[test]
+    fn a_failed_response_without_a_reason_is_transient() {
+        let error = response_failure(None);
+
+        assert_eq!(error.to_string(), "api error: response failed");
+        assert!(error.is_retryable());
     }
 
     #[test]
