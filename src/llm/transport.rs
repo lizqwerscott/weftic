@@ -10,7 +10,7 @@ use std::pin::Pin;
 use async_openai::Client;
 use async_openai::config::OpenAIConfig;
 use async_openai::types::chat::{
-    ChatCompletionRequestMessage, ChatCompletionResponseStream, CreateChatCompletionRequestArgs,
+    ChatCompletionRequestMessage, CreateChatCompletionRequestArgs,
     CreateChatCompletionStreamResponse,
 };
 use async_openai::types::responses::{
@@ -82,7 +82,14 @@ impl Transport {
         match self.api {
             Api::ChatCompletions => {
                 let body = build_chat_request(model, request, &options)?;
-                let inner = self.client.chat().create_stream(body).await?;
+                // Raw JSON chunks: this SDK's chat types have no
+                // `reasoning_content` field, so the thinking is read from the
+                // wire in `ChatAccumulator` before the typed decode drops it.
+                let inner = self
+                    .client
+                    .chat()
+                    .create_stream_byot::<Value, Value>(body)
+                    .await?;
                 Ok(Box::pin(chat_events(inner, options)))
             }
             Api::Responses => {
@@ -106,11 +113,10 @@ impl Transport {
 
 // region:    --- Chat Completions request
 
-fn build_chat_request(
-    model: &str,
-    request: ChatRequest,
-    options: &ChatOptions,
-) -> Result<async_openai::types::chat::CreateChatCompletionRequest> {
+/// The request body as raw JSON: the typed message types cannot carry
+/// `reasoning_content`, so the messages are re-attached after the builder
+/// serializes everything else.
+fn build_chat_request(model: &str, request: ChatRequest, options: &ChatOptions) -> Result<Value> {
     let mut messages: Vec<Value> = Vec::new();
     if let Some(system) = &request.system {
         messages.push(json!({ "role": "system", "content": system }));
@@ -118,12 +124,14 @@ fn build_chat_request(
     for message in request.messages {
         messages.extend(chat_message_values(message)?);
     }
-    let messages: Vec<ChatCompletionRequestMessage> =
-        serde_json::from_value(Value::Array(messages))?;
+    // Validation only: unknown keys (`reasoning_content`) are ignored here and
+    // the raw array is put back into the body below.
+    let typed: Vec<ChatCompletionRequestMessage> =
+        serde_json::from_value(Value::Array(messages.clone()))?;
 
     let mut builder = CreateChatCompletionRequestArgs::default();
     builder.model(model.to_string());
-    builder.messages(messages);
+    builder.messages(typed);
     builder.stream(true);
     builder.stream_options(async_openai::types::chat::ChatCompletionStreamOptions {
         include_usage: Some(true),
@@ -148,9 +156,13 @@ fn build_chat_request(
         builder.tools(tools);
     }
 
-    builder
-        .build()
-        .map_err(|error| Error::invalid(error.to_string()))
+    let mut body = serde_json::to_value(
+        builder
+            .build()
+            .map_err(|error| Error::invalid(error.to_string()))?,
+    )?;
+    body["messages"] = Value::Array(messages);
+    Ok(body)
 }
 
 fn chat_effort(effort: ReasoningEffort) -> async_openai::types::chat::ReasoningEffort {
@@ -205,9 +217,11 @@ fn chat_message_values(message: ChatMessage) -> Result<Vec<Value>> {
         ChatRole::Assistant => {
             let mut texts = Vec::new();
             let mut calls = Vec::new();
+            let mut reasoning = Vec::new();
             for part in message.content {
                 match part {
                     ContentPart::Text(text) => texts.push(text),
+                    ContentPart::ReasoningContent(text) => reasoning.push(text),
                     ContentPart::ToolCall(call) => calls.push(json!({
                         "id": call.call_id,
                         "type": "function",
@@ -226,6 +240,13 @@ fn chat_message_values(message: ChatMessage) -> Result<Vec<Value>> {
                 Value::String(texts.join(""))
             };
             let mut value = json!({ "role": "assistant", "content": content });
+            if !reasoning.is_empty() {
+                // A thinking model's next turn must see the reasoning it
+                // produced; DeepSeek's chat API rejects the tool loop outright
+                // when it is missing. Providers that never emit it (so nothing
+                // is stored) never get the key either.
+                value["reasoning_content"] = Value::String(reasoning.join(""));
+            }
             if !calls.is_empty() {
                 value["tool_calls"] = Value::Array(calls);
             }
@@ -286,11 +307,24 @@ struct ChatAccumulator {
 }
 
 impl ChatAccumulator {
-    fn absorb(
-        &mut self,
-        chunk: CreateChatCompletionStreamResponse,
-        out: &mut VecDeque<Result<ChatStreamEvent>>,
-    ) {
+    fn absorb(&mut self, chunk: Value, out: &mut VecDeque<Result<ChatStreamEvent>>) {
+        // Read before the typed decode: this SDK's chat types have no field for
+        // it, so the accumulated reasoning would otherwise be thrown away.
+        if let Some(reasoning) = chunk_reasoning(&chunk) {
+            self.reasoning.push_str(&reasoning);
+            out.push_back(Ok(ChatStreamEvent::ReasoningChunk(StreamChunk {
+                content: reasoning,
+            })));
+        }
+
+        let chunk: CreateChatCompletionStreamResponse = match serde_json::from_value(chunk) {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                out.push_back(Err(Error::from(error)));
+                return;
+            }
+        };
+
         if !chunk.id.is_empty() {
             self.response_id = Some(chunk.id.clone());
         }
@@ -364,8 +398,25 @@ impl ChatAccumulator {
     }
 }
 
+/// The model's thinking carried by one streamed chunk. Providers disagree on
+/// the key: `reasoning_content` for DeepSeek, llama.cpp, vLLM, Kimi and GLM,
+/// `reasoning` for OpenRouter-shaped gateways.
+fn chunk_reasoning(chunk: &Value) -> Option<String> {
+    let choices = chunk.get("choices")?.as_array()?;
+    let mut reasoning = String::new();
+    for choice in choices {
+        let delta = &choice["delta"];
+        for key in ["reasoning_content", "reasoning"] {
+            if let Some(text) = delta.get(key).and_then(Value::as_str) {
+                reasoning.push_str(text);
+            }
+        }
+    }
+    (!reasoning.is_empty()).then_some(reasoning)
+}
+
 fn chat_events(
-    inner: ChatCompletionResponseStream,
+    inner: StreamResponse<Value>,
     _options: ChatOptions,
 ) -> impl Stream<Item = Result<ChatStreamEvent>> {
     struct State {
@@ -1198,5 +1249,118 @@ mod tests {
         assert_eq!(items[1]["call_id"], "call_legacy_1");
         assert_eq!(items[2]["call_id"], "call_real");
         assert_eq!(items[3]["call_id"], "call_real");
+    }
+
+    #[test]
+    fn a_chat_stream_carries_the_model_reasoning() {
+        let mut acc = ChatAccumulator::default();
+        let mut out = VecDeque::new();
+
+        acc.absorb(
+            json!({
+                "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "bonsai",
+                "choices": [{"index": 0, "delta": {"reasoning_content": "先想想"}}],
+            }),
+            &mut out,
+        );
+        acc.absorb(
+            json!({
+                "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "bonsai",
+                "choices": [{"index": 0, "delta": {"content": "答案"}, "finish_reason": "stop"}],
+            }),
+            &mut out,
+        );
+        acc.finish(&mut out);
+
+        let events: Vec<ChatStreamEvent> = out
+            .into_iter()
+            .map(|event| event.expect("a stream event"))
+            .collect();
+        let reasoning: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                ChatStreamEvent::ReasoningChunk(chunk) => Some(chunk.content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, vec!["先想想"]);
+
+        let end = events
+            .iter()
+            .find_map(|event| match event {
+                ChatStreamEvent::End(end) => Some(end),
+                _ => None,
+            })
+            .expect("an end event");
+        assert_eq!(end.captured_reasoning_content.as_deref(), Some("先想想"));
+        assert_eq!(
+            end.captured_content
+                .as_ref()
+                .map(|text| text.texts().join("")),
+            Some("答案".to_string())
+        );
+    }
+
+    #[test]
+    fn an_openrouter_gateway_spells_reasoning_differently() {
+        let mut acc = ChatAccumulator::default();
+        let mut out = VecDeque::new();
+
+        acc.absorb(
+            json!({
+                "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "bonsai",
+                "choices": [{"index": 0, "delta": {"reasoning": "想想"}}],
+            }),
+            &mut out,
+        );
+        acc.finish(&mut out);
+
+        let end = out
+            .into_iter()
+            .find_map(|event| match event.expect("a stream event") {
+                ChatStreamEvent::End(end) => Some(end),
+                _ => None,
+            })
+            .expect("an end event");
+        assert_eq!(end.captured_reasoning_content.as_deref(), Some("想想"));
+    }
+
+    #[test]
+    fn a_chat_request_replays_the_reasoning_of_an_assistant_turn() {
+        let call = ToolCall {
+            call_id: "call-1".to_string(),
+            fn_name: "bash".to_string(),
+            fn_arguments: json!({ "command": "date" }),
+            thought_signatures: None,
+        };
+        let message = ChatMessage::assistant(MessageContent::from_parts(vec![
+            ContentPart::ReasoningContent("先查时间".to_string()),
+            ContentPart::ToolCall(call),
+        ]));
+        let request = ChatRequest::new(vec![message]);
+
+        let body = build_chat_request("bonsai", request, &ChatOptions::default()).expect("a body");
+
+        assert_eq!(body["messages"][0]["reasoning_content"], "先查时间");
+        assert_eq!(
+            body["messages"][0]["tool_calls"][0]["function"]["name"],
+            "bash"
+        );
+    }
+
+    #[test]
+    fn an_assistant_turn_without_reasoning_has_no_reasoning_field() {
+        let body = build_chat_request(
+            "bonsai",
+            ChatRequest::new(vec![ChatMessage::assistant("好的")]),
+            &ChatOptions::default(),
+        )
+        .expect("a body");
+
+        assert!(
+            body["messages"][0].get("reasoning_content").is_none(),
+            "no reasoning was captured, so none is sent: {}",
+            body["messages"][0]
+        );
     }
 }
