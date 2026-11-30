@@ -23,7 +23,7 @@ use crate::database::Database;
 use crate::event::Timestamp;
 use crate::output::{NullSink, OutputSink};
 use crate::permissions::{Mode, Role, ToolGroup};
-use crate::session::history::{SessionStep, SessionTurn};
+use crate::session::history::{SessionStep, SessionTurn, TurnStatus};
 use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::ticket::{
     AppliedBatch, ConversationContext, DecisionSet, RouterBatch, RouterOutbound, RouterTurn,
@@ -199,6 +199,12 @@ impl DecisionMaker for AgentDecisionMaker {
                 .await
             {
                 warn!(target: "ticket_router", "persisting router usage for scope {scope} failed: {error:#}");
+            }
+            // A failed turn still returns `Ok` from the engine so the partial
+            // trace is persisted; the batch itself did not get decided, so keep
+            // it queued for the backoff retry instead of treating it as applied.
+            if let TurnStatus::Failed(error) = turn.status() {
+                bail!("ticket router turn failed: {error}");
             }
             if batch.is_empty() {
                 return Ok(DecisionResult::Decisions(text));

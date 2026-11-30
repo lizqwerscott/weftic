@@ -19,6 +19,7 @@ use crate::database::Database;
 use crate::event::Timestamp;
 use crate::output::{NullSink, OutputSink};
 use crate::permissions::{Mode, Role};
+use crate::session::history::TurnStatus;
 use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::ticket::{
     Assignment, Report, ReportState, Ticket, TicketInput, TicketInputKind, Worker,
@@ -115,6 +116,15 @@ impl WorkerRunner for AgentWorkerRunner {
                 )
                 .await
                 .map_err(|error| anyhow!("worker {} turn failed: {error}", worker.id))?;
+            // `run_turn` returns `Ok` even when the model call failed: the
+            // failure is carried on the turn so the transcript can keep the
+            // partial steps. The scheduler must still treat it as a failed
+            // turn, or the input is marked delivered and the Ticket is
+            // stranded without a report.
+            let failure = match turn.status() {
+                TurnStatus::Failed(error) => Some(error.to_string()),
+                _ => None,
+            };
             let turn_idx = session.turn_count();
             if let Err(error) = self.database.append_turn(&key, turn_idx, &turn).await {
                 warn!(target: "ticket_worker", "persisting worker {} turn failed: {error:#}", worker.id);
@@ -130,6 +140,9 @@ impl WorkerRunner for AgentWorkerRunner {
                 warn!(target: "ticket_worker", "persisting worker {} usage failed: {error:#}", worker.id);
             }
             session.append_turn(turn);
+            if let Some(error) = failure {
+                return Err(anyhow!("worker {} turn failed: {error}", worker.id));
+            }
             Ok(())
         })
     }
