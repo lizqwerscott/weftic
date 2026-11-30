@@ -467,6 +467,14 @@ impl AgentEngine {
             None => TurnStatus::Complete,
         };
 
+        if let TurnStatus::Failed(error) = &status {
+            warn!(
+                target: "engine",
+                "turn for `{}` failed: {error}",
+                session.key().as_str()
+            );
+        }
+
         if matches!(status, TurnStatus::Complete) {
             deliver_fallback(session, &state.meta).await;
         }
@@ -729,14 +737,7 @@ impl AgentEngine {
             );
 
             if !has_text {
-                if matches!(
-                    state.meta.stop_reason,
-                    Some(StopReason::ContentFilter(_)) | Some(StopReason::MaxTokens(_))
-                ) {
-                    return Ok(());
-                }
-
-                return Err(TurnError::EmptyResponse);
+                return Err(empty_turn_error(state.meta.stop_reason.as_ref()));
             }
 
             let current = std::mem::take(&mut state.steps);
@@ -1047,6 +1048,21 @@ fn saturate_i32(value: u64) -> i32 {
     value.min(i32::MAX as u64) as i32
 }
 
+/// A call that produced neither text nor tool calls did not answer. Naming the
+/// reason (filtered, cut off) keeps it a failure instead of recording an empty
+/// successful turn that a caller would take for "it said nothing".
+fn empty_turn_error(stop: Option<&StopReason>) -> TurnError {
+    match stop {
+        Some(StopReason::ContentFilter(reason)) => TurnError::Other(format!(
+            "the answer was filtered by the provider ({reason})"
+        )),
+        Some(StopReason::MaxTokens(reason)) => {
+            TurnError::Other(format!("the answer was cut off before any text ({reason})"))
+        }
+        _ => TurnError::EmptyResponse,
+    }
+}
+
 fn stop_kind(reason: Option<&StopReason>) -> StopKind {
     match reason {
         Some(StopReason::Completed(_)) => StopKind::Completed,
@@ -1226,5 +1242,29 @@ mod tests {
             "other"
         );
         assert_eq!(stop_kind(None).as_str(), "unknown");
+    }
+
+    #[test]
+    fn a_filtered_answer_without_text_is_a_failure() {
+        assert_eq!(
+            empty_turn_error(Some(&StopReason::ContentFilter("blocked".to_string()))).to_string(),
+            "the answer was filtered by the provider (blocked)"
+        );
+    }
+
+    #[test]
+    fn a_truncated_answer_without_text_is_a_failure() {
+        assert_eq!(
+            empty_turn_error(Some(&StopReason::MaxTokens("max_tokens".to_string()))).to_string(),
+            "the answer was cut off before any text (max_tokens)"
+        );
+    }
+
+    #[test]
+    fn an_empty_answer_with_no_reason_is_a_failure() {
+        assert_eq!(
+            empty_turn_error(None).to_string(),
+            "empty assistant response (no text, no tool calls)"
+        );
     }
 }
