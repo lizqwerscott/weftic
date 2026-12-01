@@ -1043,6 +1043,23 @@ mod tests {
         let (_, listing) = get_json(app.clone(), "/api/access").await;
         assert_eq!(listing["policy"]["unlisted"]["addressed"], "allow");
 
+        // `soft` is a cell value too, and the API round-trips it.
+        let response = post_json(
+            app.clone(),
+            "/api/access/rules",
+            r#"{"kind":"waive_unaddressed_soft","subject":"*","actor":"*"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let soft = body_json(response).await;
+        let soft_id = soft["rule"]["id"].as_i64().expect("soft rule id");
+        let (_, listing) = get_json(app.clone(), "/api/access").await;
+        assert_eq!(listing["policy"]["unlisted"]["unaddressed"], "soft");
+        let response = delete_json(app.clone(), &format!("/api/access/rules/{soft_id}")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (_, listing) = get_json(app.clone(), "/api/access").await;
+        assert_eq!(listing["policy"]["unlisted"]["unaddressed"], "ignore");
+
         let response = post_json(
             app.clone(),
             "/api/access/rules",

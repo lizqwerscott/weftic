@@ -38,6 +38,9 @@ impl AccessRule {
     /// Cell for a listed group (subject = group id) or an unlisted chat
     /// (subject = `*`): who may open a turn without addressing the bot.
     pub const WAIVE_UNADDRESSED: &str = "waive_unaddressed";
+    /// The `soft` variant of [`Self::WAIVE_UNADDRESSED`]: the lexical filter
+    /// decides per message. Actor is always `*`.
+    pub const WAIVE_UNADDRESSED_SOFT: &str = "waive_unaddressed_soft";
     /// The config file declared this row; it is reconciled on every start and
     /// cannot be deleted from the webui.
     pub const SOURCE_CONFIG: &str = "config";
@@ -51,13 +54,21 @@ impl AccessRule {
     pub fn is_known_kind(kind: &str) -> bool {
         matches!(
             kind,
-            Self::DM | Self::GROUP | Self::DENY | Self::WAIVE_ADDRESSED | Self::WAIVE_UNADDRESSED
+            Self::DM
+                | Self::GROUP
+                | Self::DENY
+                | Self::WAIVE_ADDRESSED
+                | Self::WAIVE_UNADDRESSED
+                | Self::WAIVE_UNADDRESSED_SOFT
         )
     }
 
     /// Whether the kind is an admission cell rather than a whole-chat rule.
     pub fn is_waiver(kind: &str) -> bool {
-        matches!(kind, Self::WAIVE_ADDRESSED | Self::WAIVE_UNADDRESSED)
+        matches!(
+            kind,
+            Self::WAIVE_ADDRESSED | Self::WAIVE_UNADDRESSED | Self::WAIVE_UNADDRESSED_SOFT
+        )
     }
 }
 
@@ -175,6 +186,9 @@ impl Database {
                      group accounts with `[people]` in the config file and list the accounts here"
                 );
             }
+            if kind == AccessRule::WAIVE_UNADDRESSED_SOFT && actor != AccessRule::EVERYONE {
+                bail!("a `{kind}` rule takes only `*` as its actor");
+            }
         } else {
             if !subject.contains(':') {
                 bail!(
@@ -206,7 +220,11 @@ impl Database {
         self.write(move |conn| {
             // A cell for one group needs that group to be admitted; a dangling
             // cell would only be ignored by the gate.
-            if kind == AccessRule::WAIVE_UNADDRESSED && subject != AccessRule::EVERYONE {
+            if matches!(
+                kind.as_str(),
+                AccessRule::WAIVE_UNADDRESSED | AccessRule::WAIVE_UNADDRESSED_SOFT
+            ) && subject != AccessRule::EVERYONE
+            {
                 let listed: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM access_rules WHERE kind = ?1 AND subject = ?2",
                     params![AccessRule::GROUP, subject],
@@ -260,9 +278,11 @@ impl Database {
             }
             if kind == AccessRule::GROUP {
                 transaction.execute(
-                    "DELETE FROM access_rules WHERE kind = ?1 AND subject = ?2 AND source = ?3",
+                    "DELETE FROM access_rules
+                      WHERE kind IN (?1, ?2) AND subject = ?3 AND source = ?4",
                     params![
                         AccessRule::WAIVE_UNADDRESSED,
+                        AccessRule::WAIVE_UNADDRESSED_SOFT,
                         subject,
                         AccessRule::SOURCE_UI
                     ],
@@ -448,6 +468,11 @@ fn push_waiver(
 ) {
     match waiver {
         Waiver::Nobody => {}
+        Waiver::Soft => declared.push(DeclaredRule::new(
+            AccessRule::WAIVE_UNADDRESSED_SOFT,
+            subject,
+            Some(AccessRule::EVERYONE),
+        )),
         Waiver::Everyone => {
             declared.push(DeclaredRule::new(kind, subject, Some(AccessRule::EVERYONE)))
         }
@@ -531,6 +556,18 @@ fn policy_from(rules: &[AccessRule]) -> AccessPolicy {
                     merge_waiver(&mut group.unaddressed, actor);
                 }
             }
+            AccessRule::WAIVE_UNADDRESSED_SOFT if rule.subject == AccessRule::EVERYONE => {
+                merge_soft(&mut policy.unlisted.unaddressed);
+            }
+            AccessRule::WAIVE_UNADDRESSED_SOFT => {
+                if let Some(group) = policy
+                    .groups
+                    .iter_mut()
+                    .find(|group| group.id == rule.subject)
+                {
+                    merge_soft(&mut group.unaddressed);
+                }
+            }
             _ => {}
         }
     }
@@ -547,8 +584,16 @@ fn merge_waiver(waiver: &mut Waiver, actor: &str) {
     }
     match waiver {
         Waiver::Everyone => {}
-        Waiver::Nobody => *waiver = Waiver::Senders(vec![actor.to_string()]),
+        Waiver::Nobody | Waiver::Soft => *waiver = Waiver::Senders(vec![actor.to_string()]),
         Waiver::Senders(senders) => push_unique(senders, actor.to_string()),
+    }
+}
+
+/// Merge the `soft` row. A named sender or `*` cell already in place is
+/// stronger, so it wins regardless of row order.
+fn merge_soft(waiver: &mut Waiver) {
+    if matches!(waiver, Waiver::Nobody) {
+        *waiver = Waiver::Soft;
     }
 }
 
@@ -782,6 +827,107 @@ mod tests {
             policy.groups.is_empty(),
             "an unlisted cell must not create a group row"
         );
+    }
+
+    #[tokio::test]
+    async fn a_soft_cell_round_trips_through_the_table() {
+        let database = memory_database().await;
+        database
+            .add_access_rule(AccessRule::GROUP, "telegram:-100", None)
+            .await
+            .unwrap();
+        database
+            .add_access_rule(
+                AccessRule::WAIVE_UNADDRESSED_SOFT,
+                "telegram:-100",
+                Some(AccessRule::EVERYONE),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            database.access_policy().await.unwrap().groups[0].unaddressed,
+            Waiver::Soft
+        );
+    }
+
+    #[tokio::test]
+    async fn reconciling_a_soft_cell_declares_and_withdraws_it() {
+        let database = memory_database().await;
+        let policy = AccessPolicy {
+            groups: vec![GroupAccess {
+                id: "telegram:-100".to_string(),
+                deny: Vec::new(),
+                unaddressed: Waiver::Soft,
+            }],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            database.reconcile_access_rules(&policy).await.unwrap(),
+            Reconcile {
+                inserted: 2,
+                removed: 0
+            }
+        );
+        assert_eq!(database.access_policy().await.unwrap(), policy);
+
+        assert_eq!(
+            database
+                .reconcile_access_rules(&AccessPolicy::default())
+                .await
+                .unwrap(),
+            Reconcile {
+                inserted: 0,
+                removed: 2
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_soft_rule_takes_only_the_everyone_actor() {
+        let database = memory_database().await;
+        database
+            .add_access_rule(AccessRule::GROUP, "telegram:-100", None)
+            .await
+            .unwrap();
+
+        let error = database
+            .add_access_rule(
+                AccessRule::WAIVE_UNADDRESSED_SOFT,
+                "telegram:-100",
+                Some("telegram:555"),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "a `waive_unaddressed_soft` rule takes only `*` as its actor"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_group_rule_takes_a_soft_cell_with_it() {
+        let database = memory_database().await;
+        let group = database
+            .add_access_rule(AccessRule::GROUP, "telegram:-100", None)
+            .await
+            .unwrap();
+        database
+            .add_access_rule(
+                AccessRule::WAIVE_UNADDRESSED_SOFT,
+                "telegram:-100",
+                Some(AccessRule::EVERYONE),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            database.remove_access_rule(group).await.unwrap(),
+            RemoveOutcome::Removed
+        );
+        assert!(database.access_rules().await.unwrap().is_empty());
     }
 
     #[tokio::test]

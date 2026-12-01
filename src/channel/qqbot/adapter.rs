@@ -27,6 +27,13 @@ const GROUP_MESSAGE_CREATE: &str = "GROUP_MESSAGE_CREATE";
 /// under `msg_elements` only for this type.
 const QUOTE_MESSAGE_TYPE: u64 = 103;
 
+/// A card / mini-program dispatch: `content` is empty and the payload lives
+/// under `ark_data`.
+const CARD_MESSAGE_TYPE: u64 = 3;
+
+/// How much of a card's text is kept as the message body.
+const CARD_TEXT_MAX_CHARS: usize = 500;
+
 /// How much of the quoted message the projection keeps, matching the
 /// Telegram adapter's cap.
 const QUOTE_SNIPPET_MAX_CHARS: usize = 200;
@@ -88,7 +95,14 @@ impl QqbotAdapter {
 
         // In full mode QQ puts the mention in the content as `<@openid>`; turn
         // it back into text so the model never sees raw openids.
-        let content = clean_group_content(body(data, "content"), data);
+        let mut content = clean_group_content(body(data, "content"), data);
+
+        // A card and a bare quote both arrive with an empty `content`. Without
+        // a stand-in body the soft filter would treat them as noise and drop
+        // them before the Router ever sees them.
+        if content.is_empty() {
+            content = body_text(data).unwrap_or_default();
+        }
 
         // QQ does not put an @ of the bot in the content of the AT dispatch:
         // synthesize it so the access gate and the prompt see a real mention.
@@ -297,6 +311,63 @@ fn clean_group_content(content: &str, data: &Value) -> String {
     }
 
     text.trim().to_string()
+}
+
+/// A body for dispatches whose `content` is empty: a card's readable fields,
+/// or a marker for a bare quote whose text only lives in `msg_elements`.
+fn body_text(data: &Value) -> Option<String> {
+    if data.get("message_type").and_then(Value::as_u64) == Some(CARD_MESSAGE_TYPE) {
+        return card_text(data);
+    }
+    if data.get("message_type").and_then(Value::as_u64) == Some(QUOTE_MESSAGE_TYPE) {
+        return Some("[quote]".to_string());
+    }
+    None
+}
+
+/// The readable part of a QQ card: its prompt and the common `fields` keys.
+/// QQ sends `fields` either as an object or as a `key`/`value` array.
+fn card_text(data: &Value) -> Option<String> {
+    let ark = data.get("ark_data")?;
+    let mut pieces: Vec<String> = Vec::new();
+
+    for key in ["prompt", "ark_name"] {
+        if let Some(value) = ark.get(key).and_then(Value::as_str) {
+            push_unique(&mut pieces, value);
+        }
+    }
+    if let Some(fields) = ark.get("fields") {
+        for key in ["title", "desc", "source", "jump_url"] {
+            if let Some(value) = fields.get(key).and_then(Value::as_str) {
+                push_unique(&mut pieces, value);
+            }
+        }
+        if let Some(items) = fields.as_array() {
+            for item in items {
+                let value = item
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.as_str());
+                if let Some(value) = value {
+                    push_unique(&mut pieces, value);
+                }
+            }
+        }
+    }
+
+    let text = pieces.join(" ");
+    if text.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(&text, CARD_TEXT_MAX_CHARS))
+    }
+}
+
+fn push_unique(pieces: &mut Vec<String>, value: &str) {
+    let value = value.trim();
+    if !value.is_empty() && !pieces.iter().any(|piece| piece == value) {
+        pieces.push(value.to_string());
+    }
 }
 
 /// The message body as parts: the text (always present, possibly empty) then
@@ -682,6 +753,89 @@ mod tests {
             .reply_to
             .as_ref()
             .expect("an inlined quote")
+    }
+
+    #[test]
+    fn a_card_without_content_becomes_readable_text() {
+        let mut payload = group_payload();
+        payload["content"] = json!("");
+        payload["message_type"] = json!(3);
+        payload["ark_data"] = json!({
+            "prompt": "[QQ小程序]天气",
+            "ark_name": "weather",
+            "fields": {
+                "title": "今日天气",
+                "desc": "晴，26 度",
+                "jump_url": "https://example.test/weather"
+            }
+        });
+
+        let events = adapter()
+            .normalize(&raw(GROUP_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+        let Part::Text { text, .. } = &platform.parts[0] else {
+            panic!("the card body must be text");
+        };
+
+        assert_eq!(
+            text,
+            "[QQ小程序]天气 weather 今日天气 晴，26 度 https://example.test/weather"
+        );
+    }
+
+    #[test]
+    fn a_card_with_array_fields_keeps_their_values() {
+        let mut payload = group_payload();
+        payload["content"] = json!("");
+        payload["message_type"] = json!(3);
+        payload["ark_data"] = json!({
+            "fields": [
+                {"key": "title", "value": "标题"},
+                {"key": "desc", "value": "描述"}
+            ]
+        });
+
+        let events = adapter()
+            .normalize(&raw(GROUP_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+        let Part::Text { text, .. } = &platform.parts[0] else {
+            panic!("the card body must be text");
+        };
+
+        assert_eq!(text, "标题 描述");
+    }
+
+    #[test]
+    fn a_bare_quote_gets_a_body_marker() {
+        let mut payload = group_payload();
+        payload["content"] = json!("");
+        payload["message_type"] = json!(103);
+        payload["message_scene"] = json!({
+            "source": "chat",
+            "ext": ["msg_idx=REFIDX_self==", "ref_msg_idx=REFIDX_quoted=="]
+        });
+        payload["msg_elements"] = json!([
+            {"msg_idx": "REFIDX_quoted==", "message_type": 0, "content": "原始内容"}
+        ]);
+
+        let events = adapter()
+            .normalize(&raw(GROUP_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+        let Part::Text { text, .. } = &platform.parts[0] else {
+            panic!("the quote body must be text");
+        };
+
+        assert_eq!(text, "[quote]");
+        assert_eq!(quoted(platform).snippet.as_deref(), Some("原始内容"));
     }
 
     #[test]

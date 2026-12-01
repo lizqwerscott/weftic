@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use crate::ticket::{
     ConversationContext, EventRelations, Question, QuestionSource, RouterBatch, SubscriptionMode,
-    Ticket,
+    Ticket, TriggerKind,
 };
 
 /// How much of one message body the Router sees. A longer body is still
@@ -33,9 +33,13 @@ fn report_refs(report: &crate::ticket::Report) -> Vec<String> {
 
 /// How the Router should read the event's intent. `explicit` means the sender
 /// addressed the bot; `in_thread` is a reply inside a known Ticket chain;
-/// `ambient` is an unaddressed group message; `service` is a bot/service post.
+/// `ambient` is an unaddressed group message admitted by a soft or explicit
+/// `unaddressed` waiver (the default policy never admits one); `notify` is a
+/// scheduled reminder or cron result; `service` is a bot/service post.
 fn event_mode(event: &crate::ticket::Trigger) -> &'static str {
-    if !event.human {
+    if event.kind == TriggerKind::Notify {
+        "notify"
+    } else if !event.human {
         "service"
     } else if event.addressed {
         "explicit"
@@ -47,14 +51,16 @@ fn event_mode(event: &crate::ticket::Trigger) -> &'static str {
 }
 
 fn event_next_action(event: &crate::ticket::Trigger) -> &'static str {
-    if !event.human {
+    if event.kind == TriggerKind::Notify {
+        "message the user; do not attach or dispatch"
+    } else if !event.human {
         "context only; do not reply"
     } else if event.addressed {
         "message or dispatch; attach if an open Ticket already owns this Thread"
     } else if event.thread_id.is_some() && (event.reply_to.is_some() || event.quote_of.is_some()) {
         "attach; message only if no Ticket owns it"
     } else {
-        "attach only if clearly related; otherwise ignore"
+        "message if it is for you; attach if it continues a thread; otherwise ignore"
     }
 }
 
@@ -638,6 +644,43 @@ mod tests {
         assert!(text.contains("event_id: m2"), "{text}");
         assert!(text.contains("thread_id: (unresolved)"), "{text}");
         assert!(text.contains("[open tickets]"), "{text}");
+    }
+
+    #[test]
+    fn a_cron_notify_event_is_rendered_as_deliverable() {
+        let mut event = trigger("m1", None);
+        event.kind = TriggerKind::Notify;
+        event.human = false;
+        let batch = RouterBatch {
+            scope: "chat:1".to_string(),
+            events: vec![event],
+            reports: vec![],
+        };
+        let text = render_router_batch(&batch, &[]);
+        assert!(text.contains("mode: notify"), "{text}");
+        assert!(
+            text.contains("next_action: message the user; do not attach or dispatch"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_unaddressed_group_message_is_rendered_as_waived_ambient() {
+        let mut event = trigger("m1", None);
+        event.addressed = false;
+        let batch = RouterBatch {
+            scope: "chat:1".to_string(),
+            events: vec![event],
+            reports: vec![],
+        };
+        let text = render_router_batch(&batch, &[]);
+        assert!(text.contains("mode: ambient"), "{text}");
+        assert!(
+            text.contains(
+                "next_action: message if it is for you; attach if it continues a thread; otherwise ignore"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

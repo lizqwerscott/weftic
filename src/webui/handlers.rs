@@ -535,11 +535,12 @@ fn rule_json(rule: &AccessRule) -> Value {
     })
 }
 
-/// A cell in the same shape the config file accepts: `ignore`, `allow`, or a
-/// list of `channel:id` principals.
+/// A cell in the same shape the config file accepts: `ignore`, `soft`,
+/// `allow`, or a list of `channel:id` principals.
 fn waiver_json(waiver: &Waiver) -> Value {
     match waiver {
         Waiver::Nobody => json!("ignore"),
+        Waiver::Soft => json!("soft"),
         Waiver::Everyone => json!("allow"),
         Waiver::Senders(senders) => json!(senders),
     }

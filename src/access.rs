@@ -16,6 +16,8 @@ use crate::event::{Envelope, Event, EventOrigin, Part};
 /// addressing the bot.
 ///
 /// `ignore` (the default) means nobody — the hard trigger is the only way in.
+/// `soft` lets the cheap lexical candidate filter below decide: obvious noise
+/// stays out, everything that might be for the bot reaches the Router.
 /// `allow` means everyone in the chat. A list means exactly those senders; in
 /// the config file it may hold `[people]` names, which are expanded to
 /// `channel:id` principals before the gate sees them.
@@ -26,6 +28,8 @@ pub enum Waiver {
     Nobody,
     /// Everyone in the chat.
     Everyone,
+    /// The lexical candidate filter decides per message.
+    Soft,
     /// Only these principals, e.g. `telegram:123456`.
     Senders(Vec<String>),
 }
@@ -34,7 +38,7 @@ impl Waiver {
     /// Whether `sender` (a `channel:id` principal) may open a turn here.
     pub fn allows(&self, sender: &str) -> bool {
         match self {
-            Self::Nobody => false,
+            Self::Nobody | Self::Soft => false,
             Self::Everyone => true,
             Self::Senders(senders) => senders.iter().any(|entry| entry == sender),
         }
@@ -56,9 +60,10 @@ impl<'de> Deserialize<'de> for Waiver {
         match Raw::deserialize(deserializer)? {
             Raw::Word(word) => match word.as_str() {
                 "ignore" => Ok(Self::Nobody),
+                "soft" => Ok(Self::Soft),
                 "allow" => Ok(Self::Everyone),
                 other => Err(serde::de::Error::custom(format!(
-                    "expected `ignore`, `allow`, or a list of `channel:id` accounts, got `{other}`"
+                    "expected `ignore`, `soft`, `allow`, or a list of `channel:id` accounts, got `{other}`"
                 ))),
             },
             Raw::Senders(senders) => Ok(Self::Senders(senders)),
@@ -141,27 +146,11 @@ impl Default for AccessStore {
 pub enum Admission {
     Granted,
     Denied,
-    /// A group message that names the bot (or matches a router watch) without
-    /// a hard trigger; the judge decides whether the router should see it.
-    NeedsReview,
-}
-
-/// The soft-trigger inputs: configured bot names and whether the thread has an
-/// active watch. The hard triggers are checked first and never need this.
-#[derive(Debug, Clone, Copy)]
-pub struct SoftTrigger<'a> {
-    pub names: &'a [String],
-    pub watch: bool,
-    /// The thread saw a router turn recently, so an un-addressed message may be
-    /// a follow-up to that conversation.
-    pub followup: bool,
-    /// A cheap lexical score (question / direct request) crossed its threshold.
-    pub heuristic: bool,
 }
 
 impl AccessPolicy {
     pub fn decide(&self, event: &Event) -> Admission {
-        self.decide_with(event, None)
+        self.decide_with_thread_names(event, false, &[])
     }
 
     /// Whether the sender explicitly addressed the bot, independent of whether
@@ -182,35 +171,19 @@ impl AccessPolicy {
         }
     }
 
-    /// Admission with the optional soft-trigger layer. `soft = None` is the
-    /// plain hard-trigger policy (what tests and disabled configs see).
-    pub fn decide_with(&self, event: &Event, soft: Option<SoftTrigger<'_>>) -> Admission {
-        self.decide_with_thread(event, soft, false)
-    }
-
     /// Admission for a group message that answers a message in a known Thread.
     ///
     /// A reply is an explicit act of joining that conversation even when it
     /// neither mentions the bot nor starts with a slash. The caller resolves
     /// the parent through `message_refs` first; an unresolved parent is still
     /// not a trigger, so an ordinary side reply stays denied.
-    pub fn decide_with_thread(
-        &self,
-        event: &Event,
-        soft: Option<SoftTrigger<'_>>,
-        in_thread: bool,
-    ) -> Admission {
-        let names = soft.map(|soft| soft.names).unwrap_or(&[]);
-        self.decide_with_thread_names(event, soft, in_thread, names)
-    }
-
-    /// Admission with additional names the bot answers to when a message opens
+    ///
+    /// `names` are the configured names the bot answers to when a message opens
     /// with them. The platform username is always checked; configured names
     /// cover bots (and displays) that have no username in the event.
     pub fn decide_with_thread_names(
         &self,
         event: &Event,
-        soft: Option<SoftTrigger<'_>>,
         in_thread: bool,
         names: &[String],
     ) -> Admission {
@@ -230,7 +203,6 @@ impl AccessPolicy {
                     target,
                     &platform.envelope,
                     &platform.parts,
-                    soft,
                     in_thread,
                     names,
                 ),
@@ -288,7 +260,9 @@ impl AccessPolicy {
         match self.listed_group(target) {
             Some(group) => !group.deny.iter().any(|entry| entry == &sender),
             None => {
-                self.unlisted.addressed.allows(&sender) || self.unlisted.unaddressed.allows(&sender)
+                self.unlisted.addressed.allows(&sender)
+                    || self.unlisted.unaddressed.allows(&sender)
+                    || self.unlisted.unaddressed == Waiver::Soft
             }
         }
     }
@@ -304,7 +278,6 @@ impl AccessPolicy {
         target: &DeliveryTarget,
         envelope: &Envelope,
         parts: &[Part],
-        soft: Option<SoftTrigger<'_>>,
         in_thread: bool,
         names: &[String],
     ) -> Admission {
@@ -313,12 +286,17 @@ impl AccessPolicy {
 
         let Some(group) = self.listed_group(target) else {
             // An unlisted chat has no row to fall back on: its cells decide.
-            let cell = if addressed {
-                &self.unlisted.addressed
-            } else {
-                &self.unlisted.unaddressed
-            };
-            return if cell.allows(&sender) {
+            if addressed {
+                return if self.unlisted.addressed.allows(&sender) {
+                    Admission::Granted
+                } else {
+                    Admission::Denied
+                };
+            }
+            return if self.unlisted.unaddressed.allows(&sender)
+                || (self.unlisted.unaddressed == Waiver::Soft
+                    && soft_candidate(envelope, parts, names))
+            {
                 Admission::Granted
             } else {
                 Admission::Denied
@@ -335,73 +313,185 @@ impl AccessPolicy {
             return Admission::Granted;
         }
 
-        // An explicit waiver is stronger than the heuristic soft layer below.
+        // An explicit waiver is stronger than the lexical filter below.
         if group.unaddressed.allows(&sender) {
             return Admission::Granted;
         }
 
-        let Some(soft) = soft else {
-            return Admission::Denied;
-        };
-        if soft.watch || soft.followup || soft.heuristic {
-            return Admission::NeedsReview;
+        if group.unaddressed == Waiver::Soft && soft_candidate(envelope, parts, names) {
+            return Admission::Granted;
         }
-        let Some(text) = text_of(parts) else {
-            return Admission::Denied;
-        };
-        let lower = text.to_lowercase();
-        if soft
-            .names
-            .iter()
-            .any(|name| !name.is_empty() && lower.contains(&name.to_lowercase()))
-        {
-            Admission::NeedsReview
-        } else {
-            Admission::Denied
-        }
+
+        Admission::Denied
     }
 }
 
-/// Lexical score for an un-addressed group message. Positive signals are a
-/// direct request and a question aimed at someone; a short reaction ("哦",
-/// "哈哈") suppresses it. The manager compares this with
-/// `reply_decision.heuristic_threshold`.
-pub fn heuristic_score(text: &str) -> i32 {
-    let text = text.trim();
-    if text.is_empty() {
-        return 0;
+/// Whether an un-addressed group message is worth a Router look under the
+/// `soft` cell. This is a cheap, deterministic filter, not a judgement: it
+/// only drops messages that are clearly not for the bot, and lets everything
+/// ambiguous through. The Router has the thread and Ticket context to decide.
+///
+/// Dropped: empty/punctuation-only messages, a message that addresses another
+/// person without naming the bot, and a reply to another person without naming
+/// the bot. Kept: media, bare links, acknowledgements/laughter, and anything
+/// that names the bot. A broadcast such as `@全体成员` is not an address to
+/// another person; it only drops when it is the entire message.
+fn soft_candidate(envelope: &Envelope, parts: &[Part], names: &[String]) -> bool {
+    let has_media = parts.iter().any(|part| !matches!(part, Part::Text { .. }));
+    let text = text_of(parts).unwrap_or_default();
+
+    if text_mentions_bot(text, envelope, names) {
+        return true;
+    }
+    if mentions_another_person(envelope, text, names) {
+        return false;
+    }
+    if replies_to_another_person(envelope) {
+        return false;
+    }
+    if has_media {
+        return true;
     }
 
-    let mut score = 0;
-    if [
-        "帮我",
-        "帮忙",
-        "能不能",
-        "可不可以",
-        "可以帮",
-        "麻烦",
-        "请帮",
-    ]
-    .iter()
-    .any(|word| text.contains(word))
+    has_content(&strip_mentions(text))
+}
+
+/// Whether any of the bot's names appears anywhere in the text. A message that
+/// says "铃喵，你看下" while also @-ing someone else is still for the bot.
+fn text_mentions_bot(text: &str, envelope: &Envelope, names: &[String]) -> bool {
+    let lower = text.to_lowercase();
+    let username = envelope
+        .bot
+        .as_ref()
+        .and_then(|bot| bot.username.as_deref());
+
+    names
+        .iter()
+        .map(String::as_str)
+        .chain(username)
+        .any(|name| !name.is_empty() && lower.contains(&name.to_lowercase()))
+}
+
+/// Whether the message addresses someone who is not the bot. A broadcast
+/// (`@全体成员` / `@all`) is not a person and does not count.
+fn mentions_another_person(envelope: &Envelope, text: &str, names: &[String]) -> bool {
+    let structured = envelope.mentions.iter().any(|mention| {
+        !mention.is_self
+            && !is_broadcast(&mention.name)
+            && !is_broadcast(&mention.username.clone().unwrap_or_default())
+    });
+    if structured {
+        return true;
+    }
+
+    mention_tokens(text)
+        .into_iter()
+        .filter(|token| !is_broadcast(token))
+        .any(|token| {
+            !names
+                .iter()
+                .any(|name| token.eq_ignore_ascii_case(name.trim_start_matches('@')))
+        })
+}
+
+/// Whether this message replies to a known person who is not the bot. A reply
+/// whose author the platform hid (QQ) is not treated as another person.
+fn replies_to_another_person(envelope: &Envelope) -> bool {
+    let Some(bot_id) = envelope.bot.as_ref().map(|bot| bot.platform_id.as_str()) else {
+        return false;
+    };
+
+    if let Some(reply) = &envelope.reply_to {
+        let sender = reply.sender_platform_id.as_str();
+        if !sender.is_empty() && sender != bot_id {
+            return true;
+        }
+    }
+    if let Some(reply) = &envelope.external_reply
+        && let Some(sender) = reply.sender_platform_id()
+        && !sender.is_empty()
+        && sender != bot_id
     {
-        score += 3;
+        return true;
     }
-    let question = text.ends_with('?')
-        || text.ends_with('？')
-        || ["怎么", "为什么", "什么", "哪", "谁", "多少", "如何", "是否"]
-            .iter()
-            .any(|word| text.contains(word));
-    if question {
-        score += 1;
+
+    false
+}
+
+fn is_broadcast(name: &str) -> bool {
+    matches!(
+        name.trim().trim_start_matches('@').to_lowercase().as_str(),
+        "全体成员" | "all" | "everyone" | "所有人"
+    )
+}
+
+/// `@name` tokens in plain text. The platform mention entities already cover
+/// Telegram; this catches QQ, which only synthesizes the bot's own mention.
+fn mention_tokens(text: &str) -> Vec<&str> {
+    mention_spans(text)
+        .into_iter()
+        .map(|(start, end)| &text[start + 1..end])
+        .collect()
+}
+
+fn strip_mentions(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end) in mention_spans(text) {
+        out.push_str(&text[cursor..start]);
+        cursor = end;
     }
-    if text.contains('你') {
-        score += 1;
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Byte spans of `@name` occurrences. An `@` preceded by an ASCII word
+/// character, `/`, or `:` is an email/URL fragment, not a mention.
+fn mention_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut chars = text.char_indices().peekable();
+
+    while let Some((index, character)) = chars.next() {
+        if character != '@' || !starts_mention(text, index) {
+            continue;
+        }
+        let mut end = index + 1;
+        while let Some(&(next_index, next)) = chars.peek() {
+            if next.is_whitespace() || is_mention_delimiter(next) {
+                break;
+            }
+            chars.next();
+            end = next_index + next.len_utf8();
+        }
+        if end > index + 1 {
+            spans.push((index, end));
+        }
     }
-    if text.chars().count() <= 3 && ["哦", "嗯", "好", "行", "哈哈", "草"].contains(&text) {
-        score -= 3;
-    }
-    score
+
+    spans
+}
+
+fn starts_mention(text: &str, index: usize) -> bool {
+    text[..index].chars().next_back().is_none_or(|previous| {
+        !(previous.is_ascii_alphanumeric() || matches!(previous, '/' | ':' | '.' | '_' | '@'))
+    })
+}
+
+fn is_mention_delimiter(character: char) -> bool {
+    (character.is_ascii_punctuation() && !matches!(character, '_' | '-'))
+        || "，。！？、；：…—·“”‘’（）【】《》〈〉「」『』".contains(character)
+}
+
+/// Whether the text has anything besides whitespace, mention markers, and
+/// punctuation. Emoji count as content; a bare sticker/reaction byte does not.
+fn has_content(text: &str) -> bool {
+    text.chars()
+        .any(|character| !character.is_whitespace() && !is_punctuation(character))
+}
+
+fn is_punctuation(character: char) -> bool {
+    character.is_ascii_punctuation()
+        || "，。！？、；：…—·～“”‘’（）【】《》〈〉「」『』".contains(character)
 }
 
 /// `channel:target_id`, the same shape as `[permissions].owner` entries.
@@ -482,7 +572,7 @@ mod tests {
     use crate::channel::Channel;
     use figment::{Figment, providers::Serialized};
 
-    use crate::event::{ActorRef, BotRef, Mention, ReplyRef};
+    use crate::event::{ActorRef, BotRef, Media, MediaHandle, Mention, ReplyRef};
 
     fn bot() -> BotRef {
         BotRef {
@@ -675,7 +765,7 @@ mod tests {
         // with it, answering a message in the Thread is an explicit trigger.
         assert_eq!(policy.decide(&event), Admission::Denied);
         assert_eq!(
-            policy.decide_with_thread(&event, None, true),
+            policy.decide_with_thread_names(&event, true, &[]),
             Admission::Granted
         );
     }
@@ -747,29 +837,16 @@ mod tests {
         let names = vec!["铃喵".to_string()];
 
         assert_eq!(
-            policy.decide_with(
-                &event,
-                Some(SoftTrigger {
-                    names: &names,
-                    watch: false,
-                    followup: false,
-                    heuristic: false
-                })
-            ),
+            policy.decide_with_thread_names(&event, false, &names),
             Admission::Granted
         );
     }
 
     #[test]
-    fn a_configured_name_prefix_triggers_without_the_soft_layer() {
+    fn a_configured_name_prefix_is_not_a_trigger_without_the_names() {
         let policy = policy(&[], &[("telegram:-100", &[])]);
         let event = platform_event(group("-100"), "铃喵 今天上线吗");
-        let names = vec!["铃喵".to_string()];
 
-        assert_eq!(
-            policy.decide_with_thread_names(&event, None, false, &names),
-            Admission::Granted
-        );
         assert_eq!(policy.decide(&event), Admission::Denied);
     }
 
@@ -809,112 +886,165 @@ mod tests {
         assert_eq!(policy.decide(&event), Admission::Denied);
     }
 
-    #[test]
-    fn a_watch_in_a_listed_group_needs_review() {
-        let policy = policy(&[], &[("telegram:-100", &[])]);
-        let event = platform_event(group("-100"), "deploy is green");
-        let names = Vec::new();
-
-        assert_eq!(
-            policy.decide_with(
-                &event,
-                Some(SoftTrigger {
-                    names: &names,
-                    watch: true,
-                    followup: false,
-                    heuristic: false
-                })
-            ),
-            Admission::NeedsReview
-        );
+    fn soft_policy() -> AccessPolicy {
+        waiver_policy(Waiver::Soft)
     }
 
     #[test]
-    fn a_hard_trigger_beats_the_soft_layer() {
-        let policy = policy(&[], &[("telegram:-100", &[])]);
-        let mut event = platform_event(group("-100"), "@weftic_bot hi");
-        envelope_mut(&mut event).mentions.push(Mention {
-            actor: Some(ActorRef::new("member_bot")),
-            platform_id: Some("424242".to_string()),
-            username: Some("weftic_bot".to_string()),
-            name: "weftic_bot".to_string(),
-            is_bot: true,
-            is_self: true,
-        });
+    fn a_hard_trigger_still_wins_with_a_soft_cell() {
+        let policy = soft_policy();
+        let event = mentioning_bot(platform_event(group("-100"), "@weftic_bot hi"));
+
+        assert_eq!(policy.decide(&event), Admission::Granted);
+    }
+
+    #[test]
+    fn soft_drops_empty_and_punctuation_only_messages() {
+        let policy = soft_policy();
+
+        for text in ["", "？", "。。。", "  ，  "] {
+            let event = platform_event(group("-100"), text);
+            assert_eq!(policy.decide(&event), Admission::Denied, "text: {text:?}");
+        }
+    }
+
+    #[test]
+    fn soft_keeps_an_ordinary_request_or_acknowledgement() {
+        let policy = soft_policy();
+
+        for text in ["这个怎么弄", "能不能帮我看看这个", "收到", "哈哈哈哈"] {
+            let event = platform_event(group("-100"), text);
+            assert_eq!(policy.decide(&event), Admission::Granted, "text: {text:?}");
+        }
+    }
+
+    #[test]
+    fn soft_drops_a_message_addressed_to_someone_else() {
+        let policy = soft_policy();
+        let event = platform_event(group("-100"), "@张三 这个怎么弄");
+
+        assert_eq!(policy.decide(&event), Admission::Denied);
+    }
+
+    #[test]
+    fn soft_keeps_a_message_that_also_names_the_bot() {
+        let policy = soft_policy();
+        let event = platform_event(group("-100"), "@张三 铃喵 你看下");
         let names = vec!["铃喵".to_string()];
 
         assert_eq!(
-            policy.decide_with(
-                &event,
-                Some(SoftTrigger {
-                    names: &names,
-                    watch: false,
-                    followup: false,
-                    heuristic: false
-                })
-            ),
+            policy.decide_with_thread_names(&event, false, &names),
             Admission::Granted
         );
     }
 
     #[test]
-    fn a_followup_after_a_router_turn_needs_review() {
-        let policy = policy(&[], &[("telegram:-100", &[])]);
-        let event = platform_event(group("-100"), "你现在在干什么");
-        let names = Vec::new();
-
-        assert_eq!(
-            policy.decide_with(
-                &event,
-                Some(SoftTrigger {
-                    names: &names,
-                    watch: false,
-                    followup: true,
-                    heuristic: false
-                })
-            ),
-            Admission::NeedsReview
-        );
-        assert_eq!(policy.decide(&event), Admission::Denied);
-    }
-
-    #[test]
-    fn without_the_soft_layer_a_name_is_denied() {
-        let policy = policy(&[], &[("telegram:-100", &[])]);
-        let event = platform_event(group("-100"), "铃喵 今天上线吗");
+    fn soft_drops_a_reply_to_another_person() {
+        let policy = soft_policy();
+        let mut event = platform_event(group("-100"), "这个怎么弄");
+        let envelope = envelope_mut(&mut event);
+        envelope.bot = Some(bot());
+        envelope.reply_to = Some(ReplyRef {
+            message_id: "7".to_string(),
+            sender: ActorRef::new("member_alice"),
+            sender_name: "Alice".to_string(),
+            sender_platform_id: "111".to_string(),
+            snippet: None,
+        });
 
         assert_eq!(policy.decide(&event), Admission::Denied);
     }
 
     #[test]
-    fn a_heuristic_match_needs_review() {
-        let policy = policy(&[], &[("telegram:-100", &[])]);
-        let event = platform_event(group("-100"), "能不能帮我看看这个");
-        let names = Vec::new();
+    fn soft_keeps_a_reply_whose_author_is_hidden() {
+        let policy = soft_policy();
+        let mut event = platform_event(group("-100"), "这个怎么弄");
+        let envelope = envelope_mut(&mut event);
+        envelope.bot = Some(bot());
+        envelope.reply_to = Some(ReplyRef {
+            message_id: "7".to_string(),
+            sender: ActorRef::new(""),
+            sender_name: String::new(),
+            sender_platform_id: String::new(),
+            snippet: None,
+        });
 
-        assert_eq!(
-            policy.decide_with(
-                &event,
-                Some(SoftTrigger {
-                    names: &names,
-                    watch: false,
-                    followup: false,
-                    heuristic: true
-                })
-            ),
-            Admission::NeedsReview
-        );
+        assert_eq!(policy.decide(&event), Admission::Granted);
     }
 
     #[test]
-    fn heuristic_score_separates_requests_from_noise() {
-        assert_eq!(heuristic_score("能不能帮我看看这个？"), 4);
-        assert_eq!(heuristic_score("这个怎么弄"), 1);
+    fn soft_keeps_a_bare_link() {
+        let policy = soft_policy();
+        let event = platform_event(group("-100"), "https://example.com/thing");
 
-        assert_eq!(heuristic_score("你在干嘛"), 1);
-        assert_eq!(heuristic_score("哦"), -3);
-        assert_eq!(heuristic_score("哈哈哈"), 0);
-        assert_eq!(heuristic_score(""), 0);
+        assert_eq!(policy.decide(&event), Admission::Granted);
+    }
+
+    #[test]
+    fn soft_keeps_media_without_any_text() {
+        let policy = soft_policy();
+        let mut event = platform_event(group("-100"), "");
+        let EventOrigin::Platform(platform) = &mut event.origin else {
+            panic!("helper must build a platform event");
+        };
+        platform.parts = vec![Part::Sticker {
+            media: Media::new(
+                MediaHandle("handle".to_string()),
+                MediaHandle("unique".to_string()),
+                None,
+            ),
+        }];
+
+        assert_eq!(policy.decide(&event), Admission::Granted);
+    }
+
+    #[test]
+    fn soft_treats_a_broadcast_as_no_address() {
+        let policy = soft_policy();
+
+        let only_broadcast = platform_event(group("-100"), "@全体成员");
+        assert_eq!(policy.decide(&only_broadcast), Admission::Denied);
+
+        let with_body = platform_event(group("-100"), "@全体成员 今晚发版");
+        assert_eq!(policy.decide(&with_body), Admission::Granted);
+    }
+
+    #[test]
+    fn soft_is_not_an_everyone_waiver() {
+        let policy = soft_policy();
+
+        let noise = platform_event(group("-100"), "？？");
+        assert_eq!(policy.decide(&noise), Admission::Denied);
+        assert!(policy.chat_admitted(&noise));
+
+        let candidate = platform_event(group("-100"), "这个怎么弄");
+        assert_eq!(policy.decide(&candidate), Admission::Granted);
+    }
+
+    #[test]
+    fn an_explicit_sender_waiver_outranks_soft() {
+        let policy = waiver_policy(Waiver::Senders(vec!["telegram:0".to_string()]));
+        let event = platform_event(group("-100"), "？？");
+
+        assert_eq!(policy.decide(&event), Admission::Granted);
+    }
+
+    #[test]
+    fn soft_works_for_the_unlisted_cell() {
+        let policy = AccessPolicy {
+            unlisted: UnlistedAccess {
+                addressed: Waiver::Nobody,
+                unaddressed: Waiver::Soft,
+            },
+            ..Default::default()
+        };
+
+        let candidate = platform_event(group("-100"), "这个怎么弄");
+        assert_eq!(policy.decide(&candidate), Admission::Granted);
+        assert!(policy.chat_admitted(&candidate));
+
+        let noise = platform_event(group("-100"), "？？");
+        assert_eq!(policy.decide(&noise), Admission::Denied);
     }
 
     #[test]
@@ -958,10 +1088,14 @@ mod tests {
     }
 
     #[test]
-    fn a_cell_reads_ignore_allow_or_a_sender_list() {
+    fn a_cell_reads_ignore_soft_allow_or_a_sender_list() {
         assert_eq!(
             cell(serde_json::json!({"cell": "ignore"})).unwrap().cell,
             Waiver::Nobody
+        );
+        assert_eq!(
+            cell(serde_json::json!({"cell": "soft"})).unwrap().cell,
+            Waiver::Soft
         );
         assert_eq!(
             cell(serde_json::json!({"cell": "allow"})).unwrap().cell,
@@ -985,7 +1119,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "expected `ignore`, `allow`, or a list of `channel:id` accounts, got `everyone`"
+            "expected `ignore`, `soft`, `allow`, or a list of `channel:id` accounts, got `everyone`"
         );
     }
 
@@ -1075,21 +1209,10 @@ mod tests {
     }
 
     #[test]
-    fn a_waived_message_is_granted_before_the_soft_layer() {
+    fn a_waived_message_is_granted_before_soft() {
         let policy = waiver_policy(Waiver::Senders(vec!["telegram:0".to_string()]));
         let event = platform_event(group("-100"), "just chatting");
 
-        assert_eq!(
-            policy.decide_with(
-                &event,
-                Some(SoftTrigger {
-                    names: &[],
-                    watch: true,
-                    followup: false,
-                    heuristic: false
-                })
-            ),
-            Admission::Granted
-        );
+        assert_eq!(policy.decide(&event), Admission::Granted);
     }
 }

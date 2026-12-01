@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::access::{AccessPolicy, AccessStore, Admission, SoftTrigger};
+use crate::access::{AccessPolicy, AccessStore, Admission};
 use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode};
 use crate::channel::registry::ChannelRegistry;
 use crate::channel::sender::ChannelSender;
@@ -103,37 +103,21 @@ impl SessionResolver {
         self.access.policy().decide(event)
     }
 
-    /// Admission with the optional soft-trigger layer (names/watch).
-    pub fn admit_with(&self, event: &Event, soft: Option<SoftTrigger<'_>>) -> Admission {
-        self.admit_with_thread(event, soft, false)
-    }
-
     /// Admission where `in_thread` says the event replies to a message in a
     /// known Thread. A group reply then passes without an @ or slash.
-    pub fn admit_with_thread(
-        &self,
-        event: &Event,
-        soft: Option<SoftTrigger<'_>>,
-        in_thread: bool,
-    ) -> Admission {
-        self.access
-            .policy()
-            .decide_with_thread(event, soft, in_thread)
-    }
-
-    /// Admission with the configured bot names, so a group message that opens
-    /// with one of them passes even when the platform event carries no bot
-    /// username.
+    ///
+    /// `names` are the configured names the bot answers to, so a group message
+    /// that opens with one of them passes even when the platform event carries
+    /// no bot username.
     pub fn admit_with_thread_names(
         &self,
         event: &Event,
-        soft: Option<SoftTrigger<'_>>,
         in_thread: bool,
         names: &[String],
     ) -> Admission {
         self.access
             .policy()
-            .decide_with_thread_names(event, soft, in_thread, names)
+            .decide_with_thread_names(event, in_thread, names)
     }
 
     /// Whether the sender explicitly addressed the bot (DM, mention, reply

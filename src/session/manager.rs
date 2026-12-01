@@ -232,9 +232,7 @@ impl SessionManager {
         let in_thread = self.replies_in_known_thread(&event).await;
         let admission = self
             .resolver
-            // Soft triggers came from the reply-decision config, whose only
-            // consumer was the legacy judge; nothing wires it any more.
-            .admit_with_thread_names(&event, None, in_thread, &self.bot_names);
+            .admit_with_thread_names(&event, in_thread, &self.bot_names);
 
         match self.database.append_event(&event).await? {
             AppendOutcome::Duplicate(event_id) => Ok(IngestOutcome::Duplicate { event_id }),

@@ -325,6 +325,11 @@ fn resolve_people(
         "access.unlisted.addressed",
         &mut access.unlisted.addressed,
     )?;
+    if access.unlisted.addressed == Waiver::Soft {
+        return Err(anyhow!(
+            "access.unlisted.addressed cannot be `soft`; use `ignore`, `allow`, or a list of principals"
+        ));
+    }
     resolve_waiver(
         people,
         "access.unlisted.unaddressed",
@@ -440,6 +445,25 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "unknown person `bob` in access.groups[telegram:-100].unaddressed; known people: me"
+        );
+    }
+
+    #[test]
+    fn soft_is_only_an_unaddressed_cell() {
+        let people = people(serde_json::json!({"people": {}}));
+        let mut access = AccessPolicy {
+            unlisted: UnlistedAccess {
+                addressed: Waiver::Soft,
+                unaddressed: Waiver::Nobody,
+            },
+            ..Default::default()
+        };
+
+        let error = resolve_people(&people, &mut Permissions::default(), &mut access).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "access.unlisted.addressed cannot be `soft`; use `ignore`, `allow`, or a list of principals"
         );
     }
 
