@@ -5,12 +5,14 @@
 //! ```toml
 //! [people]
 //! me = ["telegram:1060310332", "qq:123456789"]
+//! # or, with a name the WebUI can show:
+//! me = { name = "小明", accounts = ["telegram:1060310332", "qq:123456789"] }
 //! ```
 //!
 //! A bare name (one without `:`) in `permissions.owner`, `access.dm_allow` or
 //! a `access.groups[].deny` list expands to that person's accounts while the
-//! config loads. The rest of the program — the rule table, the gate, the
-//! WebUI — only ever sees concrete `channel:id` principals.
+//! config loads. The table is also reconciled into `persons` on start: config
+//! links never overwrite a claim made in the WebUI.
 
 use std::collections::BTreeMap;
 
@@ -20,7 +22,49 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
 pub struct People {
-    people: BTreeMap<String, Vec<String>>,
+    people: BTreeMap<String, PersonConfig>,
+}
+
+/// One configured person. The array form is the old shape; the table form adds
+/// an optional display name for the WebUI.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+enum PersonConfig {
+    Accounts(Vec<String>),
+    Named(NamedPerson),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct NamedPerson {
+    #[serde(default, alias = "display_name")]
+    name: Option<String>,
+    accounts: Vec<String>,
+}
+
+impl PersonConfig {
+    fn accounts(&self) -> &[String] {
+        match self {
+            PersonConfig::Accounts(accounts) => accounts,
+            PersonConfig::Named(person) => &person.accounts,
+        }
+    }
+
+    fn display_name(&self) -> Option<&str> {
+        match self {
+            PersonConfig::Accounts(_) => None,
+            PersonConfig::Named(person) => person.name.as_deref(),
+        }
+    }
+}
+
+/// One row handed to the database sync. `is_owner` is precomputed from the
+/// expanded `permissions.owner` list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigPerson {
+    pub key: String,
+    pub display_name: Option<String>,
+    pub accounts: Vec<String>,
+    pub is_owner: bool,
 }
 
 impl People {
@@ -33,14 +77,40 @@ impl People {
     }
 
     pub fn accounts(&self, name: &str) -> Option<&[String]> {
-        self.people.get(name).map(Vec::as_slice)
+        self.people.get(name).map(PersonConfig::accounts)
+    }
+
+    /// The optional display name from the config entry.
+    pub fn display_name(&self, name: &str) -> Option<&str> {
+        self.people.get(name).and_then(PersonConfig::display_name)
+    }
+
+    /// Every configured person as (key, display name, accounts).
+    pub fn entries(&self) -> impl Iterator<Item = (&str, Option<&str>, &[String])> + '_ {
+        self.people
+            .iter()
+            .map(|(name, person)| (name.as_str(), person.display_name(), person.accounts()))
+    }
+
+    /// Build the rows the database sync consumes.
+    pub fn config_people(&self, owner_accounts: &[String]) -> Vec<ConfigPerson> {
+        self.entries()
+            .map(|(key, display_name, accounts)| ConfigPerson {
+                key: key.to_string(),
+                display_name: display_name.map(str::to_string),
+                accounts: accounts.to_vec(),
+                is_owner: accounts
+                    .iter()
+                    .any(|account| owner_accounts.iter().any(|owner| owner == account)),
+            })
+            .collect()
     }
 
     /// The person a `channel:id` principal belongs to, if the config groups it.
     pub fn person_of(&self, principal: &str) -> Option<&str> {
         self.people
             .iter()
-            .find(|(_, accounts)| accounts.iter().any(|account| account == principal))
+            .find(|(_, person)| person.accounts().iter().any(|account| account == principal))
             .map(|(name, _)| name.as_str())
     }
 
@@ -85,7 +155,7 @@ impl People {
     pub fn validate(&self) -> Result<()> {
         let mut owners: BTreeMap<&str, &str> = BTreeMap::new();
 
-        for (name, accounts) in &self.people {
+        for (name, person) in &self.people {
             if name.is_empty() || name.trim() != name {
                 bail!(
                     "person names must be non-empty and have no surrounding whitespace, got `{name}`"
@@ -96,6 +166,14 @@ impl People {
                     "person name `{name}` must not contain `:`; `channel:id` is an account, not a person"
                 );
             }
+            if let Some(display) = person.display_name()
+                && (display.is_empty() || display.trim() != display)
+            {
+                bail!(
+                    "person `{name}` has a display name that must be non-empty and have no surrounding whitespace, got `{display}`"
+                );
+            }
+            let accounts = person.accounts();
             if accounts.is_empty() {
                 bail!("person `{name}` has no accounts");
             }
@@ -289,5 +367,77 @@ mod tests {
             error.to_string(),
             "account `telegram:1` belongs to both person `me` and person `wife`"
         );
+    }
+
+    #[test]
+    fn a_named_entry_carries_a_display_name() {
+        let people = parse(serde_json::json!({
+            "people": {
+                "me": {"name": "小明", "accounts": ["telegram:1", "qq:2"]}
+            }
+        }));
+
+        assert_eq!(people.display_name("me"), Some("小明"));
+        assert_eq!(
+            people.accounts("me").unwrap(),
+            vec!["telegram:1".to_string(), "qq:2".to_string()]
+        );
+        assert_eq!(people.display_name("nobody"), None);
+    }
+
+    #[test]
+    fn a_toml_named_entry_parses() {
+        let people: People =
+            toml::from_str("me = { name = \"小明\", accounts = [\"telegram:1\", \"qq:2\"] }")
+                .unwrap();
+
+        assert_eq!(people.display_name("me"), Some("小明"));
+        assert_eq!(people.accounts("me").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn display_name_is_an_alias_for_name() {
+        let people = parse(serde_json::json!({
+            "people": {
+                "me": {"display_name": "小明", "accounts": ["telegram:1"]}
+            }
+        }));
+
+        assert_eq!(people.display_name("me"), Some("小明"));
+    }
+
+    #[test]
+    fn a_display_name_cannot_be_blank() {
+        let people = parse(serde_json::json!({
+            "people": {
+                "me": {"name": "  ", "accounts": ["telegram:1"]}
+            }
+        }));
+
+        let error = people.validate().unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "person `me` has a display name that must be non-empty and have no surrounding whitespace, got `  `"
+        );
+    }
+
+    #[test]
+    fn config_rows_keep_the_key_and_precompute_the_owner() {
+        let people = parse(serde_json::json!({
+            "people": {
+                "me": {"name": "小明", "accounts": ["telegram:1", "qq:2"]},
+                "wife": ["telegram:9"]
+            }
+        }));
+
+        let rows = people.config_people(&["telegram:1".to_string()]);
+
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].key, "me");
+        assert_eq!(rows[0].display_name.as_deref(), Some("小明"));
+        assert!(rows[0].is_owner);
+        assert_eq!(rows[1].key, "wife");
+        assert!(!rows[1].is_owner);
     }
 }

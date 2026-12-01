@@ -120,6 +120,22 @@ async fn main() -> Result<()> {
     }
     let access = Arc::new(AccessStore::new(database.access_policy().await?));
 
+    // `[people]` is also a declaration. Config-owned links are reconciled into
+    // `persons` so the WebUI can show the configured names; a link claimed in
+    // the WebUI (`source = manual`) is never overwritten by the config.
+    let people = database
+        .sync_config_people(config.people.config_people(&config.permissions.owner))
+        .await?;
+    if people.created > 0 || people.linked > 0 || people.removed > 0 || people.conflicts > 0 {
+        info!(
+            created = people.created,
+            linked = people.linked,
+            removed = people.removed,
+            conflicts = people.conflicts,
+            "reconciled the persons from [people]"
+        );
+    }
+
     let downloads =
         weftic::media::download::MediaDownloads::new(media.clone(), database.clone(), 4);
     let webui = config.webui.enabled.then(|| {

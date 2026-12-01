@@ -6,14 +6,17 @@
 //! audience, so every merge is logged in `person_merges` and can be undone by
 //! unlinking a ref.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Result, bail};
 use rusqlite::{OptionalExtension, params, params_from_iter};
+use tracing::warn;
 
 use crate::database::Database;
+use crate::database::ticket_workers::ensure_column;
 use crate::event::{ActorRef, Timestamp};
 use crate::identity::fnv1a;
+use crate::people::ConfigPerson;
 use crate::projection::{PersonTag, Roster};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +57,15 @@ pub struct UnclaimedRef {
     pub last_seen: i64,
 }
 
+/// What one config-to-person sync changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigPeopleSync {
+    pub created: usize,
+    pub linked: usize,
+    pub removed: usize,
+    pub conflicts: usize,
+}
+
 /// Separator for the ref list packed into one column.
 const REF_SEPARATOR: char = '\u{1f}';
 
@@ -83,6 +95,13 @@ impl Database {
                      into_person TEXT NOT NULL,
                      at          INTEGER NOT NULL
                  );",
+            )?;
+
+            ensure_column(conn, "persons", "config_key", "TEXT")?;
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS persons_config_key
+                     ON persons(config_key) WHERE config_key IS NOT NULL",
+                [],
             )?;
 
             Ok(())
@@ -278,6 +297,175 @@ impl Database {
         .await
     }
 
+    /// Apply the `[people]` table to `persons`/`person_links`.
+    ///
+    /// Config links never overwrite a manual claim. If one config person spans
+    /// two manually claimed people, it is reported as a conflict and skipped.
+    pub async fn sync_config_people(&self, people: Vec<ConfigPerson>) -> Result<ConfigPeopleSync> {
+        let mut seen = BTreeSet::new();
+        for person in &people {
+            if person.key.is_empty() {
+                bail!("config person key must not be empty");
+            }
+            if person.accounts.is_empty() {
+                bail!("person `{}` has no accounts", person.key);
+            }
+            for account in &person.accounts {
+                if !seen.insert(account.clone()) {
+                    bail!("account `{account}` is declared by more than one config person");
+                }
+            }
+        }
+
+        let now = Timestamp::now().as_millis();
+        let keys: Vec<String> = people.iter().map(|person| person.key.clone()).collect();
+
+        self.write(move |conn| {
+            let mut sync = ConfigPeopleSync::default();
+            let mut owners = BTreeSet::new();
+
+            for person in &people {
+                let manual = manual_targets(conn, &person.accounts)?;
+                if manual.len() > 1 {
+                    sync.conflicts += 1;
+                    warn!(
+                        target: "people",
+                        person = %person.key,
+                        "config person spans {} manually claimed people; skipping",
+                        manual.len()
+                    );
+                    continue;
+                }
+
+                let target = if let Some(target) = manual.into_iter().next() {
+                    target
+                } else if let Some(target) = config_target(conn, &person.key)? {
+                    target
+                } else {
+                    let linked = config_targets(conn, &person.accounts)?;
+                    if linked.len() > 1 {
+                        sync.conflicts += 1;
+                        warn!(
+                            target: "people",
+                            person = %person.key,
+                            "config person spans {} config linked people; skipping",
+                            linked.len()
+                        );
+                        continue;
+                    }
+                    if let Some(target) = linked.into_iter().next() {
+                        conn.execute(
+                            "UPDATE persons SET config_key = ?1 WHERE id = ?2 AND config_key IS NULL",
+                            params![&person.key, &target],
+                        )?;
+                        target
+                    } else {
+                        let target = person_id(&person.accounts, now);
+                        let display = person.display_name.as_deref().unwrap_or(&person.key);
+                        conn.execute(
+                            "INSERT INTO persons
+                                 (id, display_name, is_owner, is_bot, created_at, updated_at, config_key)
+                             VALUES (?1, ?2, 0, 0, ?3, ?3, ?4)",
+                            params![&target, display, now, &person.key],
+                        )?;
+                        sync.created += 1;
+                        target
+                    }
+                };
+
+                let placeholders = vec!["?"; person.accounts.len()].join(", ");
+                let sql = format!(
+                    "DELETE FROM person_links
+                      WHERE source = 'config' AND person_id != ?1 AND ref IN ({placeholders})"
+                );
+                let mut values: Vec<&dyn rusqlite::ToSql> =
+                    Vec::with_capacity(person.accounts.len() + 1);
+                values.push(&target);
+                for account in &person.accounts {
+                    values.push(account);
+                }
+                conn.execute(&sql, params_from_iter(values))?;
+
+                for account in &person.accounts {
+                    let inserted = conn.execute(
+                        "INSERT INTO person_links (ref, person_id, source, confidence, created_at)
+                         VALUES (?1, ?2, 'config', 1.0, ?3)
+                         ON CONFLICT(ref) DO NOTHING",
+                        params![account, &target, now],
+                    )?;
+                    sync.linked += inserted;
+                }
+
+                let has_manual: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM person_links WHERE person_id = ?1 AND source = 'manual')",
+                    params![&target],
+                    |row| row.get(0),
+                )?;
+                let display = person.display_name.as_deref().unwrap_or(&person.key);
+                if has_manual {
+                    conn.execute(
+                        "UPDATE persons
+                            SET display_name = COALESCE(NULLIF(TRIM(display_name), ''), ?1),
+                                updated_at = ?2
+                          WHERE id = ?3",
+                        params![display, now, &target],
+                    )?;
+                } else {
+                    conn.execute(
+                        "UPDATE persons
+                            SET display_name = ?1, updated_at = ?2, config_key = ?3
+                          WHERE id = ?4",
+                        params![display, now, &person.key, &target],
+                    )?;
+                }
+
+                if person.is_owner {
+                    owners.insert(target);
+                }
+            }
+
+            if keys.is_empty() {
+                conn.execute(
+                    "DELETE FROM person_links
+                      WHERE source = 'config'
+                        AND person_id IN (SELECT id FROM persons WHERE config_key IS NOT NULL)",
+                    [],
+                )?;
+            } else {
+                let placeholders = vec!["?"; keys.len()].join(", ");
+                let sql = format!(
+                    "DELETE FROM person_links
+                      WHERE source = 'config'
+                        AND person_id IN (
+                            SELECT id FROM persons
+                             WHERE config_key IS NOT NULL AND config_key NOT IN ({placeholders})
+                        )"
+                );
+                conn.execute(&sql, params_from_iter(keys.iter()))?;
+            }
+
+            sync.removed += conn.execute(
+                "DELETE FROM persons
+                  WHERE config_key IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM person_links WHERE person_id = persons.id)",
+                [],
+            )?;
+
+            if !owners.is_empty() {
+                conn.execute("UPDATE persons SET is_owner = 0", [])?;
+                for target in &owners {
+                    conn.execute(
+                        "UPDATE persons SET is_owner = 1, updated_at = ?1 WHERE id = ?2",
+                        params![now, target],
+                    )?;
+                }
+            }
+
+            Ok(sync)
+        })
+        .await
+    }
+
     /// Detach a ref from its person. The person row goes away with its last
     /// ref, so an abandoned claim leaves nothing behind.
     pub async fn unclaim(&self, reference: &ActorRef) -> Result<bool> {
@@ -465,6 +653,57 @@ impl Database {
         })
         .await
     }
+}
+
+fn manual_targets(
+    conn: &rusqlite::Connection,
+    accounts: &[String],
+) -> rusqlite::Result<BTreeSet<String>> {
+    if accounts.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let placeholders = vec!["?"; accounts.len()].join(", ");
+    let sql = format!(
+        "SELECT DISTINCT person_id FROM person_links
+          WHERE source = 'manual' AND ref IN ({placeholders})"
+    );
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map(params_from_iter(accounts.iter()), |row| row.get(0))?;
+    let mut targets = BTreeSet::new();
+    for row in rows {
+        targets.insert(row?);
+    }
+    Ok(targets)
+}
+
+fn config_target(conn: &rusqlite::Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT id FROM persons WHERE config_key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+fn config_targets(
+    conn: &rusqlite::Connection,
+    accounts: &[String],
+) -> rusqlite::Result<BTreeSet<String>> {
+    if accounts.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let placeholders = vec!["?"; accounts.len()].join(", ");
+    let sql = format!(
+        "SELECT DISTINCT person_id FROM person_links
+          WHERE source = 'config' AND ref IN ({placeholders})"
+    );
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map(params_from_iter(accounts.iter()), |row| row.get(0))?;
+    let mut targets = BTreeSet::new();
+    for row in rows {
+        targets.insert(row?);
+    }
+    Ok(targets)
 }
 
 fn person_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Person> {
@@ -684,5 +923,176 @@ mod tests {
                 .display_name,
             None
         );
+    }
+
+    fn config_person(key: &str, display_name: Option<&str>, accounts: &[&str]) -> ConfigPerson {
+        ConfigPerson {
+            key: key.to_string(),
+            display_name: display_name.map(str::to_string),
+            accounts: accounts.iter().map(|account| account.to_string()).collect(),
+            is_owner: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn config_people_are_synced_once_and_keep_display_names() {
+        let database = memory_database().await;
+        let people = vec![ConfigPerson {
+            is_owner: true,
+            ..config_person("me", Some("小明"), &["telegram:1", "qq:2"])
+        }];
+
+        let first = database.sync_config_people(people.clone()).await.unwrap();
+
+        assert_eq!(first.created, 1);
+        assert_eq!(first.linked, 2);
+        assert_eq!(first.removed, 0);
+        assert_eq!(first.conflicts, 0);
+
+        let persons = database.list_persons().await.unwrap();
+        assert_eq!(persons.len(), 1);
+        assert_eq!(persons[0].person.display_name.as_deref(), Some("小明"));
+        assert!(persons[0].person.is_owner);
+        let mut refs = persons[0].refs.clone();
+        refs.sort();
+        assert_eq!(refs, vec!["qq:2".to_string(), "telegram:1".to_string()]);
+
+        let second = database.sync_config_people(people).await.unwrap();
+
+        assert_eq!(second.created, 0);
+        assert_eq!(second.linked, 0);
+        assert_eq!(second.removed, 0);
+        assert_eq!(database.list_persons().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_manual_claim_survives_the_config_sync() {
+        let database = memory_database().await;
+        database
+            .claim(&[reference("telegram:1")], Some("Ali".to_string()), false)
+            .await
+            .unwrap();
+
+        let sync = database
+            .sync_config_people(vec![config_person(
+                "me",
+                Some("小明"),
+                &["telegram:1", "qq:2"],
+            )])
+            .await
+            .unwrap();
+
+        assert_eq!(sync.created, 0);
+        assert_eq!(sync.conflicts, 0);
+        let persons = database.list_persons().await.unwrap();
+        assert_eq!(persons.len(), 1);
+        assert_eq!(persons[0].person.display_name.as_deref(), Some("Ali"));
+        let mut refs = persons[0].refs.clone();
+        refs.sort();
+        assert_eq!(refs, vec!["qq:2".to_string(), "telegram:1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_config_entry_that_spans_two_manual_people_is_a_conflict() {
+        let database = memory_database().await;
+        database
+            .claim(&[reference("member_a")], Some("Ali".to_string()), false)
+            .await
+            .unwrap();
+        database
+            .claim(&[reference("member_b")], Some("Bob".to_string()), false)
+            .await
+            .unwrap();
+
+        let sync = database
+            .sync_config_people(vec![config_person(
+                "me",
+                Some("小明"),
+                &["member_a", "member_b"],
+            )])
+            .await
+            .unwrap();
+
+        assert_eq!(sync.conflicts, 1);
+        assert_eq!(sync.created, 0);
+        let persons = database.list_persons().await.unwrap();
+        assert_eq!(persons.len(), 2);
+        assert!(
+            persons
+                .iter()
+                .all(|row| row.person.display_name.as_deref() != Some("小明"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_config_rename_updates_a_config_only_person() {
+        let database = memory_database().await;
+        database
+            .sync_config_people(vec![config_person("me", Some("小明"), &["member_a"])])
+            .await
+            .unwrap();
+        database
+            .sync_config_people(vec![config_person("me", Some("小明同学"), &["member_a"])])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            database.list_persons().await.unwrap()[0]
+                .person
+                .display_name
+                .as_deref(),
+            Some("小明同学")
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_config_person_removes_its_config_links() {
+        let database = memory_database().await;
+        database
+            .sync_config_people(vec![config_person(
+                "me",
+                Some("小明"),
+                &["member_a", "member_b"],
+            )])
+            .await
+            .unwrap();
+
+        let sync = database.sync_config_people(Vec::new()).await.unwrap();
+
+        assert_eq!(sync.removed, 1);
+        assert!(database.list_persons().await.unwrap().is_empty());
+        assert!(
+            database
+                .person_for_ref(&reference("member_a"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_config_entry_can_add_an_unclaimed_account_to_a_manual_person() {
+        let database = memory_database().await;
+        let person = database
+            .claim(&[reference("member_a")], Some("Ali".to_string()), false)
+            .await
+            .unwrap();
+
+        let sync = database
+            .sync_config_people(vec![config_person(
+                "me",
+                Some("小明"),
+                &["member_a", "member_b"],
+            )])
+            .await
+            .unwrap();
+
+        assert_eq!(sync.conflicts, 0);
+        assert_eq!(sync.created, 0);
+        let persons = database.list_persons().await.unwrap();
+        assert_eq!(persons.len(), 1);
+        assert_eq!(persons[0].person.id, person);
+        assert_eq!(persons[0].person.display_name.as_deref(), Some("Ali"));
+        assert_eq!(persons[0].refs.len(), 2);
     }
 }

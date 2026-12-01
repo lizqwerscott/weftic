@@ -62,11 +62,17 @@ dir = "./data"
 # One human, several accounts. A bare name (no `:`) in [permissions].owner,
 # [access].dm_allow, a group's deny list, or an admission cell expands to that
 # person's accounts while the config loads, so list each account once here.
-# The rules are reconciled into the database on every start, so renaming a
-# person here and restarting updates the rows this file declares; rows added
-# in the WebUI take `channel:id` directly.
+# Entries with a display name use the table form; the array form is unchanged.
+# The people block is reconciled into `persons` on every start: config-owned
+# links have source=config, WebUI claims have source=manual and are never
+# overwritten. Removing an entry removes only its config links.
 [people]
 # me = ["telegram:123456", "qq:123456789"]
+# me = { name = "小明", accounts = ["telegram:123456", "qq:123456789"] }
+#
+# [people.me]
+# name = "小明"
+# accounts = ["telegram:123456", "qq:123456789"]
 
 [permissions]
 # Owner allowlist: `(channel, user id)` principals or [people] names, with full
