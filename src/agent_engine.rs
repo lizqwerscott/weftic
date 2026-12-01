@@ -327,8 +327,9 @@ impl AgentEngine {
         inbox: Option<&SharedInbox>,
     ) -> Result<SessionTurn, TurnStartError> {
         let draw = self.draw_service();
+        let groups = visible_groups(session.groups(), draw);
         let mut router = self.tool_router.for_session(
-            &visible_groups(session.groups(), draw),
+            &groups,
             session.binding().capabilities.reply,
             session.binding().sender.clone(),
             session.speaker(),
@@ -420,6 +421,7 @@ impl AgentEngine {
             attachments: Arc::new(std::sync::Mutex::new(Vec::new())),
             vision: self.vision(),
             scope: session.scope(),
+            groups,
         };
 
         let mut state = TurnState {

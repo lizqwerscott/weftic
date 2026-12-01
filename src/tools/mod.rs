@@ -123,6 +123,10 @@ pub struct ToolContext {
     /// answer only for this scope; a router passes its own, a worker the scope
     /// of the thread it was dispatched for.
     pub scope: String,
+    /// The tool groups this session was admitted to, after the painter's
+    /// availability is applied. Tools that are useful at several privilege
+    /// levels (`cron`) check here before exposing the dangerous ones.
+    pub groups: Vec<crate::permissions::ToolGroup>,
 }
 
 impl ToolContext {
@@ -194,6 +198,7 @@ pub(crate) fn test_context() -> ToolContext {
         attachments: Arc::new(std::sync::Mutex::new(Vec::new())),
         vision: true,
         scope: crate::scope::OWNER_SCOPE.to_string(),
+        groups: Vec::new(),
     }
 }
 

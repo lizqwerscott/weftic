@@ -154,17 +154,18 @@ fn job_line(job: &TicketCronJob) -> String {
 impl Tool for TicketCronTool {
     type Args = CronArgs;
     const NAME: &'static str = "cron";
-    // Workers are the only Ticket sessions with tools. Scheduling is a host
-    // action like bash, so it rides with Exec instead of the legacy Supervisor
-    // group (which the Ticket Router never exposes).
-    const GROUP: ToolGroup = ToolGroup::Exec;
+    // Scheduling is a conversation-level action, not a shell: the Router may
+    // schedule a line to say without gaining Exec. The dangerous kinds are
+    // gated inside `call`: kind=shell needs the Exec group, kind=task needs a
+    // Ticket Worker assignment.
+    const GROUP: ToolGroup = ToolGroup::Schedule;
 
     fn description(&self) -> &str {
         "Schedule work for a conversation: run a shell command, say a line, or start a Worker, either on a cron expression, once at a given time, or at a fixed interval. Jobs survive restarts; notifications come back through the Router."
     }
 
     fn system_description(&self) -> &str {
-        "cron belongs to one Conversation, which is where notifications are sent; pass conversation= when the batch shows more than one. kind=shell runs a command in the scope workspace and records stdout, stderr and exit code; kind=remind hands the Router a line to say; kind=task creates an automation Ticket and starts a Worker with brief. `schedule` is a five-field cron expression, `at` is one time (+2m, 22:00, 2026-11-26 09:00) and disables the job after firing, `every` is a fixed interval of at least one minute. times=N stops after N firings. notify is always, on_failure, on_change or never (default: on_failure for shell, always otherwise). overlap is skip, queue, replace or parallel (default skip). Nothing fires while the process is down; a missed occurrence runs once on restart, never the backlog."
+        "cron belongs to one Conversation, which is where notifications are sent; pass conversation= when the scope has more than one. kind=shell runs a command in the scope workspace and records stdout, stderr and exit code; kind=remind hands the Router a line to say; kind=task creates an automation Ticket and starts a Worker with brief. In the Router only kind=remind is available; shell and task need a Worker, and shell also needs shell access. `schedule` is a five-field cron expression, `at` is one time (+2m, 22:00, 2026-11-26 09:00) and disables the job after firing, `every` is a fixed interval of at least one minute. times=N stops after N firings. notify is always, on_failure, on_change or never (default: on_failure for shell, always otherwise). overlap is skip, queue, replace or parallel (default skip). Nothing fires while the process is down; a missed occurrence runs once on restart, never the backlog."
     }
 
     fn parameters(&self) -> Value {
@@ -253,6 +254,27 @@ impl Tool for TicketCronTool {
             let kind_text = trimmed(&args.kind)
                 .ok_or_else(|| anyhow::anyhow!("cron add needs a kind: shell, remind or task"))?;
             let kind = CronJobKind::parse(&kind_text)?;
+            // Scheduling is ordinary for every Ticket session; running a
+            // command or opening a Ticket is not. Exec is the same gate bash
+            // uses, and task would otherwise let the Router mint the automation
+            // Tickets it is not allowed to create.
+            match kind {
+                CronJobKind::Shell if !ctx.groups.contains(&ToolGroup::Exec) => bail!(
+                    "cron kind shell needs shell access, which this session does not have; only kind remind is available here"
+                ),
+                CronJobKind::Task
+                    if self
+                        .database
+                        .ticket_worker_by_session(ctx.session_key.as_str())
+                        .await?
+                        .is_none() =>
+                {
+                    bail!(
+                        "cron kind task starts an automation Ticket and only a Ticket Worker may create one; dispatch a Ticket instead"
+                    )
+                }
+                _ => {}
+            }
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|elapsed| elapsed.subsec_nanos())
@@ -408,6 +430,61 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].conversation_id, "conv:1");
         assert_eq!(jobs[0].prompt.as_deref(), Some("stand up"));
+    }
+
+    #[tokio::test]
+    async fn only_reminders_are_open_to_a_session_without_exec() {
+        let (tool, database, mut ctx) = tool().await;
+        ctx.groups = vec![ToolGroup::Schedule];
+        let mut shell = args("add");
+        shell.every = Some("5m".to_string());
+        shell.kind = Some("shell".to_string());
+        shell.command = Some("echo hi".to_string());
+        assert_eq!(
+            tool.call(shell.clone(), ctx.clone())
+                .await
+                .unwrap_err()
+                .to_string(),
+            "cron kind shell needs shell access, which this session does not have; only kind remind is available here"
+        );
+        let mut task = shell.clone();
+        task.kind = Some("task".to_string());
+        task.command = None;
+        task.brief = Some("summarise the news".to_string());
+        assert_eq!(
+            tool.call(task, ctx.clone()).await.unwrap_err().to_string(),
+            "cron kind task starts an automation Ticket and only a Ticket Worker may create one; dispatch a Ticket instead"
+        );
+        let mut remind = shell;
+        remind.kind = Some("remind".to_string());
+        remind.command = None;
+        remind.text = Some("stand up".to_string());
+        assert!(tool.call(remind, ctx).await.unwrap().contains("conv:1"));
+        assert_eq!(
+            database
+                .ticket_cron_jobs_for_scope(crate::scope::OWNER_SCOPE)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_with_exec_may_schedule_shell_work() {
+        let (tool, database, mut ctx) = tool().await;
+        ctx.groups = vec![ToolGroup::Exec, ToolGroup::Schedule];
+        let mut add = args("add");
+        add.every = Some("1h".to_string());
+        add.kind = Some("shell".to_string());
+        add.command = Some("echo hi".to_string());
+        assert!(tool.call(add, ctx).await.unwrap().contains("conv:1"));
+        let jobs = database
+            .ticket_cron_jobs_for_scope(crate::scope::OWNER_SCOPE)
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].command.as_deref(), Some("echo hi"));
     }
 
     #[tokio::test]

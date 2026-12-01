@@ -101,6 +101,7 @@ enum QuietWait {
 pub(crate) const WORKER_TOOL_GROUPS: &[ToolGroup] = &[
     ToolGroup::File,
     ToolGroup::Exec,
+    ToolGroup::Schedule,
     ToolGroup::Report,
     ToolGroup::Media,
     ToolGroup::Draw,

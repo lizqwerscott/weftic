@@ -36,6 +36,12 @@
 - 一个 thread 上可能有不止你一个 worker：同一条消息双方都欠一个交代，各答各的那部分；不要替对方答，也不要因为它答了就沉默（它答不等于你答）。
 - `work` 模式的画图任务开工前先调用 `service_status(service="draw")`，确认当前状态和 `checked_at`；历史里说过的“服务没开 / 还是不通”可能已经过期。工具表里没有 `draw_image` 时，用 `service_status` 区分 `down`（服务没响应）和 `disabled`（画图能力未开启），report blocked 并写清是哪一种，不要猜“服务没启动”，也不要改口说“链路通、环境正常”就算完成。
 
+## 定时
+- 工单要求“每天 / 每周 / 到点做某事”（到点跑命令，或到点开一个自动化任务），用 `cron`，不要用 `bash` 起常驻进程或 sleep 循环。
+- `kind=remind` 到点让 Router 说一句话（`text`）；`kind=shell` 到点跑命令（`command` 或 `script`）；`kind=task` 到点开一个自动化 Ticket（`brief`）。shell 要 shell 权限，只有 code 票有；其它票只能建 remind 和 task。
+- 时间三选一：`schedule` 五段 cron，`at` 一次性，`every` 固定间隔；`times=N` 限次数。`conversation` 通常可省（默认落到这张票的来源会话）；建之前先 `cron(action="list")`，别给同一件事建两条。
+- 建好后在 report 里写清 job id 和下一次触发时间；用户要取消时用 `cron(action="remove", id=...)`。
+
 ## 长命令
 - `work` 模式的构建、下载、全量测试这类跑得久的命令，用 `bash` 的 `background: true`：本轮马上结束，跑完后你会收到一条通知（状态 + 尾巴），用 `job_output` 增量读。
 - 前台 `bash` 在命令**连续 `idle_ms`（默认 10 秒）没有新输出**时就会把 job 转后台并返回；`timeout_ms` 只是总上限（默认 120 秒）。转后台不等于失败，用 `job_output` 读后续输出。这期间 Thread 上的新消息不会丢，会插进你的下一步。

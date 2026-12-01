@@ -21,6 +21,10 @@ pub enum ToolGroup {
     Outbound,
     File,
     Exec,
+    /// Scheduling: the `cron` tool. A reminder is a conversation-level action,
+    /// not a shell, so the Router may schedule a line without gaining Exec;
+    /// `kind=shell` still checks for Exec and `kind=task` for a Ticket Worker.
+    Schedule,
     /// Router-only orchestration: dispatch, route, recall.
     Supervisor,
     /// The Ticket Router's read-only context tools.
@@ -50,6 +54,7 @@ pub fn allowed_groups(mode: Mode, role: Role) -> Vec<ToolGroup> {
                 ToolGroup::Outbound,
                 ToolGroup::File,
                 ToolGroup::Exec,
+                ToolGroup::Schedule,
                 ToolGroup::Media,
                 ToolGroup::Draw,
                 ToolGroup::Skill,
@@ -107,6 +112,7 @@ mod tests {
                 ToolGroup::Outbound,
                 ToolGroup::File,
                 ToolGroup::Exec,
+                ToolGroup::Schedule,
                 ToolGroup::Media,
                 ToolGroup::Draw,
                 ToolGroup::Skill,

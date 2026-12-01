@@ -169,7 +169,15 @@ impl DecisionMaker for AgentDecisionMaker {
                 // Media rides along with the read-only tools: an event body
                 // keeps `[media: media://…]` handles, and `read_media` is the
                 // only way the Router can see what the attachment shows.
-                groups: vec![ToolGroup::Router, ToolGroup::Media, ToolGroup::Diagnostics],
+                // Schedule rides along so a plain "remind me at eight" is one
+                // turn, not a Ticket. The tool itself refuses shell/task for a
+                // session without Exec or a Worker assignment.
+                groups: vec![
+                    ToolGroup::Router,
+                    ToolGroup::Schedule,
+                    ToolGroup::Media,
+                    ToolGroup::Diagnostics,
+                ],
                 speaker: false,
                 outbound: None,
                 extra_tools,

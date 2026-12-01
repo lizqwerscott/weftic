@@ -724,11 +724,14 @@ fn worker_tool_view(
             // Least privilege by deliverable: shell access is only for code
             // tickets. Image/text tickets get file/media/web/skill tools but no
             // Exec, so a prompt injection cannot turn a drawing request into a
-            // shell session.
+            // shell session. Scheduling is not shell access: every deliverable
+            // may set `cron` reminders (the tool checks Exec before kind=shell
+            // and the Worker assignment before kind=task).
             let groups = match expects {
                 Deliverable::Code => vec![
                     ToolGroup::File,
                     ToolGroup::Exec,
+                    ToolGroup::Schedule,
                     ToolGroup::Web,
                     ToolGroup::Skill,
                     ToolGroup::Report,
@@ -737,6 +740,7 @@ fn worker_tool_view(
                 ],
                 Deliverable::Image => vec![
                     ToolGroup::File,
+                    ToolGroup::Schedule,
                     ToolGroup::Media,
                     ToolGroup::Draw,
                     ToolGroup::Web,
@@ -746,6 +750,7 @@ fn worker_tool_view(
                 ],
                 Deliverable::Text | Deliverable::None => vec![
                     ToolGroup::File,
+                    ToolGroup::Schedule,
                     ToolGroup::Web,
                     ToolGroup::Skill,
                     ToolGroup::Report,
@@ -1303,6 +1308,7 @@ mod tests {
         let db = Arc::new(Database::in_memory().await.unwrap());
         let (groups, extra) = worker_tool_view(WorkerMode::Query, Deliverable::None, &db);
         assert_eq!(groups, vec![ToolGroup::Media]);
+        assert!(!groups.contains(&ToolGroup::Schedule));
         let names: Vec<&str> = extra.iter().map(|tool| tool.name()).collect();
         assert!(names.contains(&"read"));
         assert!(names.contains(&"read_ticket"));
@@ -1315,6 +1321,7 @@ mod tests {
 
         let (groups, extra) = worker_tool_view(WorkerMode::Work, Deliverable::Code, &db);
         assert!(groups.contains(&ToolGroup::Exec));
+        assert!(groups.contains(&ToolGroup::Schedule));
         assert!(groups.contains(&ToolGroup::Report));
         let names: Vec<&str> = extra.iter().map(|tool| tool.name()).collect();
         assert!(names.contains(&"ask"));
@@ -1323,8 +1330,16 @@ mod tests {
 
         let (groups, _) = worker_tool_view(WorkerMode::Work, Deliverable::Image, &db);
         assert!(!groups.contains(&ToolGroup::Exec));
+        assert!(groups.contains(&ToolGroup::Schedule));
         assert!(groups.contains(&ToolGroup::Draw));
         assert!(groups.contains(&ToolGroup::Report));
+
+        // A reminder is a conversation-level action, so even a text ticket whose
+        // Worker has no shell access can schedule one; the tool refuses the
+        // shell kind for it.
+        let (groups, _) = worker_tool_view(WorkerMode::Work, Deliverable::None, &db);
+        assert!(!groups.contains(&ToolGroup::Exec));
+        assert!(groups.contains(&ToolGroup::Schedule));
     }
 
     #[tokio::test]

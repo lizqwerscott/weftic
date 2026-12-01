@@ -504,6 +504,7 @@ mod tests {
             attachments: base.attachments,
             vision: base.vision,
             scope: base.scope,
+            groups: base.groups,
         };
 
         (

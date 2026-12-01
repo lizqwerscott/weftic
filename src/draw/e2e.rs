@@ -222,6 +222,7 @@ fn ctx(home: &Path) -> ToolContext {
         attachments: Arc::new(Mutex::new(Vec::new())),
         vision: true,
         scope: crate::scope::OWNER_SCOPE.to_string(),
+        groups: Vec::new(),
     }
 }
 
