@@ -1342,12 +1342,12 @@ mod tests {
             crate::llm::ChatMessage::user("查一下黄仁勋"),
             None,
         )]);
-        db.append_turn(&key, 0, &turn).await.unwrap();
+        db.append_turn(&key, &turn).await.unwrap();
         let (turns, chars) = db.history_size(&key).await.unwrap();
         assert_eq!(turns, 1);
         assert!(chars > 0);
 
-        db.append_turn(&key, 1, &turn).await.unwrap();
+        db.append_turn(&key, &turn).await.unwrap();
         let (turns, more) = db.history_size(&key).await.unwrap();
         assert_eq!(turns, 2);
         assert!(more > chars);

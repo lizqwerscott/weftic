@@ -228,10 +228,22 @@ impl DecisionMaker for AgentDecisionMaker {
             // their results, not a JSON re-rendering of the decisions. Long tool
             // results are capped here; the trace keeps the full payload.
             let stored = transcript_turn(&turn);
-            let turn_idx = session.turn_count();
-            if let Err(error) = self.database.append_turn(&key, turn_idx, &stored).await {
-                warn!(target: "ticket_router", "persisting router turn {turn_idx} for scope {scope} failed: {error:#}");
-            }
+            let failed = matches!(turn.status(), TurnStatus::Failed(_));
+            let turn_idx = if failed {
+                // A failed turn is not replayable history: it can stop on a tool
+                // call whose result never arrived, and sending that back is what
+                // providers reject. Keep the trace, skip the transcript; the
+                // batch stays queued and is retried.
+                self.database.next_turn_idx(&key).await.unwrap_or(0)
+            } else {
+                match self.database.append_turn(&key, &stored).await {
+                    Ok(turn_idx) => turn_idx,
+                    Err(error) => {
+                        warn!(target: "ticket_router", "persisting router turn for scope {scope} failed: {error:#}");
+                        self.database.next_turn_idx(&key).await.unwrap_or(0)
+                    }
+                }
+            };
             if let Err(error) = self.database.append_turn_meta(&key, turn_idx, &turn).await {
                 warn!(target: "ticket_router", "persisting router trace for scope {scope} failed: {error:#}");
             }

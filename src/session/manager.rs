@@ -1214,14 +1214,18 @@ async fn drain_inbox_turns(
 
 /// Record a finished turn on the session, its transcript and its usage table.
 async fn persist_turn(database: &Database, session: &mut Session, turn: SessionTurn) {
-    let turn_idx = session.turn_count();
-    if let Err(error) = database.append_turn(session.key(), turn_idx, &turn).await {
-        tracing::error!(
-            target: "transcript",
-            "persisting turn {turn_idx} for `{}` failed: {error:#}",
-            session.key().as_str()
-        );
-    }
+    let turn_idx = match database.append_turn(session.key(), &turn).await {
+        Ok(turn_idx) => turn_idx,
+        Err(error) => {
+            tracing::error!(
+                target: "transcript",
+                "persisting a turn for `{}` failed: {error:#}",
+                session.key().as_str()
+            );
+            session.append_turn(turn);
+            return;
+        }
+    };
 
     if let Err(error) = database
         .append_turn_meta(session.key(), turn_idx, &turn)

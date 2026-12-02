@@ -1613,10 +1613,13 @@ impl WorkerManager {
             self.busy.lock().unwrap().remove(&id);
             match result {
                 Ok(turn) => {
-                    let turn_idx = session.turn_count();
-                    if let Err(error) = self.database.append_turn(&key, turn_idx, &turn).await {
-                        warn!(target: "worker", "persisting worker {id} turn failed: {error:#}");
-                    }
+                    let turn_idx = match self.database.append_turn(&key, &turn).await {
+                        Ok(turn_idx) => turn_idx,
+                        Err(error) => {
+                            warn!(target: "worker", "persisting worker {id} turn failed: {error:#}");
+                            session.turn_count()
+                        }
+                    };
                     if let Err(error) = self.database.append_turn_meta(&key, turn_idx, &turn).await
                     {
                         warn!(target: "worker", "persisting worker {id} trace failed: {error:#}");
@@ -2656,7 +2659,7 @@ mod tests {
             .append_message(ChatMessage::user("查黄仁勋回归英伟达了吗"))
             .append_message(ChatMessage::assistant(MessageContent::from_text("我去查")));
         let turn = SessionTurn::new(&chat, None, TurnStatus::Complete, Vec::new());
-        database.append_turn(&key, 0, &turn).await.unwrap();
+        database.append_turn(&key, &turn).await.unwrap();
 
         let resumed = workers
             .resume_task("w1", "群里又问董事会最新说法", crate::scope::OWNER_SCOPE)

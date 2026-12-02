@@ -949,10 +949,17 @@ async fn flush(
         self_evaluate(&turn, engine, database, config);
     }
 
-    let turn_idx = session.turn_count();
-    if let Err(error) = database.append_turn(session.key(), turn_idx, &turn).await {
-        warn!(target: "transcript", "persisting router turn {turn_idx} failed: {error:#}");
-    }
+    let turn_idx = match database.append_turn(session.key(), &turn).await {
+        Ok(turn_idx) => turn_idx,
+        Err(error) => {
+            warn!(
+                target: "transcript",
+                "persisting router turn for `{}` failed: {error:#}",
+                session.key().as_str()
+            );
+            session.turn_count()
+        }
+    };
     if let Err(error) = database
         .append_call_metrics(session.key(), turn_idx, turn.call_metrics())
         .await

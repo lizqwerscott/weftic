@@ -383,10 +383,19 @@ impl WorkerRunner for AgentWorkerRunner {
                 TurnStatus::Failed(error) => Some(error.to_string()),
                 _ => None,
             };
-            let turn_idx = session.turn_count();
-            if let Err(error) = self.database.append_turn(&key, turn_idx, &turn).await {
-                warn!(target: "ticket_worker", "persisting worker {} turn failed: {error:#}", worker.id);
-            }
+            let turn_idx = if failure.is_some() {
+                // A failed turn must not become replayable history; see
+                // router_service. The trace is still kept for diagnosis.
+                self.database.next_turn_idx(&key).await.unwrap_or(0)
+            } else {
+                match self.database.append_turn(&key, &turn).await {
+                    Ok(turn_idx) => turn_idx,
+                    Err(error) => {
+                        warn!(target: "ticket_worker", "persisting worker {} turn failed: {error:#}", worker.id);
+                        self.database.next_turn_idx(&key).await.unwrap_or(0)
+                    }
+                }
+            };
             if let Err(error) = self.database.append_turn_meta(&key, turn_idx, &turn).await {
                 warn!(target: "ticket_worker", "persisting worker {} trace failed: {error:#}", worker.id);
             }
