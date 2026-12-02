@@ -334,13 +334,16 @@ async fn main() -> Result<()> {
         config.workspace.base.clone(),
         database.clone(),
     ));
-    let router = Arc::new(weftic::ticket::TicketRouterService::new(
-        database.clone(),
-        outbound,
-        maker,
-        config.ticket.batch_limit,
-        std::time::Duration::from_secs(config.ticket.router_interval_secs),
-    ));
+    let router = Arc::new(
+        weftic::ticket::TicketRouterService::new(
+            database.clone(),
+            outbound,
+            maker,
+            config.ticket.batch_limit,
+            std::time::Duration::from_secs(config.ticket.router_interval_secs),
+        )
+        .with_memory(config.memory.clone()),
+    );
     tokio::spawn(router.run());
 
     if config.ticket.burst.enabled {

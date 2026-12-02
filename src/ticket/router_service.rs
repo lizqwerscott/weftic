@@ -22,6 +22,7 @@ use tracing::{error, info, warn};
 use crate::agent_engine::AgentEngine;
 use crate::channel::SessionKey;
 use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode};
+use crate::config::memory::MemoryConfig;
 use crate::database::Database;
 use crate::event::Timestamp;
 use crate::output::{NullSink, OutputSink};
@@ -30,8 +31,9 @@ use crate::session::history::{SessionStep, SessionTurn, TurnStatus};
 use crate::session::inbox::SharedInbox;
 use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::ticket::{
-    AppliedBatch, ConversationContext, DecisionSet, RouterBatch, RouterOutbound, RouterTurn,
-    action_tools, apply_decisions, flush_pending_acks, render_router_batch_full,
+    AppliedBatch, ConversationContext, DecisionSet, RouterBatch, RouterBoard, RouterOutbound,
+    RouterTurn, ScopeContext, action_tools, apply_decisions, flush_pending_acks,
+    render_router_batch_with_scope,
 };
 use crate::tools::DynTool;
 use crate::tools::memory::MemoryRecallTool;
@@ -330,6 +332,8 @@ pub struct TicketRouterService {
     database: Arc<Database>,
     outbound: Arc<dyn RouterOutbound>,
     maker: Arc<dyn DecisionMaker>,
+    /// Limits for the `[memory]` and `[people]` blocks of each prompt.
+    memory: MemoryConfig,
     batch_limit: usize,
     interval: Duration,
     retry_base: Duration,
@@ -354,6 +358,7 @@ impl TicketRouterService {
             database,
             outbound,
             maker,
+            memory: MemoryConfig::default(),
             batch_limit: batch_limit.max(1),
             interval,
             retry_base: Duration::from_secs(2),
@@ -373,6 +378,13 @@ impl TicketRouterService {
     /// Replace the process-wide wake, for a test or an embedded scheduler.
     pub fn with_wake(mut self, wake: Arc<crate::ticket::wake::TicketWake>) -> Self {
         self.wake = wake;
+        self
+    }
+
+    /// The folded-memory limits carried into each Router prompt. Zero on
+    /// either count disables that block; the batch itself is unaffected.
+    pub fn with_memory(mut self, memory: MemoryConfig) -> Self {
+        self.memory = memory;
         self
     }
 
@@ -618,8 +630,21 @@ impl TicketRouterService {
             .database
             .recent_answered_questions_for_scope(scope, 10)
             .await?;
-        let prompt = render_router_batch_full(
-            batch, &open, &ended, &contexts, &cards, &questions, &answered,
+        let scope_context = ScopeContext {
+            memory: self.folded_memory(scope).await,
+            people: self.people_block(batch).await,
+        };
+        let prompt = render_router_batch_with_scope(
+            batch,
+            &RouterBoard {
+                open: &open,
+                ended: &ended,
+                contexts: &contexts,
+                cards: &cards,
+                questions: &questions,
+                answered: &answered,
+            },
+            &scope_context,
         );
         let result = self
             .maker
@@ -669,6 +694,161 @@ impl TicketRouterService {
         })
     }
 
+    /// The newest folded segments of this scope, rendered as `[memory]`.
+    ///
+    /// Background only: a memory failure must never cost a batch, so an error
+    /// hides the block instead of failing the turn.
+    async fn folded_memory(&self, scope: &str) -> Option<String> {
+        if self.memory.carry_segments == 0 {
+            return None;
+        }
+        match self
+            .database
+            .recent_segments(scope, self.memory.carry_segments)
+            .await
+        {
+            Ok(segments) => crate::memory::carry_block(&segments),
+            Err(error) => {
+                warn!(
+                    target: "ticket_router",
+                    "loading folded memory for {scope} failed: {error:#}"
+                );
+                None
+            }
+        }
+    }
+
+    /// What is known about the people this batch is about, rendered as
+    /// `[people]`. Facts are global, so only who talks matters, never the scope.
+    ///
+    /// The batch's own speakers come first, then the authors of the messages it
+    /// replies to or quotes. Those turns are not in the batch, but "这个" and
+    /// "刚才那个" point at them, so their profile is the part a reader of the
+    /// batch would otherwise have to guess.
+    async fn people_block(&self, batch: &RouterBatch) -> Option<String> {
+        if self.memory.carry_facts == 0 || self.memory.carry_people == 0 {
+            return None;
+        }
+        // Newest speaker first: the batch is oldest-first, and a profile is
+        // about the people who just talked.
+        let mut refs: Vec<String> = Vec::new();
+        for actor in batch
+            .events
+            .iter()
+            .rev()
+            .filter_map(|event| event.actor_id.as_deref())
+        {
+            push_ref(&mut refs, actor, self.memory.carry_people);
+        }
+        let room = self.memory.carry_people.saturating_sub(refs.len());
+        if room > 0 {
+            for actor in self.quoted_authors(batch, room).await {
+                push_ref(&mut refs, &actor, self.memory.carry_people);
+            }
+        }
+        if refs.is_empty() {
+            return None;
+        }
+
+        let rows = match self
+            .database
+            .person_facts(&refs, self.memory.carry_facts)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn!(
+                    target: "ticket_router",
+                    "loading the profiles of a batch failed: {error:#}"
+                );
+                return None;
+            }
+        };
+
+        let actors: Vec<crate::event::ActorRef> = refs
+            .iter()
+            .map(|reference| crate::event::ActorRef::new(reference.clone()))
+            .collect();
+        let names: HashMap<String, String> = match self.database.roster_for(&actors).await {
+            Ok(roster) => roster
+                .entries()
+                .map(|(actor, name)| (actor.as_str().to_string(), name.to_string()))
+                .collect(),
+            Err(error) => {
+                warn!(
+                    target: "ticket_router",
+                    "resolving the names in a batch failed: {error:#}"
+                );
+                HashMap::new()
+            }
+        };
+
+        crate::memory::people_block(&rows, &names)
+    }
+
+    /// The authors of the messages this batch replies to or quotes.
+    ///
+    /// A reply carries only a handle, so the author comes from the store: the
+    /// parent's own message id (Telegram), its quote handle (QQ `msg_idx`), or
+    /// its dedup id, whichever the platform used. Anything that does not
+    /// resolve — a bot message, a message older than retention — is skipped;
+    /// the block is background and must never cost a batch.
+    async fn quoted_authors(&self, batch: &RouterBatch, budget: usize) -> Vec<String> {
+        let mut authors: Vec<String> = Vec::new();
+        let mut handles: Vec<&str> = Vec::new();
+        for event in batch.events.iter().rev() {
+            let Some(channel) = crate::channel::Channel::parse(&event.source) else {
+                continue;
+            };
+            for handle in [event.reply_to.as_deref(), event.quote_of.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if handle.is_empty() || handles.contains(&handle) {
+                    continue;
+                }
+                handles.push(handle);
+                let id = match self
+                    .database
+                    .event_id_by_message_handle(channel, handle)
+                    .await
+                {
+                    Ok(Some(id)) => id,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        warn!(
+                            target: "ticket_router",
+                            "resolving the quoted message {handle} failed: {error:#}"
+                        );
+                        continue;
+                    }
+                };
+                let stored = match self.database.get_event(id).await {
+                    Ok(Some(stored)) => stored,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        warn!(
+                            target: "ticket_router",
+                            "reading the quoted message {handle} failed: {error:#}"
+                        );
+                        continue;
+                    }
+                };
+                let Some(author) = crate::projection::sender_refs(std::slice::from_ref(&stored))
+                    .into_iter()
+                    .next()
+                else {
+                    continue;
+                };
+                push_ref(&mut authors, author.as_str(), budget);
+                if authors.len() >= budget {
+                    return authors;
+                }
+            }
+        }
+        authors
+    }
+
     /// Earlier turns for every Conversation represented in this batch. This is
     /// background only; coverage validation still uses `batch.events`.
     async fn conversation_context(
@@ -710,6 +890,14 @@ impl TicketRouterService {
     }
 }
 
+/// Remember one more person, once, up to the configured cap.
+fn push_ref(refs: &mut Vec<String>, actor: &str, cap: usize) {
+    if refs.len() >= cap || actor.is_empty() || refs.iter().any(|known| known == actor) {
+        return;
+    }
+    refs.push(actor.to_string());
+}
+
 fn now() -> i64 {
     Timestamp::now().as_millis()
 }
@@ -749,7 +937,9 @@ mod tests {
     use std::sync::Mutex;
 
     use crate::channel::sender::SentMessage;
+    use crate::channel::{Channel, DeliveryTarget};
     use crate::config::budget::BudgetConfig;
+    use crate::event::{ActorRef, DedupKey, Event, EventOrigin};
     use crate::llm::ToolResponse;
     use serde_json::json;
 
@@ -901,6 +1091,152 @@ mod tests {
             10,
             Duration::from_millis(10),
         )
+    }
+
+    /// Store a Telegram parent message the batch can reply to. Telegram names
+    /// the parent by its message id, while the dedup key is the update id.
+    async fn store_parent(db: &Database) {
+        let mut parent = Event::platform_text(
+            DeliveryTarget::group(Channel::Telegram, "bot", "-100"),
+            ActorRef::new("telegram:42"),
+            "42".to_string(),
+            "the message being quoted",
+        );
+        let EventOrigin::Platform(platform) = &mut parent.origin else {
+            panic!("a platform event");
+        };
+        platform.message_id = Some("42".to_string());
+        platform.dedup = Some(DedupKey {
+            platform: Channel::Telegram,
+            platform_event_id: "1000".to_string(),
+        });
+        db.append_event(&parent).await.unwrap();
+    }
+
+    fn reply_trigger(actor: &str) -> Trigger {
+        let mut draft = TriggerDraft::new(
+            "trig:2",
+            "conv:1",
+            "chat:-100",
+            "telegram",
+            TriggerKind::Work,
+            10,
+        );
+        draft.actor_id = Some(actor.to_string());
+        draft.reply_to = Some("42".to_string());
+        Trigger::new(draft).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_people_block_names_the_person_the_batch_replies_to() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        store_parent(&database).await;
+        database
+            .record_person_facts(1, &[("telegram:42".to_string(), "写 Rust".to_string())])
+            .await
+            .unwrap();
+        let batch = RouterBatch {
+            scope: "chat:-100".to_string(),
+            events: vec![reply_trigger("telegram:7")],
+            reports: Vec::new(),
+        };
+
+        let service = service(&database, Arc::new(FakeMaker::new("{\"decisions\":[]}")))
+            .with_memory(MemoryConfig::default());
+        let block = service.people_block(&batch).await.expect("a people block");
+
+        assert!(block.contains("telegram:42"), "{block}");
+        assert!(block.contains("写 Rust"), "{block}");
+        assert!(
+            !block.contains("telegram:7"),
+            "the speaker has no facts: {block}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "prints one rendered people block for inspection"]
+    async fn rendered_people_block_sample() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let mut parent = Event::platform_text(
+            DeliveryTarget::group(Channel::QQ, "bot", "GROUP-OPENID"),
+            ActorRef::new("qq:42"),
+            "42".to_string(),
+            "刚才那个部署脚本",
+        );
+        let EventOrigin::Platform(platform) = &mut parent.origin else {
+            panic!("a platform event");
+        };
+        platform.message_id = Some("ROBOT1.0_parent".to_string());
+        platform.platform_ref = Some("REFIDX_parent".to_string());
+        platform.dedup = Some(DedupKey {
+            platform: Channel::QQ,
+            platform_event_id: "ROBOT1.0_parent".to_string(),
+        });
+        database.append_event(&parent).await.unwrap();
+        database
+            .record_person_facts(
+                1,
+                &[
+                    ("qq:7".to_string(), "负责部署".to_string()),
+                    ("qq:42".to_string(), "写 Rust，偏好先写测试".to_string()),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let mut draft = TriggerDraft::new(
+            "trig:9",
+            "conv:1",
+            "chat:qq:group:1",
+            "qq",
+            TriggerKind::Work,
+            10,
+        );
+        draft.actor_id = Some("qq:7".to_string());
+        draft.quote_of = Some("REFIDX_parent".to_string());
+        let batch = RouterBatch {
+            scope: "chat:qq:group:1".to_string(),
+            events: vec![Trigger::new(draft).unwrap()],
+            reports: Vec::new(),
+        };
+
+        let service = service(&database, Arc::new(FakeMaker::new("{\"decisions\":[]}")))
+            .with_memory(MemoryConfig::default());
+        println!(
+            "{}",
+            service.people_block(&batch).await.expect("a people block")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_filled_people_block_leaves_no_room_for_the_quoted_author() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        store_parent(&database).await;
+        database
+            .record_person_facts(
+                1,
+                &[
+                    ("telegram:7".to_string(), "asks questions".to_string()),
+                    ("telegram:42".to_string(), "写 Rust".to_string()),
+                ],
+            )
+            .await
+            .unwrap();
+        let batch = RouterBatch {
+            scope: "chat:-100".to_string(),
+            events: vec![reply_trigger("telegram:7")],
+            reports: Vec::new(),
+        };
+
+        let service = service(&database, Arc::new(FakeMaker::new("{\"decisions\":[]}")))
+            .with_memory(MemoryConfig {
+                carry_people: 1,
+                ..MemoryConfig::default()
+            });
+        let block = service.people_block(&batch).await.expect("a people block");
+
+        assert!(block.contains("telegram:7"), "{block}");
+        assert!(!block.contains("telegram:42"), "the block is full: {block}");
     }
 
     #[tokio::test]

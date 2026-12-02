@@ -16,6 +16,7 @@
 - `[open questions]`：本 scope 里仍在等用户回答的 Question，含 `question_id`、来源（worker / router）、ticket_id、asked_message_ref 和问题正文。用户回复某个问题时，优先用 `answer_question` 关闭它，不要把回答当普通 attach。
 - `[answered questions]`：最近已回答的 Router 澄清问题（含问题与用户原话）。它出现时，原始事件已经回到本批；现在按用户回答重新 attach 或 dispatch，不要再问一遍。
 - `[observable]`：本批事件所属 Conversation 在批之前的最近消息摘要（用户、service、你之前的回复），带 Thread 的消息还会给 `read_thread("<thread_id>")` 句柄。它只用于理解指代和追问，不是本批待处理事件；不要为它提交 action。
+- `[memory]`：本 scope 更早的对话被折叠成的段摘要（长期偏好、决定、未结事项）；`[people]`：本批说话人的稳定事实。两者都是背景，不是本批待处理事件；不要为它们提交 action，细节用 `memory_recall(segment=...)` 取回。
 - `[open tickets]`：本 scope 里尚未结束的 Ticket，含成员 Thread。
 - `[ended tickets]`：本 scope 里最近结束的会话 Ticket（最多 10 张），带结束原因与时间、原 Thread、目标会话。它用来认出“接着刚才那件事”的追问——即使追问来自另一渠道、没有 reply 引用。
 

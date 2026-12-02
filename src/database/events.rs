@@ -286,6 +286,39 @@ impl Database {
         .await
     }
 
+    /// The stored event a platform message handle names, however the platform
+    /// spells it.
+    ///
+    /// A reply only carries a handle, and the handle is not the dedup id on
+    /// every platform: Telegram names a parent by its `message_id`, QQ by
+    /// `msg_idx` (stored as `platform_ref`), while the dedup column holds
+    /// `update_id` on Telegram and the bot id on QQ. So all three are tried.
+    pub async fn event_id_by_message_handle(
+        &self,
+        channel: crate::channel::Channel,
+        handle: &str,
+    ) -> Result<Option<EventId>> {
+        let platform = channel.to_string();
+        let handle = handle.to_owned();
+        self.read(move |conn| {
+            let id: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM events
+                     WHERE platform = ?1
+                       AND (platform_event_id = ?2
+                            OR json_extract(data, '$.origin.Platform.message_id') = ?2
+                            OR json_extract(data, '$.origin.Platform.platform_ref') = ?2)
+                     ORDER BY id DESC
+                     LIMIT 1",
+                    params![platform, handle],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(id.map(|id| EventId(id as u64)))
+        })
+        .await
+    }
+
     /// Record what the gateway did with an event: blocked, router, direct, queued.
     pub async fn mark_event_route(&self, id: EventId, route: &str) -> Result<()> {
         let route = route.to_owned();
@@ -482,7 +515,7 @@ fn now_millis() -> i64 {
 mod tests {
     use super::*;
     use crate::channel::{Channel, DeliveryTarget};
-    use crate::event::ActorRef;
+    use crate::event::{ActorRef, DedupKey, EventOrigin};
 
     #[tokio::test]
     async fn last_router_event_at_only_counts_routed_events() {
@@ -513,6 +546,82 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_handle_resolves_however_its_platform_spells_it() {
+        let database = Database::in_memory().await.unwrap();
+
+        // Telegram: the parent is named by its message id, the dedup key is the
+        // update id.
+        let mut telegram = Event::platform_text(
+            DeliveryTarget::group(Channel::Telegram, "bot", "-100"),
+            ActorRef::new("telegram:42"),
+            "42".to_string(),
+            "parent",
+        );
+        let EventOrigin::Platform(platform) = &mut telegram.origin else {
+            panic!("a platform event");
+        };
+        platform.message_id = Some("42".to_string());
+        platform.dedup = Some(DedupKey {
+            platform: Channel::Telegram,
+            platform_event_id: "1000".to_string(),
+        });
+        let AppendOutcome::Appended(telegram_id) = database.append_event(&telegram).await.unwrap()
+        else {
+            panic!("the parent should be new");
+        };
+
+        // QQ: the parent is named by msg_idx (platform_ref), the dedup key is
+        // the bot message id.
+        let mut qq = Event::platform_text(
+            DeliveryTarget::group(Channel::QQ, "bot", "group"),
+            ActorRef::new("qq:7"),
+            "7".to_string(),
+            "parent",
+        );
+        let EventOrigin::Platform(platform) = &mut qq.origin else {
+            panic!("a platform event");
+        };
+        platform.message_id = Some("ROBOT1.0_parent".to_string());
+        platform.platform_ref = Some("REFIDX_parent".to_string());
+        platform.dedup = Some(DedupKey {
+            platform: Channel::QQ,
+            platform_event_id: "ROBOT1.0_parent".to_string(),
+        });
+        let AppendOutcome::Appended(qq_id) = database.append_event(&qq).await.unwrap() else {
+            panic!("the parent should be new");
+        };
+
+        assert_eq!(
+            database
+                .event_id_by_message_handle(Channel::Telegram, "42")
+                .await
+                .unwrap(),
+            Some(telegram_id)
+        );
+        assert_eq!(
+            database
+                .event_id_by_message_handle(Channel::QQ, "REFIDX_parent")
+                .await
+                .unwrap(),
+            Some(qq_id)
+        );
+        assert_eq!(
+            database
+                .event_id_by_message_handle(Channel::QQ, "ROBOT1.0_parent")
+                .await
+                .unwrap(),
+            Some(qq_id)
+        );
+        assert_eq!(
+            database
+                .event_id_by_message_handle(Channel::QQ, "REFIDX_unknown")
+                .await
+                .unwrap(),
+            None
         );
     }
 }

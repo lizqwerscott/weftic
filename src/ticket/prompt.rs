@@ -184,10 +184,74 @@ pub fn render_router_batch_full(
     questions: &[Question],
     answered: &[Question],
 ) -> String {
+    render_router_batch_with_scope(
+        batch,
+        &RouterBoard {
+            open,
+            ended,
+            contexts,
+            cards,
+            questions,
+            answered,
+        },
+        &ScopeContext::default(),
+    )
+}
+
+/// The scope's standing board as one argument: the Tickets, Questions and
+/// Conversation context around a batch. Grouped so a renderer keeps one
+/// argument per concept as the board gains sections.
+#[derive(Debug, Clone, Copy)]
+pub struct RouterBoard<'a> {
+    pub open: &'a [Ticket],
+    pub ended: &'a [Ticket],
+    pub contexts: &'a [ConversationContext],
+    pub cards: &'a HashMap<String, EventRelations>,
+    pub questions: &'a [Question],
+    pub answered: &'a [Question],
+}
+
+/// Scope-wide blocks that head a Router prompt: the folded memory of earlier
+/// conversation and what is known about the people in this batch.
+///
+/// Like `[observable]` these are background — no decision is expected for them —
+/// and every line is a handle back to the full record, never the record itself.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ScopeContext {
+    pub memory: Option<String>,
+    pub people: Option<String>,
+}
+
+/// Like `render_router_batch_full`, with the scope's `[memory]` and `[people]`
+/// blocks ahead of `[events]`, so the Router reads who is talking and what it
+/// already knows before the batch itself.
+pub fn render_router_batch_with_scope(
+    batch: &RouterBatch,
+    board: &RouterBoard<'_>,
+    scope: &ScopeContext,
+) -> String {
+    let open = board.open;
+    let ended = board.ended;
+    let contexts = board.contexts;
+    let cards = board.cards;
+    let questions = board.questions;
+    let answered = board.answered;
+
     let mut out = String::new();
     out.push_str("scope: ");
     out.push_str(&batch.scope);
     out.push('\n');
+    for block in [scope.memory.as_deref(), scope.people.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if block.trim().is_empty() {
+            continue;
+        }
+        out.push('\n');
+        out.push_str(block.trim_end());
+        out.push('\n');
+    }
 
     out.push_str("\n[events]\n");
     if batch.events.is_empty() {
@@ -830,5 +894,111 @@ mod tests {
         assert!(text.contains("[assistant] at 6"), "{text}");
         assert!(text.contains("第一个回答"), "{text}");
         assert!(text.contains("gets no decision"), "{text}");
+    }
+
+    #[test]
+    fn scope_blocks_head_the_prompt_before_the_batch() {
+        let batch = RouterBatch {
+            scope: "chat:1".to_string(),
+            events: vec![],
+            reports: vec![],
+        };
+        let scope = ScopeContext {
+            memory: Some(
+                "[memory] 更早的对话已折叠成段；要细节就调用 memory_recall(segment)\n- s3 e1200–e1340: 用户想要一个每日提醒"
+                    .to_string(),
+            ),
+            people: Some(
+                "[people] 这些人的稳定事实来自更早的对话，不是本轮内容\n- 小明 (qq:1)\n  · 住在杭州"
+                    .to_string(),
+            ),
+        };
+        let board = RouterBoard {
+            open: &[],
+            ended: &[],
+            contexts: &[],
+            cards: &HashMap::new(),
+            questions: &[],
+            answered: &[],
+        };
+        let text = render_router_batch_with_scope(&batch, &board, &scope);
+        let head = text.split("\n[events]\n").next().unwrap();
+        assert_eq!(
+            head,
+            "scope: chat:1\n\n[memory] 更早的对话已折叠成段；要细节就调用 memory_recall(segment)\n- s3 e1200–e1340: 用户想要一个每日提醒\n\n[people] 这些人的稳定事实来自更早的对话，不是本轮内容\n- 小明 (qq:1)\n  · 住在杭州\n"
+        );
+    }
+
+    #[test]
+    fn empty_scope_blocks_are_skipped() {
+        let batch = RouterBatch {
+            scope: "chat:1".to_string(),
+            events: vec![],
+            reports: vec![],
+        };
+        let scope = ScopeContext {
+            memory: Some("  \n".to_string()),
+            people: Some(String::new()),
+        };
+        let board = RouterBoard {
+            open: &[],
+            ended: &[],
+            contexts: &[],
+            cards: &HashMap::new(),
+            questions: &[],
+            answered: &[],
+        };
+        let scoped = render_router_batch_with_scope(&batch, &board, &scope);
+        let plain = render_router_batch_full(&batch, &[], &[], &[], &HashMap::new(), &[], &[]);
+        assert_eq!(scoped, plain);
+    }
+
+    #[test]
+    #[ignore = "prints one rendered prompt for inspection"]
+    fn rendered_prompt_sample() {
+        use crate::ticket::{ContextRole, ContextTurn, ConversationContext};
+
+        let batch = RouterBatch {
+            scope: "chat:qq:group:default:8B02C52A8F5DA75DA146F0407D22A9CC".to_string(),
+            events: vec![trigger("m2", Some("thread:reply:m1"))],
+            reports: vec![],
+        };
+        let contexts = vec![ConversationContext {
+            conversation_id: "conv:1".to_string(),
+            turns: vec![
+                ContextTurn {
+                    role: ContextRole::User,
+                    text: "周五晚上能升级一下服务器吗".to_string(),
+                    at: 5,
+                    thread_id: Some("thread:reply:m1".to_string()),
+                },
+                ContextTurn {
+                    role: ContextRole::Assistant,
+                    text: "可以，先确认备份脚本跑过再重启".to_string(),
+                    at: 6,
+                    thread_id: Some("thread:reply:m1".to_string()),
+                },
+            ],
+        }];
+        let scope = ScopeContext {
+            memory: Some(
+                "[memory] 更早的对话已折叠成段；要细节就调用 memory_recall(segment)\n- s1 e1–e40: 群里在讨论周五的服务器升级，决定先备份再重启\n  open: 备份脚本还没确认是否跑过"
+                    .to_string(),
+            ),
+            people: Some(
+                "[people] 这些人的稳定事实来自更早的对话，不是本轮内容\n- 小明 (qq:10001)\n  · 负责运维，习惯用 PVE\n- 阿岚 (qq:10002)\n  · 主要用 Windows 桌面"
+                    .to_string(),
+            ),
+        };
+        let board = RouterBoard {
+            open: &[ticket()],
+            ended: &[],
+            contexts: &contexts,
+            cards: &HashMap::new(),
+            questions: &[],
+            answered: &[],
+        };
+        let text = render_router_batch_with_scope(&batch, &board, &scope);
+        println!("{text}");
     }
 }
