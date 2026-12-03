@@ -1,5 +1,6 @@
 //! Telegram outbound: rich messages, with a plain-text fallback.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
@@ -305,8 +306,52 @@ impl std::fmt::Display for AttemptError {
     }
 }
 
+/// Telegram parses `rich_message.markdown` as CommonMark: a lone newline is a
+/// soft break, so QQ-style line-per-sentence text collapses into one paragraph.
+/// Give every single newline two trailing spaces (a CommonMark hard break) so
+/// both channels show the same lines. Paragraph breaks and fenced code blocks
+/// keep their source exactly.
+fn hard_breaks(text: &str) -> Cow<'_, str> {
+    if !text.contains('\n') {
+        return Cow::Borrowed(text);
+    }
+
+    let normalized = text.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let mut out = String::with_capacity(normalized.len() + 16);
+    let mut in_fence = false;
+
+    for (index, line) in lines.iter().enumerate() {
+        out.push_str(line);
+        let Some(next) = lines.get(index + 1) else {
+            break;
+        };
+        let fence_line = is_fence_line(line);
+        let next_to_fence = fence_line || is_fence_line(next);
+        let inside = in_fence;
+        if fence_line {
+            in_fence = !in_fence;
+        }
+        let single =
+            !inside && !next_to_fence && !line.trim().is_empty() && !next.trim().is_empty();
+        if single {
+            out.push_str("  ");
+        }
+        out.push('\n');
+    }
+
+    Cow::Owned(out)
+}
+
+fn is_fence_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
 fn rich_body(chat_id: &str, text: &str, reply: Option<&ReplyAnchor>) -> Result<serde_json::Value> {
-    let mut body = serde_json::json!({ "chat_id": chat_id, "rich_message": { "markdown": text } });
+    let markdown = hard_breaks(text);
+    let mut body =
+        serde_json::json!({ "chat_id": chat_id, "rich_message": { "markdown": markdown } });
     attach_reply(&mut body, reply)?;
 
     Ok(body)
@@ -346,10 +391,11 @@ fn attach_reply(body: &mut serde_json::Value, reply: Option<&ReplyAnchor>) -> Re
 }
 
 fn rich_edit_body(chat_id: &str, message_id: &str, text: &str) -> serde_json::Value {
+    let markdown = hard_breaks(text);
     serde_json::json!({
         "chat_id": chat_id,
         "message_id": message_id,
-        "rich_message": { "markdown": text },
+        "rich_message": { "markdown": markdown },
     })
 }
 
@@ -486,6 +532,65 @@ mod tests {
         assert_eq!(
             rich_body("123", "**hi**", None).unwrap(),
             serde_json::json!({"chat_id": "123", "rich_message": {"markdown": "**hi**"}})
+        );
+    }
+
+    #[test]
+    fn rich_body_turns_single_newlines_into_hard_breaks() {
+        assert_eq!(
+            rich_body("123", "第一句\n第二句", None).unwrap(),
+            serde_json::json!({"chat_id": "123", "rich_message": {"markdown": "第一句  \n第二句"}})
+        );
+    }
+
+    #[test]
+    fn rich_body_keeps_paragraph_breaks_and_fences() {
+        let text = "开头\n\n```\na\nb\n```\n结尾";
+
+        assert_eq!(
+            rich_body("123", text, None).unwrap()["rich_message"]["markdown"],
+            serde_json::json!(text)
+        );
+    }
+
+    #[test]
+    fn rich_edit_body_turns_single_newlines_into_hard_breaks() {
+        assert_eq!(
+            rich_edit_body("123", "42", "a\nb"),
+            serde_json::json!({
+                "chat_id": "123",
+                "message_id": "42",
+                "rich_message": {"markdown": "a  \nb"},
+            })
+        );
+    }
+
+    #[test]
+    fn plain_body_never_touches_newlines() {
+        assert_eq!(
+            plain_body("123", "a\nb", None).unwrap()["text"],
+            serde_json::json!("a\nb")
+        );
+    }
+
+    #[test]
+    fn hard_breaks_leaves_single_line_text_borrowed() {
+        assert!(matches!(
+            hard_breaks("一句话"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn hard_breaks_normalizes_crlf() {
+        assert_eq!(hard_breaks("a\r\nb").as_ref(), "a  \nb");
+    }
+
+    #[test]
+    fn hard_breaks_breaks_a_list_but_not_blank_lines() {
+        assert_eq!(
+            hard_breaks("清单：\n- 一\n- 二\n\n结尾").as_ref(),
+            "清单：  \n- 一  \n- 二\n\n结尾"
         );
     }
 
