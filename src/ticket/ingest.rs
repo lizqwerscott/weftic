@@ -261,6 +261,7 @@ impl Database {
             "platform_refs": platform_refs,
             "channel": first_platform.target.channel().to_string(),
             "chat_type": first_platform.target.chat_type().to_string(),
+            "burst_span_ms": last_at.saturating_sub(first_row.at),
             "burst_size": loaded.len(),
         });
         if let Some(thread_id) = &common_thread {
@@ -1026,6 +1027,11 @@ mod tests {
         assert!(trigger.reply_to.is_none());
         assert!(trigger.quote_of.is_none());
         assert!(trigger.source_thread_id.is_none());
+        assert_eq!(trigger.meta["burst_size"], 2);
+        assert_eq!(
+            trigger.meta["burst_span_ms"], 1,
+            "the span is measured on the burst rows, not on the event time"
+        );
         assert_eq!(
             db.pending_router_batch("chat:-100", 10)
                 .await

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use crate::ticket::{
     AmbientThread, ConversationContext, EventRelations, Question, QuestionSource, RouterBatch,
-    SubscriptionMode, Ticket, TriggerKind,
+    SubscriptionMode, Ticket, Trigger, TriggerKind,
 };
 
 /// How much of one message body the Router sees. A longer body is still
@@ -284,6 +284,11 @@ pub fn render_router_batch_with_scope(
         out.push_str("  at: ");
         out.push_str(&event.at.to_string());
         out.push('\n');
+        if let Some(burst) = burst_label(event) {
+            out.push_str("  burst: ");
+            out.push_str(&burst);
+            out.push('\n');
+        }
         if let Some(thread) = &event.thread_id {
             out.push_str("  thread_id: ");
             out.push_str(thread);
@@ -327,7 +332,10 @@ pub fn render_router_batch_with_scope(
             render_event_relations(&mut out, relations);
         }
         out.push_str("  text: ");
-        out.push_str(&quote(event.text.as_deref().unwrap_or("")));
+        out.push_str(&quote(&compact_media(
+            event.text.as_deref().unwrap_or(""),
+            &event.id,
+        )));
         out.push('\n');
     }
 
@@ -594,6 +602,116 @@ fn quote_with_limit(text: &str, limit: usize) -> String {
     serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".to_string())
 }
 
+/// How many platform messages a burst merged, and how long it took. A burst of
+/// ten photos reads like one long sentence otherwise.
+fn burst_label(event: &Trigger) -> Option<String> {
+    let size = event.meta.get("burst_size")?.as_u64()?;
+    if size < 2 {
+        return None;
+    }
+    let span = event
+        .meta
+        .get("burst_span_ms")
+        .and_then(serde_json::Value::as_u64);
+    Some(match span {
+        Some(span) => format!("{size} messages / {}s", span / 1000),
+        None => format!("{size} messages"),
+    })
+}
+
+/// A burst of photos carries one `[media: …]` line per attachment; nine of
+/// them are 575 characters of handles the Router rarely needs. Collapse a run
+/// into a count and point at `read_trigger(full=true)`, which still returns the
+/// stored text with every handle: the storage form is untouched.
+fn compact_media(text: &str, event_id: &str) -> String {
+    // A burst interleaves an emoji line and a photo line per message, so a
+    // media run is rarely adjacent: collect every handle, keep the rest in
+    // order, and put the count where the first attachment was.
+    const COLLAPSE_FROM: usize = 3;
+
+    let mut kept: Vec<String> = Vec::new();
+    let mut media: Vec<&str> = Vec::new();
+    let mut summary_at: Option<usize> = None;
+    for line in text.split('\n') {
+        if media_kind(line).is_some() {
+            if media.is_empty() {
+                summary_at = Some(kept.len());
+            }
+            media.push(line);
+            continue;
+        }
+        kept.push(line.to_string());
+    }
+    if media.len() < COLLAPSE_FROM {
+        return text.to_string();
+    }
+    let summary = media_summary(&media, event_id);
+    let at = summary_at.unwrap_or(kept.len());
+    kept.insert(at.min(kept.len()), summary);
+    kept.join("\n")
+}
+
+fn media_summary(media: &[&str], event_id: &str) -> String {
+    let mut kinds: Vec<(&str, usize)> = Vec::new();
+    for line in media {
+        let kind = media_label(line);
+        match kinds.iter_mut().find(|(seen, _)| *seen == kind) {
+            Some((_, seen)) => *seen += 1,
+            None => kinds.push((kind, 1)),
+        }
+    }
+    let parts: Vec<String> = kinds
+        .iter()
+        .map(|(kind, seen)| format!("{seen} {}", plural(kind, *seen)))
+        .collect();
+    format!(
+        "[{} attachments: {}; read_trigger(\"{event_id}\", full=true) for the handles]",
+        media.len(),
+        parts.join(", ")
+    )
+}
+
+/// What one media line holds, in the words the prompt uses for it. A gif is
+/// sent as a `photo` part but reads differently from a still, so say so.
+fn media_label(line: &str) -> &str {
+    let gif = media_mime(line).is_some_and(|mime| mime.eq_ignore_ascii_case("image/gif"));
+    if gif {
+        return "gif";
+    }
+    media_kind(line).unwrap_or("attachment")
+}
+
+fn media_mime(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("[media: ")?;
+    rest.split('(').nth(1)?.split(')').next()
+}
+
+/// The kind token in a media line: `[media: media://x.jpg (image/jpeg) photo]`.
+fn media_kind(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("[media: ")?;
+    let after_mime = rest.split(") ").nth(1)?;
+    after_mime
+        .split_whitespace()
+        .next()
+        .map(|kind| kind.trim_end_matches(']'))
+}
+
+fn plural(kind: &str, count: usize) -> String {
+    match (kind, count) {
+        ("photo", 1) => "photo".to_string(),
+        ("photo", _) => "photos".to_string(),
+        ("voice", 1) => "voice".to_string(),
+        ("voice", _) => "voices".to_string(),
+        ("document", 1) => "document".to_string(),
+        ("document", _) => "documents".to_string(),
+        ("sticker", 1) => "sticker".to_string(),
+        ("sticker", _) => "stickers".to_string(),
+        ("gif", 1) => "gif".to_string(),
+        ("gif", _) => "gifs".to_string(),
+        (other, _) => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,6 +811,56 @@ mod tests {
         assert!(text.contains("[open questions]"), "{text}");
         assert!(text.contains("- question_id: q:r1"), "{text}");
         assert!(text.contains("text: \"which one?\""), "{text}");
+    }
+
+    #[test]
+    fn a_run_of_media_renders_as_one_attachment_line() {
+        let text = "好\n[media: media://inbound/a.jpg (image/jpeg) photo]\n[media: media://inbound/b.jpg (image/jpeg) photo]\n[media: media://inbound/c.gif (image/gif) photo]\n结尾";
+        assert_eq!(
+            super::compact_media(text, "trig:1"),
+            "好\n[3 attachments: 2 photos, 1 gif; read_trigger(\"trig:1\", full=true) for the handles]\n结尾"
+        );
+    }
+
+    #[test]
+    fn emoji_lines_between_photos_do_not_hide_the_attachments() {
+        // A burst of photos carries one emoji line per message, so the media
+        // lines are not adjacent; the count still has to appear once.
+        let text = "[兄弟]\n[media: media://inbound/a.jpg (image/jpeg) photo]\n[兄弟]\n[media: media://inbound/b.jpg (image/jpeg) photo]\n我台式没插满\n[兄弟]\n[media: media://inbound/c.gif (image/gif) photo]";
+        assert_eq!(
+            super::compact_media(text, "trig:58"),
+            "[兄弟]\n[3 attachments: 2 photos, 1 gif; read_trigger(\"trig:58\", full=true) for the handles]\n[兄弟]\n我台式没插满\n[兄弟]"
+        );
+    }
+
+    #[test]
+    fn one_media_line_keeps_its_handle() {
+        let line = "[media: media://inbound/x.png (image/png) photo]";
+        assert_eq!(super::compact_media(line, "trig:1"), line);
+    }
+
+    #[test]
+    fn a_burst_says_how_many_messages_it_merged() {
+        let mut event = trigger("trig:58", None);
+        event.meta = serde_json::json!({"burst_size": 10, "burst_span_ms": 36_000});
+        let batch = RouterBatch {
+            scope: "chat:1".to_string(),
+            events: vec![event],
+            reports: vec![],
+        };
+        let text = render_router_batch_full(&batch, &[], &[], &[], &HashMap::new(), &[], &[]);
+        assert!(text.contains("  burst: 10 messages / 36s\n"), "{text}");
+    }
+
+    #[test]
+    fn a_plain_trigger_carries_no_burst_line() {
+        let batch = RouterBatch {
+            scope: "chat:1".to_string(),
+            events: vec![trigger("trig:1", None)],
+            reports: vec![],
+        };
+        let text = render_router_batch_full(&batch, &[], &[], &[], &HashMap::new(), &[], &[]);
+        assert!(!text.contains("  burst: "), "{text}");
     }
 
     #[test]
