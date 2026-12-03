@@ -304,7 +304,10 @@ impl Database {
 
     /// Threads in one conversation that no Ticket watches as a member. These
     /// are lines of chatter the Router assigned earlier; it can read one with
-    /// `read_thread` or put a new request on it.
+    /// `read_thread` or put a new request on it. Activity is derived from the
+    /// Triggers on the line, not from `threads.last_at`, which only moves when
+    /// a Thread is created or touched, and a media-only body is not offered as
+    /// the topic.
     pub async fn ambient_threads(
         &self,
         conversation_id: &str,
@@ -314,17 +317,23 @@ impl Database {
         let conversation_id = conversation_id.to_string();
         self.read(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT t.id, t.conversation_id, t.last_at,
+                "SELECT t.id, t.conversation_id,
+                        (SELECT MAX(tr.at) FROM triggers tr WHERE tr.thread_id = t.id),
                         (SELECT COUNT(*) FROM triggers tr WHERE tr.thread_id = t.id),
                         (SELECT tr.text FROM triggers tr
                           WHERE tr.thread_id = t.id AND tr.text IS NOT NULL
                             AND trim(tr.text) <> ''
+                            AND ltrim(tr.text, char(10) || char(13) || char(9) || ' ')
+                                NOT LIKE '[media:%'
                           ORDER BY tr.at DESC LIMIT 1)
                    FROM threads t
-                  WHERE t.conversation_id = ?1 AND t.last_at >= ?2
+                  WHERE t.conversation_id = ?1
+                    AND EXISTS (SELECT 1 FROM triggers tr
+                                 WHERE tr.thread_id = t.id AND tr.at >= ?2)
                     AND NOT EXISTS (SELECT 1 FROM subscriptions s
                                      WHERE s.thread_id = t.id AND s.mode = 'member')
-                  ORDER BY t.last_at DESC LIMIT ?3",
+                  ORDER BY (SELECT MAX(tr.at) FROM triggers tr WHERE tr.thread_id = t.id) DESC
+                  LIMIT ?3",
             )?;
             let rows = stmt.query_map(params![conversation_id, since, limit as i64], |row| {
                 Ok(crate::ticket::AmbientThread {
