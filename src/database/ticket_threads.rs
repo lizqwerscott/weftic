@@ -302,6 +302,44 @@ impl Database {
         self.write(move |conn| save_thread(conn, &thread)).await
     }
 
+    /// Threads in one conversation that no Ticket watches as a member. These
+    /// are lines of chatter the Router assigned earlier; it can read one with
+    /// `read_thread` or put a new request on it.
+    pub async fn ambient_threads(
+        &self,
+        conversation_id: &str,
+        since: i64,
+        limit: usize,
+    ) -> Result<Vec<crate::ticket::AmbientThread>> {
+        let conversation_id = conversation_id.to_string();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT t.id, t.conversation_id, t.last_at,
+                        (SELECT COUNT(*) FROM triggers tr WHERE tr.thread_id = t.id),
+                        (SELECT tr.text FROM triggers tr
+                          WHERE tr.thread_id = t.id AND tr.text IS NOT NULL
+                            AND trim(tr.text) <> ''
+                          ORDER BY tr.at DESC LIMIT 1)
+                   FROM threads t
+                  WHERE t.conversation_id = ?1 AND t.last_at >= ?2
+                    AND NOT EXISTS (SELECT 1 FROM subscriptions s
+                                     WHERE s.thread_id = t.id AND s.mode = 'member')
+                  ORDER BY t.last_at DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![conversation_id, since, limit as i64], |row| {
+                Ok(crate::ticket::AmbientThread {
+                    id: row.get(0)?,
+                    conversation_id: row.get(1)?,
+                    last_at: row.get(2)?,
+                    messages: row.get(3)?,
+                    last_text: row.get(4)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
     pub async fn load_thread(&self, id: &str) -> Result<Option<Thread>> {
         let id = id.to_string();
         self.read(move |conn| load_thread(conn, &id)).await
@@ -361,6 +399,23 @@ impl Database {
     }
 
     /// Resolve an unresolved Trigger. Returns false when the Trigger is unknown.
+    /// Point an inbound `message_refs` row at a Thread. Used when the Router
+    /// assigns a conversation line to a message nobody has replied to yet.
+    pub async fn set_message_ref_thread(
+        &self,
+        conversation_id: &str,
+        external_message_id: &str,
+        thread_id: &str,
+    ) -> Result<bool> {
+        let conversation_id = conversation_id.to_string();
+        let external_message_id = external_message_id.to_string();
+        let thread_id = thread_id.to_string();
+        self.write(move |conn| {
+            set_message_ref_thread(conn, &conversation_id, &external_message_id, &thread_id)
+        })
+        .await
+    }
+
     pub async fn set_trigger_thread(&self, id: &str, thread_id: &str) -> Result<bool> {
         let id = id.to_string();
         let thread_id = thread_id.to_string();
@@ -820,6 +875,68 @@ mod tests {
         assert_eq!(loaded.thread_id.as_deref(), Some("t1"));
         assert_eq!(db.triggers_for_thread("t1").await.unwrap(), vec![loaded]);
         assert!(!db.set_trigger_thread("missing", "t1").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn ambient_threads_skip_lines_a_ticket_watches() {
+        let db = Database::in_memory().await.unwrap();
+        let conversation = conversation();
+        db.save_conversation(&conversation).await.unwrap();
+        for (id, root, at) in [("t1", "tr-1", 100), ("t2", "tr-2", 200), ("t3", "tr-3", 50)] {
+            let mut thread = Thread::reply_chain(id, &conversation, "telegram", root, at).unwrap();
+            thread.touch(at);
+            db.save_thread(&thread).await.unwrap();
+        }
+        let mut trigger = crate::ticket::Trigger::new(crate::ticket::TriggerDraft::new(
+            "tr-1",
+            "c1",
+            "chat:-100",
+            "telegram",
+            TriggerKind::Work,
+            120,
+        ))
+        .unwrap();
+        trigger.thread_id = Some("t1".to_string());
+        trigger.text = Some("内存又涨了".to_string());
+        db.save_trigger(&trigger).await.unwrap();
+
+        let mut draft = crate::ticket::TicketDraft::new(
+            "ticket:1",
+            "chat",
+            crate::ticket::TicketKind::Conversation,
+            "chat:-100",
+        );
+        draft.initial_thread_id = Some("t2".to_string());
+        let ticket = crate::ticket::TicketService::create(
+            draft,
+            crate::ticket::Mandate {
+                id: "mandate:1".to_string(),
+                ticket_id: "ticket:1".to_string(),
+                actor: "owner".to_string(),
+                source: "telegram".to_string(),
+                basis_trigger_id: None,
+                scope: "chat:-100".to_string(),
+                strength: crate::ticket::MandateStrength::Explicit,
+                policy_version: "v1".to_string(),
+                created_at: 10,
+                expires_at: None,
+            },
+            crate::ticket::TicketTargetDraft {
+                id: "target:1".to_string(),
+                conversation_id: "c1".to_string(),
+                platform_thread_id: None,
+            },
+            20,
+        )
+        .unwrap();
+        db.save_ticket(&ticket).await.unwrap();
+
+        let ambient = db.ambient_threads("c1", 60, 10).await.unwrap();
+        let ids: Vec<&str> = ambient.iter().map(|thread| thread.id.as_str()).collect();
+        assert_eq!(ids, vec!["t1"]);
+        assert_eq!(ambient[0].messages, 1);
+        assert_eq!(ambient[0].last_text.as_deref(), Some("内存又涨了"));
+        assert!(db.ambient_threads("c1", 60, 0).await.unwrap().is_empty());
     }
 
     #[tokio::test]

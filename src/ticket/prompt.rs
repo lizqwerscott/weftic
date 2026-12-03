@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 
 use crate::ticket::{
-    ConversationContext, EventRelations, Question, QuestionSource, RouterBatch, SubscriptionMode,
-    Ticket, TriggerKind,
+    AmbientThread, ConversationContext, EventRelations, Question, QuestionSource, RouterBatch,
+    SubscriptionMode, Ticket, TriggerKind,
 };
 
 /// How much of one message body the Router sees. A longer body is still
@@ -193,6 +193,7 @@ pub fn render_router_batch_full(
             cards,
             questions,
             answered,
+            ambient: &[],
         },
         &ScopeContext::default(),
     )
@@ -209,6 +210,8 @@ pub struct RouterBoard<'a> {
     pub cards: &'a HashMap<String, EventRelations>,
     pub questions: &'a [Question],
     pub answered: &'a [Question],
+    /// Lines of chatter no Ticket watches, newest first.
+    pub ambient: &'a [AmbientThread],
 }
 
 /// Scope-wide blocks that head a Router prompt: the folded memory of earlier
@@ -236,6 +239,7 @@ pub fn render_router_batch_with_scope(
     let cards = board.cards;
     let questions = board.questions;
     let answered = board.answered;
+    let ambient = board.ambient;
 
     let mut out = String::new();
     out.push_str("scope: ");
@@ -369,6 +373,31 @@ pub fn render_router_batch_with_scope(
         }
     }
     out.push_str("(Observable is a summary for references and follow-ups; it is not a batch item and gets no decision. Read more only when needed.)\n");
+
+    out.push_str("\n[ambient threads]\n");
+    if ambient.is_empty() {
+        out.push_str("(none)\n");
+    }
+    for thread in ambient {
+        out.push_str("- thread_id: ");
+        out.push_str(&thread.id);
+        out.push_str("  conversation_id: ");
+        out.push_str(&thread.conversation_id);
+        out.push_str("  messages: ");
+        out.push_str(&thread.messages.to_string());
+        out.push_str("  last_at: ");
+        out.push_str(&thread.last_at.to_string());
+        out.push('\n');
+        if let Some(text) = &thread.last_text {
+            out.push_str("  last_text: ");
+            out.push_str(&quote_with_limit(text, MAX_CONTEXT_TEXT));
+            out.push('\n');
+        }
+        out.push_str("  read: read_thread(\"");
+        out.push_str(&thread.id);
+        out.push_str("\")\n");
+    }
+    out.push_str("(Ambient Threads are lines of chatter no Ticket watches: a message that continues one takes thread {\"mode\":\"existing\",\"thread_id\":...}, a message that starts a new line takes {\"mode\":\"new\"}. Do not read one unless the batch depends on it.)\n");
 
     out.push_str("\n[reports]\n");
     if batch.reports.is_empty() {
@@ -920,6 +949,7 @@ mod tests {
             cards: &HashMap::new(),
             questions: &[],
             answered: &[],
+            ambient: &[],
         };
         let text = render_router_batch_with_scope(&batch, &board, &scope);
         let head = text.split("\n[events]\n").next().unwrap();
@@ -947,10 +977,50 @@ mod tests {
             cards: &HashMap::new(),
             questions: &[],
             answered: &[],
+            ambient: &[],
         };
         let scoped = render_router_batch_with_scope(&batch, &board, &scope);
         let plain = render_router_batch_full(&batch, &[], &[], &[], &HashMap::new(), &[], &[]);
         assert_eq!(scoped, plain);
+    }
+
+    #[test]
+    fn ambient_threads_are_rendered_with_a_read_handle() {
+        let batch = RouterBatch {
+            scope: "chat:1".to_string(),
+            events: vec![],
+            reports: vec![],
+        };
+        let ambient = vec![AmbientThread {
+            id: "thread:reply:trig:97".to_string(),
+            conversation_id: "conv:1".to_string(),
+            messages: 42,
+            last_at: 1796224740000,
+            last_text: Some("内存条又涨了".to_string()),
+        }];
+        let board = RouterBoard {
+            open: &[],
+            ended: &[],
+            contexts: &[],
+            cards: &HashMap::new(),
+            questions: &[],
+            answered: &[],
+            ambient: &ambient,
+        };
+        let text = render_router_batch_with_scope(
+            &batch,
+            &board,
+            &ScopeContext {
+                memory: None,
+                people: None,
+            },
+        );
+        assert!(
+            text.contains(
+                "[ambient threads]\n- thread_id: thread:reply:trig:97  conversation_id: conv:1  messages: 42  last_at: 1796224740000\n  last_text: \"内存条又涨了\"\n  read: read_thread(\"thread:reply:trig:97\")"
+            ),
+            "{text}"
+        );
     }
 
     #[test]
@@ -997,6 +1067,7 @@ mod tests {
             cards: &HashMap::new(),
             questions: &[],
             answered: &[],
+            ambient: &[],
         };
         let text = render_router_batch_with_scope(&batch, &board, &scope);
         println!("{text}");

@@ -18,6 +18,7 @@ use crate::database::Database;
 use crate::database::outbound_outbox::{DeliveryDraft, DeliveryKind};
 use crate::database::route_decisions::RouteDecisionWrite;
 use crate::database::router_acks::AckDraft;
+use crate::ticket::ingest::message_ref_id;
 use crate::ticket::outbox::{FailureKind, failure_kind};
 use crate::ticket::{
     AttachRequest, DecisionSet, DispatchRequest, DispatchThread, Mandate, MandateIntent,
@@ -146,7 +147,12 @@ async fn apply_one(
             acknowledge(database, batch, decision, &ticket.id, now).await?;
             Ok(None)
         }
-        RouterAction::Message => message(database, batch, decision, outbound, now).await,
+        RouterAction::Message => {
+            // A reply to chatter still names the line it belongs to, so the
+            // Thread keeps the message recallable after the reply is sent.
+            assign_thread(database, batch, decision, now).await?;
+            message(database, batch, decision, outbound, now).await
+        }
         RouterAction::Clarify => clarify(database, batch, decision, outbound, now).await,
         RouterAction::ReplyTicket => reply_ticket(database, batch, decision, outbound, now).await,
         RouterAction::AnswerQuestion => {
@@ -154,10 +160,53 @@ async fn apply_one(
             Ok(None)
         }
         RouterAction::Ignore => {
+            assign_thread(database, batch, decision, now).await?;
             ignore(database, decision, now).await?;
             Ok(None)
         }
     }
+}
+
+/// Give the decision's events a conversation line without any Ticket taking
+/// them. `message` and `ignore` may name a Thread: an unaddressed line of
+/// group chatter stays recallable with `read_thread`, and a Ticket can later
+/// attach to the same Thread instead of re-deriving it from memory.
+async fn assign_thread(
+    database: &Database,
+    batch: &RouterBatch,
+    decision: &RouterDecision,
+    now: i64,
+) -> Result<()> {
+    if decision.thread.is_none() {
+        return Ok(());
+    }
+    let events = events_of(decision, batch)?;
+    // A batch can carry a line for messages that already have one (a reply that
+    // continues a Thread): do not invent an unused Thread for them.
+    let nothing_to_assign = matches!(decision.thread, Some(ThreadChoice::New { .. }))
+        && events.iter().all(|event| event.thread_id.is_some());
+    if nothing_to_assign {
+        return Ok(());
+    }
+    let thread = thread_for(database, batch, decision, &events, now).await?;
+    for event in events {
+        match event.thread_id.as_deref() {
+            Some(existing) if existing == thread.id.as_str() => {}
+            // Never move a message that already belongs to another line.
+            Some(_) => continue,
+            None => {
+                if !database.set_trigger_thread(&event.id, &thread.id).await? {
+                    continue;
+                }
+            }
+        }
+        if let Some(external_id) = message_ref_id(event) {
+            database
+                .set_message_ref_thread(&event.conversation_id, &external_id, &thread.id)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// `ignore` is a deliberate decision not to answer, not a missing action.
@@ -837,11 +886,14 @@ async fn thread_for(
     let choice = decision
         .thread
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("attach decision needs a thread"))?;
+        .ok_or_else(|| anyhow::anyhow!("{} decision needs a thread", decision.action.as_str()))?;
     match choice {
         ThreadChoice::Existing(thread_id) => {
             let thread = database.load_thread(thread_id).await?.ok_or_else(|| {
-                anyhow::anyhow!("attach names thread {thread_id} which does not exist")
+                anyhow::anyhow!(
+                    "{} names thread {thread_id} which does not exist",
+                    decision.action.as_str()
+                )
             })?;
             ensure_same_conversation(&thread, events)?;
             Ok(thread)
@@ -852,7 +904,8 @@ async fn thread_for(
                 && root_trigger_id != &root.id
             {
                 bail!(
-                    "attach root {root_trigger_id} is not the selected event {}",
+                    "{} root {root_trigger_id} is not the selected event {}",
+                    decision.action.as_str(),
                     root.id
                 );
             }
@@ -861,7 +914,8 @@ async fn thread_for(
                 .await?
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "attach trigger {} names conversation {} which does not exist",
+                        "{} trigger {} names conversation {} which does not exist",
+                        decision.action.as_str(),
                         root.id,
                         root.conversation_id
                     )
@@ -1178,6 +1232,68 @@ mod tests {
         assert_eq!(audit[0].action, "ignore");
         assert_eq!(audit[0].status, "applied");
         assert_eq!(audit[0].event_ids, vec!["m1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn an_ignore_can_put_the_event_on_a_new_line() {
+        let db = seeded_database().await;
+        db.enqueue_router_event("chat:-100", "m1", 10)
+            .await
+            .unwrap();
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"ignore","event_ids":["m1"],"thread":{"mode":"new"},"reason":"chatter"}]}"#,
+        )
+        .unwrap();
+        let outcome = apply_decisions(&db, &batch(), &decisions, &FakeOutbound::working(), 30)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 1);
+        let trigger = db.load_trigger("m1").await.unwrap().unwrap();
+        let line = trigger
+            .thread_id
+            .expect("an ignored message still joins a line");
+        let thread = db.load_thread(&line).await.unwrap().unwrap();
+        assert_eq!(thread.root_trigger_id.as_deref(), Some("m1"));
+        assert_eq!(thread.conversation_id, "conv:1");
+    }
+
+    #[tokio::test]
+    async fn a_message_never_moves_an_event_off_its_line() {
+        let db = seeded_database().await;
+        let conversation = db.load_conversation("conv:1").await.unwrap().unwrap();
+        let line =
+            crate::ticket::Thread::reply_chain("th-old", &conversation, "telegram", "m2", 10)
+                .unwrap();
+        db.save_thread(&line).await.unwrap();
+        db.set_trigger_thread("m1", "th-old").await.unwrap();
+        db.enqueue_router_event("chat:-100", "m1", 10)
+            .await
+            .unwrap();
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","event_ids":["m1"],"thread":{"mode":"new"},"text":"ok"}]}"#,
+        )
+        .unwrap();
+        // The batch carries the line the message already has, as the Router sees it.
+        let mut event = trigger("m1");
+        event.thread_id = Some("th-old".to_string());
+        let batch = RouterBatch {
+            scope: "chat:-100".to_string(),
+            events: vec![event],
+            reports: vec![],
+        };
+        let outcome = apply_decisions(&db, &batch, &decisions, &FakeOutbound::working(), 30)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 1);
+        let trigger = db.load_trigger("m1").await.unwrap().unwrap();
+        assert_eq!(trigger.thread_id.as_deref(), Some("th-old"));
+        assert!(
+            db.load_thread(&crate::ticket::reply_chain_id("m1"))
+                .await
+                .unwrap()
+                .is_none(),
+            "a message must not invent a line the event does not need"
+        );
     }
 
     #[tokio::test]

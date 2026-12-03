@@ -432,6 +432,10 @@ struct MessageArgs {
     /// is only a string the user cannot open.
     #[serde(default)]
     files: Vec<String>,
+    /// Thread this message belongs to. Pass existing when the message continues
+    /// a line of chatter, new when it opens one; omit it when there is no line.
+    #[serde(default)]
+    thread: Option<ThreadArgs>,
     #[serde(default)]
     reason: Option<String>,
 }
@@ -450,7 +454,7 @@ impl Tool for MessageAction {
     }
 
     fn system_description(&self) -> &str {
-        "message replies to this batch; it does not create a Ticket. text is the final user-visible reply. files takes workspace paths (absolute, or relative to the workspace home): the files are sent to the same chat first, so a report's refs reach the user as attachments instead of a path inside the text."
+        "message replies to this batch; it does not create a Ticket. text is the final user-visible reply. files takes workspace paths (absolute, or relative to the workspace home): the files are sent to the same chat first, so a report's refs reach the user as attachments instead of a path inside the text. thread assigns the events to a conversation line: existing with a thread_id from [ambient threads] when the message continues that line, new when it opens one. Assigning a thread keeps the line recallable with read_thread even though nobody replies to it."
     }
 
     fn parameters(&self) -> Value {
@@ -462,6 +466,15 @@ impl Tool for MessageAction {
                 "target_id": {"type": "string"},
                 "text": {"type": "string"},
                 "files": {"type": "array", "items": {"type": "string"}},
+                "thread": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {"type": "string", "enum": ["new", "existing"]},
+                        "thread_id": {"type": "string"},
+                        "root_trigger_id": {"type": "string"}
+                    },
+                    "required": ["mode"]
+                },
                 "reason": {"type": "string"}
             },
             "required": ["text"],
@@ -486,7 +499,10 @@ impl Tool for MessageAction {
                 .draft
                 .apply(RouterDecision {
                     action: RouterAction::Message,
-                    thread: None,
+                    thread: match args.thread {
+                        Some(thread) => Some(thread.into_choice()?),
+                        None => None,
+                    },
                     ticket_id: None,
                     event_ids: args.event_ids,
                     report_ids: args.report_ids,
@@ -712,6 +728,10 @@ struct IgnoreArgs {
     event_ids: Vec<String>,
     #[serde(default)]
     report_ids: Vec<String>,
+    /// Thread these events belong to, usually an existing line of chatter that
+    /// the Router is deliberately leaving alone.
+    #[serde(default)]
+    thread: Option<ThreadArgs>,
     #[serde(default)]
     reason: Option<String>,
 }
@@ -730,7 +750,7 @@ impl Tool for IgnoreAction {
     }
 
     fn system_description(&self) -> &str {
-        "ignore still covers the named ids; it is not silence. Give a short reason."
+        "ignore still covers the named ids; it is not silence. Give a short reason. Pass thread when the ignored events belong to a line of chatter, so the line stays recallable with read_thread."
     }
 
     fn parameters(&self) -> Value {
@@ -739,6 +759,15 @@ impl Tool for IgnoreAction {
             "properties": {
                 "event_ids": {"type": "array", "items": {"type": "string"}},
                 "report_ids": {"type": "array", "items": {"type": "string"}},
+                "thread": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {"type": "string", "enum": ["new", "existing"]},
+                        "thread_id": {"type": "string"},
+                        "root_trigger_id": {"type": "string"}
+                    },
+                    "required": ["mode"]
+                },
                 "reason": {"type": "string"}
             },
             "additionalProperties": false
@@ -752,7 +781,10 @@ impl Tool for IgnoreAction {
                 &self.draft,
                 RouterDecision {
                     action: RouterAction::Ignore,
-                    thread: None,
+                    thread: match args.thread {
+                        Some(thread) => Some(thread.into_choice()?),
+                        None => None,
+                    },
                     ticket_id: None,
                     event_ids: args.event_ids,
                     report_ids: args.report_ids,

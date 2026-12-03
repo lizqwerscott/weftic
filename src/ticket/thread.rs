@@ -44,6 +44,18 @@ pub struct Thread {
     pub meta: Value,
 }
 
+/// A Thread no Ticket watches: a line of group chatter the Router assigned
+/// earlier. The Router sees these so it can put a new request on the line it
+/// grew out of, and can read one on demand with `read_thread`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmbientThread {
+    pub id: String,
+    pub conversation_id: String,
+    pub messages: i64,
+    pub last_at: i64,
+    pub last_text: Option<String>,
+}
+
 impl Thread {
     /// A Thread rooted at one Trigger; identity is the root, not the message.
     pub fn reply_chain(

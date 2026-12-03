@@ -147,6 +147,18 @@ fn dispatch_in_tx(
     }
 
     let thread = match &request.thread {
+        // The request may already sit in a Thread the Router assigned while the
+        // line was still chatter. A new Ticket joins that line instead of
+        // asking the message to move into a second one.
+        DispatchThread::New if trigger.thread_id.is_some() => {
+            let thread_id = trigger.thread_id.as_deref().expect("checked above");
+            load_thread(tx, thread_id)?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "dispatch trigger {} names thread {thread_id} which does not exist",
+                    trigger.id
+                )
+            })?
+        }
         DispatchThread::New => {
             let thread = Thread::reply_chain(
                 reply_chain_id(&trigger.id),
@@ -383,6 +395,33 @@ mod tests {
         assert_eq!(
             db.open_tickets_for_thread(&thread_id).await.unwrap().len(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_ticket_lands_on_the_line_the_message_already_has() {
+        let db = setup(true).await;
+        let conversation = db.load_conversation("c-1").await.unwrap().unwrap();
+        db.save_thread(&Thread::reply_chain("th-9", &conversation, "telegram", "tr0", 2).unwrap())
+            .await
+            .unwrap();
+        db.set_trigger_thread("tr1", "th-9").await.unwrap();
+
+        let ticket = db
+            .dispatch_trigger(request("t1", DispatchThread::New))
+            .await
+            .unwrap();
+
+        assert_eq!(ticket.origin_thread_id.as_deref(), Some("th-9"));
+        assert_eq!(ticket.subscriptions.len(), 1);
+        assert_eq!(ticket.subscriptions[0].thread_id, "th-9");
+        let trigger = db.load_trigger("tr1").await.unwrap().unwrap();
+        assert_eq!(trigger.thread_id.as_deref(), Some("th-9"));
+        assert!(
+            db.load_thread(&reply_chain_id("tr1"))
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 

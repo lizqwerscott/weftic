@@ -15,7 +15,8 @@ use crate::config::memory::MemoryConfig;
 use crate::database::Database;
 use crate::event::ActorRef;
 use crate::ticket::{
-    ConversationContext, RouterBatch, RouterBoard, ScopeContext, render_router_batch_with_scope,
+    AmbientThread, ConversationContext, RouterBatch, RouterBoard, ScopeContext,
+    render_router_batch_with_scope,
 };
 
 /// How many open Tickets one scope sends to the Router for context.
@@ -27,6 +28,13 @@ pub const ENDED_TICKET_LIMIT: usize = 10;
 pub const OPEN_QUESTION_LIMIT: usize = 20;
 /// How many earlier turns of each Conversation the Router sees.
 pub const CONTEXT_TURNS: usize = 12;
+/// How many unwatched Threads one Conversation names in `[ambient threads]`.
+pub const AMBIENT_THREAD_LIMIT: usize = 4;
+/// How many unwatched Threads a whole batch names.
+pub const AMBIENT_TOTAL_LIMIT: usize = 8;
+/// How long an unwatched Thread stays worth naming. Older chatter is
+/// reachable through ids the Router has already seen, not re-listed forever.
+pub const AMBIENT_WINDOW_MS: i64 = 3 * 24 * 60 * 60 * 1000;
 
 /// Renders one batch the way the Router turn will read it.
 pub struct Assembler<'a> {
@@ -50,6 +58,7 @@ impl<'a> Assembler<'a> {
             .ended_conversation_tickets_for_scope(scope, ENDED_TICKET_LIMIT)
             .await?;
         let contexts = self.conversation_context(batch, now).await;
+        let ambient = self.ambient_threads(batch, now).await;
         let cards = self.database.router_event_cards(&batch.events).await?;
         let questions = self
             .database
@@ -72,9 +81,45 @@ impl<'a> Assembler<'a> {
                 cards: &cards,
                 questions: &questions,
                 answered: &answered,
+                ambient: &ambient,
             },
             &scope_context,
         ))
+    }
+
+    /// Unwatched Threads in the batch's conversations, newest first. These are
+    /// lines of chatter the Router assigned earlier; naming one lets a later
+    /// message join the discussion it grew out of instead of starting a new one.
+    /// A lookup failure hides the block: background never costs a batch.
+    async fn ambient_threads(&self, batch: &RouterBatch, now: i64) -> Vec<AmbientThread> {
+        let mut seen = BTreeSet::new();
+        let mut ambient = Vec::new();
+        for event in &batch.events {
+            if ambient.len() >= AMBIENT_TOTAL_LIMIT {
+                break;
+            }
+            if !seen.insert(event.conversation_id.as_str()) {
+                continue;
+            }
+            match self
+                .database
+                .ambient_threads(
+                    &event.conversation_id,
+                    now - AMBIENT_WINDOW_MS,
+                    AMBIENT_THREAD_LIMIT,
+                )
+                .await
+            {
+                Ok(threads) => ambient.extend(threads),
+                Err(error) => warn!(
+                    target: "ticket_router",
+                    "loading ambient threads for {} failed: {error:#}",
+                    event.conversation_id
+                ),
+            }
+        }
+        ambient.truncate(AMBIENT_TOTAL_LIMIT);
+        ambient
     }
 
     /// The newest folded segments of this scope, rendered as `[memory]`.

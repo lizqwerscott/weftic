@@ -206,14 +206,41 @@ fn attach_in_tx(
             };
             save_input(tx, &input)?;
         }
-        if !set_trigger_thread(tx, &trigger.id, &thread.id)? {
+        // The message keeps the line it already belongs to: a Ticket can watch
+        // several Threads at once, and rewriting the Trigger would move the
+        // message out of the discussion the person was having. Attach therefore
+        // subscribes the Ticket to the Trigger's own line, and only writes an
+        // owning Thread when the Trigger had none.
+        let line = trigger
+            .thread_id
+            .clone()
+            .unwrap_or_else(|| thread.id.clone());
+        if line != thread.id {
+            let line_thread = load_thread(tx, &line)?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "attach trigger {} names thread {line} which does not exist",
+                    trigger.id
+                )
+            })?;
+            if line_thread.conversation_id != trigger.conversation_id {
+                bail!(
+                    "attach trigger {} belongs to thread {} in conversation {}, not {}",
+                    trigger.id,
+                    line_thread.id,
+                    line_thread.conversation_id,
+                    trigger.conversation_id
+                );
+            }
+            TicketService::attach(&mut ticket, &line, now)?;
+        }
+        if trigger.thread_id.is_none() && !set_trigger_thread(tx, &trigger.id, &line)? {
             bail!(
                 "attach trigger {} already belongs to another thread",
                 trigger.id
             );
         }
         if let Some(external_id) = message_ref_id(trigger) {
-            set_message_ref_thread(tx, &trigger.conversation_id, &external_id, &thread.id)?;
+            set_message_ref_thread(tx, &trigger.conversation_id, &external_id, &line)?;
         }
     }
     if let Some(note) = note {
@@ -312,6 +339,37 @@ mod tests {
         assert_eq!(input.body, "hello");
         let trigger = db.load_trigger("tr-1").await.unwrap().unwrap();
         assert_eq!(trigger.thread_id.as_deref(), Some("th-2"));
+    }
+
+    #[tokio::test]
+    async fn attach_keeps_a_message_on_its_own_line_and_watches_both() {
+        let (db, _) = setup().await;
+        let conversation = db.load_conversation("c-1").await.unwrap().unwrap();
+        db.save_thread(
+            &crate::ticket::Thread::reply_chain("th-9", &conversation, "telegram", "tr-2", 3)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        db.set_trigger_thread("tr-2", "th-9").await.unwrap();
+
+        let ticket = db
+            .attach_trigger("t1", "th-2", "i1", "tr-2", "f-1", "hello", 30)
+            .await
+            .unwrap();
+
+        let trigger = db.load_trigger("tr-2").await.unwrap().unwrap();
+        assert_eq!(
+            trigger.thread_id.as_deref(),
+            Some("th-9"),
+            "attach must not move the message out of its own discussion"
+        );
+        assert!(ticket.subscriptions.iter().any(|s| s.thread_id == "th-2"));
+        assert!(
+            ticket.subscriptions.iter().any(|s| s.thread_id == "th-9"),
+            "the ticket should also watch the line the message already had"
+        );
+        assert_eq!(ticket.subscriptions.len(), 3);
     }
 
     #[tokio::test]

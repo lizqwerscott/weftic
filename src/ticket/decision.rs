@@ -194,9 +194,6 @@ impl RouterDecision {
                 }
             }
             RouterAction::Message => {
-                if self.thread.is_some() {
-                    bail!("message decision cannot carry a thread");
-                }
                 if self.ticket_id.is_some() {
                     bail!("message decision cannot carry a ticket_id");
                 }
@@ -211,9 +208,6 @@ impl RouterDecision {
                 }
             }
             RouterAction::Ignore => {
-                if self.thread.is_some() {
-                    bail!("ignore decision cannot carry a thread");
-                }
                 if self.ticket_id.is_some() {
                     bail!("ignore decision cannot carry a ticket_id");
                 }
@@ -690,12 +684,29 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_message_with_a_thread() {
-        let error = DecisionSet::parse(
+    fn accepts_a_message_that_assigns_a_thread() {
+        let set = DecisionSet::parse(
             r#"{"decisions":[{"action":"message","thread":{"mode":"new"},"event_ids":["m1"],"text":"hi"}]}"#,
         )
-        .unwrap_err();
-        assert_eq!(error.to_string(), "message decision cannot carry a thread");
+        .unwrap();
+        assert_eq!(
+            set.decisions[0].thread,
+            Some(ThreadChoice::New {
+                root_trigger_id: None
+            })
+        );
+    }
+
+    #[test]
+    fn accepts_an_ignore_that_assigns_an_existing_thread() {
+        let set = DecisionSet::parse(
+            r#"{"decisions":[{"action":"ignore","thread":{"mode":"existing","thread_id":"th-1"},"event_ids":["m1"],"reason":"banter"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            set.decisions[0].thread,
+            Some(ThreadChoice::Existing("th-1".to_string()))
+        );
     }
 
     #[test]

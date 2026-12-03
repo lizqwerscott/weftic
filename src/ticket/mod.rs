@@ -80,7 +80,7 @@ pub use router_service::{
     clean_decision_json, ticket_router_scope, ticket_router_session_key,
 };
 pub use subscription::{InputPolicy, Subscription, SubscriptionMode};
-pub use thread::{Thread, ThreadKind, reply_chain_id, source_thread_id};
+pub use thread::{AmbientThread, Thread, ThreadKind, reply_chain_id, source_thread_id};
 pub use ticket_model::{
     Deliverable, Follow, FollowOutcome, Mandate, MandateStrength, Ticket, TicketDraft, TicketEnd,
     TicketGoal, TicketKind, TicketOutcome, TicketService, TicketTarget, TicketTargetDraft,
