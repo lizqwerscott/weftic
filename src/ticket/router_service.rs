@@ -6,7 +6,7 @@
 //! checks batch coverage at finish. A scope that fails stays queued and is
 //! retried with exponential backoff.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,32 +31,20 @@ use crate::session::history::{SessionStep, SessionTurn, TurnStatus};
 use crate::session::inbox::SharedInbox;
 use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::ticket::{
-    AppliedBatch, ConversationContext, DecisionSet, RouterBatch, RouterBoard, RouterOutbound,
-    RouterTurn, ScopeContext, action_tools, apply_decisions, flush_pending_acks,
-    render_router_batch_with_scope,
+    AppliedBatch, Assembler, DecisionSet, RouterBatch, RouterOutbound, RouterTurn, action_tools,
+    apply_decisions, flush_pending_acks,
 };
 use crate::tools::DynTool;
 use crate::tools::memory::MemoryRecallTool;
 use crate::workspace::{Room, WorkspaceResolver};
 
-/// How many open Tickets one scope sends to the Router for context.
-const OPEN_TICKET_LIMIT: usize = 50;
-/// Recently ended conversation Tickets offered to the Router so it can resume
-/// finished work instead of dispatching a duplicate.
-const ENDED_TICKET_LIMIT: usize = 10;
 /// Re-alert about dead deliveries at most once an hour while they stay dead.
 const DEAD_OUTBOUND_ALERT_INTERVAL_MS: i64 = 60 * 60 * 1000;
 /// A slow model turn for one scope must not block every other scope.
 const MAX_CONCURRENT_SCOPES: usize = 4;
-/// Open Questions offered to the Router so a reply can close the right one.
-const OPEN_QUESTION_LIMIT: usize = 20;
-
 /// Keep tool results in the persistent transcript, but cap them: the trace
 /// still has the full result, and the model can read again if needed.
 const MAX_STORED_TOOL_RESULT: usize = 4_000;
-
-/// How many earlier turns of each Conversation the Router sees.
-const CONTEXT_TURNS: usize = 12;
 
 /// How long a Router owns a claimed batch. Long enough for one model turn;
 /// short enough that a crashed Router does not strand the scope for long.
@@ -612,40 +600,9 @@ impl TicketRouterService {
         now: i64,
         batch: &crate::ticket::RouterBatch,
     ) -> Result<BatchProgress> {
-        let open = self
-            .database
-            .open_tickets_for_scope(scope, OPEN_TICKET_LIMIT)
+        let prompt = Assembler::new(&self.database, &self.memory)
+            .prompt(scope, batch, now)
             .await?;
-        let ended = self
-            .database
-            .ended_conversation_tickets_for_scope(scope, ENDED_TICKET_LIMIT)
-            .await?;
-        let contexts = self.conversation_context(batch, now).await;
-        let cards = self.database.router_event_cards(&batch.events).await?;
-        let questions = self
-            .database
-            .open_questions_for_scope(scope, OPEN_QUESTION_LIMIT)
-            .await?;
-        let answered = self
-            .database
-            .recent_answered_questions_for_scope(scope, 10)
-            .await?;
-        let scope_context = ScopeContext {
-            memory: self.folded_memory(scope).await,
-            people: self.people_block(batch).await,
-        };
-        let prompt = render_router_batch_with_scope(
-            batch,
-            &RouterBoard {
-                open: &open,
-                ended: &ended,
-                contexts: &contexts,
-                cards: &cards,
-                questions: &questions,
-                answered: &answered,
-            },
-            &scope_context,
-        );
         let result = self
             .maker
             .decide(batch, &prompt, self.outbound.clone(), now)
@@ -693,209 +650,6 @@ impl TicketRouterService {
             partial: unfinished && outcome.failures.is_empty(),
         })
     }
-
-    /// The newest folded segments of this scope, rendered as `[memory]`.
-    ///
-    /// Background only: a memory failure must never cost a batch, so an error
-    /// hides the block instead of failing the turn.
-    async fn folded_memory(&self, scope: &str) -> Option<String> {
-        if self.memory.carry_segments == 0 {
-            return None;
-        }
-        match self
-            .database
-            .recent_segments(scope, self.memory.carry_segments)
-            .await
-        {
-            Ok(segments) => crate::memory::carry_block(&segments),
-            Err(error) => {
-                warn!(
-                    target: "ticket_router",
-                    "loading folded memory for {scope} failed: {error:#}"
-                );
-                None
-            }
-        }
-    }
-
-    /// What is known about the people this batch is about, rendered as
-    /// `[people]`. Facts are global, so only who talks matters, never the scope.
-    ///
-    /// The batch's own speakers come first, then the authors of the messages it
-    /// replies to or quotes. Those turns are not in the batch, but "这个" and
-    /// "刚才那个" point at them, so their profile is the part a reader of the
-    /// batch would otherwise have to guess.
-    async fn people_block(&self, batch: &RouterBatch) -> Option<String> {
-        if self.memory.carry_facts == 0 || self.memory.carry_people == 0 {
-            return None;
-        }
-        // Newest speaker first: the batch is oldest-first, and a profile is
-        // about the people who just talked.
-        let mut refs: Vec<String> = Vec::new();
-        for actor in batch
-            .events
-            .iter()
-            .rev()
-            .filter_map(|event| event.actor_id.as_deref())
-        {
-            push_ref(&mut refs, actor, self.memory.carry_people);
-        }
-        let room = self.memory.carry_people.saturating_sub(refs.len());
-        if room > 0 {
-            for actor in self.quoted_authors(batch, room).await {
-                push_ref(&mut refs, &actor, self.memory.carry_people);
-            }
-        }
-        if refs.is_empty() {
-            return None;
-        }
-
-        let rows = match self
-            .database
-            .person_facts(&refs, self.memory.carry_facts)
-            .await
-        {
-            Ok(rows) => rows,
-            Err(error) => {
-                warn!(
-                    target: "ticket_router",
-                    "loading the profiles of a batch failed: {error:#}"
-                );
-                return None;
-            }
-        };
-
-        let actors: Vec<crate::event::ActorRef> = refs
-            .iter()
-            .map(|reference| crate::event::ActorRef::new(reference.clone()))
-            .collect();
-        let names: HashMap<String, String> = match self.database.roster_for(&actors).await {
-            Ok(roster) => roster
-                .entries()
-                .map(|(actor, name)| (actor.as_str().to_string(), name.to_string()))
-                .collect(),
-            Err(error) => {
-                warn!(
-                    target: "ticket_router",
-                    "resolving the names in a batch failed: {error:#}"
-                );
-                HashMap::new()
-            }
-        };
-
-        crate::memory::people_block(&rows, &names)
-    }
-
-    /// The authors of the messages this batch replies to or quotes.
-    ///
-    /// A reply carries only a handle, so the author comes from the store: the
-    /// parent's own message id (Telegram), its quote handle (QQ `msg_idx`), or
-    /// its dedup id, whichever the platform used. Anything that does not
-    /// resolve — a bot message, a message older than retention — is skipped;
-    /// the block is background and must never cost a batch.
-    async fn quoted_authors(&self, batch: &RouterBatch, budget: usize) -> Vec<String> {
-        let mut authors: Vec<String> = Vec::new();
-        let mut handles: Vec<&str> = Vec::new();
-        for event in batch.events.iter().rev() {
-            let Some(channel) = crate::channel::Channel::parse(&event.source) else {
-                continue;
-            };
-            for handle in [event.reply_to.as_deref(), event.quote_of.as_deref()]
-                .into_iter()
-                .flatten()
-            {
-                if handle.is_empty() || handles.contains(&handle) {
-                    continue;
-                }
-                handles.push(handle);
-                let id = match self
-                    .database
-                    .event_id_by_message_handle(channel, handle)
-                    .await
-                {
-                    Ok(Some(id)) => id,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        warn!(
-                            target: "ticket_router",
-                            "resolving the quoted message {handle} failed: {error:#}"
-                        );
-                        continue;
-                    }
-                };
-                let stored = match self.database.get_event(id).await {
-                    Ok(Some(stored)) => stored,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        warn!(
-                            target: "ticket_router",
-                            "reading the quoted message {handle} failed: {error:#}"
-                        );
-                        continue;
-                    }
-                };
-                let Some(author) = crate::projection::sender_refs(std::slice::from_ref(&stored))
-                    .into_iter()
-                    .next()
-                else {
-                    continue;
-                };
-                push_ref(&mut authors, author.as_str(), budget);
-                if authors.len() >= budget {
-                    return authors;
-                }
-            }
-        }
-        authors
-    }
-
-    /// Earlier turns for every Conversation represented in this batch. This is
-    /// background only; coverage validation still uses `batch.events`.
-    async fn conversation_context(
-        &self,
-        batch: &crate::ticket::RouterBatch,
-        now: i64,
-    ) -> Vec<ConversationContext> {
-        let ids: BTreeSet<String> = batch
-            .events
-            .iter()
-            .map(|event| event.conversation_id.clone())
-            .collect();
-        if ids.is_empty() {
-            return Vec::new();
-        }
-        let before = batch
-            .events
-            .iter()
-            .map(|event| event.at)
-            .min()
-            .unwrap_or(now);
-        match self
-            .database
-            .router_context(
-                &batch.scope,
-                ids.into_iter().collect(),
-                before,
-                now,
-                CONTEXT_TURNS,
-            )
-            .await
-        {
-            Ok(contexts) => contexts,
-            Err(error) => {
-                warn!(target: "ticket_router", "loading conversation context for scope {} failed: {error:#}", batch.scope);
-                Vec::new()
-            }
-        }
-    }
-}
-
-/// Remember one more person, once, up to the configured cap.
-fn push_ref(refs: &mut Vec<String>, actor: &str, cap: usize) {
-    if refs.len() >= cap || actor.is_empty() || refs.iter().any(|known| known == actor) {
-        return;
-    }
-    refs.push(actor.to_string());
 }
 
 fn now() -> i64 {
@@ -1127,6 +881,13 @@ mod tests {
         Trigger::new(draft).unwrap()
     }
 
+    /// The block the Router would render for `batch`, without a model call.
+    async fn people_block(service: &TicketRouterService, batch: &RouterBatch) -> Option<String> {
+        Assembler::new(&service.database, &service.memory)
+            .people_block(batch)
+            .await
+    }
+
     #[tokio::test]
     async fn the_people_block_names_the_person_the_batch_replies_to() {
         let database = Arc::new(Database::in_memory().await.unwrap());
@@ -1143,7 +904,9 @@ mod tests {
 
         let service = service(&database, Arc::new(FakeMaker::new("{\"decisions\":[]}")))
             .with_memory(MemoryConfig::default());
-        let block = service.people_block(&batch).await.expect("a people block");
+        let block = people_block(&service, &batch)
+            .await
+            .expect("a people block");
 
         assert!(block.contains("telegram:42"), "{block}");
         assert!(block.contains("写 Rust"), "{block}");
@@ -1204,7 +967,9 @@ mod tests {
             .with_memory(MemoryConfig::default());
         println!(
             "{}",
-            service.people_block(&batch).await.expect("a people block")
+            people_block(&service, &batch)
+                .await
+                .expect("a people block")
         );
     }
 
@@ -1233,7 +998,9 @@ mod tests {
                 carry_people: 1,
                 ..MemoryConfig::default()
             });
-        let block = service.people_block(&batch).await.expect("a people block");
+        let block = people_block(&service, &batch)
+            .await
+            .expect("a people block");
 
         assert!(block.contains("telegram:7"), "{block}");
         assert!(!block.contains("telegram:42"), "the block is full: {block}");

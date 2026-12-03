@@ -11,6 +11,7 @@
 
 pub mod ack;
 pub mod action_tools;
+pub mod assembler;
 pub mod assignment_runtime;
 pub mod attach;
 pub mod batch;
@@ -49,6 +50,7 @@ pub mod worker_service;
 
 pub use ack::flush_pending_acks;
 pub use action_tools::{RouterTurn, action_tools};
+pub use assembler::Assembler;
 pub use attach::AttachRequest;
 pub use batch::RouterBatch;
 pub use burst_service::BurstService;
