@@ -709,7 +709,10 @@ fn trigger_from_raw(raw: RawTrigger) -> Result<Trigger> {
         quote_of: raw.quote_of,
         source_thread_id: raw.source_thread_id,
         at: raw.at,
-        text: raw.text,
+        // Rows written before faces were decoded still carry QQ's
+        // `<faceType=…>` markup; decode on the way out so every reader sees
+        // the label without a backfill.
+        text: raw.text.map(|text| crate::projection::decode_faces(&text)),
         meta: parse_meta("trigger", &raw.meta)?,
     })
 }

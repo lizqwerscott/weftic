@@ -3,6 +3,10 @@
 
 use std::collections::HashMap;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use serde_json::Value;
+
 use crate::llm::{ChatMessage, ContentPart};
 
 use crate::channel::ChannelChatType;
@@ -479,7 +483,7 @@ pub fn event_text(event: &Event) -> String {
     let mut lines = Vec::new();
     for part in &platform.parts {
         match part {
-            Part::Text { text, .. } => lines.push(text.clone()),
+            Part::Text { text, .. } => lines.push(decode_faces(text)),
             _ => {
                 if let Some((_, _, line)) = media_text(part) {
                     lines.push(line);
@@ -492,6 +496,47 @@ pub fn event_text(event: &Event) -> String {
     }
 
     lines.join("\n")
+}
+
+/// QQ encodes an emoji as `<faceType=6,faceId="13",ext="<base64>">`, where
+/// the `ext` payload is `{"text":"[尴尬]"}`. Decode the label here so the
+/// batch, the transcript and the briefs all read the emoji instead of markup.
+pub fn decode_faces(text: &str) -> String {
+    if !text.contains("<faceType=") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<faceType=") {
+        out.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find('>') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        out.push_str(&face_label(&rest[start..start + end + 1]));
+        rest = &rest[start + end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The label inside one face tag. `[face]` when the payload is missing or not
+/// the JSON shape QQ sends, so the raw tag never reaches a prompt.
+fn face_label(tag: &str) -> String {
+    tag.split("ext=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .and_then(|encoded| BASE64.decode(encoded).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| {
+            value
+                .get("text")?
+                .as_str()
+                .map(str::trim)
+                .map(str::to_string)
+        })
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| "[face]".to_string())
 }
 
 /// How long the `↩` line may get before it is clipped for display. The full
@@ -1311,6 +1356,42 @@ mod tests {
             ]
         );
         assert_eq!(event.plain_text(), "解压一下\n密码 ctsu");
+    }
+
+    #[test]
+    fn a_face_tag_decodes_to_the_label_qq_sent() {
+        let markup = "<faceType=3,faceId=\"349\",ext=\"eyJ0ZXh0Ijoi5Z2a5by6In0=\">";
+        assert_eq!(
+            decode_faces(&format!("{markup}买了个2t的")),
+            "坚强买了个2t的"
+        );
+        assert_eq!(decode_faces("<faceType=1,faceId=\"1\">"), "[face]");
+        assert_eq!(decode_faces("没有表情"), "没有表情");
+    }
+
+    #[test]
+    fn event_text_decodes_faces_and_keeps_media_handles() {
+        let mut event = text_event(
+            "<faceType=6,faceId=\"2\",ext=\"eyJ0ZXh0IjoiW+WFhOW8n10ifQ==\">",
+            0,
+        );
+        let EventOrigin::Platform(platform) = &mut event.origin else {
+            panic!("helper must build a platform event");
+        };
+        platform.parts.push(Part::Photo {
+            media: Media {
+                handle: MediaHandle("file".to_string()),
+                unique_id: MediaHandle("unique".to_string()),
+                uri: Some("media://inbound/a.jpg".to_string()),
+                mime: Some("image/jpeg".to_string()),
+            },
+            caption: None,
+        });
+
+        assert_eq!(
+            event_text(&event),
+            "[兄弟]\n[media: media://inbound/a.jpg (image/jpeg) photo]"
+        );
     }
 
     struct FakeInline;

@@ -59,7 +59,7 @@ impl Database {
                             } else {
                                 ContextRole::Service
                             },
-                            text: row.get(0)?,
+                            text: crate::projection::decode_faces(&row.get::<_, String>(0)?),
                             at: row.get(1)?,
                             thread_id: row.get(3)?,
                         })
