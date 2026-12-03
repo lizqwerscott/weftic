@@ -520,10 +520,13 @@ pub fn decode_faces(text: &str) -> String {
     out
 }
 
-/// The label inside one face tag. `[face]` when the payload is missing or not
-/// the JSON shape QQ sends, so the raw tag never reaches a prompt.
+/// The label inside one face tag, in brackets: QQ already brackets some of
+/// them (`[兄弟]`) and sends others bare (`坚强`), and a bare word would read
+/// as prose. `[表情]` when the payload is missing, empty or not the JSON shape
+/// QQ sends, so the raw tag never reaches a prompt.
 fn face_label(tag: &str) -> String {
-    tag.split("ext=\"")
+    let label = tag
+        .split("ext=\"")
         .nth(1)
         .and_then(|rest| rest.split('"').next())
         .and_then(|encoded| BASE64.decode(encoded).ok())
@@ -535,8 +538,12 @@ fn face_label(tag: &str) -> String {
                 .map(str::trim)
                 .map(str::to_string)
         })
-        .filter(|label| !label.is_empty())
-        .unwrap_or_else(|| "[face]".to_string())
+        .filter(|label| !label.is_empty());
+    match label {
+        Some(label) if label.starts_with('[') && label.ends_with(']') => label,
+        Some(label) => format!("[{label}]"),
+        None => "[表情]".to_string(),
+    }
 }
 
 /// How long the `↩` line may get before it is clipped for display. The full
@@ -1361,11 +1368,22 @@ mod tests {
     #[test]
     fn a_face_tag_decodes_to_the_label_qq_sent() {
         let markup = "<faceType=3,faceId=\"349\",ext=\"eyJ0ZXh0Ijoi5Z2a5by6In0=\">";
+        // QQ sends bare labels and pre-bracketed ones; a bare word would read
+        // like prose in the middle of a sentence.
         assert_eq!(
             decode_faces(&format!("{markup}买了个2t的")),
-            "坚强买了个2t的"
+            "[坚强]买了个2t的"
         );
-        assert_eq!(decode_faces("<faceType=1,faceId=\"1\">"), "[face]");
+        assert_eq!(
+            decode_faces("<faceType=6,faceId=\"2\",ext=\"eyJ0ZXh0IjoiW+WFhOW8n10ifQ==\">"),
+            "[兄弟]"
+        );
+        // A face whose payload is empty is a sticker; it has no name to show.
+        assert_eq!(
+            decode_faces("<faceType=6,faceId=\"0\",ext=\"eyJ0ZXh0IjoiIn0=\">"),
+            "[表情]"
+        );
+        assert_eq!(decode_faces("<faceType=1,faceId=\"1\">"), "[表情]");
         assert_eq!(decode_faces("没有表情"), "没有表情");
     }
 
