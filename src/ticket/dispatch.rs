@@ -15,7 +15,7 @@ use crate::database::ticket_threads::{
 };
 use crate::database::ticket_workers::{load_worker, save_assignment, save_worker};
 use crate::database::tickets::{save_ticket_graph, ticket_by_origin_trigger};
-use crate::ticket::ingest::message_ref_id;
+use crate::ticket::ingest::message_ref_ids;
 use crate::ticket::{
     Deliverable, Mandate, Thread, Ticket, TicketDraft, TicketGoal, TicketInput, TicketInputKind,
     TicketKind, TicketService, TicketTargetDraft, Worker, reply_chain_id,
@@ -271,7 +271,7 @@ fn dispatch_in_tx(
     if !set_trigger_thread(tx, &trigger.id, &thread.id)? {
         bail!("dispatch trigger {} disappeared", trigger.id);
     }
-    if let Some(external_id) = message_ref_id(&trigger) {
+    for external_id in message_ref_ids(&trigger) {
         set_message_ref_thread(tx, &trigger.conversation_id, &external_id, &thread.id)?;
     }
     Ok(ticket)
@@ -280,8 +280,9 @@ fn dispatch_in_tx(
 mod tests {
     use super::*;
     use crate::ticket::{
-        Conversation, ConversationKind, MandateStrength, SubscriptionMode, Thread, Trigger,
-        TriggerDraft, TriggerKind, Worker, WorkerKind, reply_chain_id,
+        Conversation, ConversationKind, MandateStrength, MessageDirection, MessageRef,
+        SubscriptionMode, Thread, Trigger, TriggerDraft, TriggerKind, Worker, WorkerKind,
+        reply_chain_id,
     };
 
     fn mandate(scope: &str, ticket_id: &str) -> Mandate {
@@ -398,6 +399,39 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn every_message_of_a_burst_resolves_to_the_ticket_line() {
+        let db = setup(true).await;
+        let mut draft = TriggerDraft::new("tr1", "c-1", "chat:1", "qq", TriggerKind::Work, 5);
+        draft.meta = serde_json::json!({
+            "message_ids": ["m-a", "m-b"],
+            "platform_refs": ["REF-A", "REF-B"],
+        });
+        db.save_trigger(&Trigger::new(draft).unwrap())
+            .await
+            .unwrap();
+        for id in ["REF-A", "REF-B"] {
+            db.save_message_ref(&MessageRef::new("c-1", id, MessageDirection::Inbound, 5).unwrap())
+                .await
+                .unwrap();
+        }
+
+        let ticket = db
+            .dispatch_trigger(request("t1", DispatchThread::New))
+            .await
+            .unwrap();
+
+        let thread_id = reply_chain_id("tr1");
+        assert_eq!(ticket.origin_thread_id.as_deref(), Some(thread_id.as_str()));
+        for id in ["REF-A", "REF-B"] {
+            let reference = db.lookup_message_ref("c-1", id).await.unwrap().unwrap();
+            assert_eq!(
+                reference.thread_id.as_deref(),
+                Some(thread_id.as_str()),
+                "a reply to {id} must resolve onto the ticket line"
+            );
+        }
+    }
     #[tokio::test]
     async fn a_new_ticket_lands_on_the_line_the_message_already_has() {
         let db = setup(true).await;

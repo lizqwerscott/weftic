@@ -12,7 +12,7 @@ use crate::database::ticket_threads::{
     load_conversation, load_thread, load_trigger, set_message_ref_thread, set_trigger_thread,
 };
 use crate::database::tickets::{clear_ticket_ending, load_ticket, save_ticket_graph};
-use crate::ticket::ingest::message_ref_id;
+use crate::ticket::ingest::message_ref_ids;
 use crate::ticket::{Ticket, TicketInput, TicketInputKind, TicketService};
 
 /// One Trigger resolved into a Thread by an `attach` decision.
@@ -239,7 +239,7 @@ fn attach_in_tx(
                 trigger.id
             );
         }
-        if let Some(external_id) = message_ref_id(trigger) {
+        for external_id in message_ref_ids(trigger) {
             set_message_ref_thread(tx, &trigger.conversation_id, &external_id, &line)?;
         }
     }

@@ -430,24 +430,63 @@ fn message_ref_for(
         })
 }
 
-/// The platform message id this Trigger came from, if the adapter gave one.
-/// Used to move the inbound `message_ref` into the Thread a Router decision
+/// The platform message ids this Trigger came from, if the adapter gave any.
+/// Used to move the inbound `message_refs` into the Thread a Router decision
 /// chose, so replies to that message resolve on the next fast path.
-pub(crate) fn message_ref_id(trigger: &Trigger) -> Option<String> {
-    let meta_id = trigger
-        .meta
-        .get("message_id")
-        .and_then(|value| value.as_str());
-    let platform_ref = trigger
-        .meta
-        .get("platform_ref")
-        .and_then(|value| value.as_str());
-    // Match `message_ref_for`: the quote handle is the row's external id
-    // whenever the platform provided one.
-    platform_ref
-        .or(meta_id)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
+///
+/// A burst merges several platform messages into one Trigger, so this is a
+/// list rather than an id: every message the burst swallowed has to move, or
+/// quoting anything but the last one resolves to nothing and the reply falls
+/// back to the Router.
+pub(crate) fn message_ref_ids(trigger: &Trigger) -> Vec<String> {
+    fn array(trigger: &Trigger, key: &str) -> Vec<String> {
+        trigger
+            .meta
+            .get(key)
+            .and_then(|value| value.as_array())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str())
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    let platform_refs = array(trigger, "platform_refs");
+    let message_ids = array(trigger, "message_ids");
+    let mut ids: Vec<String> = Vec::new();
+    for index in 0..platform_refs.len().max(message_ids.len()) {
+        // Match `message_ref_for`: the quote handle is the row's external id
+        // whenever the platform provided one.
+        let id = platform_refs.get(index).or_else(|| message_ids.get(index));
+        if let Some(id) = id
+            && !ids.contains(id)
+        {
+            ids.push(id.clone());
+        }
+    }
+    if ids.is_empty() {
+        // A Trigger that never went through a burst carries the id as a plain
+        // string.
+        let single = trigger
+            .meta
+            .get("platform_ref")
+            .and_then(|value| value.as_str())
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                trigger
+                    .meta
+                    .get("message_id")
+                    .and_then(|value| value.as_str())
+                    .filter(|id| !id.is_empty())
+            });
+        if let Some(id) = single {
+            ids.push(id.to_string());
+        }
+    }
+    ids
 }
 
 #[cfg(test)]
@@ -693,7 +732,32 @@ mod tests {
             "the passive-reply id is not a quote handle"
         );
         let trigger = db.load_trigger("trig:7").await.unwrap().unwrap();
-        assert_eq!(message_ref_id(&trigger).as_deref(), Some("REFIDX_1"));
+        assert_eq!(message_ref_ids(&trigger), vec!["REFIDX_1".to_string()]);
+    }
+
+    #[test]
+    fn a_burst_lists_every_message_it_swallowed() {
+        let mut draft = TriggerDraft::new("trig:1", "c-1", "chat:1", "qq", TriggerKind::Work, 5);
+        draft.meta = json!({
+            "message_ids": ["m-a", "m-b", "m-c"],
+            "platform_refs": ["REF-A", "REF-B"],
+        });
+        let trigger = Trigger::new(draft).unwrap();
+
+        assert_eq!(
+            message_ref_ids(&trigger),
+            vec!["REF-A".to_string(), "REF-B".to_string(), "m-c".to_string(),],
+            "each message keeps its own handle, and the quote handle wins"
+        );
+    }
+
+    #[test]
+    fn a_burst_names_a_repeated_handle_once() {
+        let mut draft = TriggerDraft::new("trig:1", "c-1", "chat:1", "qq", TriggerKind::Work, 5);
+        draft.meta = json!({ "message_ids": ["m-a", "m-a"] });
+        let trigger = Trigger::new(draft).unwrap();
+
+        assert_eq!(message_ref_ids(&trigger), vec!["m-a".to_string()]);
     }
 
     #[tokio::test]

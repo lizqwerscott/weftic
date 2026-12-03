@@ -18,7 +18,7 @@ use crate::database::Database;
 use crate::database::outbound_outbox::{DeliveryDraft, DeliveryKind};
 use crate::database::route_decisions::RouteDecisionWrite;
 use crate::database::router_acks::AckDraft;
-use crate::ticket::ingest::message_ref_id;
+use crate::ticket::ingest::message_ref_ids;
 use crate::ticket::outbox::{FailureKind, failure_kind};
 use crate::ticket::{
     AttachRequest, DecisionSet, DispatchRequest, DispatchThread, Mandate, MandateIntent,
@@ -200,7 +200,7 @@ async fn assign_thread(
                 }
             }
         }
-        if let Some(external_id) = message_ref_id(event) {
+        for external_id in message_ref_ids(event) {
             database
                 .set_message_ref_thread(&event.conversation_id, &external_id, &thread.id)
                 .await?;
@@ -1633,6 +1633,47 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(reference.thread_id.as_deref(), Some("th-9"));
+    }
+
+    #[tokio::test]
+    async fn an_attach_moves_every_ref_of_a_burst() {
+        let db = seeded_database().await;
+        ticket(&db, "t1").await;
+        let thread =
+            crate::ticket::Thread::reply_chain("th-9", &conversation("conv:1"), "qq", "m1", 10)
+                .unwrap();
+        db.save_thread(&thread).await.unwrap();
+        for id in ["REFIDX_1", "REFIDX_2"] {
+            db.save_message_ref(
+                &crate::ticket::MessageRef::new(
+                    "conv:1",
+                    id,
+                    crate::ticket::MessageDirection::Inbound,
+                    10,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        let mut trigger = trigger("m1");
+        trigger.meta = serde_json::json!({
+            "message_ids": ["m1", "m2"],
+            "platform_refs": ["REFIDX_1", "REFIDX_2"],
+        });
+        db.save_trigger(&trigger).await.unwrap();
+        db.attach_trigger("t1", "th-9", "i1", "m1", "f1", "body", 30)
+            .await
+            .unwrap();
+
+        for id in ["REFIDX_1", "REFIDX_2"] {
+            let reference = db.lookup_message_ref("conv:1", id).await.unwrap().unwrap();
+            assert_eq!(
+                reference.thread_id.as_deref(),
+                Some("th-9"),
+                "a reply to {id} must resolve onto the attached line"
+            );
+        }
     }
 
     #[tokio::test]
