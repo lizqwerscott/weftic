@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::access::{AccessPolicy, AccessStore, Admission};
+use crate::access::{AccessPolicy, AccessStore, Admission, ReplyContext};
 use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode};
 use crate::channel::registry::ChannelRegistry;
 use crate::channel::sender::ChannelSender;
@@ -103,8 +103,9 @@ impl SessionResolver {
         self.access.policy().decide(event)
     }
 
-    /// Admission where `in_thread` says the event replies to a message in a
-    /// known Thread. A group reply then passes without an @ or slash.
+    /// Admission with what the caller knows about the parent message: a reply
+    /// inside a known Thread, or a reply to the bot itself, passes without an
+    /// @ or slash.
     ///
     /// `names` are the configured names the bot answers to, so a group message
     /// that opens with one of them passes even when the platform event carries
@@ -112,12 +113,12 @@ impl SessionResolver {
     pub fn admit_with_thread_names(
         &self,
         event: &Event,
-        in_thread: bool,
+        reply: ReplyContext,
         names: &[String],
     ) -> Admission {
         self.access
             .policy()
-            .decide_with_thread_names(event, in_thread, names)
+            .decide_with_thread_names(event, reply, names)
     }
 
     /// Whether the sender explicitly addressed the bot (DM, mention, reply

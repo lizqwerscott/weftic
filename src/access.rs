@@ -148,9 +148,33 @@ pub enum Admission {
     Denied,
 }
 
+/// What the caller knows about the message this one replies to.
+///
+/// Neither fact is in the event itself. Thread membership lives in the
+/// database, and QQ inlines a quoted message without naming its author, so
+/// "this answers the bot" has to come from the gateway's own outbound record.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReplyContext {
+    /// The parent message already belongs to a Thread the bot knows.
+    pub in_thread: bool,
+    /// The parent message is one this bot sent.
+    pub quotes_the_bot: bool,
+}
+
+impl ReplyContext {
+    /// Whether the reply itself is an explicit address to the bot.
+    ///
+    /// Continuing a Thread counts because the bot already took part in that
+    /// conversation, and so does answering its own message — even on a channel
+    /// that hides the author.
+    pub fn addressed(self) -> bool {
+        self.in_thread || self.quotes_the_bot
+    }
+}
+
 impl AccessPolicy {
     pub fn decide(&self, event: &Event) -> Admission {
-        self.decide_with_thread_names(event, false, &[])
+        self.decide_with_thread_names(event, ReplyContext::default(), &[])
     }
 
     /// Whether the sender explicitly addressed the bot, independent of whether
@@ -171,7 +195,8 @@ impl AccessPolicy {
         }
     }
 
-    /// Admission for a group message that answers a message in a known Thread.
+    /// Admission for a group message that answers a message the caller could
+    /// resolve — one in a known Thread, or one the bot itself sent.
     ///
     /// A reply is an explicit act of joining that conversation even when it
     /// neither mentions the bot nor starts with a slash. The caller resolves
@@ -184,7 +209,7 @@ impl AccessPolicy {
     pub fn decide_with_thread_names(
         &self,
         event: &Event,
-        in_thread: bool,
+        reply: ReplyContext,
         names: &[String],
     ) -> Admission {
         let EventOrigin::Platform(platform) = &event.origin else {
@@ -199,13 +224,9 @@ impl AccessPolicy {
             Channel::Webui => Admission::Granted,
             _ => match target.chat_type() {
                 ChannelChatType::Direct => self.decide_direct(target),
-                ChannelChatType::Group => self.decide_group(
-                    target,
-                    &platform.envelope,
-                    &platform.parts,
-                    in_thread,
-                    names,
-                ),
+                ChannelChatType::Group => {
+                    self.decide_group(target, &platform.envelope, &platform.parts, reply, names)
+                }
             },
         }
     }
@@ -278,11 +299,11 @@ impl AccessPolicy {
         target: &DeliveryTarget,
         envelope: &Envelope,
         parts: &[Part],
-        in_thread: bool,
+        reply: ReplyContext,
         names: &[String],
     ) -> Admission {
         let sender = sender_principal(target, envelope);
-        let addressed = in_thread || triggers(envelope, parts, names);
+        let addressed = reply.addressed() || triggers(envelope, parts, names);
 
         let Some(group) = self.listed_group(target) else {
             // An unlisted chat has no row to fall back on: its cells decide.
@@ -765,7 +786,14 @@ mod tests {
         // with it, answering a message in the Thread is an explicit trigger.
         assert_eq!(policy.decide(&event), Admission::Denied);
         assert_eq!(
-            policy.decide_with_thread_names(&event, true, &[]),
+            policy.decide_with_thread_names(
+                &event,
+                ReplyContext {
+                    in_thread: true,
+                    ..Default::default()
+                },
+                &[]
+            ),
             Admission::Granted
         );
     }
@@ -823,6 +851,36 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_to_the_bot_counts_when_the_platform_hides_the_author() {
+        // QQ inlines the quoted message but leaves its author empty, and its
+        // envelope carries no bot ref at all: the event alone can never say
+        // the bot was addressed. The caller fills that in from the gateway's
+        // own outbound record, so the reply has to pass without an @ or slash.
+        let policy = policy(&[], &[("telegram:-100", &[])]);
+        let mut event = platform_event(group("-100"), "这个换B站的 我去看看");
+        envelope_mut(&mut event).reply_to = Some(ReplyRef {
+            message_id: "REFIDX_bot".to_string(),
+            sender: ActorRef::new(""),
+            sender_name: String::new(),
+            sender_platform_id: String::new(),
+            snippet: None,
+        });
+
+        assert_eq!(policy.decide(&event), Admission::Denied);
+        assert_eq!(
+            policy.decide_with_thread_names(
+                &event,
+                ReplyContext {
+                    quotes_the_bot: true,
+                    ..Default::default()
+                },
+                &[]
+            ),
+            Admission::Granted
+        );
+    }
+
+    #[test]
     fn a_command_triggers_a_listed_group() {
         let policy = policy(&[], &[("telegram:-100", &[])]);
         let event = platform_event(group("-100"), "/status");
@@ -837,7 +895,7 @@ mod tests {
         let names = vec!["铃喵".to_string()];
 
         assert_eq!(
-            policy.decide_with_thread_names(&event, false, &names),
+            policy.decide_with_thread_names(&event, ReplyContext::default(), &names),
             Admission::Granted
         );
     }
@@ -933,7 +991,7 @@ mod tests {
         let names = vec!["铃喵".to_string()];
 
         assert_eq!(
-            policy.decide_with_thread_names(&event, false, &names),
+            policy.decide_with_thread_names(&event, ReplyContext::default(), &names),
             Admission::Granted
         );
     }

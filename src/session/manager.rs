@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
-use crate::access::Admission;
+use crate::access::{Admission, ReplyContext};
 use crate::agent_engine::AgentEngine;
 use crate::channel::{ChannelChatType, DeliveryTarget, SessionKey};
 use crate::clock::Clock;
@@ -211,6 +211,41 @@ impl SessionManager {
         }
     }
 
+    /// Whether this message answers something the bot itself sent.
+    ///
+    /// QQ inlines a quoted message but never names its author, so
+    /// `Envelope::replies_to` cannot see that the quote points at the bot. The
+    /// outbound half of `message_refs` is the gateway's own record of what it
+    /// sent, keyed by exactly the reference the quote carries.
+    async fn quotes_the_bot(&self, event: &Event) -> bool {
+        let EventOrigin::Platform(platform) = &event.origin else {
+            return false;
+        };
+        let Some(parent) = platform
+            .envelope
+            .reply_to
+            .as_ref()
+            .map(|reply| reply.message_id.as_str())
+            .filter(|id| !id.is_empty())
+        else {
+            return false;
+        };
+        let conversation_id = crate::ticket::ingest::conversation_id_for(platform);
+        match self
+            .database
+            .lookup_message_ref(&conversation_id, parent)
+            .await
+        {
+            Ok(reference) => reference.is_some_and(|reference| {
+                reference.direction == crate::ticket::MessageDirection::Outbound
+            }),
+            Err(error) => {
+                warn!(target: "access", "reading the quoted message failed: {error:#}");
+                false
+            }
+        }
+    }
+
     /// Append an inbound event (deduping it), then route it to its session.
     pub async fn ingest(
         &self,
@@ -229,10 +264,13 @@ impl SessionManager {
         }
 
         let key = session_key_for(&event, &self.agent_id)?;
-        let in_thread = self.replies_in_known_thread(&event).await;
-        let admission = self
-            .resolver
-            .admit_with_thread_names(&event, in_thread, &self.bot_names);
+        let reply_context = ReplyContext {
+            in_thread: self.replies_in_known_thread(&event).await,
+            quotes_the_bot: self.quotes_the_bot(&event).await,
+        };
+        let admission =
+            self.resolver
+                .admit_with_thread_names(&event, reply_context, &self.bot_names);
 
         match self.database.append_event(&event).await? {
             AppendOutcome::Duplicate(event_id) => Ok(IngestOutcome::Duplicate { event_id }),
@@ -286,7 +324,8 @@ impl SessionManager {
                 // platform gave one) a message ref. Legacy mode leaves the new
                 // tables alone. A failure here is logged, not fatal: the event
                 // itself is already durable.
-                let addressed = self.resolver.addressed(&stored.event, &self.bot_names);
+                let addressed = reply_context.quotes_the_bot
+                    || self.resolver.addressed(&stored.event, &self.bot_names);
                 if self.ticket_mode {
                     let mut buffered = false;
                     if let Some(settings) = &self.burst {
@@ -1838,6 +1877,96 @@ mod tests {
         assert_eq!(outbound.direction, MessageDirection::Outbound);
         assert_eq!(outbound.thread_id, None);
         assert_eq!(outbound.ticket_id, None);
+    }
+
+    #[tokio::test]
+    async fn a_group_reply_to_the_bot_passes_the_gate_without_an_author() {
+        // QQ never names the author of a quoted message and sends no bot ref,
+        // so this reply looks like an unaddressed side message. It answered
+        // something the bot sent, which is an address.
+        let model = ScriptedModel::text_reply("the model must not run");
+        let sender = MockChannelSender::new();
+        let mut registry = ChannelRegistry::new();
+        registry.register(Channel::Webui, MockRuntime::live());
+        registry.register(Channel::Telegram, MockRuntime::outbound(sender.clone()));
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let manager = assembled(
+            model.clone(),
+            database.clone(),
+            100,
+            false,
+            registry,
+            Permissions {
+                owner: vec!["telegram:42".to_string()],
+            },
+            AccessPolicy {
+                dm_allow: Vec::new(),
+                groups: vec![GroupAccess {
+                    id: "telegram:-100".to_string(),
+                    deny: Vec::new(),
+                    unaddressed: Default::default(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .with_ticket_mode(true);
+
+        let conversation = Conversation::new(
+            "conv:telegram:default:-100",
+            "telegram",
+            "default",
+            "-100",
+            ConversationKind::Group,
+            "chat:telegram:group:default:-100",
+            1,
+        )
+        .unwrap();
+        database.save_conversation(&conversation).await.unwrap();
+        database
+            .save_message_ref(
+                &MessageRef::new(
+                    &conversation.id,
+                    "REFIDX_bot",
+                    MessageDirection::Outbound,
+                    3,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let mut event = telegram_group("-100", "member_alice", "这个换B站的 我去看看");
+        let EventOrigin::Platform(platform) = &mut event.origin else {
+            panic!("expected a platform event");
+        };
+        platform.envelope.reply_to = Some(crate::event::ReplyRef {
+            message_id: "REFIDX_bot".to_string(),
+            sender: ActorRef::new(""),
+            sender_name: String::new(),
+            sender_platform_id: String::new(),
+            snippet: None,
+        });
+
+        let (reply, _reply_rx) = oneshot::channel();
+        let outcome = manager
+            .ingest(event, Arc::new(RecordingSink::default()), reply)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, IngestOutcome::Dispatched { .. }),
+            "a reply to the bot must not be denied: {outcome:?}"
+        );
+        let trigger = database
+            .load_trigger("trig:1")
+            .await
+            .unwrap()
+            .expect("the reply creates a Trigger");
+        assert_eq!(trigger.kind, TriggerKind::Work);
+        assert!(
+            trigger.addressed,
+            "answering the bot is an address even when the author is hidden"
+        );
     }
 
     #[tokio::test]
