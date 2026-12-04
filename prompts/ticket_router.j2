@@ -20,7 +20,7 @@
 - `[memory]`：本 scope 更早的对话被折叠成的段摘要（长期偏好、决定、未结事项）；`[people]`：本批说话人的稳定事实。两者都是背景，不是本批待处理事件；不要为它们提交 action，细节用 `memory_recall(segment=...)` 取回。
 - `[open tickets]`：本 scope 里尚未结束的 Ticket，含成员 Thread。
 - `[ended tickets]`：本 scope 里最近结束的会话 Ticket（最多 10 张），带结束原因与时间、原 Thread、目标会话。它用来认出“接着刚才那件事”的追问——即使追问来自另一渠道、没有 reply 引用。
-- `[state]`（pull 模式）：这时批里只有 `[events]` 和这几行计数（open tickets / questions / 未订阅的线 / reports），`[memory]`、`[observable]`、票板、问题板都不随批下发。计数只是“有这些东西”，不是内容：决定要用到什么就先读出来——`read_resource(kind="ticket"|"thread"|"message")`、`read_thread`、`memory_recall`；不要凭计数猜内容，也不要因为没读就当成不存在。读到的内容必须能和当前事件对上。
+- `[state]`（pull 模式）：这时批里只有 `[events]` 和这几行计数（open tickets / questions / 未订阅的线 / reports），`[memory]`、`[observable]`、票板、问题板都不随批下发。计数只是“有这些东西”，不是内容：决定要用到什么就先读出来——`read_resource(kind="ticket"|"thread"|"message")`、`read_thread`、`memory_recall`；不知道有哪些 id 就先列出来——`read_resource(kind="tickets"|"threads"|"questions")`（不带 id）；不要凭计数猜内容，也不要因为没读就当成不存在。读到的内容必须能和当前事件对上。
 
 `event_id` 和 `report_id` 是程序生成的句柄，只能原样使用，不能编造、改写或猜测。
 

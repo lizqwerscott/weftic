@@ -254,12 +254,16 @@ pub struct ReadTool;
 #[derive(Deserialize)]
 pub struct ReadArgs {
     pub kind: String,
-    pub id: String,
+    #[serde(default)]
+    pub id: Option<String>,
     #[serde(default)]
     pub cursor: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
 }
+
+const LIST_KINDS: &[&str] = &["tickets", "threads", "questions"];
+const THREAD_LIST_WINDOW_MS: i64 = 3 * 24 * 60 * 60 * 1000;
 
 impl Tool for ReadTool {
     type Args = ReadArgs;
@@ -268,24 +272,36 @@ impl Tool for ReadTool {
     const GROUP: ToolGroup = ToolGroup::Router;
 
     fn description(&self) -> &str {
-        "Read one Router resource by kind and id: thread, message, ticket, or report. Use cursor from a previous page to read older Thread messages or older Ticket inputs. Read-only."
+        "Read one Thread, message, Ticket or report by id, or list the Ticket, Thread and question ids of this scope."
     }
 
     fn system_description(&self) -> &str {
-        "Read-only. kind=thread reads one page of a Thread's messages oldest-first; kind=message reads one trigger body; kind=ticket reads metadata plus a page of TicketInputs; kind=report reads one Report. Results are scoped to this Router's scope and are not decisions or batch items. Cursor is opaque; pass the exact cursor from the previous result. Files, directories and images are not part of this tool yet."
+        "Read-only. kind=\"thread\"/\"message\"/\"ticket\"/\"report\" needs an id and returns that body (threads and tickets are paginated with cursor). kind=\"tickets\"/\"threads\"/\"questions\" needs no id and returns one line per id in this scope, so you can find out which Ticket or Thread exists before reading or attaching. It does not consume events, produce decisions, or change a Ticket. A read result is not a batch item."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["thread", "message", "ticket", "report"]},
-                "id": {"type": "string", "description": "Thread id, trigger id, ticket id, or report id from a card."},
-                "cursor": {"type": "string", "description": "Opaque cursor returned by a previous read; omit for the newest page."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_THREAD_MESSAGES, "description": "Maximum items per page, defaults to 20."}
+                "kind": {
+                    "type": "string",
+                    "enum": ["thread", "message", "ticket", "report", "tickets", "threads", "questions"],
+                    "description": "thread, message, ticket and report read one id; tickets, threads and questions list the ids of this scope."
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Thread id, trigger id, ticket id, or report id from a card. Omit it for tickets, threads and questions."
+                },
+                "cursor": {
+                    "type": "string",
+                    "description": "Opaque cursor from a previous read of the same id."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum entries to return (default 20, max 50)."
+                }
             },
-            "required": ["kind", "id"],
-            "additionalProperties": false
+            "required": ["kind"]
         })
     }
 
@@ -296,41 +312,48 @@ impl Tool for ReadTool {
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("read_resource requires the ticket database"))?;
             let kind = args.kind.as_str();
-            if !matches!(kind, "thread" | "message" | "ticket" | "report") {
-                bail!("read kind must be thread, message, ticket, or report, not {kind}");
-            }
             let limit = args.limit.unwrap_or(20).clamp(1, MAX_THREAD_MESSAGES);
+            if LIST_KINDS.contains(&kind) {
+                let mut out = format!("kind: {kind}\n\n");
+                out.push_str(&list_body(db, &ctx.scope, kind, limit).await?);
+                return Ok(out);
+            }
+            let id = args
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let Some(id) = id else {
+                bail!("read kind {kind} needs an id");
+            };
+            if !matches!(kind, "thread" | "message" | "ticket" | "report") {
+                bail!(
+                    "read kind must be thread, message, ticket, report, tickets, threads or questions, not {kind}"
+                );
+            }
             let offset = match args.cursor.as_deref() {
-                Some(cursor) => decode_cursor(cursor, kind, &args.id)?,
+                Some(cursor) => decode_cursor(cursor, kind, id)?,
                 None => 0,
             };
             let (body, has_more, next_offset) = match kind {
                 "thread" => {
                     let (body, has_more) =
-                        read_thread_body(db, &ctx.scope, &args.id, offset, limit).await?;
+                        read_thread_body(db, &ctx.scope, id, offset, limit).await?;
                     (body, has_more, has_more.then_some(offset + limit))
                 }
                 "ticket" => {
                     let (body, has_more) =
-                        read_ticket_body(db, &ctx.scope, &args.id, offset, limit).await?;
+                        read_ticket_body(db, &ctx.scope, id, offset, limit).await?;
                     (body, has_more, has_more.then_some(offset + limit))
                 }
-                "message" => (
-                    read_message_body(db, &ctx.scope, &args.id).await?,
-                    false,
-                    None,
-                ),
-                "report" => (
-                    read_report_body(db, &ctx.scope, &args.id).await?,
-                    false,
-                    None,
-                ),
+                "message" => (read_message_body(db, &ctx.scope, id).await?, false, None),
+                "report" => (read_report_body(db, &ctx.scope, id).await?, false, None),
                 _ => unreachable!(),
             };
-            let cursor = next_offset.map(|offset| encode_cursor(kind, &args.id, offset));
+            let cursor = next_offset.map(|offset| encode_cursor(kind, id, offset));
             let mut out = String::new();
             out.push_str(&format!("kind: {kind}\n"));
-            out.push_str(&format!("id: {}\n", args.id));
+            out.push_str(&format!("id: {id}\n"));
             out.push_str(&format!("cursor: {}\n", cursor.as_deref().unwrap_or("—")));
             out.push_str(&format!(
                 "has_more: {}\n\n",
@@ -340,6 +363,120 @@ impl Tool for ReadTool {
             Ok(out)
         })
     }
+}
+
+async fn list_body(
+    db: &crate::database::Database,
+    scope: &str,
+    kind: &str,
+    limit: usize,
+) -> Result<String> {
+    match kind {
+        "tickets" => list_tickets(db, scope, limit).await,
+        "threads" => list_threads(db, scope, limit).await,
+        "questions" => list_questions(db, scope, limit).await,
+        other => bail!("list kind must be tickets, threads or questions, not {other}"),
+    }
+}
+
+fn ticket_line(ticket: &crate::ticket::Ticket) -> String {
+    let mut line = format!(
+        "- {}  kind: {}  title: \"{}\"",
+        ticket.id,
+        ticket.kind.as_str(),
+        truncate(&ticket.title, 60)
+    );
+    let threads: Vec<&str> = ticket
+        .subscriptions
+        .iter()
+        .filter(|sub| sub.mode == crate::ticket::SubscriptionMode::Member)
+        .map(|sub| sub.thread_id.as_str())
+        .collect();
+    if !threads.is_empty() {
+        line.push_str(&format!("  member_threads: {}", threads.join(", ")));
+    }
+    if let Some(end) = &ticket.ended {
+        line.push_str(&format!("  ended: {} at {}", end.outcome.as_str(), end.at));
+    }
+    line.push('\n');
+    line
+}
+
+async fn list_tickets(db: &crate::database::Database, scope: &str, limit: usize) -> Result<String> {
+    let open = db.open_tickets_for_scope(scope, limit).await?;
+    let ended = db.ended_conversation_tickets_for_scope(scope, 5).await?;
+    let mut out = format!("open tickets: {}\n", open.len());
+    if open.is_empty() {
+        out.push_str("(none)\n");
+    }
+    for ticket in &open {
+        out.push_str(&ticket_line(ticket));
+    }
+    out.push_str(&format!("recently ended: {}\n", ended.len()));
+    if ended.is_empty() {
+        out.push_str("(none)\n");
+    }
+    for ticket in &ended {
+        out.push_str(&ticket_line(ticket));
+    }
+    out.push_str(
+        "(read_resource(kind=\"ticket\", id=…) returns its inputs, reports and assignments.)\n",
+    );
+    Ok(out)
+}
+
+async fn list_threads(db: &crate::database::Database, scope: &str, limit: usize) -> Result<String> {
+    let conversations = db.conversations_for_scope(scope).await?;
+    let since = crate::event::Timestamp::now().as_millis() - THREAD_LIST_WINDOW_MS;
+    let mut out = format!("conversations: {}\n", conversations.len());
+    if conversations.is_empty() {
+        out.push_str("(none)\n");
+    }
+    for conversation in &conversations {
+        let threads = db.ambient_threads(&conversation.id, since, limit).await?;
+        out.push_str(&format!(
+            "- conversation: {}  threads in the last 3 days: {}\n",
+            conversation.id,
+            threads.len()
+        ));
+        if threads.is_empty() {
+            out.push_str("  (none)\n");
+        }
+        for thread in threads {
+            out.push_str(&format!(
+                "  - {}  messages: {}  last_at: {}",
+                thread.id, thread.messages, thread.last_at
+            ));
+            if let Some(text) = &thread.last_text {
+                out.push_str(&format!("  last: \"{}\"", truncate(text, 80)));
+            }
+            out.push('\n');
+        }
+    }
+    out.push_str("(read_resource(kind=\"thread\", id=…) returns one Thread's messages.)\n");
+    Ok(out)
+}
+
+async fn list_questions(
+    db: &crate::database::Database,
+    scope: &str,
+    limit: usize,
+) -> Result<String> {
+    let questions = db.open_questions_for_scope(scope, limit).await?;
+    let mut out = format!("open questions: {}\n", questions.len());
+    if questions.is_empty() {
+        out.push_str("(none)\n");
+    }
+    for question in &questions {
+        out.push_str(&format!(
+            "- {}  source: {}  ticket: {}  \"{}\"\n",
+            question.id,
+            question.source.as_str(),
+            question.ticket_id.as_deref().unwrap_or("—"),
+            truncate(&question.text, 120)
+        ));
+    }
+    Ok(out)
 }
 
 async fn read_thread_body(
@@ -754,7 +891,7 @@ mod handler_tests {
             .call(
                 ReadArgs {
                     kind: "thread".to_string(),
-                    id: "th-1".to_string(),
+                    id: Some("th-1".to_string()),
                     cursor: None,
                     limit: Some(1),
                 },
@@ -776,7 +913,7 @@ mod handler_tests {
             .call(
                 ReadArgs {
                     kind: "thread".to_string(),
-                    id: "th-1".to_string(),
+                    id: Some("th-1".to_string()),
                     cursor: Some(cursor),
                     limit: Some(1),
                 },
@@ -792,7 +929,7 @@ mod handler_tests {
             .call(
                 ReadArgs {
                     kind: "thread".to_string(),
-                    id: "th-1".to_string(),
+                    id: Some("th-1".to_string()),
                     cursor: Some("not-a-cursor".to_string()),
                     limit: None,
                 },
@@ -801,6 +938,58 @@ mod handler_tests {
             .await
             .unwrap_err();
         assert_eq!(format!("{wrong}"), "invalid read cursor");
+    }
+
+    #[tokio::test]
+    async fn read_resource_lists_ticket_ids_without_an_id() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        seed_ticket(&db).await;
+        let out = ReadTool
+            .call(
+                ReadArgs {
+                    kind: "tickets".to_string(),
+                    id: None,
+                    cursor: None,
+                    limit: None,
+                },
+                context(db.clone(), "chat:1"),
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("open tickets: 1"), "{out}");
+        assert!(
+            out.contains("- t1  kind: conversation  title: \"Fix\""),
+            "{out}"
+        );
+        assert!(out.contains("member_threads: th-1"), "{out}");
+
+        let empty = ReadTool
+            .call(
+                ReadArgs {
+                    kind: "questions".to_string(),
+                    id: None,
+                    cursor: None,
+                    limit: None,
+                },
+                context(db, "chat:1"),
+            )
+            .await
+            .unwrap();
+        assert!(empty.contains("open questions: 0"), "{empty}");
+
+        let missing = ReadTool
+            .call(
+                ReadArgs {
+                    kind: "ticket".to_string(),
+                    id: None,
+                    cursor: None,
+                    limit: None,
+                },
+                context(Arc::new(Database::in_memory().await.unwrap()), "chat:1"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(format!("{missing}"), "read kind ticket needs an id");
     }
 
     #[tokio::test]
@@ -829,7 +1018,7 @@ mod handler_tests {
             .call(
                 ReadArgs {
                     kind: "ticket".to_string(),
-                    id: "t1".to_string(),
+                    id: Some("t1".to_string()),
                     cursor: None,
                     limit: Some(1),
                 },
@@ -845,7 +1034,7 @@ mod handler_tests {
             .call(
                 ReadArgs {
                     kind: "ticket".to_string(),
-                    id: "t1".to_string(),
+                    id: Some("t1".to_string()),
                     cursor: None,
                     limit: None,
                 },
@@ -864,7 +1053,7 @@ mod handler_tests {
             .call(
                 ReadArgs {
                     kind: "message".to_string(),
-                    id: "m1".to_string(),
+                    id: Some("m1".to_string()),
                     cursor: None,
                     limit: None,
                 },
@@ -879,7 +1068,7 @@ mod handler_tests {
             .call(
                 ReadArgs {
                     kind: "message".to_string(),
-                    id: "m1".to_string(),
+                    id: Some("m1".to_string()),
                     cursor: None,
                     limit: None,
                 },

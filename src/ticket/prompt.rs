@@ -849,7 +849,7 @@ pub fn render_router_batch_pull(
         "- open questions: {}  answered: {}  unwatched threads: {}  reports: {}\n",
         state.open_questions, state.answered_questions, state.ambient_threads, state.reports
     ));
-    out.push_str("(Counts only: this batch carries no background. Read what a decision needs: read_resource(kind=\"ticket\", id=...) for a Ticket and its work, read_resource(kind=\"thread\", id=...) or read_thread(thread_id) for the line a message belongs to, read_resource(kind=\"message\", id=...) for one event's whole body and its attachment handles, memory_recall for folded earlier conversation. An ambient event with related tickets, or a body saying \"that one / just now / above\", is a reason to read before deciding.)\n");
+    out.push_str("(Counts only: this batch carries no background. Read what a decision needs: read_resource(kind=\"ticket\", id=...) for a Ticket and its work, read_resource(kind=\"thread\", id=...) or read_thread(thread_id) for the line a message belongs to, read_resource(kind=\"message\", id=...) for one event's whole body and its attachment handles, memory_recall for folded earlier conversation. When you need to know which ids exist, list them: read_resource(kind=\"tickets\"|\"threads\"|\"questions\") with no id. An ambient event with related tickets, or a body saying \"that one / just now / above\", is a reason to read before deciding.)\n");
     out
 }
 
