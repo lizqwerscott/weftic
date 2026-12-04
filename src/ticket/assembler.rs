@@ -12,11 +12,12 @@ use anyhow::Result;
 use tracing::warn;
 
 use crate::config::memory::MemoryConfig;
+use crate::config::ticket::RouterContextMode;
 use crate::database::Database;
 use crate::event::ActorRef;
 use crate::ticket::{
-    AmbientThread, ConversationContext, RouterBatch, RouterBoard, ScopeContext,
-    render_router_batch_with_scope,
+    AmbientThread, ConversationContext, PullState, RouterBatch, RouterBoard, ScopeContext,
+    render_router_batch_pull, render_router_batch_with_scope,
 };
 
 /// How many open Tickets one scope sends to the Router for context.
@@ -42,11 +43,23 @@ pub const AMBIENT_WINDOW_MS: i64 = 3 * 24 * 60 * 60 * 1000;
 pub struct Assembler<'a> {
     database: &'a Database,
     memory: &'a MemoryConfig,
+    mode: RouterContextMode,
 }
 
 impl<'a> Assembler<'a> {
     pub fn new(database: &'a Database, memory: &'a MemoryConfig) -> Self {
-        Self { database, memory }
+        Self {
+            database,
+            memory,
+            mode: RouterContextMode::Push,
+        }
+    }
+
+    /// How much background a batch carries. Pull renders the events and a few
+    /// counts; everything else is left to the Router's read tools.
+    pub fn with_mode(mut self, mode: RouterContextMode) -> Self {
+        self.mode = mode;
+        self
     }
 
     /// The full prompt for one claimed batch: board, context, memory, people.
@@ -59,9 +72,33 @@ impl<'a> Assembler<'a> {
             .database
             .ended_conversation_tickets_for_scope(scope, ENDED_TICKET_LIMIT)
             .await?;
+        let cards = self.database.router_event_cards(&batch.events).await?;
+        if self.mode == RouterContextMode::Pull {
+            let ambient = self.ambient_threads(batch, now).await;
+            let questions = self
+                .database
+                .open_questions_for_scope(scope, OPEN_QUESTION_LIMIT)
+                .await?;
+            let answered = self
+                .database
+                .recent_answered_questions_for_scope(scope, 10)
+                .await?;
+            return Ok(render_router_batch_pull(
+                batch,
+                &open,
+                &cards,
+                &PullState {
+                    open_tickets: open.len(),
+                    ended_tickets: ended.len(),
+                    open_questions: questions.len(),
+                    answered_questions: answered.len(),
+                    ambient_threads: ambient.len(),
+                    reports: batch.reports.len(),
+                },
+            ));
+        }
         let contexts = self.conversation_context(batch, now).await;
         let ambient = self.ambient_threads(batch, now).await;
-        let cards = self.database.router_event_cards(&batch.events).await?;
         let questions = self
             .database
             .open_questions_for_scope(scope, OPEN_QUESTION_LIMIT)

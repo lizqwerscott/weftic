@@ -23,6 +23,7 @@ use crate::agent_engine::AgentEngine;
 use crate::channel::SessionKey;
 use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode};
 use crate::config::memory::MemoryConfig;
+use crate::config::ticket::RouterContextMode;
 use crate::database::Database;
 use crate::event::Timestamp;
 use crate::output::{NullSink, OutputSink};
@@ -322,6 +323,8 @@ pub struct TicketRouterService {
     maker: Arc<dyn DecisionMaker>,
     /// Limits for the `[memory]` and `[people]` blocks of each prompt.
     memory: MemoryConfig,
+    /// How much background each prompt carries.
+    context_mode: RouterContextMode,
     batch_limit: usize,
     interval: Duration,
     retry_base: Duration,
@@ -347,6 +350,7 @@ impl TicketRouterService {
             outbound,
             maker,
             memory: MemoryConfig::default(),
+            context_mode: RouterContextMode::Push,
             batch_limit: batch_limit.max(1),
             interval,
             retry_base: Duration::from_secs(2),
@@ -373,6 +377,13 @@ impl TicketRouterService {
     /// either count disables that block; the batch itself is unaffected.
     pub fn with_memory(mut self, memory: MemoryConfig) -> Self {
         self.memory = memory;
+        self
+    }
+
+    /// How much background a batch carries: push renders the boards, pull
+    /// leaves them to the Router's read tools.
+    pub fn with_context_mode(mut self, mode: RouterContextMode) -> Self {
+        self.context_mode = mode;
         self
     }
 
@@ -601,6 +612,7 @@ impl TicketRouterService {
         batch: &crate::ticket::RouterBatch,
     ) -> Result<BatchProgress> {
         let prompt = Assembler::new(&self.database, &self.memory)
+            .with_mode(self.context_mode)
             .prompt(scope, batch, now)
             .await?;
         let result = self

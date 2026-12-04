@@ -328,104 +328,7 @@ pub fn render_router_batch_with_scope(
         out.push('\n');
     }
 
-    out.push_str("\n[events]\n");
-    if batch.events.is_empty() {
-        out.push_str("(none)\n");
-    } else {
-        let conversations: std::collections::BTreeSet<&str> = batch
-            .events
-            .iter()
-            .map(|event| event.conversation_id.as_str())
-            .collect();
-        out.push_str(&format!(
-            "{} event{} / {} conversation{}\n",
-            batch.events.len(),
-            if batch.events.len() == 1 { "" } else { "s" },
-            conversations.len(),
-            if conversations.len() == 1 { "" } else { "s" },
-        ));
-    }
-    let mut seen_relations: HashSet<String> = HashSet::new();
-    let mut current_conversation: Option<&str> = None;
-    for event in &batch.events {
-        if current_conversation != Some(event.conversation_id.as_str()) {
-            current_conversation = Some(event.conversation_id.as_str());
-            out.push_str("- conversation_id: ");
-            out.push_str(&event.conversation_id);
-            out.push_str("  source: ");
-            out.push_str(&event.source);
-            out.push('\n');
-        }
-        out.push_str("  event_id: ");
-        out.push_str(&event.id);
-        out.push_str("  kind: ");
-        out.push_str(event.kind.as_str());
-        out.push_str("  human: ");
-        out.push_str(if event.human { "true" } else { "false" });
-        out.push_str("  addressed: ");
-        out.push_str(if event.addressed { "true" } else { "false" });
-        out.push_str("  mode: ");
-        out.push_str(event_mode(event));
-        out.push('\n');
-        out.push_str("  actor: ");
-        out.push_str(event.actor_id.as_deref().unwrap_or("(unknown)"));
-        out.push_str("  at: ");
-        out.push_str(&event.at.to_string());
-        out.push('\n');
-        if let Some(burst) = burst_label(event) {
-            out.push_str("  burst: ");
-            out.push_str(&burst);
-            out.push('\n');
-        }
-        if let Some(thread) = &event.thread_id {
-            out.push_str("  thread_id: ");
-            out.push_str(thread);
-            out.push('\n');
-            let candidates: Vec<&Ticket> =
-                open.iter()
-                    .filter(|ticket| {
-                        ticket.subscriptions.iter().any(|sub| {
-                            sub.mode == SubscriptionMode::Member && sub.thread_id == *thread
-                        })
-                    })
-                    .collect();
-            if !candidates.is_empty() {
-                out.push_str("  candidate_tickets: ");
-                out.push_str(
-                    &candidates
-                        .iter()
-                        .map(|ticket| ticket.id.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                );
-                out.push('\n');
-            }
-        } else {
-            out.push_str("  thread_id: (unresolved)\n");
-        }
-        if let Some(reply_to) = &event.reply_to {
-            out.push_str("  reply_to: ");
-            out.push_str(reply_to);
-            out.push('\n');
-        }
-        if let Some(quote_of) = &event.quote_of {
-            out.push_str("  quote_of: ");
-            out.push_str(quote_of);
-            out.push('\n');
-        }
-        out.push_str("  next_action: ");
-        out.push_str(event_next_action(event));
-        out.push('\n');
-        if let Some(relations) = cards.get(&event.id) {
-            render_event_relations(&mut out, relations, &mut seen_relations);
-        }
-        out.push_str("  text: ");
-        out.push_str(&quote(&compact_media(
-            event.text.as_deref().unwrap_or(""),
-            &event.id,
-        )));
-        out.push('\n');
-    }
+    render_events(&mut out, batch, open, cards);
 
     out.push_str("\n[observable]\n");
     if contexts.is_empty() {
@@ -798,6 +701,156 @@ fn plural(kind: &str, count: usize) -> String {
         ("gif", _) => "gifs".to_string(),
         (other, _) => other.to_string(),
     }
+}
+
+/// The [events] block: one card per Trigger, in batch order, with the
+/// conversation named once and the relations that give it a Ticket context.
+fn render_events(
+    out: &mut String,
+    batch: &RouterBatch,
+    open: &[Ticket],
+    cards: &HashMap<String, EventRelations>,
+) {
+    out.push_str("\n[events]\n");
+    if batch.events.is_empty() {
+        out.push_str("(none)\n");
+    } else {
+        let conversations: std::collections::BTreeSet<&str> = batch
+            .events
+            .iter()
+            .map(|event| event.conversation_id.as_str())
+            .collect();
+        out.push_str(&format!(
+            "{} event{} / {} conversation{}\n",
+            batch.events.len(),
+            if batch.events.len() == 1 { "" } else { "s" },
+            conversations.len(),
+            if conversations.len() == 1 { "" } else { "s" },
+        ));
+    }
+    let mut seen_relations: HashSet<String> = HashSet::new();
+    let mut current_conversation: Option<&str> = None;
+    for event in &batch.events {
+        if current_conversation != Some(event.conversation_id.as_str()) {
+            current_conversation = Some(event.conversation_id.as_str());
+            out.push_str("- conversation_id: ");
+            out.push_str(&event.conversation_id);
+            out.push_str("  source: ");
+            out.push_str(&event.source);
+            out.push('\n');
+        }
+        out.push_str("  event_id: ");
+        out.push_str(&event.id);
+        out.push_str("  kind: ");
+        out.push_str(event.kind.as_str());
+        out.push_str("  human: ");
+        out.push_str(if event.human { "true" } else { "false" });
+        out.push_str("  addressed: ");
+        out.push_str(if event.addressed { "true" } else { "false" });
+        out.push_str("  mode: ");
+        out.push_str(event_mode(event));
+        out.push('\n');
+        out.push_str("  actor: ");
+        out.push_str(event.actor_id.as_deref().unwrap_or("(unknown)"));
+        out.push_str("  at: ");
+        out.push_str(&event.at.to_string());
+        out.push('\n');
+        if let Some(burst) = burst_label(event) {
+            out.push_str("  burst: ");
+            out.push_str(&burst);
+            out.push('\n');
+        }
+        if let Some(thread) = &event.thread_id {
+            out.push_str("  thread_id: ");
+            out.push_str(thread);
+            out.push('\n');
+            let candidates: Vec<&Ticket> =
+                open.iter()
+                    .filter(|ticket| {
+                        ticket.subscriptions.iter().any(|sub| {
+                            sub.mode == SubscriptionMode::Member && sub.thread_id == *thread
+                        })
+                    })
+                    .collect();
+            if !candidates.is_empty() {
+                out.push_str("  candidate_tickets: ");
+                out.push_str(
+                    &candidates
+                        .iter()
+                        .map(|ticket| ticket.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+                out.push('\n');
+            }
+        } else {
+            out.push_str("  thread_id: (unresolved)\n");
+        }
+        if let Some(reply_to) = &event.reply_to {
+            out.push_str("  reply_to: ");
+            out.push_str(reply_to);
+            out.push('\n');
+        }
+        if let Some(quote_of) = &event.quote_of {
+            out.push_str("  quote_of: ");
+            out.push_str(quote_of);
+            out.push('\n');
+        }
+        out.push_str("  next_action: ");
+        out.push_str(event_next_action(event));
+        out.push('\n');
+        if let Some(relations) = cards.get(&event.id) {
+            render_event_relations(out, relations, &mut seen_relations);
+        }
+        out.push_str("  text: ");
+        out.push_str(&quote(&compact_media(
+            event.text.as_deref().unwrap_or(""),
+            &event.id,
+        )));
+        out.push('\n');
+    }
+}
+
+/// What a pull-mode batch says instead of the boards: how much background
+/// exists, never the background itself.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PullState {
+    pub open_tickets: usize,
+    pub ended_tickets: usize,
+    pub open_questions: usize,
+    pub answered_questions: usize,
+    pub ambient_threads: usize,
+    pub reports: usize,
+}
+
+/// The pull-mode prompt: the batch's events and a count of everything else.
+///
+/// The Router reads what it needs through read_resource, read_thread,
+/// read_ticket and memory_recall, so a batch stays small and a decision rests
+/// on what was actually looked at instead of what the renderer guessed.
+pub fn render_router_batch_pull(
+    batch: &RouterBatch,
+    open: &[Ticket],
+    cards: &HashMap<String, EventRelations>,
+    state: &PullState,
+) -> String {
+    let mut out = String::new();
+    out.push_str("scope: ");
+    out.push_str(&batch.scope);
+    out.push('\n');
+    render_events(&mut out, batch, open, cards);
+
+    out.push_str("\n[state]\n");
+    out.push_str(&format!(
+        "- open tickets: {}  recently ended: {}\n",
+        state.open_tickets, state.ended_tickets
+    ));
+    out.push_str(&format!(
+        "- open questions: {}  answered: {}  unwatched threads: {}  reports: {}\n",
+        state.open_questions, state.answered_questions, state.ambient_threads, state.reports
+    ));
+    out.push_str("(Counts only: this batch carries no background. Read what a decision needs: read_resource(kind=\"ticket\", id=...) for a Ticket and its work, read_resource(kind=\"thread\", id=...) or read_thread(thread_id) for the line a message belongs to, read_resource(kind=\"message\", id=...) for one event's whole body and its attachment handles, memory_recall for folded earlier conversation. An ambient event with related tickets, or a body saying \"that one / just now / above\", is a reason to read before deciding.)\n");
+    out
 }
 
 #[cfg(test)]
@@ -1277,6 +1330,38 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_pull_batch_says_how_much_background_it_left_out() {
+        let batch = RouterBatch {
+            scope: "chat:1".to_string(),
+            events: vec![trigger("m1", Some("thread:reply:m1"))],
+            reports: vec![],
+        };
+        let open = vec![ticket()];
+        let cards = HashMap::new();
+        let state = PullState {
+            open_tickets: 1,
+            ended_tickets: 2,
+            open_questions: 3,
+            answered_questions: 4,
+            ambient_threads: 5,
+            reports: 6,
+        };
+        let text = render_router_batch_pull(&batch, &open, &cards, &state);
+        assert!(text.starts_with("scope: chat:1\n\n[events]\n"), "{text}");
+        assert!(text.contains("  event_id: m1"), "{text}");
+        assert!(
+            text.contains(
+                "- open tickets: 1  recently ended: 2\n- open questions: 3  answered: 4  unwatched threads: 5  reports: 6"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("[memory]"), "{text}");
+        assert!(!text.contains("[observable]"), "{text}");
+        assert!(!text.contains("\n[open tickets]\n"), "{text}");
+        assert!(text.contains("read_resource(kind=\"ticket\""), "{text}");
     }
 
     #[test]

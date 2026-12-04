@@ -342,7 +342,8 @@ async fn main() -> Result<()> {
             config.ticket.batch_limit,
             std::time::Duration::from_secs(config.ticket.router_interval_secs),
         )
-        .with_memory(config.memory.clone()),
+        .with_memory(config.memory.clone())
+        .with_context_mode(config.ticket.router_context_mode),
     );
     tokio::spawn(router.run());
 

@@ -66,9 +66,9 @@ pub use input::{TicketInput, TicketInputKind};
 pub use message::MessageTarget;
 pub use outbound::{ChannelRouterOutbound, RouterOutbound, outbound_ref};
 pub use prompt::{
-    RouterBoard, ScopeContext, render_router_batch, render_router_batch_full,
-    render_router_batch_with_context, render_router_batch_with_context_and_cards,
-    render_router_batch_with_scope,
+    PullState, RouterBoard, ScopeContext, render_router_batch, render_router_batch_full,
+    render_router_batch_pull, render_router_batch_with_context,
+    render_router_batch_with_context_and_cards, render_router_batch_with_scope,
 };
 pub use question::{Question, QuestionSource, QuestionStatus};
 pub use relay::RelayBatch;
