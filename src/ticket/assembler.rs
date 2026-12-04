@@ -26,7 +26,9 @@ pub const OPEN_TICKET_LIMIT: usize = 50;
 pub const ENDED_TICKET_LIMIT: usize = 10;
 /// Open Questions offered to the Router so a reply can close the right one.
 pub const OPEN_QUESTION_LIMIT: usize = 20;
-/// How many earlier turns of each Conversation the Router sees.
+/// How many turns of the window since the previous batch each Conversation
+/// shows the Router. The window is incremental: what was already answered is
+/// in the transcript, so re-reading it here would only duplicate it.
 pub const CONTEXT_TURNS: usize = 12;
 /// How many unwatched Threads one Conversation names in `[ambient threads]`.
 pub const AMBIENT_THREAD_LIMIT: usize = 4;
@@ -277,8 +279,9 @@ impl<'a> Assembler<'a> {
         authors
     }
 
-    /// Earlier turns for every Conversation represented in this batch. This is
-    /// background only; coverage validation still uses `batch.events`.
+    /// What happened in every Conversation of this batch while the Router was
+    /// not looking, plus the lines the batch replies into. This is background
+    /// only; coverage validation still uses `batch.events`.
     async fn conversation_context(
         &self,
         batch: &RouterBatch,
@@ -298,6 +301,15 @@ impl<'a> Assembler<'a> {
             .map(|event| event.at)
             .min()
             .unwrap_or(now);
+        // A reply should arrive with the messages it answers, even when those
+        // messages are older than the window since the previous batch.
+        let threads: Vec<String> = batch
+            .events
+            .iter()
+            .filter_map(|event| event.thread_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         match self
             .database
             .router_context(
@@ -306,6 +318,7 @@ impl<'a> Assembler<'a> {
                 before,
                 now,
                 CONTEXT_TURNS,
+                &threads,
             )
             .await
         {

@@ -437,7 +437,7 @@ pub fn render_router_batch_with_scope(
         out.push_str(&context.conversation_id);
         out.push('\n');
         if context.turns.is_empty() {
-            out.push_str("  (no earlier messages)\n");
+            out.push_str("  (nothing new since the previous batch)\n");
             continue;
         }
         for turn in &context.turns {
@@ -468,7 +468,7 @@ pub fn render_router_batch_with_scope(
             break;
         }
     }
-    out.push_str("(Observable is a summary for references and follow-ups; it is not a batch item and gets no decision. Read more only when needed.)\n");
+    out.push_str("(Observable is what happened since the Router's previous batch: messages it has not answered yet, acknowledgements it already sent, and the lines this batch replies into. It is not a batch item and gets no decision. Read more only when needed.)\n");
 
     out.push_str("\n[ambient threads]\n");
     if ambient.is_empty() {

@@ -6,13 +6,28 @@ use rusqlite::params;
 use crate::database::Database;
 use crate::ticket::{ContextRole, ContextTurn, ConversationContext};
 
+/// How many of a Thread's last messages a batch anchors on when it replies
+/// into that line.
+const ANCHOR_TURNS: usize = 2;
+
 impl Database {
     /// Recent turns of each Conversation in a batch, oldest first.
     ///
-    /// Inbound text comes from `triggers`; assistant text comes from applied
-    /// `route_decisions.message` rows. `before` excludes the current batch's
-    /// events from the transcript. `until` lets a reply that was written just
-    /// after the previous event still appear before the next one.
+    /// The Router already keeps a transcript of the batches it decided. What it
+    /// cannot see there is everything else: messages that arrived while it was
+    /// not running, acknowledgements it sent without a message decision, and
+    /// the earlier messages of a line the current batch answers into. Those are
+    /// the three sources merged here, all of them bounded:
+    ///
+    /// - inbound Triggers newer than this scope's previous decision (newest
+    ///   limit of them);
+    /// - the last ANCHOR_TURNS messages of every Thread the batch replies
+    ///   into, so a reply arrives with its parent;
+    /// - applied route_decisions.message rows and sent router_acks rows from
+    ///   the same window, so the Router sees what it already said.
+    ///
+    /// before excludes the current batch's events; until lets an answer
+    /// written just after them still count.
     pub async fn router_context(
         &self,
         scope: &str,
@@ -20,13 +35,29 @@ impl Database {
         before: i64,
         until: i64,
         limit: usize,
+        anchor_threads: &[String],
     ) -> Result<Vec<ConversationContext>> {
         if limit == 0 || conversation_ids.is_empty() {
             return Ok(Vec::new());
         }
         let scope = scope.to_string();
+        let total = limit.saturating_add(anchor_threads.len().saturating_mul(ANCHOR_TURNS));
+        let anchors = serde_json::to_string(anchor_threads).unwrap_or_else(|_| "[]".to_string());
         self.read(move |conn| {
             let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let total = i64::try_from(total).unwrap_or(i64::MAX);
+            let anchor_turns = i64::try_from(ANCHOR_TURNS).unwrap_or(i64::MAX);
+            // The previous batch is the boundary: anything after it happened
+            // while the Router was not looking.
+            let since: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(created_at), 0)
+                       FROM route_decisions
+                      WHERE scope = ?1 AND created_at < ?2",
+                    params![scope, before],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
             let mut contexts = Vec::new();
             for conversation_id in conversation_ids {
                 let stored_scope: Option<String> = conn
@@ -43,27 +74,53 @@ impl Database {
                 let mut turns = Vec::new();
                 {
                     let mut stmt = conn.prepare(
-                        "SELECT text, at, human, thread_id FROM triggers
-                          WHERE conversation_id = ?1
-                            AND text IS NOT NULL
-                            AND trim(text) <> ''
-                            AND at < ?2
-                          ORDER BY at DESC, id DESC
-                          LIMIT ?3",
+                        "WITH recent AS (
+                             SELECT id, text, at, human, thread_id
+                               FROM triggers
+                              WHERE conversation_id = ?1
+                                AND text IS NOT NULL
+                                AND trim(text) <> ''
+                                AND at < ?2
+                         ),
+                         fresh AS (
+                             SELECT id, text, at, human, thread_id
+                               FROM recent
+                              WHERE at > ?3
+                              ORDER BY at DESC, id DESC
+                              LIMIT ?4
+                         ),
+                         anchors AS (
+                             SELECT DISTINCT r.id, r.text, r.at, r.human, r.thread_id
+                               FROM recent r
+                              WHERE r.thread_id IN (SELECT value FROM json_each(?5))
+                                AND (
+                                    SELECT COUNT(*)
+                                      FROM recent r2
+                                     WHERE r2.thread_id = r.thread_id
+                                       AND (r2.at > r.at
+                                            OR (r2.at = r.at AND r2.id > r.id))
+                                ) < ?6
+                         )
+                         SELECT id, text, at, human, thread_id FROM fresh
+                         UNION
+                         SELECT id, text, at, human, thread_id FROM anchors",
                     )?;
-                    let rows = stmt.query_map(params![conversation_id, before, limit], |row| {
-                        let human: bool = row.get(2)?;
-                        Ok(ContextTurn {
-                            role: if human {
-                                ContextRole::User
-                            } else {
-                                ContextRole::Service
-                            },
-                            text: crate::projection::decode_faces(&row.get::<_, String>(0)?),
-                            at: row.get(1)?,
-                            thread_id: row.get(3)?,
-                        })
-                    })?;
+                    let rows = stmt.query_map(
+                        params![conversation_id, before, since, limit, anchors, anchor_turns],
+                        |row| {
+                            let human: bool = row.get(3)?;
+                            Ok(ContextTurn {
+                                role: if human {
+                                    ContextRole::User
+                                } else {
+                                    ContextRole::Service
+                                },
+                                text: crate::projection::decode_faces(&row.get::<_, String>(1)?),
+                                at: row.get(2)?,
+                                thread_id: row.get(4)?,
+                            })
+                        },
+                    )?;
                     for row in rows {
                         turns.push(row?);
                     }
@@ -78,6 +135,7 @@ impl Database {
                             AND d.text IS NOT NULL
                             AND trim(d.text) <> ''
                             AND d.created_at <= ?4
+                            AND d.created_at > ?5
                             AND (
                                 EXISTS (
                                     SELECT 1
@@ -97,8 +155,36 @@ impl Database {
                           ORDER BY d.created_at DESC, d.id DESC
                           LIMIT ?3",
                     )?;
+                    let rows = stmt.query_map(
+                        params![scope, conversation_id, limit, until, since],
+                        |row| {
+                            Ok(ContextTurn {
+                                role: ContextRole::Assistant,
+                                text: row.get(0)?,
+                                at: row.get(1)?,
+                                thread_id: None,
+                            })
+                        },
+                    )?;
+                    for row in rows {
+                        turns.push(row?);
+                    }
+                }
+                {
+                    // An acknowledgement is never a message decision, so the
+                    // transcript is the only other place it appears.
+                    let mut stmt = conn.prepare(
+                        "SELECT text, COALESCE(sent_at, created_at)
+                           FROM router_acks
+                          WHERE conversation_id = ?1
+                            AND status = 'sent'
+                            AND COALESCE(sent_at, created_at) <= ?2
+                            AND COALESCE(sent_at, created_at) > ?3
+                          ORDER BY COALESCE(sent_at, created_at) DESC, id DESC
+                          LIMIT ?4",
+                    )?;
                     let rows =
-                        stmt.query_map(params![scope, conversation_id, limit, until], |row| {
+                        stmt.query_map(params![conversation_id, until, since, limit], |row| {
                             Ok(ContextTurn {
                                 role: ContextRole::Assistant,
                                 text: row.get(0)?,
@@ -111,8 +197,9 @@ impl Database {
                     }
                 }
                 turns.sort_by_key(|turn| (turn.at, role_rank(turn.role)));
-                if turns.len() > usize::try_from(limit).unwrap_or(usize::MAX) {
-                    turns.drain(..turns.len() - usize::try_from(limit).unwrap_or(usize::MAX));
+                let total = usize::try_from(total).unwrap_or(usize::MAX);
+                if turns.len() > total {
+                    turns.drain(..turns.len() - total);
                 }
                 contexts.push(ConversationContext {
                     conversation_id,
@@ -123,6 +210,7 @@ impl Database {
         })
         .await
     }
+
     /// Read one Thread's recent messages for the Router's on-demand
     /// `read_thread` tool. Returns the Conversation id with the messages,
     /// oldest first; `None` when the Thread is unknown or belongs to another
@@ -268,7 +356,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn returns_prior_user_and_assistant_turns_for_one_conversation() {
+    async fn anchors_on_the_line_a_batch_replies_into() {
+        use crate::ticket::Thread;
+
+        let db = Database::in_memory().await.unwrap();
+        conversation(&db, "conv:1", "1").await;
+        let stored = Conversation::new(
+            "conv:1",
+            "telegram",
+            "bot",
+            "1",
+            ConversationKind::Dm,
+            "dm:owner",
+            1,
+        )
+        .unwrap();
+        db.save_thread(&Thread::reply_chain("th-1", &stored, "telegram", "t0", 1).unwrap())
+            .await
+            .unwrap();
+        for (id, at) in [("t0", 5), ("t1", 6), ("t2", 7), ("t3", 8)] {
+            trigger(&db, id, "conv:1", &format!("第 {id} 句"), at).await;
+            db.set_trigger_thread(id, "th-1").await.unwrap();
+        }
+        assistant(&db, 1, "看过了", "t0", 10).await;
+
+        let contexts = db
+            .router_context(
+                "dm:owner",
+                vec!["conv:1".to_string()],
+                20,
+                20,
+                10,
+                &["th-1".to_string()],
+            )
+            .await
+            .unwrap();
+        // Nothing new arrived, but the batch replies into th-1: its last two
+        // messages come along as the parent.
+        assert_eq!(
+            contexts[0]
+                .turns
+                .iter()
+                .map(|turn| turn.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["第 t2 句", "第 t3 句"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sent_acknowledgement_appears_as_something_the_router_said() {
+        let db = Database::in_memory().await.unwrap();
+        conversation(&db, "conv:1", "1").await;
+        trigger(&db, "t1", "conv:1", "总结一下这个", 5).await;
+        assistant(&db, 1, "看过了", "t1", 10).await;
+        db.enqueue_ack(crate::database::router_acks::AckDraft {
+            trigger_id: "t1",
+            ticket_id: "ticket:1",
+            conversation_id: "conv:1",
+            thread_id: None,
+            text: "收到，我看下",
+            now: 12,
+        })
+        .await
+        .unwrap();
+        let pending = db.pending_acks(10).await.unwrap();
+        db.mark_ack_sent(&pending[0].id, "msg:1", 13).await.unwrap();
+
+        let contexts = db
+            .router_context("dm:owner", vec!["conv:1".to_string()], 20, 20, 10, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            contexts[0]
+                .turns
+                .iter()
+                .map(|turn| (turn.role, turn.text.as_str(), turn.at))
+                .collect::<Vec<_>>(),
+            vec![(ContextRole::Assistant, "收到，我看下", 13)]
+        );
+    }
+
+    #[tokio::test]
+    async fn shows_turns_from_the_window_since_the_previous_batch() {
         let db = Database::in_memory().await.unwrap();
         conversation(&db, "conv:1", "1").await;
         conversation(&db, "conv:2", "2").await;
@@ -279,21 +448,19 @@ mod tests {
         assistant(&db, 2, "别的回答", "t3", 10).await;
 
         let contexts = db
-            .router_context("dm:owner", vec!["conv:1".to_string()], 15, 30, 10)
+            .router_context("dm:owner", vec!["conv:1".to_string()], 20, 30, 10, &[])
             .await
             .unwrap();
         assert_eq!(contexts.len(), 1);
         assert_eq!(contexts[0].conversation_id, "conv:1");
+        // "你好" was answered at 10, so only what came after that is news.
         assert_eq!(
             contexts[0]
                 .turns
                 .iter()
                 .map(|turn| (turn.role, turn.text.as_str(), turn.at))
                 .collect::<Vec<_>>(),
-            vec![
-                (ContextRole::User, "你好", 5),
-                (ContextRole::Assistant, "你好呀", 10),
-            ]
+            vec![(ContextRole::User, "刚才的问题", 15)]
         );
     }
 
@@ -306,7 +473,7 @@ mod tests {
             trigger(&db, &id, "conv:1", &format!("消息 {i}"), i).await;
         }
         let contexts = db
-            .router_context("dm:owner", vec!["conv:1".to_string()], 100, 100, 3)
+            .router_context("dm:owner", vec!["conv:1".to_string()], 100, 100, 3, &[])
             .await
             .unwrap();
         let texts: Vec<&str> = contexts[0]
@@ -370,7 +537,7 @@ mod tests {
         conversation(&db, "conv:1", "1").await;
         trigger(&db, "t1", "conv:1", "你好", 5).await;
         let contexts = db
-            .router_context("dm:other", vec!["conv:1".to_string()], 10, 10, 10)
+            .router_context("dm:other", vec!["conv:1".to_string()], 10, 10, 10, &[])
             .await
             .unwrap();
         assert!(contexts.is_empty());
