@@ -6,10 +6,11 @@ use serde::Deserialize;
 #[serde(rename_all = "snake_case")]
 pub enum RouterContextMode {
     /// Push the scope's boards, memory and observable into every batch.
-    #[default]
     Push,
     /// Push only the events and a count of what else exists; the Router reads
-    /// the rest through its read tools when it needs them.
+    /// the rest through its read tools when it needs them. This is the default:
+    /// a batch stays around 1.5k characters instead of 3.1k.
+    #[default]
     Pull,
 }
 
@@ -326,10 +327,10 @@ mod tests {
 
     #[test]
     fn the_router_context_mode_is_configured_by_name() {
-        let config: TicketConfig = toml::from_str("router_context_mode = \"pull\"").unwrap();
-        assert_eq!(config.router_context_mode, RouterContextMode::Pull);
-        let config: TicketConfig = toml::from_str("").unwrap();
+        let config: TicketConfig = toml::from_str("router_context_mode = \"push\"").unwrap();
         assert_eq!(config.router_context_mode, RouterContextMode::Push);
+        let config: TicketConfig = toml::from_str("").unwrap();
+        assert_eq!(config.router_context_mode, RouterContextMode::Pull);
     }
 
     #[test]

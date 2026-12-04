@@ -105,7 +105,7 @@ impl Args {
             events: Vec::new(),
             reports: Vec::new(),
             now: None,
-            mode: RouterContextMode::Push,
+            mode: RouterContextMode::default(),
         };
         let mut args = args.peekable();
         while let Some(arg) = args.next() {
