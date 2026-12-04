@@ -5,7 +5,7 @@
 //! name ids that appear here; coverage is checked again before any decision is
 //! applied.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ticket::{
     AmbientThread, ConversationContext, EventRelations, Question, QuestionSource, RouterBatch,
@@ -72,78 +72,149 @@ fn short_title(title: &str) -> String {
     out
 }
 
-fn render_event_relations(out: &mut String, relations: &EventRelations) {
-    if !relations.related.is_empty() {
-        out.push_str("  related_tickets: ");
-        out.push_str(&relations.related.len().to_string());
-        out.push('\n');
-        for brief in relations.related.iter().take(3) {
-            out.push_str("    - ");
-            out.push_str(&brief.id);
-            out.push_str(" [");
-            out.push_str(&brief.state);
-            out.push(']');
+fn render_event_relations(
+    out: &mut String,
+    relations: &EventRelations,
+    seen: &mut HashSet<String>,
+) {
+    let related: Vec<String> = relations
+        .related
+        .iter()
+        .take(3)
+        .map(|brief| {
+            let mut line = format!("{} [{}]", brief.id, brief.state);
             if let Some(assignment) = &brief.assignment {
-                out.push_str(" assignment=");
-                out.push_str(assignment);
+                line.push_str(" assignment=");
+                line.push_str(assignment);
             }
             if let Some(report) = &brief.last_report {
-                out.push_str(" report=");
-                out.push_str(report);
+                line.push_str(" report=");
+                line.push_str(report);
             }
-            out.push_str(" title=\"");
-            out.push_str(&short_title(&brief.title));
-            out.push_str("\"\n");
-        }
+            line.push_str(" title=\"");
+            line.push_str(&short_title(&brief.title));
+            line.push('"');
+            line
+        })
+        .collect();
+    render_relation_section(
+        out,
+        seen,
+        "related_tickets",
+        relations.related.len(),
+        related,
+    );
+
+    let referenced: Vec<String> = relations
+        .referenced
+        .iter()
+        .take(3)
+        .map(|brief| {
+            format!(
+                "{} [{}] title=\"{}\"",
+                brief.id,
+                brief.state,
+                short_title(&brief.title)
+            )
+        })
+        .collect();
+    render_relation_section(
+        out,
+        seen,
+        "referenced_tickets",
+        relations.referenced.len(),
+        referenced,
+    );
+
+    let delivered: Vec<String> = relations
+        .delivered_to
+        .iter()
+        .take(3)
+        .map(|delivered| {
+            format!(
+                "{} title=\"{}\" delivered={} read={}",
+                delivered.ticket_id,
+                short_title(&delivered.title),
+                if delivered.delivered_at.is_some() {
+                    "yes"
+                } else {
+                    "no"
+                },
+                if delivered.read_at.is_some() {
+                    "yes"
+                } else {
+                    "no"
+                }
+            )
+        })
+        .collect();
+    render_relation_section(
+        out,
+        seen,
+        "delivered_to",
+        relations.delivered_to.len(),
+        delivered,
+    );
+
+    let handed: Vec<String> = relations
+        .handed_back
+        .iter()
+        .take(3)
+        .map(|handed| {
+            format!(
+                "{} [{}] title=\"{}\"",
+                handed.ticket_id,
+                handed.state,
+                short_title(&handed.title)
+            )
+        })
+        .collect();
+    render_relation_section(
+        out,
+        seen,
+        "handed_back",
+        relations.handed_back.len(),
+        handed,
+    );
+}
+
+/// Write one relation section, skipping lines this batch already printed.
+///
+/// Ten messages from one conversation used to repeat the same two Tickets and
+/// the same hand-back list ten times. That information belongs to the
+/// conversation, not to each message, so the second mention says so instead of
+/// spending the prompt again.
+fn render_relation_section(
+    out: &mut String,
+    seen: &mut HashSet<String>,
+    header: &str,
+    total: usize,
+    lines: Vec<String>,
+) {
+    if total == 0 {
+        return;
     }
-    if !relations.referenced.is_empty() {
-        out.push_str("  referenced_tickets: ");
-        out.push_str(&relations.referenced.len().to_string());
+    let fresh: Vec<&String> = lines.iter().filter(|line| !seen.contains(*line)).collect();
+    out.push_str("  ");
+    out.push_str(header);
+    out.push_str(": ");
+    out.push_str(&total.to_string());
+    if fresh.is_empty() {
+        out.push_str(" (already listed above)");
         out.push('\n');
-        for brief in relations.referenced.iter().take(3) {
-            out.push_str("    - ");
-            out.push_str(&brief.id);
-            out.push_str(" [");
-            out.push_str(&brief.state);
-            out.push_str("] title=\"");
-            out.push_str(&short_title(&brief.title));
-            out.push_str("\"\n");
-        }
+        return;
     }
-    if !relations.delivered_to.is_empty() {
-        out.push_str("  delivered_to: ");
-        out.push_str(&relations.delivered_to.len().to_string());
-        out.push('\n');
-        for delivered in relations.delivered_to.iter().take(3) {
-            out.push_str("    - ");
-            out.push_str(&delivered.ticket_id);
-            out.push_str(" title=\"");
-            out.push_str(&short_title(&delivered.title));
-            out.push_str(if delivered.delivered_at.is_some() {
-                "\" delivered=yes"
-            } else {
-                "\" delivered=no"
-            });
-            out.push_str(if delivered.read_at.is_some() {
-                " read=yes\n"
-            } else {
-                " read=no\n"
-            });
-        }
+    if fresh.len() < lines.len() {
+        out.push_str(" (");
+        out.push_str(&(lines.len() - fresh.len()).to_string());
+        out.push_str(" already listed above)");
     }
-    if !relations.handed_back.is_empty() {
-        out.push_str("  handed_back: ");
-        out.push_str(&relations.handed_back.len().to_string());
+    out.push('\n');
+    for line in fresh {
+        out.push_str("    - ");
+        out.push_str(line);
         out.push('\n');
-        for handed in relations.handed_back.iter().take(3) {
-            out.push_str("    - ");
-            out.push_str(&handed.ticket_id);
-            out.push_str(" [");
-            out.push_str(&handed.state);
-            out.push_str("] title=\"");
-            out.push_str(&short_title(&handed.title));
-            out.push_str("\"\n");
-        }
+        seen.insert(line.clone());
     }
 }
 
@@ -260,16 +331,33 @@ pub fn render_router_batch_with_scope(
     out.push_str("\n[events]\n");
     if batch.events.is_empty() {
         out.push_str("(none)\n");
+    } else {
+        let conversations: std::collections::BTreeSet<&str> = batch
+            .events
+            .iter()
+            .map(|event| event.conversation_id.as_str())
+            .collect();
+        out.push_str(&format!(
+            "{} event{} / {} conversation{}\n",
+            batch.events.len(),
+            if batch.events.len() == 1 { "" } else { "s" },
+            conversations.len(),
+            if conversations.len() == 1 { "" } else { "s" },
+        ));
     }
+    let mut seen_relations: HashSet<String> = HashSet::new();
+    let mut current_conversation: Option<&str> = None;
     for event in &batch.events {
-        out.push_str("- event_id: ");
+        if current_conversation != Some(event.conversation_id.as_str()) {
+            current_conversation = Some(event.conversation_id.as_str());
+            out.push_str("- conversation_id: ");
+            out.push_str(&event.conversation_id);
+            out.push_str("  source: ");
+            out.push_str(&event.source);
+            out.push('\n');
+        }
+        out.push_str("  event_id: ");
         out.push_str(&event.id);
-        out.push('\n');
-        out.push_str("  conversation_id: ");
-        out.push_str(&event.conversation_id);
-        out.push('\n');
-        out.push_str("  source: ");
-        out.push_str(&event.source);
         out.push_str("  kind: ");
         out.push_str(event.kind.as_str());
         out.push_str("  human: ");
@@ -329,7 +417,7 @@ pub fn render_router_batch_with_scope(
         out.push_str(event_next_action(event));
         out.push('\n');
         if let Some(relations) = cards.get(&event.id) {
-            render_event_relations(&mut out, relations);
+            render_event_relations(&mut out, relations, &mut seen_relations);
         }
         out.push_str("  text: ");
         out.push_str(&quote(&compact_media(

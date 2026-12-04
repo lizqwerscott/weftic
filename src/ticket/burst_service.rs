@@ -101,7 +101,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_sealed_burst_becomes_one_trigger() {
+    async fn one_sealed_burst_becomes_one_trigger_per_message() {
         let db = Database::in_memory().await.unwrap();
         let first = event("one");
         let second = event("two");
@@ -131,18 +131,38 @@ mod tests {
         let service = BurstService::new(Arc::new(db.clone()), settings, 250, 20);
         assert_eq!(service.run_once_at(1_002).await.unwrap(), 1);
 
-        let trigger = db
+        let first_trigger = db
             .load_trigger(&format!("trig:{}", first_id.0))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(trigger.text.as_deref(), Some("one\ntwo"));
-        assert!(trigger.addressed);
-        assert_eq!(
-            trigger.meta["event_ids"],
-            serde_json::json!([first_id.0, second_id.0])
+        assert_eq!(first_trigger.text.as_deref(), Some("one"));
+        assert!(first_trigger.addressed);
+        assert!(
+            first_trigger.meta.get("burst_size").is_none(),
+            "a window member is a message of its own, not a merged block"
         );
-        assert_eq!(trigger.meta["burst_id"], serde_json::json!(burst));
+
+        let second_trigger = db
+            .load_trigger(&format!("trig:{}", second_id.0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_trigger.text.as_deref(), Some("two"));
+        assert!(!second_trigger.addressed);
+
+        assert_eq!(
+            db.pending_router_batch("chat:-100", 10)
+                .await
+                .unwrap()
+                .event_ids(),
+            vec![
+                format!("trig:{}", first_id.0),
+                format!("trig:{}", second_id.0)
+            ],
+            "the whole window reaches the Router as one batch"
+        );
+
         let stored = db.load_burst(&burst).await.unwrap().unwrap();
         assert!(stored.flushed_at.is_some());
     }

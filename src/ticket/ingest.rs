@@ -145,11 +145,14 @@ impl Database {
         Ok(Some(outcome))
     }
 
-    /// Flush one sealed burst into a single Trigger and route it once.
+    /// Flush one sealed burst.
     ///
-    /// The burst is a transport grouping: the Trigger it produces is the normal
-    /// unit the rest of the runtime sees. All message refs are written in the
-    /// same transaction so a later reply can resolve any member of the burst.
+    /// A burst is a timing window, not a message: every event it holds becomes
+    /// its own Trigger with its own reply anchor. Routing per member keeps the
+    /// Fast Path useful for a reply that belongs to a Thread while the rest of
+    /// the window goes to the Router, and the Router sees the boundaries the
+    /// chat had instead of one joined block. The window only decides when the
+    /// group is handed over.
     pub async fn record_ingested_burst(&self, burst_id: &str, now: i64) -> Result<()> {
         let Some(burst) = self.load_burst(burst_id).await? else {
             return Ok(());
@@ -158,149 +161,21 @@ impl Database {
             return Ok(());
         }
         let events = self.burst_events(burst_id).await?;
-        if events.is_empty() {
-            self.mark_burst_flushed(burst_id, now).await?;
-            return Ok(());
-        }
-
-        let mut loaded = Vec::new();
         for row in &events {
-            if let Some(stored) = self.get_event(row.event_id).await? {
-                loaded.push((stored.event, row.clone()));
-            }
-        }
-        if loaded.is_empty() {
-            self.mark_burst_flushed(burst_id, now).await?;
-            return Ok(());
-        }
-
-        let (first_event, first_row) = &loaded[0];
-        let EventOrigin::Platform(first_platform) = &first_event.origin else {
-            self.mark_burst_flushed(burst_id, now).await?;
-            return Ok(());
-        };
-        let mut conversation = conversation_for(first_platform, &burst.scope)?;
-        if let Some(existing) = self
-            .find_conversation(
-                &conversation.source,
-                &conversation.account,
-                &conversation.external_id,
-            )
-            .await?
-        {
-            conversation = existing;
-        }
-
-        let mut resolved_threads = Vec::new();
-        let mut references = Vec::new();
-        let mut texts = Vec::new();
-        let mut message_ids = Vec::new();
-        let mut platform_refs = Vec::new();
-        let mut event_ids = Vec::new();
-        let mut any_addressed = false;
-        let last_at = loaded
-            .last()
-            .map(|(_, row)| row.at)
-            .unwrap_or(burst.last_at);
-
-        for (event, row) in &loaded {
-            let EventOrigin::Platform(platform) = &event.origin else {
+            let Some(stored) = self.get_event(row.event_id).await? else {
                 continue;
             };
-            let temporary = trigger_for(
-                platform,
+            if !matches!(stored.event.origin, EventOrigin::Platform(_)) {
+                continue;
+            }
+            self.record_ingested_event(
+                &stored.event,
                 row.event_id,
-                &conversation.id,
-                &conversation.scope,
+                &burst.scope,
                 row.addressed,
                 true,
-            )?;
-            let resolution = self.resolve_thread(&temporary).await?;
-            resolved_threads.push(resolution.thread_id().map(str::to_string));
-            let reference =
-                message_ref_for(platform, row.event_id, &conversation.id)?.map(|reference| {
-                    match resolution.thread_id() {
-                        Some(thread_id) => reference.in_thread(thread_id),
-                        None => reference,
-                    }
-                });
-            references.push(reference);
-            texts.push(crate::projection::event_text(event));
-            message_ids.push(platform.message_id.clone());
-            platform_refs.push(platform.platform_ref.clone());
-            event_ids.push(row.event_id.0);
-            any_addressed |= row.addressed;
-        }
-
-        let common_thread = match resolved_threads.first() {
-            Some(Some(thread))
-                if resolved_threads
-                    .iter()
-                    .all(|item| item.as_deref() == Some(thread.as_str())) =>
-            {
-                Some(thread.clone())
-            }
-            _ => None,
-        };
-
-        let mut trigger = trigger_for(
-            first_platform,
-            first_row.event_id,
-            &conversation.id,
-            &conversation.scope,
-            any_addressed,
-            true,
-        )?;
-        trigger.at = last_at;
-        trigger.text = Some(texts.join("\n")).filter(|text| !text.is_empty());
-        trigger.meta = json!({
-            "event_id": event_ids.first().copied(),
-            "event_ids": event_ids,
-            "burst_id": burst.id,
-            "message_ids": message_ids,
-            "platform_refs": platform_refs,
-            "channel": first_platform.target.channel().to_string(),
-            "chat_type": first_platform.target.chat_type().to_string(),
-            "burst_span_ms": last_at.saturating_sub(first_row.at),
-            "burst_size": loaded.len(),
-        });
-        if let Some(thread_id) = &common_thread {
-            trigger.resolve_to(thread_id)?;
-        } else {
-            // A burst is Fast-Path eligible only when every member resolves to
-            // the same Thread. Leaving the first event's reply/quote on the
-            // aggregate would let route_trigger resolve the whole burst from
-            // that one anchor, so drop them and let the Router decide.
-            trigger.reply_to = None;
-            trigger.quote_of = None;
-            trigger.source_thread_id = None;
-        }
-
-        let refs: Vec<MessageRef> = references.into_iter().flatten().collect();
-        self.save_ingested_with_refs(&conversation, &trigger, &refs)
+            )
             .await?;
-        if let Err(error) = self.expedite_outbound(&conversation.id, trigger.at).await {
-            warn!(
-                target: "ticket_ingest",
-                "could not expedite queued deliveries for {} after burst {}: {error:#}",
-                conversation.id,
-                burst.id
-            );
-        }
-
-        let outcome = self.route_trigger(&trigger.id, trigger.at).await?;
-        if let Some(thread_id) = outcome.thread_id.as_deref() {
-            for reference in &refs {
-                if reference.thread_id.is_none() {
-                    let reference = reference.clone().in_thread(thread_id);
-                    self.save_message_ref(&reference).await?;
-                }
-            }
-        }
-        if matches!(outcome.path, RoutePath::SlowPath(_)) {
-            self.enqueue_router_event(&conversation.scope, &trigger.id, trigger.at)
-                .await?;
-            crate::ticket::wake::wake_router();
         }
         self.mark_burst_flushed(burst_id, now).await?;
         Ok(())
@@ -1040,7 +915,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_burst_without_one_common_thread_goes_to_the_router() {
+    async fn a_burst_routes_every_message_on_its_own() {
         use crate::database::events::AppendOutcome;
 
         let db = Database::in_memory().await.unwrap();
@@ -1082,26 +957,46 @@ mod tests {
 
         db.record_ingested_burst(&burst, 1_002).await.unwrap();
 
-        let trigger = db
+        let reply_trigger = db
             .load_trigger(&format!("trig:{}", reply_id.0))
             .await
             .unwrap()
             .unwrap();
-        assert!(trigger.thread_id.is_none());
-        assert!(trigger.reply_to.is_none());
-        assert!(trigger.quote_of.is_none());
-        assert!(trigger.source_thread_id.is_none());
-        assert_eq!(trigger.meta["burst_size"], 2);
+        assert_eq!(reply_trigger.text.as_deref(), Some("which workflow?"));
         assert_eq!(
-            trigger.meta["burst_span_ms"], 1,
-            "the span is measured on the burst rows, not on the event time"
+            reply_trigger.thread_id.as_deref(),
+            Some("thread:test"),
+            "each message keeps the anchor it was written against"
         );
+        assert_eq!(reply_trigger.reply_to.as_deref(), Some("42"));
+
+        let plain_trigger = db
+            .load_trigger(&format!("trig:{}", plain_id.0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(plain_trigger.text.as_deref(), Some("also this"));
+        assert!(plain_trigger.thread_id.is_none());
+        assert!(plain_trigger.reply_to.is_none());
+        assert!(
+            plain_trigger.meta.get("burst_size").is_none(),
+            "a window member is not a merged block"
+        );
+
+        let mut pending = db
+            .pending_router_batch("chat:-100", 10)
+            .await
+            .unwrap()
+            .event_ids();
+        pending.sort();
+        let mut expected = vec![
+            format!("trig:{}", reply_id.0),
+            format!("trig:{}", plain_id.0),
+        ];
+        expected.sort();
         assert_eq!(
-            db.pending_router_batch("chat:-100", 10)
-                .await
-                .unwrap()
-                .event_ids(),
-            vec![format!("trig:{}", reply_id.0)]
+            pending, expected,
+            "one window still reaches the Router as one batch"
         );
     }
 }
