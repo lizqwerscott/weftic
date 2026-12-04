@@ -135,6 +135,15 @@ worker_template = "worker_task"
 # expose (for example a QQ bot or a Chinese character name).
 bot_names = []
 
+# What a Router batch carries besides its events.
+#   push (default) - the boards: [memory], [people], [observable],
+#                    [ambient threads], open/ended tickets and questions.
+#   pull           - a five-line [state] count; the Router reads tickets,
+#                    threads, messages and folded memory itself through
+#                    read_resource / read_thread / memory_recall.
+# Pull keeps a batch small but relies on the model reading before deciding.
+router_context_mode = "push"
+
 [ticket.burst]
 # A short run of messages from one sender in one conversation/topic is held
 # briefly and routed as one input. This is transport grouping, not routing.
