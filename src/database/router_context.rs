@@ -172,14 +172,17 @@ impl Database {
                 }
                 {
                     // An acknowledgement is never a message decision, so the
-                    // transcript is the only other place it appears.
+                    // transcript is the only other place it appears. The
+                    // boundary is inclusive: the previous batch wrote its ack
+                    // and its decision row in the same second, and the ack is
+                    // the half that does not survive a transcript trim.
                     let mut stmt = conn.prepare(
                         "SELECT text, COALESCE(sent_at, created_at)
                            FROM router_acks
                           WHERE conversation_id = ?1
                             AND status = 'sent'
                             AND COALESCE(sent_at, created_at) <= ?2
-                            AND COALESCE(sent_at, created_at) > ?3
+                            AND COALESCE(sent_at, created_at) >= ?3
                           ORDER BY COALESCE(sent_at, created_at) DESC, id DESC
                           LIMIT ?4",
                     )?;
@@ -420,7 +423,9 @@ mod tests {
         .await
         .unwrap();
         let pending = db.pending_acks(10).await.unwrap();
-        db.mark_ack_sent(&pending[0].id, "msg:1", 13).await.unwrap();
+        // The previous batch wrote its decision and its ack in the same
+        // second; the ack is the half the transcript does not keep.
+        db.mark_ack_sent(&pending[0].id, "msg:1", 10).await.unwrap();
 
         let contexts = db
             .router_context("dm:owner", vec!["conv:1".to_string()], 20, 20, 10, &[])
@@ -432,7 +437,7 @@ mod tests {
                 .iter()
                 .map(|turn| (turn.role, turn.text.as_str(), turn.at))
                 .collect::<Vec<_>>(),
-            vec![(ContextRole::Assistant, "收到，我看下", 13)]
+            vec![(ContextRole::Assistant, "收到，我看下", 10)]
         );
     }
 
