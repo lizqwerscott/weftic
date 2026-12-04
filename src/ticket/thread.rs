@@ -56,6 +56,18 @@ pub struct AmbientThread {
     pub last_text: Option<String>,
 }
 
+/// One Thread in a scope, watched or not, for the Router's id listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeThread {
+    pub id: String,
+    pub conversation_id: String,
+    pub messages: i64,
+    pub last_at: Option<i64>,
+    pub last_text: Option<String>,
+    /// The Ticket that watches this line as a member, if any.
+    pub ticket_id: Option<String>,
+}
+
 impl Thread {
     /// A Thread rooted at one Trigger; identity is the root, not the message.
     pub fn reply_chain(

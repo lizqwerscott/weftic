@@ -263,7 +263,6 @@ pub struct ReadArgs {
 }
 
 const LIST_KINDS: &[&str] = &["tickets", "threads", "questions"];
-const THREAD_LIST_WINDOW_MS: i64 = 3 * 24 * 60 * 60 * 1000;
 
 impl Tool for ReadTool {
     type Args = ReadArgs;
@@ -426,34 +425,36 @@ async fn list_tickets(db: &crate::database::Database, scope: &str, limit: usize)
 }
 
 async fn list_threads(db: &crate::database::Database, scope: &str, limit: usize) -> Result<String> {
-    let conversations = db.conversations_for_scope(scope).await?;
-    let since = crate::event::Timestamp::now().as_millis() - THREAD_LIST_WINDOW_MS;
-    let mut out = format!("conversations: {}\n", conversations.len());
-    if conversations.is_empty() {
+    let threads = db.threads_for_scope(scope, limit).await?;
+    let mut out = format!("threads: {}\n", threads.len());
+    if threads.is_empty() {
         out.push_str("(none)\n");
     }
-    for conversation in &conversations {
-        let threads = db.ambient_threads(&conversation.id, since, limit).await?;
+    let mut conversation = String::new();
+    for thread in &threads {
+        if thread.conversation_id != conversation {
+            conversation.clone_from(&thread.conversation_id);
+            out.push_str(&format!("- conversation: {conversation}\n"));
+        }
         out.push_str(&format!(
-            "- conversation: {}  threads in the last 3 days: {}\n",
-            conversation.id,
-            threads.len()
+            "  - {}  messages: {}  last_at: {}",
+            thread.id,
+            thread.messages,
+            thread
+                .last_at
+                .map(|at| at.to_string())
+                .unwrap_or_else(|| "—".to_string())
         ));
-        if threads.is_empty() {
-            out.push_str("  (none)\n");
+        match &thread.ticket_id {
+            Some(ticket) => out.push_str(&format!("  watched_by: {ticket}")),
+            None => out.push_str("  unwatched"),
         }
-        for thread in threads {
-            out.push_str(&format!(
-                "  - {}  messages: {}  last_at: {}",
-                thread.id, thread.messages, thread.last_at
-            ));
-            if let Some(text) = &thread.last_text {
-                out.push_str(&format!("  last: \"{}\"", truncate(text, 80)));
-            }
-            out.push('\n');
+        if let Some(text) = &thread.last_text {
+            out.push_str(&format!("  last: \"{}\"", truncate(text, 80)));
         }
+        out.push('\n');
     }
-    out.push_str("(read_resource(kind=\"thread\", id=…) returns one Thread's messages.)\n");
+    out.push_str("(read_resource(kind=\"thread\", id=…) returns one Thread's messages; read_resource(kind=\"ticket\", id=…) returns a Ticket.)\n");
     Ok(out)
 }
 
@@ -962,6 +963,22 @@ mod handler_tests {
             "{out}"
         );
         assert!(out.contains("member_threads: th-1"), "{out}");
+
+        let threads = ReadTool
+            .call(
+                ReadArgs {
+                    kind: "threads".to_string(),
+                    id: None,
+                    cursor: None,
+                    limit: None,
+                },
+                context(db.clone(), "chat:1"),
+            )
+            .await
+            .unwrap();
+        assert!(threads.contains("threads: 1"), "{threads}");
+        assert!(threads.contains("- th-1  messages: 0"), "{threads}");
+        assert!(threads.contains("watched_by: t1"), "{threads}");
 
         let empty = ReadTool
             .call(

@@ -349,6 +349,51 @@ impl Database {
         .await
     }
 
+    /// Every Thread in one scope, watched or not, ordered by how recently it
+    /// carried a message. Used by the Router's id listing: a watched line names
+    /// the Ticket that reads it, so the model can tell a Ticket line from
+    /// chatter it may attach to.
+    pub async fn threads_for_scope(
+        &self,
+        scope: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::ticket::ScopeThread>> {
+        let scope = scope.to_string();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT t.id, t.conversation_id,
+                        (SELECT COUNT(*) FROM triggers tr WHERE tr.thread_id = t.id),
+                        (SELECT MAX(tr.at) FROM triggers tr WHERE tr.thread_id = t.id),
+                        (SELECT tr.text FROM triggers tr
+                          WHERE tr.thread_id = t.id AND tr.text IS NOT NULL
+                            AND trim(tr.text) <> ''
+                            AND ltrim(tr.text, char(10) || char(13) || char(9) || ' ')
+                                NOT LIKE '[media:%'
+                          ORDER BY tr.at DESC LIMIT 1),
+                        (SELECT s.ticket_id FROM subscriptions s
+                          WHERE s.thread_id = t.id AND s.mode = 'member'
+                          ORDER BY s.ticket_id LIMIT 1)
+                   FROM threads t
+                   JOIN conversations c ON c.id = t.conversation_id
+                  WHERE c.scope = ?1
+                  ORDER BY 4 DESC
+                  LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![scope, limit as i64], |row| {
+                Ok(crate::ticket::ScopeThread {
+                    id: row.get(0)?,
+                    conversation_id: row.get(1)?,
+                    messages: row.get(2)?,
+                    last_at: row.get(3)?,
+                    last_text: row.get(4)?,
+                    ticket_id: row.get(5)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
     pub async fn load_thread(&self, id: &str) -> Result<Option<Thread>> {
         let id = id.to_string();
         self.read(move |conn| load_thread(conn, &id)).await
