@@ -1,19 +1,6 @@
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
-/// What one Router batch carries besides its events.
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RouterContextMode {
-    /// Push the scope's boards, memory and observable into every batch.
-    Push,
-    /// Push only the events and a count of what else exists; the Router reads
-    /// the rest through its read tools when it needs them. This is the default:
-    /// a batch stays around 1.5k characters instead of 3.1k.
-    #[default]
-    Pull,
-}
-
 /// The Ticket runtime: platform events become Conversations and Triggers, the
 /// Router consumes slow-path batches, and Workers execute Assignments. This is
 /// the only runtime; there is no legacy switch.
@@ -34,12 +21,6 @@ pub struct TicketConfig {
     /// Upper bound on one Router batch.
     #[serde(default = "default_batch_limit")]
     pub batch_limit: usize,
-    /// push renders the scope's background into every Router batch; pull
-    /// renders only the events and a few counts and leaves the rest to the
-    /// Router's read tools. push is the default because it is what the live
-    /// runtime has always sent.
-    #[serde(default)]
-    pub router_context_mode: RouterContextMode,
     /// Prompt template under prompts/ for task workers.
     #[serde(default = "default_worker_template")]
     pub worker_template: String,
@@ -185,7 +166,6 @@ impl Default for TicketConfig {
             worker_interval_secs: one_second(),
             worker_turn_timeout_secs: default_worker_turn_timeout_secs(),
             batch_limit: default_batch_limit(),
-            router_context_mode: RouterContextMode::default(),
             worker_template: default_worker_template(),
             bot_names: Vec::new(),
             burst: TicketBurstConfig::default(),
@@ -308,7 +288,7 @@ impl TicketCronConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{RouterContextMode, TicketBurstConfig, TicketConfig, TicketCronConfig};
+    use super::{TicketBurstConfig, TicketConfig, TicketCronConfig};
 
     #[test]
     fn ticket_runtime_is_on_without_a_flag() {
@@ -323,14 +303,6 @@ mod tests {
         assert_eq!(config.burst.media_settle_ms, 15_000);
         assert!(config.cron.enabled);
         config.validate().unwrap();
-    }
-
-    #[test]
-    fn the_router_context_mode_is_configured_by_name() {
-        let config: TicketConfig = toml::from_str("router_context_mode = \"push\"").unwrap();
-        assert_eq!(config.router_context_mode, RouterContextMode::Push);
-        let config: TicketConfig = toml::from_str("").unwrap();
-        assert_eq!(config.router_context_mode, RouterContextMode::Pull);
     }
 
     #[test]

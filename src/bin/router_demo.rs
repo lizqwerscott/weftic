@@ -1,13 +1,14 @@
-//! Render the exact Router prompt for one batch, using a real database.
+//! Render the exact Router header for one batch, using a real database.
 //!
 //! The Router service builds its prompt through `ticket::Assembler`; this
 //! binary drives the same assembler with a batch picked on the command line, so
 //! a chat situation can be inspected without waiting for the model to run.
+//! Only the header is printed: each event and report of the batch reaches the
+//! model as its own message, so the cards are not part of the prompt.
 //!
 //! ```text
 //! cargo run --bin router_demo -- --events trig:123
 //! cargo run --bin router_demo -- --events trig:19 --db target/demo/weftic.db
-//! cargo run --bin router_demo -- --events trig:19 --mode pull
 //! ```
 //!
 //! The prompt goes to stdout; a one-line summary goes to stderr, so
@@ -16,8 +17,6 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use weftic::config::memory::MemoryConfig;
-use weftic::config::ticket::RouterContextMode;
 use weftic::database::Database;
 use weftic::event::Timestamp;
 use weftic::ticket::{Assembler, RouterBatch};
@@ -67,21 +66,14 @@ async fn main() -> Result<()> {
         reports,
     };
     let now = args.now.unwrap_or_else(|| Timestamp::now().as_millis());
-    let memory = MemoryConfig::default();
-
-    let prompt = Assembler::new(&database, &memory)
-        .with_mode(args.mode)
+    let prompt = Assembler::new(&database)
         .prompt(&scope, &batch, now)
         .await?;
 
     eprintln!(
-        "scope {scope} | {} event(s), {} report(s) | now {now} | {} | {} chars",
+        "scope {scope} | {} event(s), {} report(s) | now {now} | {} chars",
         batch.events.len(),
         batch.reports.len(),
-        match args.mode {
-            RouterContextMode::Push => "push",
-            RouterContextMode::Pull => "pull",
-        },
         prompt.chars().count()
     );
     print!("{prompt}");
@@ -94,7 +86,6 @@ struct Args {
     events: Vec<String>,
     reports: Vec<String>,
     now: Option<i64>,
-    mode: RouterContextMode,
 }
 
 impl Args {
@@ -105,7 +96,6 @@ impl Args {
             events: Vec::new(),
             reports: Vec::new(),
             now: None,
-            mode: RouterContextMode::default(),
         };
         let mut args = args.peekable();
         while let Some(arg) = args.next() {
@@ -115,20 +105,12 @@ impl Args {
                 "--scope" => parsed.scope = Some(value()?),
                 "--events" => parsed.events = split_ids(&value()?),
                 "--reports" => parsed.reports = split_ids(&value()?),
-                "--mode" => {
-                    let raw = value()?;
-                    parsed.mode = match raw.as_str() {
-                        "push" => RouterContextMode::Push,
-                        "pull" => RouterContextMode::Pull,
-                        other => bail!("unknown --mode {other} (push or pull)"),
-                    };
-                }
                 "--now" => {
                     let raw = value()?;
                     parsed.now = Some(raw.parse().with_context(|| format!("bad --now {raw}"))?);
                 }
                 other => bail!(
-                    "unknown argument {other}\n\nusage: router_demo --events trig:1,trig:2 [--db path] [--scope scope] [--reports rep:1] [--now ms] [--mode push|pull]"
+                    "unknown argument {other}\n\nusage: router_demo --events trig:1,trig:2 [--db path] [--scope scope] [--reports rep:1] [--now ms]"
                 ),
             }
         }

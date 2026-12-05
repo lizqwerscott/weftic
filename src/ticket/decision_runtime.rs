@@ -20,6 +20,7 @@ use crate::database::route_decisions::RouteDecisionWrite;
 use crate::database::router_acks::AckDraft;
 use crate::ticket::ingest::message_ref_ids;
 use crate::ticket::outbox::{FailureKind, failure_kind};
+use crate::ticket::router_service::ticket_router_session_key;
 use crate::ticket::{
     AttachRequest, DecisionSet, DispatchRequest, DispatchThread, Mandate, MandateIntent,
     MandateStrength, Question, RouterAction, RouterBatch, RouterDecision, RouterOutbound, Thread,
@@ -125,6 +126,33 @@ pub async fn apply_decision(
             "could not flush an acknowledgement after {}: {flush_error:#}",
             decision.action.as_str()
         );
+    }
+    // A card is only a preview of the row it names. Once the row is decided,
+    // drop the card that has not been read yet, so a later turn does not offer
+    // an item that is already settled.
+    if result.is_ok() {
+        let session_key = ticket_router_session_key(&batch.scope);
+        let mut sources: Vec<String> = decision
+            .event_ids
+            .iter()
+            .map(|id| crate::ticket::delivery::event_source(id))
+            .collect();
+        sources.extend(
+            decision
+                .report_ids
+                .iter()
+                .map(|id| crate::ticket::delivery::report_source(id)),
+        );
+        if let Err(clear_error) = database
+            .clear_messages_by_sources(session_key.as_str(), &sources)
+            .await
+        {
+            warn!(
+                target: "ticket_router",
+                "could not drop the delivered cards after {}: {clear_error:#}",
+                decision.action.as_str()
+            );
+        }
     }
     result.map(|_| ())
 }
@@ -302,6 +330,18 @@ async fn answer_question(
                 database
                     .enqueue_router_event(&batch.scope, event_id, now)
                     .await?;
+            }
+            if let Err(error) = crate::ticket::delivery::deliver_event_ids(
+                database,
+                &batch.scope,
+                &question.event_ids,
+            )
+            .await
+            {
+                warn!(
+                    target: "ticket_router",
+                    "could not deliver the router cards for an answered clarification: {error:#}"
+                );
             }
             crate::ticket::wake::wake_router();
         }

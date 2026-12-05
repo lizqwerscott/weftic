@@ -40,6 +40,45 @@ impl Database {
         addressed: bool,
         route: bool,
     ) -> Result<Option<RouteOutcome>> {
+        let Some((at, outcome)) = self
+            .stage_ingested_event(event, event_id, scope, addressed, route)
+            .await?
+        else {
+            return Ok(None);
+        };
+        // Fast Path could not settle this trigger; make it durable for the
+        // Router instead of relying on the in-memory call site to retry.
+        if matches!(outcome.path, RoutePath::SlowPath(_)) {
+            let id = trigger_id(event_id);
+            self.enqueue_router_event(scope, &id, at).await?;
+            // Best effort: a card that fails to queue is re-rendered when the
+            // Router claims the item, so ingest never fails over a message.
+            if let Err(error) = crate::ticket::delivery::deliver_event_id(self, scope, &id).await {
+                warn!(
+                    target: "ticket_ingest",
+                    "could not deliver the router card for event {id}: {error:#}"
+                );
+            }
+            crate::ticket::wake::wake_router();
+        }
+        Ok(Some(outcome))
+    }
+
+    /// Stage one event's model rows without handing it to the Router.
+    ///
+    /// Returns the Trigger time and the routing outcome when the event reached
+    /// the Fast Path. Burst flush stages every member of the window first, then
+    /// enqueues the whole window with [`Self::enqueue_router_events`] and wakes
+    /// the Router once; single-event callers use [`Self::record_ingested_event`],
+    /// which keeps the old enqueue-and-wake handoff.
+    async fn stage_ingested_event(
+        &self,
+        event: &Event,
+        event_id: EventId,
+        scope: &str,
+        addressed: bool,
+        route: bool,
+    ) -> Result<Option<(i64, RouteOutcome)>> {
         let EventOrigin::Platform(platform) = &event.origin else {
             return Ok(None);
         };
@@ -135,14 +174,7 @@ impl Database {
             let reference = reference.clone().in_thread(thread_id);
             self.save_message_ref(&reference).await?;
         }
-        // Fast Path could not settle this trigger; make it durable for the
-        // Router instead of relying on the in-memory call site to retry.
-        if matches!(outcome.path, RoutePath::SlowPath(_)) {
-            self.enqueue_router_event(&conversation.scope, &trigger.id, trigger.at)
-                .await?;
-            crate::ticket::wake::wake_router();
-        }
-        Ok(Some(outcome))
+        Ok(Some((trigger.at, outcome)))
     }
 
     /// Flush one sealed burst.
@@ -161,6 +193,12 @@ impl Database {
             return Ok(());
         }
         let events = self.burst_events(burst_id).await?;
+        // Stage the whole window before anything becomes visible to a Router
+        // sweep. Enqueueing per member and waking per member let the Router
+        // claim the first member milliseconds after it was queued, so the rest
+        // of the window arrived as a second batch and the Router answered one
+        // message as if it were the entire burst.
+        let mut slow = Vec::new();
         for row in &events {
             let Some(stored) = self.get_event(row.event_id).await? else {
                 continue;
@@ -168,14 +206,36 @@ impl Database {
             if !matches!(stored.event.origin, EventOrigin::Platform(_)) {
                 continue;
             }
-            self.record_ingested_event(
-                &stored.event,
-                row.event_id,
-                &burst.scope,
-                row.addressed,
-                true,
-            )
-            .await?;
+            let Some((at, outcome)) = self
+                .stage_ingested_event(
+                    &stored.event,
+                    row.event_id,
+                    &burst.scope,
+                    row.addressed,
+                    true,
+                )
+                .await?
+            else {
+                continue;
+            };
+            if matches!(outcome.path, RoutePath::SlowPath(_)) {
+                slow.push((trigger_id(row.event_id), at));
+            }
+        }
+        if !slow.is_empty() {
+            self.enqueue_router_events(&burst.scope, &slow).await?;
+            // Stage then deliver the whole window before waking, so the Router
+            // still claims one batch and the cards are already waiting.
+            let ids: Vec<String> = slow.iter().map(|(id, _)| id.clone()).collect();
+            if let Err(error) =
+                crate::ticket::delivery::deliver_event_ids(self, &burst.scope, &ids).await
+            {
+                warn!(
+                    target: "ticket_ingest",
+                    "could not deliver the router cards for burst {burst_id}: {error:#}"
+                );
+            }
+            crate::ticket::wake::wake_router();
         }
         self.mark_burst_flushed(burst_id, now).await?;
         Ok(())
@@ -210,6 +270,10 @@ pub(crate) fn conversation_id_for(platform: &PlatformEvent) -> String {
     let account = utf8_percent_encode(target.account_id(), CONVERSATION_FIELD_ENCODE_SET);
     let external_id = utf8_percent_encode(target.target_id(), CONVERSATION_FIELD_ENCODE_SET);
     format!("conv:{}:{account}:{external_id}", target.channel())
+}
+
+fn trigger_id(event_id: EventId) -> String {
+    format!("trig:{}", event_id.0)
 }
 
 fn conversation_for(platform: &PlatformEvent, scope: &str) -> Result<Conversation> {
@@ -252,7 +316,7 @@ fn trigger_for(
     };
     let at = platform.envelope.date.as_millis();
     let mut draft = TriggerDraft::new(
-        format!("trig:{}", event_id.0),
+        trigger_id(event_id),
         conversation_id,
         scope,
         platform.target.channel().to_string(),
@@ -997,6 +1061,52 @@ mod tests {
         assert_eq!(
             pending, expected,
             "one window still reaches the Router as one batch"
+        );
+    }
+
+    #[tokio::test]
+    async fn staging_a_window_member_keeps_it_off_the_router_queue() {
+        let db = Database::in_memory().await.unwrap();
+
+        let staged = db
+            .stage_ingested_event(
+                &platform_event("hello", "42"),
+                EventId(5),
+                "chat:-100",
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(
+            staged.is_some(),
+            "a routed message stages a Fast Path outcome"
+        );
+        assert_eq!(
+            db.pending_router_batch("chat:-100", 10)
+                .await
+                .unwrap()
+                .event_ids(),
+            Vec::<String>::new(),
+            "staging must not expose half a window to a Router sweep"
+        );
+
+        db.record_ingested_event(
+            &platform_event("second", "43"),
+            EventId(6),
+            "chat:-100",
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.pending_router_batch("chat:-100", 10)
+                .await
+                .unwrap()
+                .event_ids(),
+            vec!["trig:6".to_string()],
+            "the single-event call still hands its trigger to the Router"
         );
     }
 }

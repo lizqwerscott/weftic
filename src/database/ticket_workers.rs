@@ -503,6 +503,44 @@ impl Database {
         .await
     }
 
+    /// Visible Reports in one scope, newest first, for the Router's reports
+    /// list. A silent progress Report stays out: the Router has nothing to
+    /// decide for it. has_more comes from asking for one row too many.
+    pub async fn reports_in_scope(
+        &self,
+        scope: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<Report>, bool)> {
+        let scope = scope.to_string();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT r.id, r.ticket_id, r.assignment_id, r.trigger_id, r.fanout_id,
+                        r.state, r.summary, r.question, r.answers, r.at,
+                        r.relayed_at, r.user_message_id, r.meta
+                   FROM reports r
+                   JOIN tickets t ON t.id = r.ticket_id
+                  WHERE t.scope = ?1
+                    AND (r.state IN ('waiting', 'ready', 'blocked', 'failed', 'dropped')
+                         OR (r.state = 'progress'
+                             AND trim(COALESCE(r.answers, '')) <> ''))
+                  ORDER BY r.at DESC, r.id DESC
+                  LIMIT ?2 OFFSET ?3",
+            )?;
+            let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+            let skip = i64::try_from(offset).unwrap_or(i64::MAX);
+            let rows = stmt.query_map(params![scope, fetch, skip], report_from_row)?;
+            let mut reports = Vec::new();
+            for row in rows {
+                reports.push(report_from_raw(row?)?);
+            }
+            let has_more = reports.len() > limit;
+            reports.truncate(limit);
+            Ok((reports, has_more))
+        })
+        .await
+    }
+
     /// Mark one Report as deliberately not shown to the user.
     ///
     /// `ignore` resolves the queue, but the report still counts as unrelayed

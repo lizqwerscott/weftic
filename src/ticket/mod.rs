@@ -23,6 +23,7 @@ pub mod cron;
 pub mod cron_service;
 pub mod decision;
 pub mod decision_runtime;
+pub mod delivery;
 pub mod dispatch;
 pub mod fanout;
 pub mod ingest;
@@ -55,7 +56,7 @@ pub use attach::AttachRequest;
 pub use batch::RouterBatch;
 pub use burst_service::BurstService;
 pub use cards::{DeliveredTo, EventRelations, HandedBack, TicketBrief};
-pub use context::{ContextRole, ContextTurn, ConversationContext};
+pub use context::{ContextRole, ContextTurn};
 pub use conversation::{Conversation, ConversationKind};
 pub use cron::{CronJobKind, CronNotify, CronOverlap, CronRunStatus, TicketCronJob, TicketCronRun};
 pub use cron_service::{CronSettings, TicketCronService};
@@ -65,11 +66,7 @@ pub use dispatch::{DispatchRequest, DispatchThread};
 pub use input::{TicketInput, TicketInputKind};
 pub use message::MessageTarget;
 pub use outbound::{ChannelRouterOutbound, RouterOutbound, outbound_ref};
-pub use prompt::{
-    PullState, RouterBoard, ScopeContext, render_router_batch, render_router_batch_full,
-    render_router_batch_pull, render_router_batch_with_context,
-    render_router_batch_with_context_and_cards, render_router_batch_with_scope,
-};
+pub use prompt::{ScopeCounts, render_event_card, render_report_card, render_router_header};
 pub use question::{Question, QuestionSource, QuestionStatus};
 pub use relay::RelayBatch;
 pub use report::{Report, ReportState};

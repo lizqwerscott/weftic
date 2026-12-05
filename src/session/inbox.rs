@@ -120,24 +120,16 @@ impl SharedInbox {
         source_key: Option<String>,
         wake: bool,
     ) -> Result<bool> {
-        let now = crate::database::inbox::now_ms();
-        let inserted = self
-            .database
-            .enqueue_message(
-                &self.session_key,
-                target,
-                &body,
-                "message",
-                event_id,
-                source_key.as_deref(),
-                wake,
-                now,
-            )
-            .await?;
-        if inserted && wake {
-            self.waker.notify_one();
-        }
-        Ok(inserted)
+        queue_message(
+            self.database.as_ref(),
+            &self.session_key,
+            target,
+            body,
+            event_id,
+            source_key,
+            wake,
+        )
+        .await
     }
 
     /// Take the step messages for the next model request.
@@ -225,6 +217,60 @@ impl SharedInbox {
         keys.extend(rows.iter().filter_map(|row| row.source_key.clone()));
     }
 }
+
+/// Queue one rendered message for a session whose owner holds no `SharedInbox`
+/// handle: producers inside `Database` methods (ingest, reports, cron) have the
+/// database, not the `Arc`. The waker is the same registry the owner waits on,
+/// so the row still wakes an idle turn.
+pub async fn queue_message(
+    database: &Database,
+    session_key: &str,
+    target: &str,
+    body: String,
+    event_id: Option<EventId>,
+    source_key: Option<String>,
+    wake: bool,
+) -> Result<bool> {
+    let now = crate::database::inbox::now_ms();
+    let inserted = database
+        .enqueue_message(
+            session_key,
+            target,
+            &body,
+            "message",
+            event_id,
+            source_key.as_deref(),
+            wake,
+            now,
+        )
+        .await?;
+    if inserted && wake {
+        waker_for(session_key).notify_one();
+    }
+    Ok(inserted)
+}
+
+/// Queue a steered message that stands for a durable row (`event:<id>` or
+/// `report:<id>`), deduplicated by that key. The Router's batch items arrive
+/// this way, which is why the key names the row and not the text.
+pub async fn enqueue_keyed(
+    database: &Database,
+    session_key: &str,
+    body: impl Into<String>,
+    key: impl Into<String>,
+) -> Result<bool> {
+    queue_message(
+        database,
+        session_key,
+        STEP,
+        body.into(),
+        None,
+        Some(key.into()),
+        true,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

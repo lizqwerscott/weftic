@@ -7,6 +7,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
+use tracing::warn;
 
 use crate::database::Database;
 use crate::database::questions::save_question;
@@ -151,6 +152,17 @@ impl Database {
             })
             .await?;
         if visible {
+            // Best effort: the Router re-renders a missing card when it claims
+            // the item, so a failed message never loses the report.
+            if let Err(error) =
+                crate::ticket::delivery::deliver_report_of_ticket(self, &submission.report).await
+            {
+                warn!(
+                    target: "ticket_report",
+                    "could not deliver the report card for {}: {error:#}",
+                    submission.report.id
+                );
+            }
             crate::ticket::wake::wake_router();
         }
         Ok(submission)

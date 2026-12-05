@@ -22,8 +22,6 @@ use tracing::{error, info, warn};
 use crate::agent_engine::AgentEngine;
 use crate::channel::SessionKey;
 use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode};
-use crate::config::memory::MemoryConfig;
-use crate::config::ticket::RouterContextMode;
 use crate::database::Database;
 use crate::event::Timestamp;
 use crate::output::{NullSink, OutputSink};
@@ -321,10 +319,6 @@ pub struct TicketRouterService {
     database: Arc<Database>,
     outbound: Arc<dyn RouterOutbound>,
     maker: Arc<dyn DecisionMaker>,
-    /// Limits for the `[memory]` and `[people]` blocks of each prompt.
-    memory: MemoryConfig,
-    /// How much background each prompt carries.
-    context_mode: RouterContextMode,
     batch_limit: usize,
     interval: Duration,
     retry_base: Duration,
@@ -349,8 +343,6 @@ impl TicketRouterService {
             database,
             outbound,
             maker,
-            memory: MemoryConfig::default(),
-            context_mode: RouterContextMode::Push,
             batch_limit: batch_limit.max(1),
             interval,
             retry_base: Duration::from_secs(2),
@@ -370,20 +362,6 @@ impl TicketRouterService {
     /// Replace the process-wide wake, for a test or an embedded scheduler.
     pub fn with_wake(mut self, wake: Arc<crate::ticket::wake::TicketWake>) -> Self {
         self.wake = wake;
-        self
-    }
-
-    /// The folded-memory limits carried into each Router prompt. Zero on
-    /// either count disables that block; the batch itself is unaffected.
-    pub fn with_memory(mut self, memory: MemoryConfig) -> Self {
-        self.memory = memory;
-        self
-    }
-
-    /// How much background a batch carries: push renders the boards, pull
-    /// leaves them to the Router's read tools.
-    pub fn with_context_mode(mut self, mode: RouterContextMode) -> Self {
-        self.context_mode = mode;
         self
     }
 
@@ -611,8 +589,17 @@ impl TicketRouterService {
         now: i64,
         batch: &crate::ticket::RouterBatch,
     ) -> Result<BatchProgress> {
-        let prompt = Assembler::new(&self.database, &self.memory)
-            .with_mode(self.context_mode)
+        // The Router reads the batch from those cards, so a claimed item whose
+        // card never made it into the queue must still get one before the turn.
+        if let Err(error) =
+            crate::ticket::delivery::ensure_batch_cards(&self.database, scope, batch).await
+        {
+            warn!(
+                target: "ticket_router",
+                "delivering the batch cards for scope {scope} failed: {error:#}"
+            );
+        }
+        let prompt = Assembler::new(&self.database)
             .prompt(scope, batch, now)
             .await?;
         let result = self
@@ -703,9 +690,8 @@ mod tests {
     use std::sync::Mutex;
 
     use crate::channel::sender::SentMessage;
-    use crate::channel::{Channel, DeliveryTarget};
     use crate::config::budget::BudgetConfig;
-    use crate::event::{ActorRef, DedupKey, Event, EventOrigin};
+    use crate::database::inbox::STEP;
     use crate::llm::ToolResponse;
     use serde_json::json;
 
@@ -859,163 +845,72 @@ mod tests {
         )
     }
 
-    /// Store a Telegram parent message the batch can reply to. Telegram names
-    /// the parent by its message id, while the dedup key is the update id.
-    async fn store_parent(db: &Database) {
-        let mut parent = Event::platform_text(
-            DeliveryTarget::group(Channel::Telegram, "bot", "-100"),
-            ActorRef::new("telegram:42"),
-            "42".to_string(),
-            "the message being quoted",
-        );
-        let EventOrigin::Platform(platform) = &mut parent.origin else {
-            panic!("a platform event");
-        };
-        platform.message_id = Some("42".to_string());
-        platform.dedup = Some(DedupKey {
-            platform: Channel::Telegram,
-            platform_event_id: "1000".to_string(),
-        });
-        db.append_event(&parent).await.unwrap();
+    /// Records how many batch cards were still queued when the maker ran, so a
+    /// test can see what the turn would have claimed.
+    struct CardProbeMaker {
+        database: Arc<Database>,
+        key: String,
+        seen: Mutex<Vec<usize>>,
     }
 
-    fn reply_trigger(actor: &str) -> Trigger {
-        let mut draft = TriggerDraft::new(
-            "trig:2",
-            "conv:1",
-            "chat:-100",
-            "telegram",
-            TriggerKind::Work,
-            10,
-        );
-        draft.actor_id = Some(actor.to_string());
-        draft.reply_to = Some("42".to_string());
-        Trigger::new(draft).unwrap()
+    impl CardProbeMaker {
+        fn new(database: Arc<Database>, key: String) -> Self {
+            Self {
+                database,
+                key,
+                seen: Mutex::new(Vec::new()),
+            }
+        }
     }
 
-    /// The block the Router would render for `batch`, without a model call.
-    async fn people_block(service: &TicketRouterService, batch: &RouterBatch) -> Option<String> {
-        Assembler::new(&service.database, &service.memory)
-            .people_block(batch)
-            .await
+    impl DecisionMaker for CardProbeMaker {
+        fn decide<'a>(
+            &'a self,
+            _batch: &'a RouterBatch,
+            _prompt: &'a str,
+            _outbound: Arc<dyn RouterOutbound>,
+            _now: i64,
+        ) -> DecisionFuture<'a> {
+            Box::pin(async move {
+                let queued = self.database.pending_count(&self.key, STEP).await?;
+                self.seen.lock().unwrap().push(queued);
+                Ok(DecisionResult::Decisions(
+                    r#"{"decisions":[{"action":"ignore","event_ids":["m1"]}]}"#.to_string(),
+                ))
+            })
+        }
     }
 
-    #[tokio::test]
-    async fn the_people_block_names_the_person_the_batch_replies_to() {
-        let database = Arc::new(Database::in_memory().await.unwrap());
-        store_parent(&database).await;
-        database
-            .record_person_facts(1, &[("telegram:42".to_string(), "写 Rust".to_string())])
-            .await
-            .unwrap();
-        let batch = RouterBatch {
-            scope: "chat:-100".to_string(),
-            events: vec![reply_trigger("telegram:7")],
-            reports: Vec::new(),
-        };
-
-        let service = service(&database, Arc::new(FakeMaker::new("{\"decisions\":[]}")))
-            .with_memory(MemoryConfig::default());
-        let block = people_block(&service, &batch)
-            .await
-            .expect("a people block");
-
-        assert!(block.contains("telegram:42"), "{block}");
-        assert!(block.contains("写 Rust"), "{block}");
+    async fn batch_with_one_delivered_card(database: &Arc<Database>) -> RouterBatch {
+        let event = database.load_trigger("m1").await.unwrap().unwrap();
         assert!(
-            !block.contains("telegram:7"),
-            "the speaker has no facts: {block}"
-        );
-    }
-
-    #[tokio::test]
-    #[ignore = "prints one rendered people block for inspection"]
-    async fn rendered_people_block_sample() {
-        let database = Arc::new(Database::in_memory().await.unwrap());
-        let mut parent = Event::platform_text(
-            DeliveryTarget::group(Channel::QQ, "bot", "GROUP-OPENID"),
-            ActorRef::new("qq:42"),
-            "42".to_string(),
-            "刚才那个部署脚本",
-        );
-        let EventOrigin::Platform(platform) = &mut parent.origin else {
-            panic!("a platform event");
-        };
-        platform.message_id = Some("ROBOT1.0_parent".to_string());
-        platform.platform_ref = Some("REFIDX_parent".to_string());
-        platform.dedup = Some(DedupKey {
-            platform: Channel::QQ,
-            platform_event_id: "ROBOT1.0_parent".to_string(),
-        });
-        database.append_event(&parent).await.unwrap();
-        database
-            .record_person_facts(
-                1,
-                &[
-                    ("qq:7".to_string(), "负责部署".to_string()),
-                    ("qq:42".to_string(), "写 Rust，偏好先写测试".to_string()),
-                ],
-            )
-            .await
-            .unwrap();
-
-        let mut draft = TriggerDraft::new(
-            "trig:9",
-            "conv:1",
-            "chat:qq:group:1",
-            "qq",
-            TriggerKind::Work,
-            10,
-        );
-        draft.actor_id = Some("qq:7".to_string());
-        draft.quote_of = Some("REFIDX_parent".to_string());
-        let batch = RouterBatch {
-            scope: "chat:qq:group:1".to_string(),
-            events: vec![Trigger::new(draft).unwrap()],
-            reports: Vec::new(),
-        };
-
-        let service = service(&database, Arc::new(FakeMaker::new("{\"decisions\":[]}")))
-            .with_memory(MemoryConfig::default());
-        println!(
-            "{}",
-            people_block(&service, &batch)
+            crate::ticket::delivery::deliver_event(database.as_ref(), "chat:-100", &event)
                 .await
-                .expect("a people block")
+                .unwrap()
         );
+        RouterBatch {
+            scope: "chat:-100".to_string(),
+            events: vec![event],
+            reports: Vec::new(),
+        }
     }
 
     #[tokio::test]
-    async fn a_filled_people_block_leaves_no_room_for_the_quoted_author() {
-        let database = Arc::new(Database::in_memory().await.unwrap());
-        store_parent(&database).await;
-        database
-            .record_person_facts(
-                1,
-                &[
-                    ("telegram:7".to_string(), "asks questions".to_string()),
-                    ("telegram:42".to_string(), "写 Rust".to_string()),
-                ],
-            )
+    async fn a_turn_finds_its_cards_waiting_in_the_queue() {
+        let database = Arc::new(queued().await);
+        let batch = batch_with_one_delivered_card(&database).await;
+        let key = ticket_router_session_key("chat:-100");
+        let probe = Arc::new(CardProbeMaker::new(database.clone(), key.to_string()));
+        let service = service(&database, probe.clone());
+        service
+            .route_claimed_scope("chat:-100", 10, &batch)
             .await
             .unwrap();
-        let batch = RouterBatch {
-            scope: "chat:-100".to_string(),
-            events: vec![reply_trigger("telegram:7")],
-            reports: Vec::new(),
-        };
-
-        let service = service(&database, Arc::new(FakeMaker::new("{\"decisions\":[]}")))
-            .with_memory(MemoryConfig {
-                carry_people: 1,
-                ..MemoryConfig::default()
-            });
-        let block = people_block(&service, &batch)
-            .await
-            .expect("a people block");
-
-        assert!(block.contains("telegram:7"), "{block}");
-        assert!(!block.contains("telegram:42"), "the block is full: {block}");
+        assert_eq!(
+            probe.seen.lock().unwrap().clone(),
+            vec![1],
+            "a turn must claim the card it is about to decide"
+        );
     }
 
     #[tokio::test]
@@ -1291,9 +1186,10 @@ mod tests {
             let seen = maker.seen.lock().unwrap();
             assert_eq!(seen.len(), 1);
             assert_eq!(seen[0].0, "chat:-100");
-            assert!(seen[0].1.contains("event_id: m1"), "{}", seen[0].1);
-            assert!(seen[0].1.contains("[observable]"), "{}", seen[0].1);
-            assert!(seen[0].1.contains("earlier context"), "{}", seen[0].1);
+            assert!(seen[0].1.starts_with("scope: chat:-100\n"), "{}", seen[0].1);
+            assert!(seen[0].1.contains("[state]"), "{}", seen[0].1);
+            assert!(seen[0].1.contains("Counts only"), "{}", seen[0].1);
+            assert!(!seen[0].1.contains("event_id: m1"), "{}", seen[0].1);
         }
         assert!(
             db.pending_router_batch("chat:-100", 10)

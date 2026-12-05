@@ -192,6 +192,31 @@ impl Database {
         .await
     }
 
+    /// Which of these durable sources the session has already queued, claimed
+    /// or not. A producer renders a batch item only when its source is absent,
+    /// so one event or report never reaches the transcript twice.
+    pub async fn queued_sources(
+        &self,
+        session_key: &str,
+        keys: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        let session_key = session_key.to_string();
+        let keys = keys.to_vec();
+        self.read(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT source_key FROM inbox WHERE session_key = ?1 AND source_key IS NOT NULL",
+            )?;
+            let queued: std::collections::HashSet<String> = statement
+                .query_map(params![session_key], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(keys
+                .into_iter()
+                .filter(|key| queued.contains(key))
+                .collect())
+        })
+        .await
+    }
+
     /// Forget messages whose turn is safely written.
     pub async fn ack_messages(&self, ids: &[i64]) -> Result<()> {
         if ids.is_empty() {

@@ -310,6 +310,15 @@ impl Tool for HandbackTool {
                     .enqueue_router_event(&ticket.scope, trigger_id, now)
                     .await?;
             }
+            if let Err(error) =
+                crate::ticket::delivery::deliver_event_ids(database, &ticket.scope, &trigger_ids)
+                    .await
+            {
+                tracing::warn!(
+                    target: "ticket_worker",
+                    "could not deliver the router cards for handback {report_id}: {error:#}"
+                );
+            }
             database
                 .end_assignment(&assignment.id, "handback", now)
                 .await?;

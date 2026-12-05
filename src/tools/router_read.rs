@@ -17,6 +17,8 @@ const MAX_THREAD_MESSAGES: usize = 50;
 const MAX_INPUTS: usize = 20;
 const MAX_BODY: usize = 2_000;
 const MAX_READ_BODY: usize = 4_000;
+const MAX_REPORT_PREVIEW: usize = 200;
+const MAX_REPORT_REFS: usize = 400;
 
 pub struct ReadThreadTool;
 
@@ -245,24 +247,65 @@ impl Tool for ReadTicketTool {
 
 /// Unified read-only resource reader for the Router.
 ///
-/// `read_thread` and `read_ticket` remain as aliases for older prompts. The
-/// `read_resource` tool adds message/report kinds and an opaque cursor for
-/// paged Thread/Ticket-input history. It never mutates a Ticket or consumes a batch
+/// One string names the resource, exactly as the prompt prints it:
+/// `tickets`, `threads`, `questions` and `reports` list a scope;
+/// `thread/<id>`, `message/<id>`, `ticket/<id>`, `ticket/<id>/reports` and
+/// `report/<id>` read one. `read_thread` and `read_ticket` remain as
+/// aliases for older prompts. It never mutates a Ticket or consumes a batch
 /// item.
 pub struct ReadTool;
 
 #[derive(Deserialize)]
 pub struct ReadArgs {
-    pub kind: String,
-    #[serde(default)]
-    pub id: Option<String>,
+    pub resource: String,
     #[serde(default)]
     pub cursor: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
 }
 
-const LIST_KINDS: &[&str] = &["tickets", "threads", "questions"];
+/// What one resource path names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resource<'a> {
+    List(&'a str),
+    Thread(&'a str),
+    Message(&'a str),
+    Ticket(&'a str),
+    TicketReports(&'a str),
+    Report(&'a str),
+}
+
+impl Resource<'_> {
+    /// Only resources with a stable order and more rows than one page.
+    fn paginates(self) -> bool {
+        match self {
+            Self::Thread(_) | Self::Ticket(_) | Self::TicketReports(_) => true,
+            Self::List(name) => name == "reports",
+            Self::Message(_) | Self::Report(_) => false,
+        }
+    }
+}
+
+const RESOURCE_HINT: &str = "use tickets, threads, questions, reports, thread/<id>, message/<id>, ticket/<id>, ticket/<id>/reports or report/<id>";
+
+fn parse_resource(path: &str) -> Result<Resource<'_>> {
+    let mut segments = path.split('/');
+    let head = segments.next().unwrap_or_default();
+    let rest: Vec<&str> = segments.collect();
+    match (head, rest.as_slice()) {
+        ("tickets" | "threads" | "questions" | "reports", []) => Ok(Resource::List(head)),
+        ("thread", []) => bail!("resource thread needs an id: thread/<id>"),
+        ("message", []) => bail!("resource message needs an id: message/<id>"),
+        ("ticket", []) => bail!("resource ticket needs an id: ticket/<id>"),
+        ("report", []) => bail!("resource report needs an id: report/<id>"),
+        ("thread", [id]) if !id.is_empty() => Ok(Resource::Thread(id)),
+        ("message", [id]) if !id.is_empty() => Ok(Resource::Message(id)),
+        ("ticket", [id]) if !id.is_empty() => Ok(Resource::Ticket(id)),
+        ("ticket", [id, "reports"]) if !id.is_empty() => Ok(Resource::TicketReports(id)),
+        ("report", [id]) if !id.is_empty() => Ok(Resource::Report(id)),
+        _ => bail!("unknown resource {path}; {RESOURCE_HINT}"),
+    }
+}
 
 impl Tool for ReadTool {
     type Args = ReadArgs;
@@ -271,36 +314,31 @@ impl Tool for ReadTool {
     const GROUP: ToolGroup = ToolGroup::Router;
 
     fn description(&self) -> &str {
-        "Read one Thread, message, Ticket or report by id, or list the Ticket, Thread and question ids of this scope."
+        "Read one resource by path: thread/<id>, message/<id>, ticket/<id>, ticket/<id>/reports or report/<id>. Paths tickets, threads, questions and reports list the ids of this scope."
     }
 
     fn system_description(&self) -> &str {
-        "Read-only. kind=\"thread\"/\"message\"/\"ticket\"/\"report\" needs an id and returns that body (threads and tickets are paginated with cursor). kind=\"tickets\"/\"threads\"/\"questions\" needs no id and returns one line per id in this scope, so you can find out which Ticket or Thread exists before reading or attaching. It does not consume events, produce decisions, or change a Ticket. A read result is not a batch item."
+        "Read-only. resource=\"thread/<id>\" returns one page of a Thread (oldest first), \"message/<id>\" one event's whole body, \"ticket/<id>\" a Ticket's metadata, inputs, report cards and assignments, \"ticket/<id>/reports\" that Ticket's report cards, \"report/<id>\" one report in full including its refs. Thread and Ticket pages take the opaque cursor from the previous read. resource=\"tickets\"/\"threads\"/\"questions\"/\"reports\" lists one line per id in this scope, so you can find out which Ticket, Thread, Question or Report exists before reading or attaching. It does not consume events, produce decisions, or change a Ticket. A read result is not a batch item."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "kind": {
+                "resource": {
                     "type": "string",
-                    "enum": ["thread", "message", "ticket", "report", "tickets", "threads", "questions"],
-                    "description": "thread, message, ticket and report read one id; tickets, threads and questions list the ids of this scope."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Thread id, trigger id, ticket id, or report id from a card. Omit it for tickets, threads and questions."
+                    "description": "A path: tickets, threads, questions, reports, thread/<thread_id>, message/<trigger_id>, ticket/<ticket_id>, ticket/<ticket_id>/reports or report/<report_id>."
                 },
                 "cursor": {
                     "type": "string",
-                    "description": "Opaque cursor from a previous read of the same id."
+                    "description": "Opaque cursor from a previous read of the same resource."
                 },
                 "limit": {
                     "type": "integer",
                     "description": "Maximum entries to return (default 20, max 50)."
                 }
             },
-            "required": ["kind"]
+            "required": ["resource"]
         })
     }
 
@@ -310,49 +348,48 @@ impl Tool for ReadTool {
                 .db
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("read_resource requires the ticket database"))?;
-            let kind = args.kind.as_str();
+            let path = args.resource.trim().trim_matches('/');
+            if path.is_empty() {
+                bail!("read_resource needs a resource; {RESOURCE_HINT}");
+            }
+            let resource = parse_resource(path)?;
             let limit = args.limit.unwrap_or(20).clamp(1, MAX_THREAD_MESSAGES);
-            if LIST_KINDS.contains(&kind) {
-                let mut out = format!("kind: {kind}\n\n");
-                out.push_str(&list_body(db, &ctx.scope, kind, limit).await?);
-                return Ok(out);
-            }
-            let id = args
-                .id
-                .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty());
-            let Some(id) = id else {
-                bail!("read kind {kind} needs an id");
-            };
-            if !matches!(kind, "thread" | "message" | "ticket" | "report") {
-                bail!(
-                    "read kind must be thread, message, ticket, report, tickets, threads or questions, not {kind}"
-                );
-            }
             let offset = match args.cursor.as_deref() {
-                Some(cursor) => decode_cursor(cursor, kind, id)?,
+                Some(cursor) if resource.paginates() => decode_cursor(cursor, path)?,
+                Some(_) => bail!("resource {path} does not paginate"),
                 None => 0,
             };
-            let (body, has_more, next_offset) = match kind {
-                "thread" => {
+            let (body, has_more, next_offset) = match resource {
+                Resource::List("reports") => {
+                    let (body, has_more) = list_reports(db, &ctx.scope, offset, limit).await?;
+                    (body, has_more, has_more.then_some(offset + limit))
+                }
+                Resource::List(kind) => {
+                    (list_body(db, &ctx.scope, kind, limit).await?, false, None)
+                }
+                Resource::Thread(id) => {
                     let (body, has_more) =
                         read_thread_body(db, &ctx.scope, id, offset, limit).await?;
                     (body, has_more, has_more.then_some(offset + limit))
                 }
-                "ticket" => {
+                Resource::Ticket(id) => {
                     let (body, has_more) =
                         read_ticket_body(db, &ctx.scope, id, offset, limit).await?;
                     (body, has_more, has_more.then_some(offset + limit))
                 }
-                "message" => (read_message_body(db, &ctx.scope, id).await?, false, None),
-                "report" => (read_report_body(db, &ctx.scope, id).await?, false, None),
-                _ => unreachable!(),
+                Resource::TicketReports(id) => {
+                    let (body, has_more) =
+                        read_ticket_reports_body(db, &ctx.scope, id, offset, limit).await?;
+                    (body, has_more, has_more.then_some(offset + limit))
+                }
+                Resource::Message(id) => {
+                    (read_message_body(db, &ctx.scope, id).await?, false, None)
+                }
+                Resource::Report(id) => (read_report_body(db, &ctx.scope, id).await?, false, None),
             };
-            let cursor = next_offset.map(|offset| encode_cursor(kind, id, offset));
+            let cursor = next_offset.map(|offset| encode_cursor(path, offset));
             let mut out = String::new();
-            out.push_str(&format!("kind: {kind}\n"));
-            out.push_str(&format!("id: {id}\n"));
+            out.push_str(&format!("resource: {path}\n"));
             out.push_str(&format!("cursor: {}\n", cursor.as_deref().unwrap_or("—")));
             out.push_str(&format!(
                 "has_more: {}\n\n",
@@ -374,7 +411,7 @@ async fn list_body(
         "tickets" => list_tickets(db, scope, limit).await,
         "threads" => list_threads(db, scope, limit).await,
         "questions" => list_questions(db, scope, limit).await,
-        other => bail!("list kind must be tickets, threads or questions, not {other}"),
+        other => bail!("list resource must be tickets, threads, questions or reports, not {other}"),
     }
 }
 
@@ -419,7 +456,7 @@ async fn list_tickets(db: &crate::database::Database, scope: &str, limit: usize)
         out.push_str(&ticket_line(ticket));
     }
     out.push_str(
-        "(read_resource(kind=\"ticket\", id=…) returns its inputs, reports and assignments.)\n",
+        "(read_resource(resource=\"ticket/<id>\") returns its inputs, reports and assignments; resource=\"ticket/<id>/reports\" lists its reports.)\n",
     );
     Ok(out)
 }
@@ -454,7 +491,7 @@ async fn list_threads(db: &crate::database::Database, scope: &str, limit: usize)
         }
         out.push('\n');
     }
-    out.push_str("(read_resource(kind=\"thread\", id=…) returns one Thread's messages; read_resource(kind=\"ticket\", id=…) returns a Ticket.)\n");
+    out.push_str("(read_resource(resource=\"thread/<id>\") returns one Thread's messages; resource=\"ticket/<id>\" returns a Ticket.)\n");
     Ok(out)
 }
 
@@ -478,6 +515,28 @@ async fn list_questions(
         ));
     }
     Ok(out)
+}
+
+/// Visible Reports of one scope, newest first. Each card carries the refs
+/// (files the Worker produced) and the path that reads the whole report.
+async fn list_reports(
+    db: &crate::database::Database,
+    scope: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(String, bool)> {
+    let (reports, has_more) = db.reports_in_scope(scope, offset, limit).await?;
+    let mut out = format!("reports: {}\n", reports.len());
+    if reports.is_empty() {
+        out.push_str("(none)\n");
+    }
+    for report in &reports {
+        out.push_str(&report_line(report));
+    }
+    out.push_str(
+        "(read_resource(resource=\"report/<id>\") returns one report in full; resource=\"ticket/<id>/reports\" lists one Ticket's reports.)\n",
+    );
+    Ok((out, has_more))
 }
 
 async fn read_thread_body(
@@ -584,28 +643,8 @@ async fn read_ticket_body(
     if reports.is_empty() {
         out.push_str("  (none)\n");
     }
-    for report in reports.iter().take(MAX_INPUTS) {
-        out.push_str(&format!(
-            "- {} [{}] at {} worker={} relayed={}: {}\n",
-            report.id,
-            report.state,
-            report.at,
-            report.worker_name.as_deref().unwrap_or("—"),
-            report.relayed_at.is_some(),
-            truncate(&report.summary, MAX_READ_BODY)
-        ));
-        if let Some(question) = &report.question {
-            out.push_str(&format!(
-                "    question: {}\n",
-                truncate(question, MAX_READ_BODY)
-            ));
-        }
-        if let Some(answers) = &report.answers {
-            out.push_str(&format!(
-                "    answers: {}\n",
-                truncate(answers, MAX_READ_BODY)
-            ));
-        }
+    for row in reports.iter().take(MAX_INPUTS) {
+        out.push_str(&ticket_report_line(db, row).await?);
     }
 
     out.push_str(&format!("assignments: {}\n", assignments.len()));
@@ -630,6 +669,40 @@ async fn read_ticket_body(
         ));
     }
     Ok((out, has_more))
+}
+
+/// One Ticket's Reports as cards, newest first, paged without loading the
+/// rest of the Ticket.
+async fn read_ticket_reports_body(
+    db: &crate::database::Database,
+    scope: &str,
+    ticket_id: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(String, bool)> {
+    let Some(ticket) = db.load_ticket(ticket_id).await? else {
+        bail!("ticket {ticket_id} does not exist");
+    };
+    if ticket.scope != scope {
+        bail!(
+            "ticket {} is in scope {}, not {}",
+            ticket.id,
+            ticket.scope,
+            scope
+        );
+    }
+    let reports = db.ticket_reports(&ticket.id).await?;
+    let start = offset.min(reports.len());
+    let mut out = format!("ticket: {}\nreports: {}\n", ticket.id, reports.len());
+    let mut shown = 0;
+    for row in reports.iter().skip(start).take(limit) {
+        out.push_str(&ticket_report_line(db, row).await?);
+        shown += 1;
+    }
+    if shown == 0 {
+        out.push_str("(none on this page)\n");
+    }
+    Ok((out, reports.len() > start + shown))
 }
 
 async fn read_message_body(
@@ -698,9 +771,29 @@ async fn read_report_body(
     out.push_str(&format!("at: {}\n", report.at));
     out.push_str(&format!("relayed: {}\n", report.relayed_at.is_some()));
     out.push_str(&format!(
+        "worker_reply: {}\n",
+        report.worker_reply().as_deref().unwrap_or("—")
+    ));
+    out.push_str(&format!(
         "summary:\n{}\n",
         truncate(&report.summary, MAX_READ_BODY)
     ));
+    let refs = report.refs();
+    out.push_str(&format!(
+        "refs:\n{}\n",
+        if refs.is_empty() {
+            "(none)".to_string()
+        } else {
+            refs.join("\n")
+        }
+    ));
+    let evidence = report.evidence();
+    if !evidence.is_empty() {
+        out.push_str(&format!(
+            "evidence:\n{}\n",
+            truncate(&evidence.join("\n"), MAX_READ_BODY)
+        ));
+    }
     if let Some(question) = &report.question {
         out.push_str(&format!(
             "question:\n{}\n",
@@ -713,23 +806,99 @@ async fn read_report_body(
     Ok(out)
 }
 
-fn encode_cursor(kind: &str, id: &str, offset: usize) -> String {
-    URL_SAFE_NO_PAD.encode(format!("{kind}\n{id}\n{offset}"))
+/// One Report as a card: identity, summary, the files it produced, and the
+/// path that reads the whole thing. The refs must appear here: a path the
+/// Router never sees can never reach the user.
+fn report_line(report: &crate::ticket::Report) -> String {
+    let mut line = format!(
+        "- {}  ticket: {}  state: {}  at: {}",
+        report.id,
+        report.ticket_id,
+        report.state.as_str(),
+        report.at
+    );
+    if let Some(worker_reply) = report.worker_reply() {
+        line.push_str(&format!("  worker_reply: {worker_reply}"));
+    }
+    line.push('\n');
+    line.push_str(&format!(
+        "  summary: \"{}\"\n",
+        truncate(&report.summary, MAX_REPORT_PREVIEW)
+    ));
+    if let Some(question) = &report.question {
+        line.push_str(&format!(
+            "  question: \"{}\"\n",
+            truncate(question, MAX_REPORT_PREVIEW)
+        ));
+    }
+    let refs = report.refs();
+    if !refs.is_empty() {
+        line.push_str(&format!(
+            "  refs: {}\n",
+            truncate(&refs.join(", "), MAX_REPORT_REFS)
+        ));
+    }
+    line.push_str(&format!(
+        "  read: read_resource(resource=\"report/{}\")\n",
+        report.id
+    ));
+    line
 }
 
-fn decode_cursor(cursor: &str, kind: &str, id: &str) -> Result<usize> {
+/// A Report card for the Ticket-console row. The console query does not
+/// select the report meta, so the full Report is loaded for its refs; the
+/// fallback row still carries the read path.
+async fn ticket_report_line(
+    db: &crate::database::Database,
+    row: &crate::database::ticket_console::TicketReportRow,
+) -> Result<String> {
+    if let Some(report) = db.load_report(&row.id).await? {
+        return Ok(report_line(&report));
+    }
+    let mut line = format!(
+        "- {}  ticket: {}  state: {}  at: {}  worker: {}  relayed: {}",
+        row.id,
+        row.ticket_id,
+        row.state,
+        row.at,
+        row.worker_name.as_deref().unwrap_or("—"),
+        row.relayed_at.is_some()
+    );
+    line.push('\n');
+    line.push_str(&format!(
+        "  summary: \"{}\"\n",
+        truncate(&row.summary, MAX_REPORT_PREVIEW)
+    ));
+    if let Some(question) = &row.question {
+        line.push_str(&format!(
+            "  question: \"{}\"\n",
+            truncate(question, MAX_REPORT_PREVIEW)
+        ));
+    }
+    line.push_str(&format!(
+        "  read: read_resource(resource=\"report/{}\")\n",
+        row.id
+    ));
+    Ok(line)
+}
+
+fn encode_cursor(resource: &str, offset: usize) -> String {
+    URL_SAFE_NO_PAD.encode(format!("{resource}\n{offset}"))
+}
+
+fn decode_cursor(cursor: &str, resource: &str) -> Result<usize> {
     let decoded = URL_SAFE_NO_PAD
         .decode(cursor)
         .map_err(|_| anyhow::anyhow!("invalid read cursor"))?;
     let decoded = String::from_utf8(decoded).map_err(|_| anyhow::anyhow!("invalid read cursor"))?;
     let mut parts = decoded.split('\n');
-    let cursor_kind = parts.next().unwrap_or_default();
-    let cursor_id = parts.next().unwrap_or_default();
-    let offset = parts.next().unwrap_or_default();
-    if cursor_kind != kind || cursor_id != id {
-        bail!("read cursor does not belong to {kind} {id}");
+    let cursor_resource = parts.next().unwrap_or_default();
+    if cursor_resource != resource {
+        bail!("read cursor does not belong to {resource}");
     }
-    let offset = offset
+    let offset = parts
+        .next()
+        .unwrap_or_default()
         .parse::<usize>()
         .map_err(|_| anyhow::anyhow!("invalid read cursor"))?;
     if offset > 100_000 {
@@ -768,8 +937,9 @@ mod handler_tests {
     use super::*;
     use crate::database::Database;
     use crate::ticket::{
-        Conversation, ConversationKind, Mandate, MandateStrength, Thread, TicketDraft, TicketKind,
-        TicketService, TicketTargetDraft, Trigger, TriggerDraft, TriggerKind,
+        Conversation, ConversationKind, Mandate, MandateStrength, Report, ReportState, Thread,
+        TicketDraft, TicketKind, TicketService, TicketTargetDraft, Trigger, TriggerDraft,
+        TriggerKind,
     };
     use crate::tools::test_context;
 
@@ -850,6 +1020,99 @@ mod handler_tests {
     }
 
     #[tokio::test]
+    async fn read_resource_reads_a_report_and_lists_reports() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        seed_ticket(&db).await;
+        let mut report = Report::new("r1", "t1", "a1", ReportState::Ready, "画好了", 40);
+        report.meta = r#"{"refs":["/workspace/out.png"],"worker_reply":"answer"}"#.to_string();
+        db.save_worker(&crate::ticket::Worker::new(
+            "w1",
+            "chat:1",
+            crate::ticket::WorkerKind::Task,
+            "worker",
+            "Worker",
+            "agent:worker:1",
+            30,
+        ))
+        .await
+        .unwrap();
+        let mut worker = db.load_worker("w1").await.unwrap().unwrap();
+        worker.claim("a1", "t1", 30).unwrap();
+        db.save_worker(&worker).await.unwrap();
+        db.save_assignment(&worker.active_assignment().unwrap().clone())
+            .await
+            .unwrap();
+        db.save_report(&report).await.unwrap();
+
+        let one = ReadTool
+            .call(
+                ReadArgs {
+                    resource: "report/r1".to_string(),
+                    cursor: None,
+                    limit: None,
+                },
+                context(db.clone(), "chat:1"),
+            )
+            .await
+            .unwrap();
+        assert!(one.contains("resource: report/r1"), "{one}");
+        assert!(one.contains("worker_reply: answer"), "{one}");
+        assert!(one.contains("refs:\n/workspace/out.png"), "{one}");
+        assert!(one.contains("summary:\n画好了"), "{one}");
+
+        let list = ReadTool
+            .call(
+                ReadArgs {
+                    resource: "reports".to_string(),
+                    cursor: None,
+                    limit: None,
+                },
+                context(db.clone(), "chat:1"),
+            )
+            .await
+            .unwrap();
+        assert!(list.contains("resource: reports"), "{list}");
+        assert!(
+            list.contains("- r1  ticket: t1  state: ready  at: 40"),
+            "{list}"
+        );
+        assert!(list.contains("  refs: /workspace/out.png"), "{list}");
+        assert!(
+            list.contains("  read: read_resource(resource=\"report/r1\")"),
+            "{list}"
+        );
+
+        let nested = ReadTool
+            .call(
+                ReadArgs {
+                    resource: "ticket/t1/reports".to_string(),
+                    cursor: None,
+                    limit: None,
+                },
+                context(db.clone(), "chat:1"),
+            )
+            .await
+            .unwrap();
+        assert!(nested.contains("ticket: t1\nreports: 1"), "{nested}");
+
+        let unknown = ReadTool
+            .call(
+                ReadArgs {
+                    resource: "ticket/t1/inputs".to_string(),
+                    cursor: None,
+                    limit: None,
+                },
+                context(db, "chat:1"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{unknown}"),
+            "unknown resource ticket/t1/inputs; use tickets, threads, questions, reports, thread/<id>, message/<id>, ticket/<id>, ticket/<id>/reports or report/<id>"
+        );
+    }
+
+    #[tokio::test]
     async fn read_thread_returns_the_thread_in_this_scope() {
         let db = Arc::new(Database::in_memory().await.unwrap());
         seed_thread(&db).await;
@@ -891,8 +1154,7 @@ mod handler_tests {
         let first = ReadTool
             .call(
                 ReadArgs {
-                    kind: "thread".to_string(),
-                    id: Some("th-1".to_string()),
+                    resource: "thread/th-1".to_string(),
                     cursor: None,
                     limit: Some(1),
                 },
@@ -913,8 +1175,7 @@ mod handler_tests {
         let second = ReadTool
             .call(
                 ReadArgs {
-                    kind: "thread".to_string(),
-                    id: Some("th-1".to_string()),
+                    resource: "thread/th-1".to_string(),
                     cursor: Some(cursor),
                     limit: Some(1),
                 },
@@ -929,8 +1190,7 @@ mod handler_tests {
         let wrong = ReadTool
             .call(
                 ReadArgs {
-                    kind: "thread".to_string(),
-                    id: Some("th-1".to_string()),
+                    resource: "thread/th-1".to_string(),
                     cursor: Some("not-a-cursor".to_string()),
                     limit: None,
                 },
@@ -948,8 +1208,7 @@ mod handler_tests {
         let out = ReadTool
             .call(
                 ReadArgs {
-                    kind: "tickets".to_string(),
-                    id: None,
+                    resource: "tickets".to_string(),
                     cursor: None,
                     limit: None,
                 },
@@ -967,8 +1226,7 @@ mod handler_tests {
         let threads = ReadTool
             .call(
                 ReadArgs {
-                    kind: "threads".to_string(),
-                    id: None,
+                    resource: "threads".to_string(),
                     cursor: None,
                     limit: None,
                 },
@@ -983,8 +1241,7 @@ mod handler_tests {
         let empty = ReadTool
             .call(
                 ReadArgs {
-                    kind: "questions".to_string(),
-                    id: None,
+                    resource: "questions".to_string(),
                     cursor: None,
                     limit: None,
                 },
@@ -997,8 +1254,7 @@ mod handler_tests {
         let missing = ReadTool
             .call(
                 ReadArgs {
-                    kind: "ticket".to_string(),
-                    id: None,
+                    resource: "ticket".to_string(),
                     cursor: None,
                     limit: None,
                 },
@@ -1006,7 +1262,10 @@ mod handler_tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(format!("{missing}"), "read kind ticket needs an id");
+        assert_eq!(
+            format!("{missing}"),
+            "resource ticket needs an id: ticket/<id>"
+        );
     }
 
     #[tokio::test]
@@ -1034,8 +1293,7 @@ mod handler_tests {
         let first = ReadTool
             .call(
                 ReadArgs {
-                    kind: "ticket".to_string(),
-                    id: Some("t1".to_string()),
+                    resource: "ticket/t1".to_string(),
                     cursor: None,
                     limit: Some(1),
                 },
@@ -1050,8 +1308,7 @@ mod handler_tests {
         let err = ReadTool
             .call(
                 ReadArgs {
-                    kind: "ticket".to_string(),
-                    id: Some("t1".to_string()),
+                    resource: "ticket/t1".to_string(),
                     cursor: None,
                     limit: None,
                 },
@@ -1069,8 +1326,7 @@ mod handler_tests {
         let out = ReadTool
             .call(
                 ReadArgs {
-                    kind: "message".to_string(),
-                    id: Some("m1".to_string()),
+                    resource: "message/m1".to_string(),
                     cursor: None,
                     limit: None,
                 },
@@ -1084,8 +1340,7 @@ mod handler_tests {
         let err = ReadTool
             .call(
                 ReadArgs {
-                    kind: "message".to_string(),
-                    id: Some("m1".to_string()),
+                    resource: "message/m1".to_string(),
                     cursor: None,
                     limit: None,
                 },

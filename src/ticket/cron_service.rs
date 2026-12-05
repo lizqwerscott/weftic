@@ -335,6 +335,16 @@ impl TicketCronService {
         self.database
             .enqueue_router_event(&job.scope, &trigger.id, scheduled)
             .await?;
+        if let Err(error) =
+            crate::ticket::delivery::deliver_event(self.database.as_ref(), &job.scope, &trigger)
+                .await
+        {
+            warn!(
+                target: "ticket_cron",
+                "could not deliver the router card for cron event {}: {error:#}",
+                trigger.id
+            );
+        }
         crate::ticket::wake::wake_router();
         Ok(id)
     }

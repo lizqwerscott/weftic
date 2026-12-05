@@ -45,10 +45,54 @@ impl Database {
             .await
     }
 
+    /// Enqueue a whole burst window in one transaction.
+    ///
+    /// A sweep must never see a prefix of a timing window: if the rows became
+    /// visible one by one, the Router could claim the first member before the
+    /// second was queued and route the window as two batches. One commit makes
+    /// the window atomic, and the caller wakes the Router once afterwards.
+    pub async fn enqueue_router_events(&self, scope: &str, items: &[(String, i64)]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let scope = scope.to_string();
+        let items = items.to_vec();
+        self.write(move |conn| {
+            let tx = conn.transaction()?;
+            for (trigger_id, at) in &items {
+                enqueue_router_item(&tx, &scope, "event", trigger_id, *at)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn enqueue_router_report(&self, scope: &str, report_id: &str, at: i64) -> Result<()> {
         let (scope, report_id) = (scope.to_string(), report_id.to_string());
         self.write(move |conn| enqueue_router_item(conn, &scope, "report", &report_id, at))
             .await
+    }
+
+    /// Whether one item is still waiting for this scope's Router. A decision
+    /// tool uses this to accept a batch item that was steered in after the turn
+    /// was claimed, and to refuse an id that nothing is waiting on.
+    pub async fn router_item_pending(
+        &self,
+        scope: &str,
+        kind: &str,
+        item_id: &str,
+    ) -> Result<bool> {
+        let (scope, kind, item_id) = (scope.to_string(), kind.to_string(), item_id.to_string());
+        self.read(move |conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM router_pending WHERE scope = ?1 AND kind = ?2 AND item_id = ?3",
+                params![scope, kind, item_id],
+                |row| row.get(0),
+            )?;
+            Ok(count > 0)
+        })
+        .await
     }
 
     /// Scopes with at least one pending item. The Router loop uses this to
@@ -404,6 +448,41 @@ mod tests {
         assert_eq!(batch.reports.len(), 1);
         assert_eq!(batch.events[0].id, "trig:1");
         assert_eq!(batch.reports[0].id, "r1");
+    }
+
+    #[tokio::test]
+    async fn a_window_enqueue_makes_every_member_visible_at_once() {
+        let db = Database::in_memory().await.unwrap();
+        conversation(&db).await;
+        for id in ["trig:1", "trig:2"] {
+            db.save_trigger(&trigger(id)).await.unwrap();
+        }
+
+        db.enqueue_router_events(
+            "chat:1",
+            &[("trig:1".to_string(), 10), ("trig:2".to_string(), 11)],
+        )
+        .await
+        .unwrap();
+        db.enqueue_router_events("chat:1", &[]).await.unwrap();
+        // Re-enqueueing the same window is idempotent, like the single-row path.
+        db.enqueue_router_events(
+            "chat:1",
+            &[("trig:1".to_string(), 10), ("trig:2".to_string(), 11)],
+        )
+        .await
+        .unwrap();
+
+        let batch = db.pending_router_batch("chat:1", 10).await.unwrap();
+        assert_eq!(
+            batch
+                .events
+                .iter()
+                .map(|event| event.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["trig:1", "trig:2"],
+            "the whole window must be claimable as one batch"
+        );
     }
 
     #[tokio::test]

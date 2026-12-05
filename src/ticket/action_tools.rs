@@ -19,8 +19,8 @@ use tokio::sync::Mutex;
 use crate::database::Database;
 use crate::permissions::ToolGroup;
 use crate::ticket::{
-    AppliedBatch, DecisionFailure, Deliverable, MandateIntent, RouterBatch, RouterDecision,
-    RouterOutbound, ThreadChoice,
+    AppliedBatch, DecisionFailure, Deliverable, MandateIntent, Report, RouterBatch, RouterDecision,
+    RouterOutbound, ThreadChoice, Trigger,
     decision::RouterAction,
     decision_runtime::{apply_decision, next_batch_id, plan_message_target, send_file_and_record},
     outbox::{Delivery, FailureKind, failure_kind, queue},
@@ -48,6 +48,11 @@ struct DraftInner {
     covered_reports: BTreeSet<String>,
     reserved_events: BTreeSet<String>,
     reserved_reports: BTreeSet<String>,
+    /// Items steered in after the batch was claimed. They are pending in this
+    /// scope's queue, so this turn may decide them instead of leaving them for
+    /// the next one.
+    late_events: Vec<Trigger>,
+    late_reports: Vec<Report>,
     failures: Vec<DecisionFailure>,
     applied: usize,
     next_index: usize,
@@ -80,13 +85,15 @@ impl RouterTurn {
     /// Apply one decision and mark its ids covered on success.
     pub async fn apply(&self, decision: RouterDecision) -> Result<usize> {
         decision.validate()?;
-        let index = {
+        self.resolve_late(&decision.event_ids, &decision.report_ids)
+            .await?;
+        let (index, batch) = {
             let mut inner = self.inner.lock().await;
             if inner.finished {
                 bail!("the batch is already finished");
             }
             for id in &decision.event_ids {
-                if !self.batch_events.contains(id) {
+                if !self.known_event(&inner, id) {
                     bail!("event {id} is not in this batch");
                 }
                 if inner.covered_events.contains(id) {
@@ -97,7 +104,7 @@ impl RouterTurn {
                 }
             }
             for id in &decision.report_ids {
-                if !self.batch_reports.contains(id) {
+                if !self.known_report(&inner, id) {
                     bail!("report {id} is not in this batch");
                 }
                 if inner.covered_reports.contains(id) {
@@ -115,12 +122,13 @@ impl RouterTurn {
                 .extend(decision.report_ids.iter().cloned());
             let index = inner.next_index;
             inner.next_index += 1;
-            index
+            let batch = self.effective_batch(&inner);
+            (index, batch)
         };
 
         let result = apply_decision(
             &self.database,
-            &self.batch,
+            &batch,
             &decision,
             self.outbound.as_ref(),
             &self.batch_id,
@@ -157,6 +165,87 @@ impl RouterTurn {
                 Err(error)
             }
         }
+    }
+
+    /// Admit items that arrived after the batch was claimed.
+    ///
+    /// In pull mode a card can be steered in while the turn is already running.
+    /// The queue still holds that item and this turn is the scope's only Router,
+    /// so the item joins the turn's batch here instead of waiting for the next
+    /// one. An id that is neither in the batch nor pending is refused: applying
+    /// it would decide work this turn never received.
+    async fn resolve_late(&self, event_ids: &[String], report_ids: &[String]) -> Result<()> {
+        let (events, reports) = {
+            let inner = self.inner.lock().await;
+            let events: Vec<String> = event_ids
+                .iter()
+                .filter(|id| !self.known_event(&inner, id.as_str()))
+                .cloned()
+                .collect();
+            let reports: Vec<String> = report_ids
+                .iter()
+                .filter(|id| !self.known_report(&inner, id.as_str()))
+                .cloned()
+                .collect();
+            (events, reports)
+        };
+        if events.is_empty() && reports.is_empty() {
+            return Ok(());
+        }
+        let scope = self.batch.scope.as_str();
+        let mut late_events = Vec::with_capacity(events.len());
+        for id in &events {
+            let pending = self
+                .database
+                .router_item_pending(scope, "event", id)
+                .await?;
+            match (pending, self.database.load_trigger(id).await?) {
+                (true, Some(event)) => late_events.push(event),
+                _ => bail!("event {id} is not in this batch and is not pending for scope {scope}"),
+            }
+        }
+        let mut late_reports = Vec::with_capacity(reports.len());
+        for id in &reports {
+            let pending = self
+                .database
+                .router_item_pending(scope, "report", id)
+                .await?;
+            match (pending, self.database.load_report(id).await?) {
+                (true, Some(report)) => late_reports.push(report),
+                _ => bail!("report {id} is not in this batch and is not pending for scope {scope}"),
+            }
+        }
+        let mut inner = self.inner.lock().await;
+        for event in late_events {
+            if !self.known_event(&inner, event.id.as_str()) {
+                inner.late_events.push(event);
+            }
+        }
+        for report in late_reports {
+            if !self.known_report(&inner, report.id.as_str()) {
+                inner.late_reports.push(report);
+            }
+        }
+        Ok(())
+    }
+
+    fn known_event(&self, inner: &DraftInner, id: &str) -> bool {
+        self.batch_events.contains(id) || inner.late_events.iter().any(|event| event.id == id)
+    }
+
+    fn known_report(&self, inner: &DraftInner, id: &str) -> bool {
+        self.batch_reports.contains(id) || inner.late_reports.iter().any(|report| report.id == id)
+    }
+
+    /// The claimed batch plus whatever was admitted mid-turn.
+    fn effective_batch(&self, inner: &DraftInner) -> RouterBatch {
+        if inner.late_events.is_empty() && inner.late_reports.is_empty() {
+            return self.batch.clone();
+        }
+        let mut batch = self.batch.clone();
+        batch.events.extend(inner.late_events.iter().cloned());
+        batch.reports.extend(inner.late_reports.iter().cloned());
+        batch
     }
 
     /// Finish the turn. Every event and report must be covered exactly once.
@@ -200,12 +289,13 @@ impl RouterTurn {
         event_ids: &[String],
         report_ids: &[String],
     ) -> Result<()> {
+        self.resolve_late(event_ids, report_ids).await?;
         let inner = self.inner.lock().await;
         if inner.finished {
             bail!("the batch is already finished");
         }
         for id in event_ids {
-            if !self.batch_events.contains(id) {
+            if !self.known_event(&inner, id) {
                 bail!("event {id} is not in this batch");
             }
             if inner.covered_events.contains(id) {
@@ -213,7 +303,7 @@ impl RouterTurn {
             }
         }
         for id in report_ids {
-            if !self.batch_reports.contains(id) {
+            if !self.known_report(&inner, id) {
                 bail!("report {id} is not in this batch");
             }
             if inner.covered_reports.contains(id) {
@@ -238,14 +328,12 @@ impl RouterTurn {
             return Ok(Vec::new());
         }
         self.check_membership(event_ids, report_ids).await?;
-        let target = plan_message_target(
-            &self.database,
-            &self.batch,
-            event_ids,
-            report_ids,
-            target_id,
-        )
-        .await?;
+        let batch = {
+            let inner = self.inner.lock().await;
+            self.effective_batch(&inner)
+        };
+        let target =
+            plan_message_target(&self.database, &batch, event_ids, report_ids, target_id).await?;
         let mut sent = Vec::with_capacity(files.len());
         for raw in files {
             let path = file_path(ctx, raw)?;
@@ -1179,6 +1267,112 @@ mod tests {
         assert!(error.contains("missing events [m1]"), "{error}");
     }
 
+    /// The batch plus extra events pending for the same scope: cards the
+    /// producers steered in while this turn was already running.
+    async fn seeded_with_pending(batch: RouterBatch, pending: &[&str]) -> Arc<RouterTurn> {
+        use crate::ticket::{Conversation, ConversationKind};
+
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        database
+            .save_conversation(
+                &Conversation::new(
+                    "conv:1",
+                    "telegram",
+                    "acct",
+                    "chat:1",
+                    ConversationKind::Dm,
+                    "chat:1",
+                    1,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        for event in &batch.events {
+            database.save_trigger(event).await.unwrap();
+        }
+        for id in pending {
+            let mut draft =
+                TriggerDraft::new(*id, "conv:1", "chat:1", "telegram", TriggerKind::Work, 10);
+            draft.human = true;
+            draft.addressed = true;
+            draft.text = Some(format!("event {id}"));
+            database
+                .save_trigger(&Trigger::new(draft).unwrap())
+                .await
+                .unwrap();
+            database
+                .enqueue_router_event(&batch.scope, id, 10)
+                .await
+                .unwrap();
+            crate::ticket::delivery::deliver_event_id(&database, &batch.scope, id)
+                .await
+                .unwrap();
+        }
+        Arc::new(RouterTurn::new(
+            batch,
+            database,
+            Arc::new(FakeOutbound::default()),
+            10,
+        ))
+    }
+
+    #[tokio::test]
+    async fn an_event_steered_during_the_turn_is_a_valid_target() {
+        let draft = seeded_with_pending(batch("chat:1", &["m1"]), &["m2"]).await;
+        let tools = action_tools(draft.clone());
+
+        let result = tool(&tools, "ignore")
+            .call_json(
+                json!({"event_ids": ["m2"], "reason": "noise"}),
+                ctx("chat:1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.text, r#"{"applied":1,"ok":true}"#);
+        assert!(
+            !draft
+                .database
+                .router_item_pending("chat:1", "event", "m2")
+                .await
+                .unwrap()
+        );
+        // The card for the decided event goes with it: a later turn must not
+        // offer an item that is already settled.
+        let key = crate::ticket::router_service::ticket_router_session_key("chat:1");
+        assert_eq!(
+            draft
+                .database
+                .pending_count(key.as_str(), crate::database::inbox::STEP)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // A late card is a valid target, not a new obligation: the batch the
+        // turn opened with still has to be covered.
+        let error = tool(&tools, "finish_batch")
+            .call_json(json!({}), ctx("chat:1"))
+            .await
+            .map_err(failure)
+            .unwrap_err();
+        assert!(error.contains("missing events [m1]"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_id_that_is_neither_batched_nor_pending_is_rejected() {
+        let draft = draft(batch("chat:1", &["m1"])).await;
+        let tools = action_tools(draft);
+        let error = tool(&tools, "ignore")
+            .call_json(json!({"event_ids": ["m9"]}), ctx("chat:1"))
+            .await
+            .map_err(failure)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "Execution { tool: \"ignore\", message: \"event m9 is not in this batch and is not pending for scope chat:1\" }"
+        );
+    }
     async fn seeded(batch: RouterBatch) -> (Arc<RouterTurn>, Arc<FakeOutbound>) {
         use crate::ticket::{Conversation, ConversationKind};
 
