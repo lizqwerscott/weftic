@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tracing::{info, warn};
@@ -64,6 +65,42 @@ pub mod webui;
 pub mod worker;
 pub mod workspace;
 
+/// How many times startup tries `getMe`, and the first backoff between
+/// tries; later tries double it.
+const BOT_DISCOVERY_ATTEMPTS: usize = 3;
+const BOT_DISCOVERY_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Fetch the bot identity, riding out a short network or proxy hiccup.
+///
+/// Startup is the one place where a single failed request ends the process:
+/// a proxy that is still coming up, or a DNS answer that has not settled,
+/// should not keep the gateway from booting. Each retry logs the full cause,
+/// and the last failure keeps it for the caller too.
+async fn fetch_bot_me(
+    client: &TelegramClient,
+    attempts: usize,
+    backoff: Duration,
+) -> Result<BotMe> {
+    let attempts = attempts.max(1);
+    let mut delay = backoff;
+    let mut attempt = 1;
+    loop {
+        match client.get_me().await {
+            Ok(bot) => return Ok(bot),
+            Err(error) if attempt < attempts => {
+                warn!(
+                    target: "telegram",
+                    "getMe failed (attempt {attempt}/{attempts}); retrying in {delay:?}: {error:#}"
+                );
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub async fn registry_channels(config: &Config) -> Result<Arc<ChannelRegistry>> {
     let mut registry = ChannelRegistry::new();
 
@@ -75,8 +112,7 @@ pub async fn registry_channels(config: &Config) -> Result<Arc<ChannelRegistry>> 
                 .map(|channel| channel.max_send_attempts)
                 .unwrap_or(DEFAULT_MAX_SEND_ATTEMPTS);
             let client = Arc::new(TelegramClient::new(token));
-            let bot = client
-                .get_me()
+            let bot = fetch_bot_me(&client, BOT_DISCOVERY_ATTEMPTS, BOT_DISCOVERY_BACKOFF)
                 .await
                 .context("fetching the telegram bot identity")?;
 
@@ -312,5 +348,45 @@ mod tests {
                 "topics are enabled (threaded mode), but private-chat topic routing is not implemented yet: all topics share one session (§4.1)".to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn startup_discovery_retries_get_me_then_succeeds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new().route(
+            "/bottoken/getMe",
+            axum::routing::get({
+                let calls = calls.clone();
+                move || {
+                    let calls = calls.clone();
+                    async move {
+                        let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        if attempt < 3 {
+                            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom")
+                        } else {
+                            (
+                                axum::http::StatusCode::OK,
+                                r#"{"ok":true,"result":{"id":42,"is_bot":true,"first_name":"x"}}"#,
+                            )
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = TelegramClient::with_base("token", format!("http://{address}"));
+
+        let bot = fetch_bot_me(&client, 3, Duration::from_millis(1))
+            .await
+            .expect("the third attempt answers");
+
+        assert_eq!(bot.id, 42);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

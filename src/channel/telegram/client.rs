@@ -42,14 +42,15 @@ impl TelegramClient {
             .json(body)
             .send()
             .await
-            .map_err(|error| anyhow!("calling telegram {method}: {}", error.without_url()))?
+            .map_err(|error| {
+                anyhow::Error::new(error.without_url())
+                    .context(format!("calling telegram {method}"))
+            })?
             .text()
             .await
             .map_err(|error| {
-                anyhow!(
-                    "reading telegram {method} response: {}",
-                    error.without_url()
-                )
+                anyhow::Error::new(error.without_url())
+                    .context(format!("reading telegram {method} response"))
             })
     }
 
@@ -61,14 +62,15 @@ impl TelegramClient {
             .multipart(form)
             .send()
             .await
-            .map_err(|error| anyhow!("calling telegram {method}: {}", error.without_url()))?
+            .map_err(|error| {
+                anyhow::Error::new(error.without_url())
+                    .context(format!("calling telegram {method}"))
+            })?
             .text()
             .await
             .map_err(|error| {
-                anyhow!(
-                    "reading telegram {method} response: {}",
-                    error.without_url()
-                )
+                anyhow::Error::new(error.without_url())
+                    .context(format!("reading telegram {method} response"))
             })
     }
 
@@ -109,12 +111,9 @@ impl TelegramClient {
     pub async fn download_file(&self, file_path: &str) -> Result<Vec<u8>> {
         let url = format!("{}/file/bot{}/{file_path}", self.base, self.token);
 
-        let response = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|error| anyhow!("downloading telegram file: {}", error.without_url()))?;
+        let response = self.http.get(&url).send().await.map_err(|error| {
+            anyhow::Error::new(error.without_url()).context("downloading telegram file")
+        })?;
 
         let status = response.status();
         if !status.is_success() {
@@ -125,7 +124,9 @@ impl TelegramClient {
             .bytes()
             .await
             .map(|bytes| bytes.to_vec())
-            .map_err(|error| anyhow!("reading telegram file: {}", error.without_url()))
+            .map_err(|error| {
+                anyhow::Error::new(error.without_url()).context("reading telegram file")
+            })
     }
 
     /// GET a method with query parameters and return the raw body.
@@ -135,14 +136,15 @@ impl TelegramClient {
             .query(query)
             .send()
             .await
-            .map_err(|error| anyhow!("calling telegram {method}: {}", error.without_url()))?
+            .map_err(|error| {
+                anyhow::Error::new(error.without_url())
+                    .context(format!("calling telegram {method}"))
+            })?
             .text()
             .await
             .map_err(|error| {
-                anyhow!(
-                    "reading telegram {method} response: {}",
-                    error.without_url()
-                )
+                anyhow::Error::new(error.without_url())
+                    .context(format!("reading telegram {method} response"))
             })
     }
 }
