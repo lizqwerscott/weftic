@@ -621,6 +621,10 @@ impl Database {
     }
 
     /// Refs seen in a chat but not linked to any person yet — the claim inbox.
+    ///
+    /// A ref counts as claimed when either the observed ref itself or the
+    /// config principal it resolves to (`telegram:42`) has a person_links row:
+    /// a `[people]` entry must not keep offering accounts it already owns.
     pub async fn unclaimed_refs(&self, limit: usize) -> Result<Vec<UnclaimedRef>> {
         let limit = limit as i64;
 
@@ -628,8 +632,11 @@ impl Database {
             let mut statement = conn.prepare(
                 "SELECT i.ref, i.current_name, i.updated_at
                    FROM channel_identities i
-                   LEFT JOIN person_links l ON l.ref = i.ref
-                  WHERE l.ref IS NULL
+                  WHERE NOT EXISTS (
+                      SELECT 1 FROM person_links l
+                       WHERE l.ref = i.ref
+                          OR l.ref = i.channel || ':' || i.platform_id
+                  )
                   ORDER BY i.updated_at DESC, i.ref
                   LIMIT ?1",
             )?;
@@ -1211,5 +1218,35 @@ mod tests {
 
         assert_eq!(person.id, claimed);
         assert_eq!(person.display_name.as_deref(), Some("Ali"));
+    }
+
+    #[tokio::test]
+    async fn a_config_principal_hides_its_observed_ref_from_the_claim_inbox() {
+        let database = memory_database().await;
+        let configured =
+            crate::identity::member_ref(crate::channel::Channel::Telegram, "default", "42");
+        let stranger =
+            crate::identity::member_ref(crate::channel::Channel::Telegram, "default", "99");
+        database
+            .sync_config_people(vec![config_person("me", Some("小明"), &["telegram:42"])])
+            .await
+            .unwrap();
+        for (reference, platform_id) in [(&configured, "42"), (&stranger, "99")] {
+            database
+                .observe_identity(&crate::identity::ObservedIdentity {
+                    reference: (*reference).clone(),
+                    channel: crate::channel::Channel::Telegram,
+                    account_id: "default".to_string(),
+                    platform_id: platform_id.to_string(),
+                    name: None,
+                    chat_scope: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let unclaimed = database.unclaimed_refs(10).await.unwrap();
+        let refs: Vec<&str> = unclaimed.iter().map(|row| row.reference.as_str()).collect();
+        assert_eq!(refs, vec![stranger.as_str()]);
     }
 }
