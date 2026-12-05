@@ -438,12 +438,18 @@ impl Database {
                         m.member_ref
                    FROM memberships m
                    JOIN chats c ON c.id = m.chat_id
-                  WHERE m.member_ref IN ({placeholders}) AND c.chat_type = 'direct'
+                   LEFT JOIN channel_identities i ON i.ref = m.member_ref
+                  WHERE c.chat_type = 'direct'
+                    AND (
+                        m.member_ref IN ({placeholders})
+                        OR (i.channel || ':' || i.platform_id) IN ({placeholders})
+                    )
                   ORDER BY c.id, m.member_ref"
             );
 
             let mut statement = conn.prepare(&sql)?;
-            let rows = statement.query_map(params_from_iter(names.iter()), |row| {
+            let params = params_from_iter(names.iter().chain(names.iter()));
+            let rows = statement.query_map(params, |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -806,6 +812,168 @@ mod tests {
 
         assert_eq!(choice.scope, format!("dm:{person}"));
         assert_eq!(choice.rule.as_str(), "person");
+    }
+
+    #[tokio::test]
+    async fn a_config_person_account_matches_the_observed_ref() {
+        let database = memory_database().await;
+        let chat = direct_chat("42");
+        let reference = crate::identity::member_ref(Channel::Telegram, "default", "42");
+        database
+            .observe_identity(&crate::identity::ObservedIdentity {
+                reference: reference.clone(),
+                channel: Channel::Telegram,
+                account_id: "default".to_string(),
+                platform_id: "42".to_string(),
+                name: None,
+                chat_scope: None,
+            })
+            .await
+            .unwrap();
+        database
+            .sync_config_people(vec![crate::people::ConfigPerson {
+                key: "me".to_string(),
+                display_name: None,
+                accounts: vec!["telegram:42".to_string()],
+                is_owner: true,
+            }])
+            .await
+            .unwrap();
+
+        let choice = database
+            .decide_scope(&chat, Some(&reference))
+            .await
+            .unwrap();
+
+        assert_eq!(choice.scope, crate::scope::OWNER_SCOPE);
+        assert_eq!(choice.rule, crate::scope::ScopeRule::Owner);
+    }
+
+    #[tokio::test]
+    async fn a_configured_person_moves_their_existing_private_chats() {
+        let database = memory_database().await;
+        let chat = direct_chat("42");
+        let own = chat.id.as_str().to_string();
+        let reference = crate::identity::member_ref(Channel::Telegram, "default", "42");
+        database
+            .observe_identity(&crate::identity::ObservedIdentity {
+                reference: reference.clone(),
+                channel: Channel::Telegram,
+                account_id: "default".to_string(),
+                platform_id: "42".to_string(),
+                name: None,
+                chat_scope: None,
+            })
+            .await
+            .unwrap();
+        database.observe_chat(&chat).await.unwrap();
+        database
+            .observe_membership(&chat.id, &reference, None)
+            .await
+            .unwrap();
+        let before = format!("chat:{own}");
+        database
+            .record_chat_scope(&own, &before, "chat")
+            .await
+            .unwrap();
+
+        // The operator declares the account only after the chat has already
+        // seen traffic under its own scope.
+        database
+            .sync_config_people(vec![crate::people::ConfigPerson {
+                key: "me".to_string(),
+                display_name: None,
+                accounts: vec!["telegram:42".to_string()],
+                is_owner: true,
+            }])
+            .await
+            .unwrap();
+        let merged = database
+            .resync_chats_of(&[ActorRef::new("telegram:42")])
+            .await
+            .unwrap();
+
+        assert_eq!(merged.chats, 1);
+        assert_eq!(
+            database.chat_scope(&own).await.unwrap().unwrap().scope,
+            crate::scope::OWNER_SCOPE
+        );
+    }
+
+    #[tokio::test]
+    async fn one_person_on_two_channels_lands_in_one_scope() {
+        let database = memory_database().await;
+        let telegram = direct_chat("42");
+        let qq = ChatDescriptor::from_event(&Event::platform_text(
+            DeliveryTarget::direct(Channel::QQ, "default", "77"),
+            ActorRef::new("member_b"),
+            "2".to_string(),
+            "hi",
+        ))
+        .unwrap();
+        let telegram_ref = crate::identity::member_ref(Channel::Telegram, "default", "42");
+        let qq_ref = crate::identity::member_ref(Channel::QQ, "default", "77");
+
+        let chats = [
+            (
+                telegram.clone(),
+                telegram_ref.clone(),
+                "42",
+                Channel::Telegram,
+            ),
+            (qq.clone(), qq_ref.clone(), "77", Channel::QQ),
+        ];
+        for (chat, reference, platform_id, channel) in chats {
+            database
+                .observe_identity(&crate::identity::ObservedIdentity {
+                    reference: reference.clone(),
+                    channel,
+                    account_id: "default".to_string(),
+                    platform_id: platform_id.to_string(),
+                    name: None,
+                    chat_scope: None,
+                })
+                .await
+                .unwrap();
+            database.observe_chat(&chat).await.unwrap();
+            database
+                .observe_membership(&chat.id, &reference, None)
+                .await
+                .unwrap();
+            let own = chat.id.as_str().to_string();
+            database
+                .record_chat_scope(&own, &format!("chat:{own}"), "chat")
+                .await
+                .unwrap();
+        }
+
+        // One person, declared once, with one account on each channel.
+        database
+            .sync_config_people(vec![crate::people::ConfigPerson {
+                key: "me".to_string(),
+                display_name: None,
+                accounts: vec!["telegram:42".to_string(), "qq:77".to_string()],
+                is_owner: true,
+            }])
+            .await
+            .unwrap();
+        let merged = database
+            .resync_chats_of(&[ActorRef::new("telegram:42"), ActorRef::new("qq:77")])
+            .await
+            .unwrap();
+
+        assert_eq!(merged.chats, 2);
+        for chat in [&telegram, &qq] {
+            assert_eq!(
+                database
+                    .chat_scope(chat.id.as_str())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .scope,
+                crate::scope::OWNER_SCOPE
+            );
+        }
     }
 
     #[tokio::test]

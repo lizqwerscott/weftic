@@ -136,6 +136,28 @@ async fn main() -> Result<()> {
         );
     }
 
+    // A `[people]` link is a declaration about an account, so private chats
+    // that were routed under their own name before it must move now, not on
+    // their next message: a live Conversation refuses a different scope. This
+    // is the same re-derive pass the WebUI runs after a manual claim.
+    let accounts: Vec<weftic::event::ActorRef> = config
+        .people
+        .entries()
+        .flat_map(|(_, _, accounts)| accounts.iter().cloned())
+        .map(weftic::event::ActorRef::new)
+        .collect();
+    match database.resync_chats_of(&accounts).await {
+        Ok(merged) if merged.chats > 0 => info!(
+            chats = merged.chats,
+            events = merged.events,
+            "moved configured people's private chats into their scopes"
+        ),
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(%error, "could not reconcile the scopes of configured people")
+        }
+    }
+
     let downloads =
         weftic::media::download::MediaDownloads::new(media.clone(), database.clone(), 4);
     let webui = config.webui.enabled.then(|| {

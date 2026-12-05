@@ -110,6 +110,11 @@ impl Database {
     }
 
     /// The person a ref belongs to, if anyone has claimed them.
+    ///
+    /// A `[people]` link is stored under its config principal
+    /// (`telegram:42`), while an event carries the observed `member_<hex>`
+    /// ref. `channel_identities` is the map between the two, so both spellings
+    /// find the same person. A direct link wins when both exist.
     pub async fn person_for_ref(&self, reference: &ActorRef) -> Result<Option<Person>> {
         let reference = reference.as_str().to_string();
 
@@ -119,7 +124,14 @@ impl Database {
                     "SELECT p.id, p.display_name, p.is_owner, p.is_bot, p.created_at, p.updated_at
                        FROM persons p
                        JOIN person_links l ON l.person_id = p.id
-                      WHERE l.ref = ?1",
+                      WHERE l.ref = ?1
+                         OR l.ref IN (
+                             SELECT i.channel || ':' || i.platform_id
+                               FROM channel_identities i
+                              WHERE i.ref = ?1
+                         )
+                      ORDER BY CASE WHEN l.ref = ?1 THEN 0 ELSE 1 END
+                      LIMIT 1",
                     params![reference],
                     person_row,
                 )
@@ -157,6 +169,25 @@ impl Database {
                 let name: Option<String> = row.get(1)?;
                 let is_owner: bool = row.get(2)?;
                 tags.insert(ActorRef::new(reference), PersonTag { name, is_owner });
+            }
+
+            // Config `[people]` links name the account by its principal; the
+            // refs a batch carries are the observed ones. Tag through that
+            // mapping without overriding a direct claim.
+            let mut statement = conn.prepare(&format!(
+                "SELECT i.ref, p.display_name, p.is_owner
+                   FROM channel_identities i
+                   JOIN person_links l ON l.ref = i.channel || ':' || i.platform_id
+                   JOIN persons p ON p.id = l.person_id
+                  WHERE i.ref IN ({placeholders})"
+            ))?;
+            let mut rows = statement.query(params_from_iter(refs.iter()))?;
+            while let Some(row) = rows.next()? {
+                let reference: String = row.get(0)?;
+                let name: Option<String> = row.get(1)?;
+                let is_owner: bool = row.get(2)?;
+                tags.entry(ActorRef::new(reference))
+                    .or_insert(PersonTag { name, is_owner });
             }
 
             Ok(tags)
@@ -1094,5 +1125,91 @@ mod tests {
         assert_eq!(persons[0].person.id, person);
         assert_eq!(persons[0].person.display_name.as_deref(), Some("Ali"));
         assert_eq!(persons[0].refs.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_config_principal_resolves_through_the_observed_ref() {
+        let database = memory_database().await;
+        let reference =
+            crate::identity::member_ref(crate::channel::Channel::Telegram, "default", "42");
+        database
+            .sync_config_people(vec![ConfigPerson {
+                is_owner: true,
+                ..config_person("me", Some("小明"), &["telegram:42"])
+            }])
+            .await
+            .unwrap();
+
+        // The first event names the account the config pointed at.
+        database
+            .observe_identity(&crate::identity::ObservedIdentity {
+                reference: reference.clone(),
+                channel: crate::channel::Channel::Telegram,
+                account_id: "default".to_string(),
+                platform_id: "42".to_string(),
+                name: None,
+                chat_scope: None,
+            })
+            .await
+            .unwrap();
+
+        let person = database
+            .person_for_ref(&reference)
+            .await
+            .unwrap()
+            .expect("the config account should resolve to its person");
+        assert_eq!(person.display_name.as_deref(), Some("小明"));
+        assert!(person.is_owner);
+
+        let tags = database
+            .person_tags(std::slice::from_ref(&reference))
+            .await
+            .unwrap();
+        assert_eq!(
+            tags.get(&reference),
+            Some(&PersonTag {
+                name: Some("小明".to_string()),
+                is_owner: true,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_direct_claim_wins_over_the_config_principal() {
+        let database = memory_database().await;
+        let reference =
+            crate::identity::member_ref(crate::channel::Channel::Telegram, "default", "42");
+        database
+            .sync_config_people(vec![config_person("me", Some("小明"), &["telegram:42"])])
+            .await
+            .unwrap();
+        database
+            .observe_identity(&crate::identity::ObservedIdentity {
+                reference: reference.clone(),
+                channel: crate::channel::Channel::Telegram,
+                account_id: "default".to_string(),
+                platform_id: "42".to_string(),
+                name: None,
+                chat_scope: None,
+            })
+            .await
+            .unwrap();
+        let claimed = database
+            .claim(
+                std::slice::from_ref(&reference),
+                Some("Ali".to_string()),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let person = database
+            .person_for_ref(&reference)
+            .await
+            .unwrap()
+            .expect("the manual claim should win");
+
+        assert_eq!(person.id, claimed);
+        assert_eq!(person.display_name.as_deref(), Some("Ali"));
     }
 }
