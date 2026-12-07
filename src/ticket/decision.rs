@@ -72,8 +72,10 @@ pub struct RouterDecision {
     pub target_id: Option<String>,
     pub question_id: Option<String>,
     pub text: Option<String>,
-    /// An event id from `event_ids` whose platform message the reply should
-    /// quote. The host translates it; the model never sees a platform id.
+    /// An event id whose platform message the reply should quote: one of
+    /// `event_ids`, or an earlier message from a ticket this batch covers.
+    /// The host resolves it and translates it; the model never sees a
+    /// platform id.
     pub reply_to: Option<String>,
     /// A short user-visible acknowledgement carried by attach/dispatch. It is
     /// part of the same decision that consumes the event, so acknowledging a
@@ -89,6 +91,15 @@ pub struct RouterDecision {
     /// attach without defer delivers every undelivered input in one turn.
     pub defer: bool,
     pub reason: Option<String>,
+}
+
+/// An event id names a stored message, so it is `m` followed by digits. This
+/// only checks the shape; whether that message belongs to this batch or to a
+/// ticket the batch covers is a database question the runtime answers.
+fn is_event_id(id: &str) -> bool {
+    id.strip_prefix('m').is_some_and(|digits| {
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    })
 }
 
 impl RouterDecision {
@@ -173,10 +184,8 @@ impl RouterDecision {
             ) {
                 bail!("{what} decision cannot quote a message");
             }
-            if !self.event_ids.iter().any(|id| id == reply_to) {
-                bail!(
-                    "{what} decision names reply_to {reply_to} which is not one of its event_ids"
-                );
+            if !is_event_id(reply_to) {
+                bail!("{what} decision names reply_to {reply_to} which is not an event id");
             }
         }
 
@@ -645,20 +654,28 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_quotes_one_of_its_own_events() {
+    fn a_reply_names_a_stored_message_to_quote() {
         let set = DecisionSet::parse(
             r#"{"decisions":[{"action":"message","event_ids":["m1","m2"],"text":"hi","reply_to":"m2"}]}"#,
         )
         .unwrap();
         assert_eq!(set.decisions[0].reply_to.as_deref(), Some("m2"));
 
-        let error = DecisionSet::parse(
+        // An id outside this batch parses: the runtime decides whether the
+        // message belongs to a ticket the batch covers.
+        let set = DecisionSet::parse(
             r#"{"decisions":[{"action":"message","event_ids":["m1"],"text":"hi","reply_to":"m9"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(set.decisions[0].reply_to.as_deref(), Some("m9"));
+
+        let error = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","event_ids":["m1"],"text":"hi","reply_to":"m nine"}]}"#,
         )
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "message decision names reply_to m9 which is not one of its event_ids"
+            "message decision names reply_to m nine which is not an event id"
         );
 
         let error = DecisionSet::parse(

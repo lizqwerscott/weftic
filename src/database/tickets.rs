@@ -237,6 +237,35 @@ impl Database {
         self.read(move |conn| ticket_by_origin_trigger(conn, &trigger_id))
             .await
     }
+    /// The Ticket this event belongs to: the one whose trigger input points at
+    /// it, or the one that originated with it. `None` means no Ticket tracks
+    /// the message, so a reply cannot quote it on a Ticket reply.
+    pub async fn ticket_of_trigger(&self, trigger_id: &str) -> Result<Option<String>> {
+        let trigger_id = trigger_id.to_string();
+        self.read(move |conn| {
+            let from_input = conn
+                .query_row(
+                    "SELECT ticket_id FROM ticket_inputs
+                      WHERE trigger_id = ?1 AND kind = 'trigger'
+                      ORDER BY at, id LIMIT 1",
+                    [trigger_id.as_str()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if from_input.is_some() {
+                return Ok(from_input);
+            }
+            Ok(conn
+                .query_row(
+                    "SELECT id FROM tickets WHERE origin_trigger_id = ?1
+                      ORDER BY created_at, id LIMIT 1",
+                    [trigger_id.as_str()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?)
+        })
+        .await
+    }
 
     /// Whether this Thread has an open member Ticket that accepts a Trigger
     /// of this kind. Ingest uses this to promote a non-human service message

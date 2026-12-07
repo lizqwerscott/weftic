@@ -628,9 +628,15 @@ async fn read_ticket_body(
         out.push_str("  (none)\n");
     }
     for input in inputs {
+        // A trigger input is a message the Router can quote, so show the event
+        // id it writes in reply_to rather than the internal input id.
+        let id = if input.kind == "trigger" {
+            input.trigger_id.as_deref().unwrap_or(&input.id)
+        } else {
+            &input.id
+        };
         out.push_str(&format!(
-            "- {} [{}] at {} delivered={} read={}: {}\n",
-            input.id,
+            "- {id} [{}] at {} delivered={} read={}: {}\n",
             input.kind,
             input.at,
             input.delivered_at.is_some(),
@@ -1304,6 +1310,11 @@ mod handler_tests {
         assert!(first.contains("has_more: yes"), "{first}");
         assert!(first.contains("第二句"), "{first}");
         assert!(!first.contains("第一句"), "{first}");
+        assert!(
+            first.contains("- m2 [trigger]"),
+            "a trigger input shows the event id the Router can quote: {first}"
+        );
+        assert!(!first.contains("- input:2 [trigger]"), "{first}");
 
         let err = ReadTool
             .call(

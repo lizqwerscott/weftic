@@ -562,7 +562,8 @@ struct MessageArgs {
     /// a line of chatter, new when it opens one; omit it when there is no line.
     #[serde(default)]
     thread: Option<ThreadArgs>,
-    /// One of `event_ids` to quote in this reply.
+    /// An event to quote in this reply: one of `event_ids`, or an earlier
+    /// event id shown by `read_ticket`.
     #[serde(default)]
     reply_to: Option<String>,
     #[serde(default)]
@@ -655,7 +656,7 @@ impl Tool for MessageAction {
     }
 
     fn system_description(&self) -> &str {
-        "message replies to this batch; it does not create a Ticket. text is the final user-visible reply. reply_to optionally names one of event_ids to quote: use it when the reply answers one specific message among several, never for the message right above the reply. files takes workspace paths (absolute, or relative to the workspace home): the files are sent to the same chat first, so a report's refs reach the user as attachments instead of a path inside the text. The reader sees those files before this text, so refer to them as already delivered (the file above, the attachment in the previous message): never say the files follow, come below, or are attached further down. thread assigns the events to a conversation line: existing with a thread_id from [ambient threads] when the message continues that line, new when it opens one. Assigning a thread keeps the line recallable with read_thread even though nobody replies to it."
+        "message replies to this batch; it does not create a Ticket. text is the final user-visible reply. reply_to optionally names an event to quote: one of event_ids, or an earlier event id shown in the inputs of read_ticket. Use it when the reply answers one specific message among several in this batch, or when it answers an earlier message this ticket was tracking. Never quote the message directly above the reply: that is the message being answered already. Messages you sent yourself carry no event id, so you cannot quote them. files takes workspace paths (absolute, or relative to the workspace home): the files are sent to the same chat first, so a report's refs reach the user as attachments instead of a path inside the text. The reader sees those files before this text, so refer to them as already delivered (the file above, the attachment in the previous message): never say the files follow, come below, or are attached further down. thread assigns the events to a conversation line: existing with a thread_id from [ambient threads] when the message continues that line, new when it opens one. Assigning a thread keeps the line recallable with read_thread even though nobody replies to it."
     }
 
     fn parameters(&self) -> Value {

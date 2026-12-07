@@ -6,8 +6,8 @@
 //! the Ticket graph; outbound replies write a `message_ref` after the platform
 //! accepted the message.
 
-use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -564,23 +564,66 @@ fn outbox_key(prefix: &str, scope: &str, ids: &[String], extra: &str, text: &str
 
 /// Translate the event the Router wants to quote into the platform handle the
 /// channel addresses messages by. The model only ever names an event id.
-fn reply_key(batch: &RouterBatch, decision: &RouterDecision) -> Result<Option<String>> {
+///
+/// A quote may name an event from this batch or an earlier message of a Ticket
+/// the batch covers, so the reply can answer a message the Router is not
+/// deciding about right now. Anything else is refused: the anchor has to be a
+/// message in this conversation that some Ticket here already tracks.
+async fn reply_key(
+    database: &Database,
+    batch: &RouterBatch,
+    decision: &RouterDecision,
+    conversation_id: &str,
+) -> Result<Option<String>> {
     let Some(reply_to) = decision.reply_to.as_deref() else {
         return Ok(None);
     };
-    let trigger = batch
-        .events
-        .iter()
-        .find(|event| event.id == reply_to)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "{} decision names reply_to {reply_to} which is not in this batch",
-                decision.action.as_str()
-            )
-        })?;
-    Ok(crate::ticket::ingest::message_ref_ids(trigger)
-        .into_iter()
-        .next())
+    let what = decision.action.as_str();
+    if let Some(trigger) = batch.events.iter().find(|event| event.id == reply_to) {
+        return Ok(message_ref_ids(trigger).into_iter().next());
+    }
+    let Some(trigger) = database.load_trigger(reply_to).await? else {
+        bail!(
+            "{what} decision names reply_to {reply_to} which is not in this batch or a stored message"
+        );
+    };
+    if trigger.conversation_id != conversation_id {
+        bail!(
+            "{what} decision quotes {reply_to} from another conversation, so it cannot be attached to this reply"
+        );
+    }
+    let tickets = batch_tickets(database, batch).await?;
+    match database.ticket_of_trigger(reply_to).await? {
+        None => bail!(
+            "{what} decision quotes {reply_to}, which does not belong to a ticket in this batch"
+        ),
+        Some(ticket) if !tickets.contains(&ticket) => bail!(
+            "{what} decision quotes {reply_to} from ticket {ticket}, which this batch does not cover"
+        ),
+        Some(_) => {}
+    }
+    let refs = message_ref_ids(&trigger);
+    if refs.is_empty() {
+        // The quote is lost, but a reply that says the right thing still
+        // beats failing the whole decision over a missing handle.
+        warn!("cannot quote {reply_to}: the stored message has no platform handle");
+    }
+    Ok(refs.into_iter().next())
+}
+
+/// Every Ticket this batch can talk about: the ones its events already belong
+/// to, plus the ones its reports came from.
+async fn batch_tickets(database: &Database, batch: &RouterBatch) -> Result<BTreeSet<String>> {
+    let mut tickets = BTreeSet::new();
+    for event in &batch.events {
+        if let Some(ticket) = database.ticket_of_trigger(&event.id).await? {
+            tickets.insert(ticket);
+        }
+    }
+    for report in &batch.reports {
+        tickets.insert(report.ticket_id.clone());
+    }
+    Ok(tickets)
 }
 
 /// Reserve the outbox row before touching the channel, then send only when this
@@ -720,7 +763,7 @@ async fn message(
         }
     }
 
-    let reply = reply_key(batch, decision)?;
+    let reply = reply_key(database, batch, decision, &target.conversation_id).await?;
     match send_text_once(
         database,
         outbound,
@@ -809,7 +852,7 @@ async fn clarify(
         text,
     );
     let question_ids = vec![question_id.clone()];
-    let reply = reply_key(batch, decision)?;
+    let reply = reply_key(database, batch, decision, &target.conversation_id).await?;
     match send_text_once(
         database,
         outbound,
@@ -865,7 +908,7 @@ async fn reply_ticket(
         .plan_event_message(&batch.scope, &decision.event_ids)
         .await?;
     let key = outbox_key("reply", &batch.scope, &decision.event_ids, ticket_id, text);
-    let reply = reply_key(batch, decision)?;
+    let reply = reply_key(database, batch, decision, &target.conversation_id).await?;
     match send_text_once(
         database,
         outbound,
@@ -1127,8 +1170,8 @@ mod tests {
     use crate::channel::sender::SentMessage;
     use crate::ticket::{
         Conversation, ConversationKind, MessageDirection, Question, Report, ReportState,
-        TicketDraft, TicketInputKind, TicketKind, TicketService, TicketTargetDraft, TriggerDraft,
-        TriggerKind,
+        TicketDraft, TicketInput, TicketInputKind, TicketKind, TicketService, TicketTargetDraft,
+        TriggerDraft, TriggerKind,
     };
 
     struct FakeOutbound {
@@ -1264,9 +1307,15 @@ mod tests {
     }
 
     async fn ticket(db: &Database, id: &str) {
+        ticket_from(db, id, "m1").await;
+    }
+
+    /// One conversation Ticket whose origin event is `origin`. Two Tickets can
+    /// exist in the same chat, so a test can check which one owns a message.
+    async fn ticket_from(db: &Database, id: &str, origin: &str) {
         let mut draft = TicketDraft::new(id, "Fix", TicketKind::Conversation, "chat:-100");
-        draft.initial_thread_id = Some("th-1".to_string());
-        draft.origin_trigger_id = Some("m1".to_string());
+        draft.initial_thread_id = Some(format!("th-{id}"));
+        draft.origin_trigger_id = Some(origin.to_string());
         let ticket = TicketService::create(
             draft,
             Mandate {
@@ -1274,7 +1323,7 @@ mod tests {
                 ticket_id: id.to_string(),
                 actor: "owner".to_string(),
                 source: "telegram".to_string(),
-                basis_trigger_id: Some("m1".to_string()),
+                basis_trigger_id: Some(origin.to_string()),
                 scope: "chat:-100".to_string(),
                 strength: MandateStrength::Explicit,
                 policy_version: "v1".to_string(),
@@ -1637,6 +1686,133 @@ mod tests {
             outbound.anchors.lock().unwrap().as_slice(),
             &[None],
             "a plain reply must not look like a quote"
+        );
+    }
+    async fn anchored(decisions: &str) -> (AppliedBatch, Vec<Option<String>>) {
+        let db = seeded_database().await;
+        db.enqueue_router_event("chat:-100", "m1", 10)
+            .await
+            .unwrap();
+        let decisions = DecisionSet::parse(decisions).unwrap();
+        let outbound = AnchoringOutbound {
+            anchors: Mutex::new(Vec::new()),
+        };
+        let outcome = apply_decisions(&db, &batch(), &decisions, &outbound, 30)
+            .await
+            .unwrap();
+        let anchors = outbound.anchors.lock().unwrap().clone();
+        (outcome, anchors)
+    }
+
+    #[tokio::test]
+    async fn a_reply_quotes_an_earlier_message_of_the_ticket() {
+        let db = seeded_database().await;
+        ticket(&db, "t1").await;
+        let mut earlier = trigger("m2");
+        earlier.meta = serde_json::json!({"message_id": "88"});
+        db.save_trigger(&earlier).await.unwrap();
+        db.save_ticket_input(
+            &TicketInput::trigger("i-m2", "t1", "m2", "f-m2", "body m2", 20).unwrap(),
+        )
+        .await
+        .unwrap();
+        db.enqueue_router_event("chat:-100", "m1", 10)
+            .await
+            .unwrap();
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","event_ids":["m1"],"text":"about that","reply_to":"m2"}]}"#,
+        )
+        .unwrap();
+        let outbound = AnchoringOutbound {
+            anchors: Mutex::new(Vec::new()),
+        };
+        let outcome = apply_decisions(&db, &batch(), &decisions, &outbound, 30)
+            .await
+            .unwrap();
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+        assert_eq!(
+            outbound.anchors.lock().unwrap().as_slice(),
+            &[Some("88".to_string())],
+            "the ticket can quote an earlier message it already tracks"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_cannot_quote_a_message_no_ticket_tracks() {
+        let (outcome, anchors) = anchored(
+            r#"{"decisions":[{"action":"message","event_ids":["m1"],"text":"hello","reply_to":"m2"}]}"#,
+        )
+        .await;
+        assert!(anchors.is_empty());
+        assert_eq!(outcome.applied, 0);
+        assert_eq!(
+            outcome.failures[0].error,
+            "message decision quotes m2, which does not belong to a ticket in this batch"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_cannot_quote_a_message_from_another_chat() {
+        let db = seeded_database().await;
+        db.save_conversation(
+            &Conversation::new(
+                "conv:2",
+                "telegram",
+                "bot",
+                "-200",
+                ConversationKind::Group,
+                "chat:-200",
+                1,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut elsewhere = trigger("m3");
+        elsewhere.conversation_id = "conv:2".to_string();
+        db.save_trigger(&elsewhere).await.unwrap();
+        db.enqueue_router_event("chat:-100", "m1", 10)
+            .await
+            .unwrap();
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","event_ids":["m1"],"text":"hello","reply_to":"m3"}]}"#,
+        )
+        .unwrap();
+        let outbound = AnchoringOutbound {
+            anchors: Mutex::new(Vec::new()),
+        };
+        let outcome = apply_decisions(&db, &batch(), &decisions, &outbound, 30)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 0);
+        assert_eq!(
+            outcome.failures[0].error,
+            "message decision quotes m3 from another conversation, so it cannot be attached to this reply"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_cannot_quote_a_message_of_another_ticket() {
+        let db = seeded_database().await;
+        ticket(&db, "t1").await;
+        ticket_from(&db, "t2", "m2").await;
+        db.enqueue_router_event("chat:-100", "m1", 10)
+            .await
+            .unwrap();
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","event_ids":["m1"],"text":"hello","reply_to":"m2"}]}"#,
+        )
+        .unwrap();
+        let outbound = AnchoringOutbound {
+            anchors: Mutex::new(Vec::new()),
+        };
+        let outcome = apply_decisions(&db, &batch(), &decisions, &outbound, 30)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 0);
+        assert_eq!(
+            outcome.failures[0].error,
+            "message decision quotes m2 from ticket t2, which this batch does not cover"
         );
     }
 
