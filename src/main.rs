@@ -27,12 +27,44 @@ use weftic::tools::skill::SkillTool;
 use weftic::tools::ticket_cron::TicketCronTool;
 use weftic::tools::web::{WebClient, WebFetchTool, WebSearchTool};
 
+/// Crates that narrate every connection: an HTTP/TLS/websocket handshake each.
+/// A blanket `RUST_LOG=debug` drowns the gateway's own lines in them, so they
+/// stay at `warn` unless `RUST_LOG` names them on purpose.
+const CHATTY: [&str; 8] = [
+    "hyper",
+    "hyper_util",
+    "reqwest",
+    "tungstenite",
+    "rustls",
+    "rustls_platform_verifier",
+    "h2",
+    "want",
+];
+
+/// `RUST_LOG` decides everything, except that the chatty crates are pinned to
+/// `warn` when the operator did not mention them. Naming one (for example
+/// `hyper_util=debug`) always wins over the default.
+fn log_filter(raw: &str) -> EnvFilter {
+    let raw = raw.trim();
+    let base = if raw.is_empty() { "info" } else { raw };
+    let mut filter = EnvFilter::try_new(base).unwrap_or_else(|_| EnvFilter::new("info"));
+    for target in CHATTY {
+        if raw.contains(target) {
+            continue;
+        }
+        if let Ok(directive) = format!("{target}=warn").parse() {
+            filter = filter.add_directive(directive);
+        }
+    }
+    filter
+}
+
 /// Log to stderr, defaulting to `info`; override with `RUST_LOG`.
 fn init_logging() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let raw = std::env::var("RUST_LOG").unwrap_or_default();
 
     tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .with_env_filter(log_filter(&raw))
         .with_writer(std::io::stderr)
         .init();
 }
@@ -479,4 +511,39 @@ async fn main() -> Result<()> {
     database.close();
 
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::log_filter;
+
+    #[test]
+    fn chatty_crates_are_pinned_to_warn() {
+        let filter = log_filter("debug").to_string();
+        for target in ["hyper_util", "reqwest", "tungstenite", "rustls"] {
+            assert!(
+                filter.contains(&format!("{target}=warn")),
+                "expected {target}=warn in {filter}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_named_chatty_crate_keeps_the_operators_level() {
+        let filter = log_filter("debug,hyper_util=trace").to_string();
+        assert!(
+            !filter.contains("hyper_util=warn"),
+            "a named crate must not be overridden: {filter}"
+        );
+        assert!(
+            filter.contains("hyper_util=trace"),
+            "expected hyper_util=trace in {filter}"
+        );
+    }
+
+    #[test]
+    fn an_unset_filter_still_logs_info() {
+        let filter = log_filter("  ").to_string();
+        assert!(filter.contains("info"), "expected info in {filter}");
+    }
 }
