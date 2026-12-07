@@ -96,6 +96,11 @@ pub const DRAFT_INTERVAL: Duration = Duration::from_millis(100);
 const DRAFT_CHARS_STEP: usize = 12;
 /// \`sendMessageDraft\` accepts 4096 characters; leave room for the ellipse.
 pub const DRAFT_MAX_CHARS: usize = 4000;
+/// How long a call may take to reach its text before the empty "Thinking…"
+/// draft goes out. One draft costs a round trip of its own (see
+/// `send_draft`), so a reply whose words come first must not spend a frame
+/// saying that it is thinking.
+pub const DRAFT_PLACEHOLDER_DELAY: Duration = Duration::from_millis(250);
 
 /// Turns a tool call's streamed argument JSON into the drafts to show.
 ///
@@ -146,6 +151,10 @@ struct PreviewState {
     handle: Option<Arc<DraftHandle>>,
     /// The empty "Thinking…" draft already went out for this call.
     placeholder_shown: bool,
+    /// When the first fragment of this call arrived. The placeholder waits
+    /// `DRAFT_PLACEHOLDER_DELAY` from here, so words that follow quickly are
+    /// not queued behind it.
+    first_fragment_at: Option<Instant>,
     pushed_at: Option<Instant>,
     pushed_chars: usize,
 }
@@ -195,6 +204,7 @@ impl DraftPreview {
                 state.started = false;
                 state.args.clear();
                 state.placeholder_shown = false;
+                state.first_fragment_at = Some(Instant::now());
                 state.pushed_at = None;
                 state.pushed_chars = 0;
             }
@@ -257,9 +267,18 @@ impl DraftPreview {
 
         // No text yet: an empty draft is Telegram's "Thinking…" placeholder. It
         // goes out once per call and does not arm the throttle, so the first
-        // real words still show up immediately.
+        // real words still show up immediately. It also waits a moment: the
+        // words are usually the very next fragment.
         if text.trim().is_empty() {
             if state.placeholder_shown {
+                return None;
+            }
+            // The words may be one fragment away; a placeholder sent now would
+            // hold them back for a whole round trip.
+            if state
+                .first_fragment_at
+                .is_some_and(|at| at.elapsed() < DRAFT_PLACEHOLDER_DELAY)
+            {
                 return None;
             }
             state.placeholder_shown = true;
@@ -373,6 +392,7 @@ impl DraftPreview {
         state.started = false;
         state.args.clear();
         state.placeholder_shown = false;
+        state.first_fragment_at = None;
         state.pushed_at = None;
         state.pushed_chars = 0;
     }
@@ -614,11 +634,9 @@ mod tests {
     fn a_preview_outlives_one_fragment_and_ends_with_its_call() {
         let preview = DraftPreview::new();
 
-        // The first fragment has no text yet: that is the Thinking… placeholder.
-        assert_eq!(
-            preview.observe(0, r#"{"text":""#, None),
-            Some((1, String::new()))
-        );
+        // The first fragment has no text yet, but the words are a fragment
+        // away: no placeholder, so nothing is held back.
+        assert_eq!(preview.observe(0, r#"{"text":""#, None), None);
         assert_eq!(
             preview.observe(0, r#"first words"#, None),
             Some((1, "first words".to_string()))
@@ -629,6 +647,22 @@ mod tests {
             preview.observe(0, r#"{"text":"next"}"#, None),
             Some((2, "next".to_string()))
         );
+    }
+
+    #[test]
+    fn a_call_that_says_nothing_for_a_while_shows_the_placeholder() {
+        let preview = DraftPreview::new();
+
+        // A call whose arguments are all bookkeeping shows the empty draft
+        // once the words have had their chance.
+        assert_eq!(preview.observe(0, r#"{"action":"send","#, None), None);
+        std::thread::sleep(DRAFT_PLACEHOLDER_DELAY);
+        assert_eq!(
+            preview.observe(0, r#""reason":"#, None),
+            Some((1, String::new()))
+        );
+        // Once per call: the fragments after it only add to the arguments.
+        assert_eq!(preview.observe(0, "slow", None), None);
     }
 
     #[tokio::test]

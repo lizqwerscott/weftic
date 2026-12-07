@@ -988,23 +988,24 @@ mod tests {
     }
 
     #[test]
-    fn a_preview_shows_a_placeholder_before_the_first_words() {
+    fn a_preview_shows_a_placeholder_only_after_a_slow_start() {
         let tool = MessageTool::threaded(MockOutbound::new());
 
         // The arguments are still `{"`: no action, so nothing is decided and
         // an `edit` is still possible.
         assert!(tool.next_preview(0, "{").is_none());
 
-        // `action` is on its way to `send`: the reader gets Telegram's
-        // "Thinking…" placeholder (an empty draft) while the model writes.
-        assert_eq!(
-            tool.next_preview(0, r#""action":"se"#),
-            Some((1, String::new()))
-        );
+        // `action` is on its way to `send`, but the text may be the next
+        // fragment: no placeholder yet.
+        assert!(tool.next_preview(0, r#""action":"se"#).is_none());
+
+        // Nothing but the action after a while: the reader gets Telegram's
+        // "Thinking…" placeholder (an empty draft) now.
+        std::thread::sleep(crate::channel::draft::DRAFT_PLACEHOLDER_DELAY);
+        assert_eq!(tool.next_preview(0, r#"nd","#), Some((1, String::new())));
 
         // Once per call, and it does not arm the throttle: the first words
         // still show up immediately.
-        assert!(tool.next_preview(0, r#"nd","#).is_none());
         assert!(tool.next_preview(0, r#""text":""#).is_none());
 
         let (id, text) = tool
@@ -1150,8 +1151,34 @@ mod tests {
             .on_args_delta(0, "message", r#"{"action":"send","#)
             .await;
 
+        // Still no words after a pause: the placeholder is worth a frame now.
+        tokio::time::sleep(crate::channel::draft::DRAFT_PLACEHOLDER_DELAY).await;
+        router.on_args_delta(0, "message", r#""reason":"#).await;
+
         let drafts = sender.drafts_until(|drafts| !drafts.is_empty()).await;
         assert_eq!(drafts, vec![(1, String::new())]);
+    }
+
+    #[tokio::test]
+    async fn a_fast_reply_never_shows_the_placeholder() {
+        use crate::channel::sender::testing::MockChannelSender;
+
+        let sender = MockChannelSender::with_drafts();
+        let mut router = ToolRouter::new();
+        router.register(MessageTool::new(sender.clone())).unwrap();
+
+        // The words arrive with the action: a placeholder now would hold them
+        // back for a whole round trip.
+        router
+            .on_args_delta(0, "message", r#"{"action":"send","text":"好了"#)
+            .await;
+
+        let drafts = sender.drafts_until(|drafts| !drafts.is_empty()).await;
+        assert_eq!(drafts, vec![(1, "好了".to_string())]);
+        assert!(
+            drafts.iter().all(|(_, text)| !text.is_empty()),
+            "an empty frame came first, so the words waited behind it"
+        );
     }
 
     #[tokio::test]
