@@ -106,11 +106,11 @@ pub async fn registry_channels(config: &Config) -> Result<Arc<ChannelRegistry>> 
 
     if config.is_channel_enabled("telegram") {
         if let Some(token) = config.channel_token("telegram")? {
-            let attempts = config
+            let (attempts, stop_button) = config
                 .channels
                 .get("telegram")
-                .map(|channel| channel.max_send_attempts)
-                .unwrap_or(DEFAULT_MAX_SEND_ATTEMPTS);
+                .map(|channel| (channel.max_send_attempts, channel.stop_button))
+                .unwrap_or((DEFAULT_MAX_SEND_ATTEMPTS, false));
             let client = Arc::new(TelegramClient::new(token));
             let bot = fetch_bot_me(&client, BOT_DISCOVERY_ATTEMPTS, BOT_DISCOVERY_BACKOFF)
                 .await
@@ -133,7 +133,10 @@ pub async fn registry_channels(config: &Config) -> Result<Arc<ChannelRegistry>> 
 
             registry.register(
                 Channel::Telegram,
-                Arc::new(TelegramRuntime::new(client, "default", bot, attempts)),
+                Arc::new(
+                    TelegramRuntime::new(client, "default", bot, attempts)
+                        .with_stop_button(stop_button),
+                ),
             );
             info!(target: "telegram", "channel registered (account `default`)");
         } else {

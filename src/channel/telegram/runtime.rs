@@ -45,9 +45,11 @@ pub struct TelegramRuntime {
     account_id: String,
     bot: BotMe,
     max_attempts: u32,
-    /// One registry for the channel: senders publish drafts here and the poller
-    /// marks them stopped, which is the only way those two sides meet.
+    /// One registry for the channel: senders publish drafts here and the
+    /// poller marks them stopped, which is the only way those two sides meet.
     drafts: Arc<DraftRegistry>,
+    /// Whether drafts offer a stop button. Off unless the config asks for it.
+    stop_button: bool,
 }
 
 impl TelegramRuntime {
@@ -63,7 +65,15 @@ impl TelegramRuntime {
             bot,
             max_attempts,
             drafts: DraftRegistry::new(),
+            stop_button: false,
         }
+    }
+
+    /// Offer the reader a stop button on the draft. Off by default: pressing it
+    /// cancels one reply rather than the turn, so it is a choice, not a default.
+    pub fn with_stop_button(mut self, stop_button: bool) -> Self {
+        self.stop_button = stop_button;
+        self
     }
 }
 
@@ -76,17 +86,25 @@ impl ChannelRuntime for TelegramRuntime {
     }
 
     fn sender(&self, target: &DeliveryTarget) -> Option<Arc<dyn ChannelSender>> {
-        Some(Arc::new(
-            TelegramSender::new(self.client.clone(), target.target_id(), self.max_attempts)
-                .with_drafts(self.drafts.clone()),
-        ))
+        // The button and the registry are the same switch: without one the
+        // other has nothing to do.
+        let mut sender =
+            TelegramSender::new(self.client.clone(), target.target_id(), self.max_attempts);
+        if self.stop_button {
+            sender = sender.with_drafts(self.drafts.clone());
+        }
+
+        Some(Arc::new(sender))
     }
 
     fn inbound(&self) -> Option<Arc<dyn InboundDriver>> {
-        Some(Arc::new(
-            TelegramPoller::new(self.client.clone(), self.account_id.clone(), &self.bot)
-                .with_drafts(self.drafts.clone()),
-        ))
+        let mut poller =
+            TelegramPoller::new(self.client.clone(), self.account_id.clone(), &self.bot);
+        if self.stop_button {
+            poller = poller.with_drafts(self.drafts.clone());
+        }
+
+        Some(Arc::new(poller))
     }
 
     fn media_fetcher(&self) -> Option<Arc<dyn MediaFetcher>> {

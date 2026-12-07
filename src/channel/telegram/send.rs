@@ -27,9 +27,10 @@ pub struct TelegramSender {
     client: Arc<TelegramClient>,
     chat_id: String,
     max_attempts: u32,
-    /// Shared with the poller: a stop press names a draft id, and this is where
-    /// that id is looked up.
-    drafts: Arc<DraftRegistry>,
+    /// Shared with the poller when the draft shows a stop button: a press
+    /// names a draft id, and this is where that id is looked up. `None` means
+    /// no button, so previews only need ids that are unique per call.
+    drafts: Option<Arc<DraftRegistry>>,
 }
 
 impl TelegramSender {
@@ -38,13 +39,15 @@ impl TelegramSender {
             client,
             chat_id: chat_id.into(),
             max_attempts: max_attempts.max(1),
-            drafts: DraftRegistry::new(),
+            drafts: None,
         }
     }
 
-    /// Share the registry the poller fills when a reader presses stop.
+    /// Share the registry the poller fills when a reader presses stop. This is
+    /// also what puts the stop button on the draft: a button nobody hears is
+    /// worse than none.
     pub fn with_drafts(mut self, drafts: Arc<DraftRegistry>) -> Self {
-        self.drafts = drafts;
+        self.drafts = Some(drafts);
         self
     }
 
@@ -280,18 +283,20 @@ impl ChannelSender for TelegramSender {
     }
 
     fn draft_registry(&self) -> Option<&Arc<DraftRegistry>> {
-        Some(&self.drafts)
+        self.drafts.as_ref()
     }
 
     /// `can_stop` puts a stop button on the draft; pressing it makes Telegram
     /// send `stopped_message_generation`, which the poller turns into a stop.
     fn send_draft<'a>(&'a self, draft_id: u32, text: &'a str) -> BoxedSendFuture<'a, Result<()>> {
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "chat_id": self.chat_id,
             "draft_id": draft_id,
             "text": text,
-            "can_stop": true,
         });
+        if self.drafts.is_some() {
+            body["can_stop"] = serde_json::json!(true);
+        }
 
         Box::pin(async move {
             let response = self.client.post("sendMessageDraft", &body).await?;
@@ -1009,11 +1014,56 @@ mod tests {
         assert_eq!(body["chat_id"], serde_json::json!("12345"));
         assert_eq!(body["draft_id"], serde_json::json!(7));
         assert_eq!(body["text"], serde_json::json!("正在想"));
-        assert_eq!(
-            body["can_stop"],
-            serde_json::json!(true),
-            "the draft offers the reader a stop button"
+        assert!(
+            body.get("can_stop").is_none(),
+            "no stop button unless the channel can hear the press"
         );
+    }
+
+    #[tokio::test]
+    async fn a_draft_offers_a_stop_button_only_when_the_press_can_land() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::body::Bytes;
+
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        let app = axum::Router::new().fallback(move |body: Bytes| {
+            let sink = sink.clone();
+            async move {
+                sink.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&body).into_owned());
+                axum::Json(serde_json::json!({"ok": true, "result": true}))
+            }
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{address}");
+
+        let client = Arc::new(TelegramClient::with_base("token", base.as_str()));
+        TelegramSender::new(client.clone(), "12345", 1)
+            .send_draft(7, "先")
+            .await
+            .unwrap();
+        TelegramSender::new(client, "12345", 1)
+            .with_drafts(crate::channel::draft::DraftRegistry::new())
+            .send_draft(8, "后")
+            .await
+            .unwrap();
+
+        let bodies = captured.lock().unwrap();
+        let plain: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        let shared: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert!(
+            plain.get("can_stop").is_none(),
+            "no button when no press can reach a draft"
+        );
+        assert_eq!(shared["can_stop"], serde_json::json!(true));
     }
 
     #[test]

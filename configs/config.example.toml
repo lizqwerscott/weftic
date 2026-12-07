@@ -9,6 +9,9 @@ enabled = true
 template_group = "telegram_group"
 template_direct = "telegram_direct"
 token = "<TELEGRAM_BOT_TOKEN>"
+# Put a stop button on the live draft (Telegram `can_stop`). Off by default:
+# pressing it cancels the reply being written, not the turn that is writing it.
+# stop_button = false
 max_send_attempts = 3
 
 # QQ 官方机器人(WebSocket 网关；app_id / app_secret 支持 <ENV_NAME> 占位符)

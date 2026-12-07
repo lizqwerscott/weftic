@@ -27,6 +27,11 @@ pub struct ChannelConfig {
     /// platform only renders it for bots that were granted markdown.
     #[serde(default)]
     pub markdown: bool,
+    /// Whether a live draft offers a stop button (Telegram `can_stop`). Off by
+    /// default: pressing it cancels one reply, not the turn, so it is only
+    /// worth showing when that is what the reader expects.
+    #[serde(default)]
+    pub stop_button: bool,
     #[serde(default = "default_max_send_attempts")]
     pub max_send_attempts: u32,
 }
