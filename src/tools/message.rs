@@ -38,14 +38,14 @@ pub struct MessageTool {
     target: Target,
     /// The draft preview of the call the model is writing, if the reader can
     /// see one at all.
-    draft: DraftPreview,
+    draft: Arc<DraftPreview>,
 }
 
 impl MessageTool {
     pub fn new(sender: Arc<dyn ChannelSender>) -> Self {
         Self {
             target: Target::Fixed(sender),
-            draft: DraftPreview::sends_only(),
+            draft: Arc::new(DraftPreview::sends_only()),
         }
     }
 
@@ -53,7 +53,7 @@ impl MessageTool {
     pub fn threaded(outbound: Arc<dyn Outbound>) -> Self {
         Self {
             target: Target::Threaded(outbound),
-            draft: DraftPreview::sends_only(),
+            draft: Arc::new(DraftPreview::sends_only()),
         }
     }
 
@@ -300,25 +300,10 @@ impl Tool for MessageTool {
                 return;
             };
 
-            // A preview is best effort: the message the user is owed is the
-            // one `call` sends, and a failed draft must not fail the turn.
-            let started = std::time::Instant::now();
-            let sent = sender.send_draft(draft_id, &text).await;
-            // One line per push makes the preview observable: whether the
-            // placeholder went out first, how much text each refresh held, and
-            // how long the round trip took.
-            tracing::debug!(
-                target: "message",
-                draft = draft_id,
-                chars = text.chars().count(),
-                placeholder = text.is_empty(),
-                took_ms = started.elapsed().as_millis() as u64,
-                ok = sent.is_ok(),
-                "draft preview",
-            );
-            if let Err(error) = sent {
-                tracing::debug!(target: "message", "draft preview failed: {error:#}");
-            }
+            // Handing the frame over instead of awaiting it keeps the chat's
+            // round trip out of the model's path: a slow link loses frames, not
+            // tokens. The preview sends what it has and keeps only the newest.
+            self.draft.show(sender.clone(), draft_id, text);
         })
     }
 
@@ -1063,18 +1048,19 @@ mod tests {
             .on_args_delta(0, "message", r#"{"action":"send","text":"先"#)
             .await;
 
-        // A short follow-up waits for the interval; a whole step of text does
-        // not, so a fast model keeps typing on screen.
+        // The preview sends in the background, so a second frame can replace the
+        // first before either leaves: what matters is the draft the reader ends
+        // up with.
         let tail = "写这一点".repeat(8);
+        let full = "先".to_string() + &tail;
         router.on_args_delta(0, "message", &tail).await;
 
-        let drafts = sender.drafts();
-        assert_eq!(drafts.len(), 2, "short fragments are coalesced");
-        assert_eq!(drafts[0], (1, "先".to_string()));
-        assert_eq!(
-            drafts[1],
-            (1, "先".to_string() + &tail),
-            "the same draft grows instead of a new one appearing"
+        let drafts = sender
+            .drafts_until(|drafts| drafts.last().is_some_and(|(_, text)| *text == full))
+            .await;
+        assert!(
+            drafts.iter().all(|(draft, _)| *draft == 1),
+            "the same draft grows instead of a new one appearing: {drafts:?}"
         );
     }
 
@@ -1164,7 +1150,8 @@ mod tests {
             .on_args_delta(0, "message", r#"{"action":"send","#)
             .await;
 
-        assert_eq!(sender.drafts(), vec![(1, String::new())]);
+        let drafts = sender.drafts_until(|drafts| !drafts.is_empty()).await;
+        assert_eq!(drafts, vec![(1, String::new())]);
     }
 
     #[tokio::test]
@@ -1179,13 +1166,14 @@ mod tests {
         router
             .on_args_delta(0, "message", r#"{"action":"send","text":"先写"#)
             .await;
-        assert_eq!(sender.drafts().len(), 1);
+        sender.drafts_until(|drafts| !drafts.is_empty()).await;
 
         // The poller heard the press and marked the draft it named.
         assert!(registry.stop(1));
 
         let tail = "一点".repeat(20);
         router.on_args_delta(0, "message", &tail).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(sender.drafts().len(), 1, "a stopped draft is not redrawn");
 
         // Sending anyway would be the one thing the reader asked not to happen.
@@ -1216,7 +1204,8 @@ mod tests {
             .on_args_delta(0, "message", r#"{"action":"send","text":"继续"#)
             .await;
 
-        assert_eq!(sender.drafts(), vec![(3, "继续".to_string())]);
+        let drafts = sender.drafts_until(|drafts| !drafts.is_empty()).await;
+        assert_eq!(drafts, vec![(3, "继续".to_string())]);
         let response = call(&router, json!({"action": "send", "text": "继续"})).await;
         assert_eq!(response.content, "sent message msg_1");
     }

@@ -6,10 +6,11 @@
 //! where the two ends meet, keyed by a draft id this process hands out.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::channel::sender::ChannelSender;
 use crate::channel::text::to_plain_text;
 
 /// One streamed draft: its id, and whether the reader asked for it to stop.
@@ -88,10 +89,11 @@ impl DraftRegistry {
 }
 
 /// How often a draft may be refreshed, and how much new text makes a refresh
-/// worth it before the interval has passed. A preview that lags the model by a
-/// frame is invisible; one request per fragment is wasteful.
-pub const DRAFT_INTERVAL: Duration = Duration::from_millis(150);
-const DRAFT_CHARS_STEP: usize = 24;
+/// worth it before the interval has passed. The real pace comes from the chat's
+/// round trip (a preview keeps one request in flight and drops the frames in
+/// between), so these only keep a fast link from seeing one request per token.
+pub const DRAFT_INTERVAL: Duration = Duration::from_millis(100);
+const DRAFT_CHARS_STEP: usize = 12;
 /// \`sendMessageDraft\` accepts 4096 characters; leave room for the ellipse.
 pub const DRAFT_MAX_CHARS: usize = 4000;
 
@@ -107,6 +109,24 @@ pub struct DraftPreview {
     /// otherwise show up as a new message that then never arrives.
     gate: fn(&str) -> bool,
     state: Mutex<PreviewState>,
+    /// The newest frame that has not reached the chat yet. One request is in
+    /// flight at a time and only the latest text is kept: a slow link drops
+    /// frames instead of making the model wait, and the chat's own round trip
+    /// decides how often the draft refreshes.
+    pending: Mutex<Option<Push>>,
+    /// Whether a task is already draining `pending`.
+    draining: AtomicBool,
+    /// Bumped when a call finishes, so a frame queued for it is dropped rather
+    /// than arriving after the real message.
+    generation: AtomicU64,
+}
+
+/// One draft waiting for the request in flight to come back.
+struct Push {
+    generation: u64,
+    sender: Arc<dyn ChannelSender>,
+    draft_id: u32,
+    text: String,
 }
 
 #[derive(Default)]
@@ -142,6 +162,9 @@ impl DraftPreview {
         Self {
             gate: |_| true,
             state: Mutex::new(PreviewState::default()),
+            pending: Mutex::new(None),
+            draining: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -150,6 +173,9 @@ impl DraftPreview {
         Self {
             gate: previews_a_send,
             state: Mutex::new(PreviewState::default()),
+            pending: Mutex::new(None),
+            draining: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -266,10 +292,78 @@ impl DraftPreview {
         self.take(registry)
     }
 
+    /// Show one draft frame without waiting for the chat.
+    ///
+    /// The frame is left in a one-slot buffer that a background task drains. If
+    /// a request is still on the wire the frame overwrites whatever was waiting,
+    /// so the reader sees the newest text and the model is never held back by
+    /// the network. Stale frames for a finished call are dropped by
+    /// `drain`.
+    pub fn show(self: &Arc<Self>, sender: Arc<dyn ChannelSender>, draft_id: u32, text: String) {
+        *self.pending.lock().unwrap() = Some(Push {
+            generation: self.generation.load(Ordering::SeqCst),
+            sender,
+            draft_id,
+            text,
+        });
+        if self.draining.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let preview = self.clone();
+        tokio::spawn(async move { preview.drain().await });
+    }
+
+    /// Send whatever frames are pending, newest replacing older ones, until the
+    /// slot stays empty.
+    async fn drain(self: Arc<Self>) {
+        loop {
+            let Some(push) = self.pending.lock().unwrap().take() else {
+                // Take the flag down under the lock a pusher waits on, so a
+                // frame stored between the check above and here is not left
+                // without a task.
+                let pending = self.pending.lock().unwrap();
+                if pending.is_some() {
+                    continue;
+                }
+                self.draining.store(false, Ordering::SeqCst);
+                return;
+            };
+
+            // The call finished while this frame waited: its real message is
+            // already there, and a draft now would flash an older copy of it.
+            if push.generation != self.generation.load(Ordering::SeqCst) {
+                continue;
+            }
+
+            // A preview is best effort: the message the user is owed is the one
+            // `call` sends, and a failed draft must not fail the turn.
+            let started = Instant::now();
+            let sent = push.sender.send_draft(push.draft_id, &push.text).await;
+            // One line per push makes the preview observable: how much text each
+            // refresh held, and how long the round trip took.
+            tracing::debug!(
+                target: "draft",
+                draft = push.draft_id,
+                chars = push.text.chars().count(),
+                placeholder = push.text.is_empty(),
+                took_ms = started.elapsed().as_millis() as u64,
+                ok = sent.is_ok(),
+                "draft preview",
+            );
+            if let Err(error) = sent {
+                tracing::debug!(target: "draft", "draft preview failed: {error:#}");
+            }
+        }
+    }
+
     /// The call arrived: the real message replaces the draft, so the next
     /// fragment belongs to a fresh one.
     pub fn finish(&self, registry: Option<&Arc<DraftRegistry>>) {
         let mut state = self.state.lock().unwrap();
+        // Frames queued for this call must not show up after the real message,
+        // so they are dropped here rather than drained later.
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        *self.pending.lock().unwrap() = None;
         if let Some(handle) = state.handle.take()
             && let Some(registry) = registry
         {
@@ -535,6 +629,38 @@ mod tests {
             preview.observe(0, r#"{"text":"next"}"#, None),
             Some((2, "next".to_string()))
         );
+    }
+
+    #[tokio::test]
+    async fn a_frame_waiting_for_the_chat_is_replaced_by_the_newest_one() {
+        use crate::channel::sender::testing::MockChannelSender;
+
+        let sender = MockChannelSender::with_drafts();
+        let preview = Arc::new(DraftPreview::new());
+
+        // Both frames are handed over before the task that sends them gets to
+        // run, which is what a slow round trip looks like from the model's
+        // side: only the newest text is worth sending.
+        preview.show(sender.clone(), 1, "frame one".to_string());
+        preview.show(sender.clone(), 1, "frame two".to_string());
+
+        let drafts = sender.drafts_until(|drafts| !drafts.is_empty()).await;
+        assert_eq!(drafts, vec![(1, "frame two".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn finishing_a_call_drops_the_frame_it_left_queued() {
+        use crate::channel::sender::testing::MockChannelSender;
+
+        let sender = MockChannelSender::with_drafts();
+        let preview = Arc::new(DraftPreview::new());
+
+        preview.show(sender.clone(), 1, "older text".to_string());
+        preview.finish(None);
+
+        // The real message is out; the frame it replaced must not follow it.
+        tokio::task::yield_now().await;
+        assert!(sender.drafts().is_empty());
     }
 
     #[test]

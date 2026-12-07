@@ -434,7 +434,7 @@ pub fn action_tools(draft: Arc<RouterTurn>) -> Vec<Arc<dyn DynTool>> {
     vec![
         Arc::new(MessageAction {
             draft: draft.clone(),
-            preview: DraftPreview::new(),
+            preview: Arc::new(DraftPreview::new()),
             preview_sender: std::sync::Mutex::new(None),
         }),
         Arc::new(AttachAction {
@@ -582,7 +582,7 @@ struct MessageAction {
     draft: Arc<RouterTurn>,
     /// The draft preview of the reply the model is writing. The stream and the
     /// call both touch it, and one tool instance serves one Router turn.
-    preview: DraftPreview,
+    preview: Arc<DraftPreview>,
     /// The sender a preview goes through, with the call index it belongs to:
     /// resolving it reads the conversation and the channel runtime out of the
     /// database. Parallel calls stream interleaved, and one batch can span
@@ -698,22 +698,10 @@ impl Tool for MessageAction {
                 return;
             };
 
-            // A preview is best effort: the reply the user is owed is the one
-            // this decision sends, and a failed draft must not fail the turn.
-            let started = std::time::Instant::now();
-            let sent = sender.send_draft(draft_id, &text).await;
-            tracing::debug!(
-                target: "ticket",
-                draft = draft_id,
-                chars = text.chars().count(),
-                placeholder = text.is_empty(),
-                took_ms = started.elapsed().as_millis() as u64,
-                ok = sent.is_ok(),
-                "router draft preview",
-            );
-            if let Err(error) = sent {
-                tracing::debug!(target: "ticket", "router draft preview failed: {error:#}");
-            }
+            // Handing the frame over instead of awaiting it keeps the chat's
+            // round trip out of the model's path: a slow link loses frames, not
+            // tokens. The preview sends what it has and keeps only the newest.
+            self.preview.show(sender, draft_id, text);
         })
     }
 
@@ -1339,8 +1327,9 @@ mod tests {
             .on_args_delta(0, r#"{"event_ids":["m1"],"text":"**你好**"}"#)
             .await;
 
+        let drafts = sender.drafts_until(|drafts| !drafts.is_empty()).await;
         assert_eq!(
-            sender.drafts(),
+            drafts,
             vec![(1, "你好".to_string())],
             "the preview is the text as the reader will see it, not the markers"
         );
@@ -1355,7 +1344,8 @@ mod tests {
         tool(&tools, "message")
             .on_args_delta(0, r#"{"event_ids":["m1"],"text":"work in progress"}"#)
             .await;
-        let (draft_id, text) = sender.drafts()[0].clone();
+        let drafts = sender.drafts_until(|drafts| !drafts.is_empty()).await;
+        let (draft_id, text) = drafts[0].clone();
         assert_eq!(text, "work in progress");
         assert!(registry.stop(draft_id));
 
@@ -1392,16 +1382,18 @@ mod tests {
         .await;
         let action = MessageAction {
             draft: turn,
-            preview: DraftPreview::new(),
+            preview: Arc::new(DraftPreview::new()),
             preview_sender: std::sync::Mutex::new(None),
         };
 
         // A batch spans conversations, so each reply must preview where its
         // own event lives instead of reusing the first chat's sender.
         Tool::on_args_delta(&action, 0, r#"{"event_ids":["m1"],"text":"first"}"#).await;
+        first.drafts_until(|drafts| !drafts.is_empty()).await;
         // The first call landed, so the next one starts from an empty preview.
         action.preview.finish(None);
         Tool::on_args_delta(&action, 1, r#"{"event_ids":["m2"],"text":"second"}"#).await;
+        second.drafts_until(|drafts| !drafts.is_empty()).await;
 
         assert_eq!(
             first.drafts(),

@@ -302,6 +302,24 @@ pub mod testing {
             self.drafts.lock().unwrap().clone()
         }
 
+        /// Wait until the recorded drafts satisfy `done`.
+        ///
+        /// A preview sends from a background task, so a test cannot assume the
+        /// frame it pushed has already reached the sender.
+        pub async fn drafts_until(
+            &self,
+            mut done: impl FnMut(&[(u32, String)]) -> bool,
+        ) -> Vec<(u32, String)> {
+            for _ in 0..400 {
+                let drafts = self.drafts();
+                if done(&drafts) {
+                    return drafts;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!("drafts never settled: {:?}", self.drafts());
+        }
+
         /// A sender whose inbound side shares `registry`, so a stop press can
         /// reach the draft it names.
         pub fn with_draft_registry(registry: Arc<DraftRegistry>) -> Arc<Self> {
