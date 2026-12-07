@@ -13,7 +13,7 @@ use anyhow::{Result, anyhow, bail};
 use tracing::warn;
 
 use crate::channel::registry::ChannelRegistry;
-use crate::channel::sender::{ChannelSender, OutboundFile, SentMessage};
+use crate::channel::sender::{ChannelSender, OutboundFile, ReplyAnchor, SentMessage};
 use crate::channel::{Channel, DeliveryTarget};
 use crate::database::Database;
 use crate::database::media::SentMedia;
@@ -29,6 +29,27 @@ pub trait RouterOutbound: Send + Sync {
         conversation_id: &'a str,
         text: &'a str,
     ) -> OutboundFuture<'a, Result<SentMessage>>;
+
+    /// Send a reply that quotes the platform message `reply_key`. The default
+    /// implementation drops the anchor and sends the text anyway: a transport
+    /// that cannot attach a reply still delivers the words.
+    fn send_reply<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        text: &'a str,
+        _reply_key: Option<&'a str>,
+    ) -> OutboundFuture<'a, Result<SentMessage>> {
+        self.send(conversation_id, text)
+    }
+
+    /// A sender that can show a live draft in the Conversation's chat, when the
+    /// transport supports previews at all. `None` means no preview is possible.
+    fn draft_sender<'a>(
+        &'a self,
+        _conversation_id: &'a str,
+    ) -> OutboundFuture<'a, Option<Arc<dyn ChannelSender>>> {
+        Box::pin(async { None })
+    }
 
     /// Send one workspace file to the Conversation's chat. The default
     /// implementation refuses: a transport that cannot carry attachments (or a
@@ -95,11 +116,17 @@ impl ChannelRouterOutbound {
             .ok_or_else(|| anyhow!("channel {channel} has no outbound sender"))
     }
 
-    async fn deliver(&self, conversation_id: &str, text: &str) -> Result<SentMessage> {
+    async fn deliver(
+        &self,
+        conversation_id: &str,
+        text: &str,
+        reply_key: Option<&str>,
+    ) -> Result<SentMessage> {
         let (_source, channel, target) = self.route(conversation_id).await?;
+        let anchor = reply_key.map(ReplyAnchor::new);
         let result = self
             .sender(channel, &target)?
-            .send_message(text, None)
+            .send_message(text, anchor.as_ref())
             .await;
         if let Err(error) = &result
             && crate::ticket::outbox::failure_kind(error)
@@ -156,7 +183,38 @@ impl RouterOutbound for ChannelRouterOutbound {
         conversation_id: &'a str,
         text: &'a str,
     ) -> OutboundFuture<'a, Result<SentMessage>> {
-        Box::pin(self.deliver(conversation_id, text))
+        Box::pin(self.deliver(conversation_id, text, None))
+    }
+
+    fn send_reply<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        text: &'a str,
+        reply_key: Option<&'a str>,
+    ) -> OutboundFuture<'a, Result<SentMessage>> {
+        Box::pin(self.deliver(conversation_id, text, reply_key))
+    }
+
+    fn draft_sender<'a>(
+        &'a self,
+        conversation_id: &'a str,
+    ) -> OutboundFuture<'a, Option<Arc<dyn ChannelSender>>> {
+        Box::pin(async move {
+            let (_source, channel, target) = match self.route(conversation_id).await {
+                Ok(route) => route,
+                Err(error) => {
+                    warn!(
+                        target: "outbound",
+                        "conversation {conversation_id} cannot show a draft: {error:#}"
+                    );
+                    return None;
+                }
+            };
+            match self.sender(channel, &target) {
+                Ok(sender) if sender.supports_drafts() => Some(sender),
+                _ => None,
+            }
+        })
     }
 
     fn send_file<'a>(

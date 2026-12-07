@@ -42,6 +42,9 @@ pub struct QueuedDelivery {
     pub id: i64,
     pub conversation_id: String,
     pub thread_id: Option<String>,
+    /// Platform message id this delivery answers, when the Router asked to
+    /// quote one.
+    pub reply_key: Option<String>,
     pub kind: DeliveryKind,
     pub text: Option<String>,
     pub path: Option<String>,
@@ -81,6 +84,8 @@ pub struct DeadDelivery {
 pub struct DeliveryDraft<'a> {
     pub conversation_id: &'a str,
     pub thread_id: Option<&'a str>,
+    /// Platform message id the sent message should quote.
+    pub reply_key: Option<&'a str>,
     pub kind: DeliveryKind,
     pub text: Option<&'a str>,
     pub path: Option<&'a str>,
@@ -104,6 +109,7 @@ impl Database {
                      id              INTEGER PRIMARY KEY AUTOINCREMENT,
                      conversation_id TEXT NOT NULL,
                      thread_id       TEXT,
+                     reply_key       TEXT,
                      kind            TEXT NOT NULL CHECK(kind IN ('text','file')),
                      text            TEXT,
                      path            TEXT,
@@ -139,6 +145,12 @@ impl Database {
             crate::database::ticket_workers::ensure_column(
                 conn,
                 "outbound_outbox",
+                "reply_key",
+                "TEXT",
+            )?;
+            crate::database::ticket_workers::ensure_column(
+                conn,
+                "outbound_outbox",
                 "idempotency_key",
                 "TEXT",
             )?;
@@ -162,6 +174,7 @@ impl Database {
         }
         let conversation_id = draft.conversation_id.to_string();
         let thread_id = draft.thread_id.map(str::to_owned);
+        let reply_key = draft.reply_key.map(str::to_owned);
         let kind = draft.kind.as_str().to_string();
         let text = draft.text.map(str::to_owned);
         let path = draft.path.map(str::to_owned);
@@ -180,13 +193,14 @@ impl Database {
             }
             let changed = conn.execute(
                 "INSERT OR IGNORE INTO outbound_outbox
-                     (conversation_id, thread_id, kind, text, path, caption,
+                     (conversation_id, thread_id, reply_key, kind, text, path, caption,
                       report_ids, question_ids, attempts, next_attempt_at, last_error,
                       created_at, idempotency_key)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     conversation_id,
                     thread_id,
+                    reply_key,
                     kind,
                     text,
                     path,
@@ -227,7 +241,7 @@ impl Database {
         let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
         self.read(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, conversation_id, thread_id, kind, text, path, caption,
+                "SELECT id, conversation_id, thread_id, reply_key, kind, text, path, caption,
                         report_ids, question_ids, attempts, created_at
                    FROM outbound_outbox
                   WHERE dead_at IS NULL AND sent_at IS NULL AND next_attempt_at <= ?1
@@ -239,14 +253,15 @@ impl Database {
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<String>>(6)?,
-                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(7)?,
                     row.get::<_, String>(8)?,
-                    row.get::<_, i64>(9)?,
+                    row.get::<_, String>(9)?,
                     row.get::<_, i64>(10)?,
+                    row.get::<_, i64>(11)?,
                 ))
             })?;
             let mut deliveries = Vec::new();
@@ -255,6 +270,7 @@ impl Database {
                     id,
                     conversation_id,
                     thread_id,
+                    reply_key,
                     kind,
                     text,
                     path,
@@ -268,6 +284,7 @@ impl Database {
                     id,
                     conversation_id,
                     thread_id,
+                    reply_key,
                     kind: DeliveryKind::parse(&kind)?,
                     text,
                     path,
@@ -536,6 +553,7 @@ mod tests {
         DeliveryDraft {
             conversation_id,
             thread_id: Some("th1"),
+            reply_key: None,
             kind: DeliveryKind::Text,
             text: Some(text),
             path: None,
@@ -548,6 +566,23 @@ mod tests {
             last_error: None,
             now: 100,
         }
+    }
+
+    #[tokio::test]
+    async fn a_queued_reply_keeps_the_message_it_quotes() {
+        let database = db().await;
+        let id = database
+            .enqueue_outbound(DeliveryDraft {
+                reply_key: Some("77"),
+                ..draft("conv:1", "hi", &[])
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let due = database.due_outbound(100, 10).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, id);
+        assert_eq!(due[0].reply_key.as_deref(), Some("77"));
     }
 
     #[tokio::test]

@@ -72,6 +72,9 @@ pub struct RouterDecision {
     pub target_id: Option<String>,
     pub question_id: Option<String>,
     pub text: Option<String>,
+    /// An event id from `event_ids` whose platform message the reply should
+    /// quote. The host translates it; the model never sees a platform id.
+    pub reply_to: Option<String>,
     /// A short user-visible acknowledgement carried by attach/dispatch. It is
     /// part of the same decision that consumes the event, so acknowledging a
     /// request and starting/attaching work never covers an event twice.
@@ -104,6 +107,7 @@ impl RouterDecision {
                 "target_id",
                 "question_id",
                 "text",
+                "reply_to",
                 "acknowledgement",
                 "mandate",
                 "note",
@@ -138,6 +142,7 @@ impl RouterDecision {
             target_id: optional_string(object, "target_id", "decision")?,
             question_id: optional_string(object, "question_id", "decision")?,
             text: optional_string(object, "text", "decision")?,
+            reply_to: optional_string(object, "reply_to", "decision")?,
             acknowledgement: optional_string(object, "acknowledgement", "decision")?,
             mandate: match object.get("mandate") {
                 None | Some(Value::Null) => None,
@@ -160,6 +165,19 @@ impl RouterDecision {
         }
         if !self.event_ids.is_empty() && !self.report_ids.is_empty() {
             bail!("{what} decision cannot mix event_ids and report_ids");
+        }
+        if let Some(reply_to) = &self.reply_to {
+            if !matches!(
+                self.action,
+                RouterAction::Message | RouterAction::ReplyTicket | RouterAction::Clarify
+            ) {
+                bail!("{what} decision cannot quote a message");
+            }
+            if !self.event_ids.iter().any(|id| id == reply_to) {
+                bail!(
+                    "{what} decision names reply_to {reply_to} which is not one of its event_ids"
+                );
+            }
         }
 
         match self.action {
@@ -624,6 +642,30 @@ mod tests {
             error.to_string(),
             "dispatch note must be at most 30 characters"
         );
+    }
+
+    #[test]
+    fn a_reply_quotes_one_of_its_own_events() {
+        let set = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","event_ids":["m1","m2"],"text":"hi","reply_to":"m2"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(set.decisions[0].reply_to.as_deref(), Some("m2"));
+
+        let error = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","event_ids":["m1"],"text":"hi","reply_to":"m9"}]}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "message decision names reply_to m9 which is not one of its event_ids"
+        );
+
+        let error = DecisionSet::parse(
+            r#"{"decisions":[{"action":"ignore","event_ids":["m1"],"reply_to":"m1"}]}"#,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "ignore decision cannot quote a message");
     }
 
     #[test]

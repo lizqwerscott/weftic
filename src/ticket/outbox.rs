@@ -80,6 +80,7 @@ pub async fn queue(
     database: &Database,
     conversation_id: &str,
     thread_id: Option<&str>,
+    reply_key: Option<&str>,
     delivery: &Delivery,
     report_ids: &[String],
     question_ids: &[String],
@@ -104,6 +105,7 @@ pub async fn queue(
         .enqueue_outbound(DeliveryDraft {
             conversation_id,
             thread_id,
+            reply_key,
             kind: delivery_kind,
             text,
             path,
@@ -199,7 +201,9 @@ async fn attempt(
                 .text
                 .as_deref()
                 .ok_or_else(|| anyhow!("queued text delivery {} has no text", row.id))?;
-            outbound.send(&row.conversation_id, text).await?
+            outbound
+                .send_reply(&row.conversation_id, text, row.reply_key.as_deref())
+                .await?
         }
         DeliveryKind::File => {
             let path = row
@@ -326,6 +330,7 @@ mod tests {
             &database,
             "conv:1",
             None,
+            None,
             &Delivery::Text("画好了。".to_string()),
             &[],
             &[],
@@ -356,6 +361,7 @@ mod tests {
             &database,
             "conv:1",
             None,
+            None,
             &Delivery::Text("hi".to_string()),
             &[],
             &[],
@@ -385,6 +391,7 @@ mod tests {
             &database,
             "conv:1",
             None,
+            None,
             &Delivery::Text("hi".to_string()),
             &[],
             &[],
@@ -411,6 +418,7 @@ mod tests {
         queue(
             &database,
             "conv:1",
+            None,
             None,
             &Delivery::Text("画好了。".to_string()),
             &[],
@@ -446,6 +454,7 @@ mod tests {
         queue(
             &database,
             "conv:1",
+            None,
             None,
             &Delivery::Text("画好了。".to_string()),
             &[],

@@ -562,6 +562,27 @@ fn outbox_key(prefix: &str, scope: &str, ids: &[String], extra: &str, text: &str
     )
 }
 
+/// Translate the event the Router wants to quote into the platform handle the
+/// channel addresses messages by. The model only ever names an event id.
+fn reply_key(batch: &RouterBatch, decision: &RouterDecision) -> Result<Option<String>> {
+    let Some(reply_to) = decision.reply_to.as_deref() else {
+        return Ok(None);
+    };
+    let trigger = batch
+        .events
+        .iter()
+        .find(|event| event.id == reply_to)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} decision names reply_to {reply_to} which is not in this batch",
+                decision.action.as_str()
+            )
+        })?;
+    Ok(crate::ticket::ingest::message_ref_ids(trigger)
+        .into_iter()
+        .next())
+}
+
 /// Reserve the outbox row before touching the channel, then send only when this
 /// call inserted it. The row stays until the decision audit commits, so a retry
 /// after a failed audit sees `sent_at` and does not send again.
@@ -571,6 +592,7 @@ async fn send_text_once(
     outbound: &dyn RouterOutbound,
     conversation_id: &str,
     thread_id: Option<&str>,
+    reply_key: Option<&str>,
     text: &str,
     report_ids: &[String],
     question_ids: &[String],
@@ -581,6 +603,7 @@ async fn send_text_once(
         .reserve_outbound(DeliveryDraft {
             conversation_id,
             thread_id,
+            reply_key,
             kind: DeliveryKind::Text,
             text: Some(text),
             path: None,
@@ -610,7 +633,17 @@ async fn send_text_once(
         return Ok(TextSend::Queued);
     }
 
-    match send_and_record_ref(database, outbound, conversation_id, text, thread_id, now).await {
+    match send_and_record_ref(
+        database,
+        outbound,
+        conversation_id,
+        text,
+        thread_id,
+        reply_key,
+        now,
+    )
+    .await
+    {
         Ok((sent_id, sent_ref)) => {
             database.mark_outbound_sent(row_id, now).await?;
             Ok(TextSend::Delivered { sent_id, sent_ref })
@@ -687,11 +720,13 @@ async fn message(
         }
     }
 
+    let reply = reply_key(batch, decision)?;
     match send_text_once(
         database,
         outbound,
         &target.conversation_id,
         target.thread_id.as_deref(),
+        reply.as_deref(),
         text,
         &decision.report_ids,
         &question_ids,
@@ -774,11 +809,13 @@ async fn clarify(
         text,
     );
     let question_ids = vec![question_id.clone()];
+    let reply = reply_key(batch, decision)?;
     match send_text_once(
         database,
         outbound,
         &target.conversation_id,
         target.thread_id.as_deref(),
+        reply.as_deref(),
         text,
         &[],
         &question_ids,
@@ -828,11 +865,13 @@ async fn reply_ticket(
         .plan_event_message(&batch.scope, &decision.event_ids)
         .await?;
     let key = outbox_key("reply", &batch.scope, &decision.event_ids, ticket_id, text);
+    let reply = reply_key(batch, decision)?;
     match send_text_once(
         database,
         outbound,
         &target.conversation_id,
         target.thread_id.as_deref(),
+        reply.as_deref(),
         text,
         &[],
         &[],
@@ -891,11 +930,17 @@ pub(crate) async fn send_and_record(
     thread_id: Option<&str>,
     now: i64,
 ) -> Result<String> {
-    Ok(
-        send_and_record_ref(database, outbound, conversation_id, text, thread_id, now)
-            .await?
-            .0,
+    Ok(send_and_record_ref(
+        database,
+        outbound,
+        conversation_id,
+        text,
+        thread_id,
+        None,
+        now,
     )
+    .await?
+    .0)
 }
 
 /// Send text and return `(message id, platform reference id)`. The reference
@@ -907,9 +952,12 @@ pub(crate) async fn send_and_record_ref(
     conversation_id: &str,
     text: &str,
     thread_id: Option<&str>,
+    reply_key: Option<&str>,
     now: i64,
 ) -> Result<(String, String)> {
-    let sent = outbound.send(conversation_id, text).await?;
+    let sent = outbound
+        .send_reply(conversation_id, text, reply_key)
+        .await?;
     let reference_id = sent.ref_key.clone().unwrap_or_else(|| sent.id.clone());
     let reference = outbound_ref(conversation_id, &reference_id, thread_id, now)?;
     database.save_message_ref(&reference).await?;
@@ -1509,18 +1557,123 @@ mod tests {
         assert_eq!(reference.thread_id, None);
     }
 
+    struct AnchoringOutbound {
+        anchors: Mutex<Vec<Option<String>>>,
+    }
+
+    impl RouterOutbound for AnchoringOutbound {
+        fn send<'a>(
+            &'a self,
+            _conversation_id: &'a str,
+            _text: &'a str,
+        ) -> crate::ticket::outbound::OutboundFuture<'a, Result<SentMessage>> {
+            Box::pin(async { anyhow::bail!("the test always answers with an anchor") })
+        }
+
+        fn send_reply<'a>(
+            &'a self,
+            _conversation_id: &'a str,
+            _text: &'a str,
+            reply_key: Option<&'a str>,
+        ) -> crate::ticket::outbound::OutboundFuture<'a, Result<SentMessage>> {
+            Box::pin(async move {
+                self.anchors
+                    .lock()
+                    .unwrap()
+                    .push(reply_key.map(str::to_owned));
+                Ok(SentMessage::new("robot-9"))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_quotes_the_platform_message_behind_the_event() {
+        let db = seeded_database().await;
+        db.enqueue_router_event("chat:-100", "m1", 10)
+            .await
+            .unwrap();
+        let mut event = trigger("m1");
+        event.meta = serde_json::json!({"message_id": "77", "event_id": 7});
+        let batch = RouterBatch {
+            scope: "chat:-100".to_string(),
+            events: vec![event],
+            reports: vec![],
+        };
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","event_ids":["m1"],"text":"hello","reply_to":"m1"}]}"#,
+        )
+        .unwrap();
+        let outbound = AnchoringOutbound {
+            anchors: Mutex::new(Vec::new()),
+        };
+        let outcome = apply_decisions(&db, &batch, &decisions, &outbound, 30)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 1);
+        assert_eq!(
+            outbound.anchors.lock().unwrap().as_slice(),
+            &[Some("77".to_string())],
+            "the anchor is the platform message id, never the internal event id"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_without_reply_to_sends_no_anchor() {
+        let db = seeded_database().await;
+        db.enqueue_router_event("chat:-100", "m1", 10)
+            .await
+            .unwrap();
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","event_ids":["m1"],"text":"hello"}]}"#,
+        )
+        .unwrap();
+        let outbound = AnchoringOutbound {
+            anchors: Mutex::new(Vec::new()),
+        };
+        apply_decisions(&db, &batch(), &decisions, &outbound, 30)
+            .await
+            .unwrap();
+        assert_eq!(
+            outbound.anchors.lock().unwrap().as_slice(),
+            &[None],
+            "a plain reply must not look like a quote"
+        );
+    }
+
     #[tokio::test]
     async fn a_keyed_send_is_delivered_once_before_its_audit_commits() {
         let db = seeded_database().await;
         let outbound = FakeOutbound::working();
         let key = "message:test";
-        let first = send_text_once(&db, &outbound, "conv:1", None, "hello", &[], &[], key, 30)
-            .await
-            .unwrap();
+        let first = send_text_once(
+            &db,
+            &outbound,
+            "conv:1",
+            None,
+            None,
+            "hello",
+            &[],
+            &[],
+            key,
+            30,
+        )
+        .await
+        .unwrap();
         assert!(matches!(first, TextSend::Delivered { .. }));
-        let second = send_text_once(&db, &outbound, "conv:1", None, "hello", &[], &[], key, 31)
-            .await
-            .unwrap();
+        let second = send_text_once(
+            &db,
+            &outbound,
+            "conv:1",
+            None,
+            None,
+            "hello",
+            &[],
+            &[],
+            key,
+            31,
+        )
+        .await
+        .unwrap();
         assert!(
             matches!(second, TextSend::AlreadySent),
             "second was {second:?}"
@@ -1548,6 +1701,7 @@ mod tests {
             .reserve_outbound(DeliveryDraft {
                 conversation_id: "conv:1",
                 thread_id: None,
+                reply_key: None,
                 kind: DeliveryKind::Text,
                 text: Some(text),
                 path: None,

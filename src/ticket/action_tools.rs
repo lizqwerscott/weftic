@@ -356,6 +356,7 @@ impl RouterTurn {
                         &self.database,
                         &target.conversation_id,
                         target.thread_id.as_deref(),
+                        None,
                         &Delivery::File {
                             path,
                             caption: None,
@@ -524,6 +525,9 @@ struct MessageArgs {
     /// a line of chatter, new when it opens one; omit it when there is no line.
     #[serde(default)]
     thread: Option<ThreadArgs>,
+    /// One of `event_ids` to quote in this reply.
+    #[serde(default)]
+    reply_to: Option<String>,
     #[serde(default)]
     reason: Option<String>,
 }
@@ -542,7 +546,7 @@ impl Tool for MessageAction {
     }
 
     fn system_description(&self) -> &str {
-        "message replies to this batch; it does not create a Ticket. text is the final user-visible reply. files takes workspace paths (absolute, or relative to the workspace home): the files are sent to the same chat first, so a report's refs reach the user as attachments instead of a path inside the text. thread assigns the events to a conversation line: existing with a thread_id from [ambient threads] when the message continues that line, new when it opens one. Assigning a thread keeps the line recallable with read_thread even though nobody replies to it."
+        "message replies to this batch; it does not create a Ticket. text is the final user-visible reply. reply_to optionally names one of event_ids to quote: use it when the reply answers one specific message among several, never for the message right above the reply. files takes workspace paths (absolute, or relative to the workspace home): the files are sent to the same chat first, so a report's refs reach the user as attachments instead of a path inside the text. thread assigns the events to a conversation line: existing with a thread_id from [ambient threads] when the message continues that line, new when it opens one. Assigning a thread keeps the line recallable with read_thread even though nobody replies to it."
     }
 
     fn parameters(&self) -> Value {
@@ -553,6 +557,7 @@ impl Tool for MessageAction {
                 "report_ids": {"type": "array", "items": {"type": "string"}},
                 "target_id": {"type": "string"},
                 "text": {"type": "string"},
+                "reply_to": {"type": "string"},
                 "files": {"type": "array", "items": {"type": "string"}},
                 "thread": {
                     "type": "object",
@@ -597,6 +602,7 @@ impl Tool for MessageAction {
                     target_id: args.target_id,
                     question_id: None,
                     text: Some(args.text),
+                    reply_to: args.reply_to,
                     acknowledgement: None,
                     mandate: None,
                     note: None,
@@ -695,6 +701,7 @@ impl Tool for AttachAction {
                     target_id: None,
                     question_id: None,
                     text: None,
+                    reply_to: None,
                     acknowledgement: args.acknowledgement,
                     mandate: None,
                     note: args.note,
@@ -794,6 +801,7 @@ impl Tool for DispatchAction {
                     target_id: None,
                     question_id: None,
                     text: None,
+                    reply_to: None,
                     acknowledgement: args.acknowledgement,
                     mandate: Some(MandateIntent {
                         reason: args.mandate.reason,
@@ -879,6 +887,7 @@ impl Tool for IgnoreAction {
                     target_id: None,
                     question_id: None,
                     text: None,
+                    reply_to: None,
                     acknowledgement: None,
                     mandate: None,
                     note: None,
@@ -944,6 +953,7 @@ impl Tool for AnswerQuestionAction {
                     target_id: None,
                     question_id: Some(args.question_id),
                     text: None,
+                    reply_to: None,
                     acknowledgement: None,
                     mandate: None,
                     note: None,
@@ -1010,6 +1020,7 @@ impl Tool for ClarifyAction {
                     target_id: None,
                     question_id: None,
                     text: Some(args.question),
+                    reply_to: None,
                     acknowledgement: None,
                     mandate: None,
                     note: None,
