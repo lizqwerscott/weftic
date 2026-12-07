@@ -3,6 +3,7 @@ use std::{fs, path::Path};
 use anyhow::{Context, Result, anyhow};
 use minijinja::{Environment, context};
 
+use crate::channel::capabilities::TextFormat;
 use crate::config::system_prompt::SystemPromptConfig;
 
 pub struct SystemPromptManager {
@@ -81,7 +82,7 @@ impl SystemPromptManager {
     /// Render one turn's prompt. The catalog and the chat history are the only
     /// inputs; a service's state is queried by the model through the
     /// `service_status` tool instead of being frozen into the prompt.
-    pub fn render(&self, name: &str, tools: &[String], markdown: bool) -> Result<String> {
+    pub fn render(&self, name: &str, tools: &[String], format: TextFormat) -> Result<String> {
         let prompt_template = self.env.get_template(name)?;
 
         let tool_description = tools.join("\n\n");
@@ -90,7 +91,10 @@ impl SystemPromptManager {
             character_card => self.character,
             tool_description => tool_description,
             skills => self.skills.as_str(),
-            markdown => markdown,
+            // `markdown` gates the markers, `tables` the GFM tables: QQ renders
+            // markdown but not tables, so one flag cannot describe both.
+            markdown => format.markdown(),
+            tables => format.tables(),
         })?;
 
         Ok(prompt)
@@ -131,7 +135,9 @@ mod tests {
             character_path: std::path::PathBuf::from("./characters/default.md"),
         };
         let manager = SystemPromptManager::new(&config, ["ticket_router".to_string()]).unwrap();
-        let prompt = manager.render("ticket_router", &[], false).unwrap();
+        let prompt = manager
+            .render("ticket_router", &[], TextFormat::Plain)
+            .unwrap();
         assert!(prompt.contains("finish_batch"), "{prompt}");
         assert!(prompt.contains("read_ticket"), "{prompt}");
         assert!(prompt.contains("service_status"), "{prompt}");
@@ -146,7 +152,9 @@ mod tests {
             character_path: std::path::PathBuf::from("./characters/default.md"),
         };
         let manager = SystemPromptManager::new(&config, ["ticket_router".to_string()]).unwrap();
-        let prompt = manager.render("ticket_router", &[], false).unwrap();
+        let prompt = manager
+            .render("ticket_router", &[], TextFormat::Plain)
+            .unwrap();
         assert!(prompt.contains("服务健康是**执行事实**"), "{prompt}");
         assert!(
             prompt.contains("不要因为历史对话或本轮查到 `down` / `disabled` 就拒绝 dispatch"),
@@ -167,7 +175,9 @@ mod tests {
             character_path: std::path::PathBuf::from("./characters/default.md"),
         };
         let manager = SystemPromptManager::new(&config, ["telegram_direct".to_string()]).unwrap();
-        let prompt = manager.render("telegram_direct", &[], false).unwrap();
+        let prompt = manager
+            .render("telegram_direct", &[], TextFormat::Plain)
+            .unwrap();
         assert!(prompt.contains("service_status"), "{prompt}");
         assert!(prompt.contains("不要凭历史对话"), "{prompt}");
         assert!(
@@ -187,8 +197,12 @@ mod tests {
         )
         .unwrap();
 
-        let group = manager.render("telegram_group", &[], false).unwrap();
-        let direct = manager.render("telegram_direct", &[], false).unwrap();
+        let group = manager
+            .render("telegram_group", &[], TextFormat::Plain)
+            .unwrap();
+        let direct = manager
+            .render("telegram_direct", &[], TextFormat::Plain)
+            .unwrap();
 
         assert!(group.contains("群聊"), "{group}");
         assert!(direct.contains("私聊"), "{direct}");
@@ -206,7 +220,7 @@ mod tests {
 
         let without = SystemPromptManager::new(&config, ["telegram_direct".to_string()])
             .unwrap()
-            .render("telegram_direct", &[], false)
+            .render("telegram_direct", &[], TextFormat::Plain)
             .unwrap();
         assert!(!without.contains("## 技能"), "{without}");
 
@@ -222,10 +236,48 @@ mod tests {
         let with = SystemPromptManager::new(&config, ["telegram_direct".to_string()])
             .unwrap()
             .with_skills(&catalog)
-            .render("telegram_direct", &[], false)
+            .render("telegram_direct", &[], TextFormat::Plain)
             .unwrap();
 
         assert!(with.contains("## 技能"), "{with}");
         assert!(with.contains("- `drawing` -- 画图"), "{with}");
+    }
+
+    #[test]
+    fn a_rich_channel_prompt_says_tables_render() {
+        let config = SystemPromptConfig {
+            character_path: std::path::PathBuf::from("./characters/default.md"),
+        };
+        let manager = SystemPromptManager::new(&config, ["telegram_direct".to_string()]).unwrap();
+
+        let rich = manager
+            .render("telegram_direct", &[], TextFormat::Rich)
+            .unwrap();
+        assert!(rich.contains("## 回复格式"), "{rich}");
+        assert!(rich.contains("表格也能渲染"), "{rich}");
+
+        let plain = manager
+            .render("telegram_direct", &[], TextFormat::Plain)
+            .unwrap();
+        assert!(plain.contains("消息是**纯文本**"), "{plain}");
+        assert!(!plain.contains("表格也能渲染"), "{plain}");
+    }
+
+    #[test]
+    fn a_markdown_channel_prompt_forbids_tables() {
+        let config = SystemPromptConfig {
+            character_path: std::path::PathBuf::from("./characters/default.md"),
+        };
+        let manager = SystemPromptManager::new(&config, ["qq_group".to_string()]).unwrap();
+
+        let markdown = manager
+            .render("qq_group", &[], TextFormat::Markdown)
+            .unwrap();
+
+        assert!(
+            markdown.contains("表格、HTML 标签、按钮都渲染不出来"),
+            "{markdown}"
+        );
+        assert!(!markdown.contains("表格也能渲染"), "{markdown}");
     }
 }

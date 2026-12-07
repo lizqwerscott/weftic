@@ -13,13 +13,39 @@ pub enum ReplyMode {
     MessageTool,
 }
 
+/// What the channel does with outgoing text. Declared by the channel and read
+/// by the prompt, so the model writes text the channel can actually show —
+/// declaring a format only on the send side would let the model produce
+/// markers the reader then sees literally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextFormat {
+    /// No rendering at all: markers would be shown verbatim.
+    Plain,
+    /// Markdown without GFM tables (QQ renders a restricted subset).
+    Markdown,
+    /// GitHub-Flavored Markdown: headings, tables and fences, plus Telegram's
+    /// rich-message extensions.
+    Rich,
+}
+
+impl TextFormat {
+    /// Whether the channel renders markdown markers at all.
+    pub fn markdown(self) -> bool {
+        self != TextFormat::Plain
+    }
+
+    /// Whether the channel renders GFM tables (`| a | b |` + a separator row).
+    /// Tables are the one GFM feature QQ lacks, so they gate prompts separately.
+    pub fn tables(self) -> bool {
+        matches!(self, TextFormat::Rich)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChannelCapabilities {
     pub stream: StreamMode,
     pub reply: ReplyMode,
-    /// Whether the channel renders markdown in outgoing text. The prompt tells
-    /// the model either way, so this is not only a send-side switch.
-    pub markdown: bool,
+    pub format: TextFormat,
 }
 
 impl ChannelCapabilities {
@@ -27,12 +53,12 @@ impl ChannelCapabilities {
         Self {
             stream,
             reply,
-            markdown: false,
+            format: TextFormat::Plain,
         }
     }
 
-    pub const fn with_markdown(mut self, markdown: bool) -> Self {
-        self.markdown = markdown;
+    pub const fn with_format(mut self, format: TextFormat) -> Self {
+        self.format = format;
         self
     }
 }
@@ -47,14 +73,24 @@ mod tests {
 
         assert_eq!(capabilities.stream, StreamMode::InPlace);
         assert_eq!(capabilities.reply, ReplyMode::Automatic);
-        assert!(!capabilities.markdown);
+        assert_eq!(capabilities.format, TextFormat::Plain);
     }
 
     #[test]
-    fn markdown_is_opt_in() {
-        let capabilities =
-            ChannelCapabilities::new(StreamMode::Off, ReplyMode::MessageTool).with_markdown(true);
+    fn text_format_is_opt_in() {
+        let capabilities = ChannelCapabilities::new(StreamMode::Off, ReplyMode::MessageTool)
+            .with_format(TextFormat::Markdown);
 
-        assert!(capabilities.markdown);
+        assert_eq!(capabilities.format, TextFormat::Markdown);
+        assert!(capabilities.format.markdown());
+        assert!(!capabilities.format.tables());
+    }
+
+    #[test]
+    fn rich_text_renders_tables_and_plain_does_not() {
+        assert!(TextFormat::Rich.markdown());
+        assert!(TextFormat::Rich.tables());
+        assert!(!TextFormat::Plain.markdown());
+        assert!(!TextFormat::Plain.tables());
     }
 }

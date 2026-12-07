@@ -13,6 +13,7 @@ use crate::channel::sender::{
     BoxedSendFuture, ChannelSender, FileSource, OutboundFile, ReplyAnchor, SentMessage,
 };
 use crate::channel::telegram::client::{Envelope, TelegramClient};
+use crate::channel::text::to_plain_text;
 
 /// Telegram Bot API: an uploaded document may be at most 50 MiB.
 const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
@@ -87,7 +88,10 @@ impl TelegramSender {
         text: &str,
         reply: Option<&ReplyAnchor>,
     ) -> Result<SentMessage, AttemptError> {
-        let body = plain_body(&self.chat_id, text, reply).map_err(AttemptError::rejected)?;
+        // The fallback exists because the rich send was rejected; posting the
+        // raw markdown would show the user every marker as literal text.
+        let body = plain_body(&self.chat_id, &to_plain_text(text), reply)
+            .map_err(AttemptError::rejected)?;
         let response = self
             .client
             .post("sendMessage", &body)
@@ -113,7 +117,7 @@ impl TelegramSender {
             }
         }
 
-        let plain = plain_edit_body(&self.chat_id, message_id, text);
+        let plain = plain_edit_body(&self.chat_id, message_id, &to_plain_text(text));
         let response = self
             .client
             .post("editMessageText", &plain)
@@ -190,6 +194,12 @@ impl TelegramSender {
 }
 
 impl ChannelSender for TelegramSender {
+    fn format(&self) -> crate::channel::capabilities::TextFormat {
+        // `send_once` always tries `sendRichMessage` first; the plain fallback
+        // is a degradation, not the contract.
+        crate::channel::capabilities::TextFormat::Rich
+    }
+
     fn send_message<'a>(
         &'a self,
         text: &'a str,
@@ -845,5 +855,64 @@ mod tests {
         assert!(body.contains("filename=\"note.md\""), "{body}");
         assert!(body.contains("Content-Type: text/markdown"), "{body}");
         assert!(body.contains("# hello"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_rich_send_falls_back_to_plain_text_without_markers() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::body::Bytes;
+        use axum::http::Uri;
+
+        let plain: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+        let sink = plain.clone();
+
+        let app = axum::Router::new().fallback(move |uri: Uri, body: Bytes| {
+            let sink = sink.clone();
+            async move {
+                if uri.path().ends_with("/sendRichMessage") {
+                    return axum::Json(serde_json::json!({
+                        "ok": false,
+                        "description": "Bad Request: can't parse entities",
+                    }));
+                }
+
+                *sink.lock().unwrap() = Some((
+                    uri.path().to_string(),
+                    String::from_utf8_lossy(&body).into_owned(),
+                ));
+                axum::Json(serde_json::json!({"ok": true, "result": {"message_id": 11}}))
+            }
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = Arc::new(TelegramClient::with_base(
+            "token",
+            format!("http://{address}"),
+        ));
+        let sender = TelegramSender::new(client, "12345", 1);
+
+        let sent = sender
+            .send_message("# 标题\n\n- **一**\n- 二", None)
+            .await
+            .unwrap();
+
+        assert_eq!(sent, SentMessage::new("11"));
+
+        let (path, body) = plain
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the fallback was posted");
+        assert_eq!(path, "/bottoken/sendMessage");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        // The markers are gone, the structure is kept: a reader gets the
+        // words the model meant, not `**一**`.
+        assert_eq!(body["text"], serde_json::json!("标题\n\n- 一\n- 二"));
     }
 }

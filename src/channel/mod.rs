@@ -16,6 +16,7 @@ pub mod qqbot;
 pub mod registry;
 pub mod sender;
 pub mod telegram;
+pub mod text;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ChannelChatType {

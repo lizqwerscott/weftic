@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use crate::channel::DeliveryTarget;
-use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode};
+use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode, TextFormat};
 use crate::channel::registry::{ChannelRuntime, InboundDriver};
 use crate::channel::sender::ChannelSender;
 use crate::channel::telegram::client::{BotMe, TelegramClient};
@@ -64,7 +64,10 @@ impl TelegramRuntime {
 
 impl ChannelRuntime for TelegramRuntime {
     fn capabilities(&self) -> ChannelCapabilities {
+        // The send path always posts `rich_message.markdown`, so the model may
+        // write GFM; declaring it here is what lets the prompt say so.
         ChannelCapabilities::new(StreamMode::Off, ReplyMode::MessageTool)
+            .with_format(TextFormat::Rich)
     }
 
     fn sender(&self, target: &DeliveryTarget) -> Option<Arc<dyn ChannelSender>> {
@@ -110,6 +113,7 @@ mod tests {
         assert_eq!(
             runtime().capabilities(),
             ChannelCapabilities::new(StreamMode::Off, ReplyMode::MessageTool)
+                .with_format(TextFormat::Rich)
         );
     }
 

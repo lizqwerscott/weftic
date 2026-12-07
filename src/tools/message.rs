@@ -5,6 +5,7 @@ use anyhow::{Result, anyhow};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::channel::capabilities::TextFormat;
 use crate::channel::sender::{ChannelSender, ReplyAnchor, SentMessage};
 use crate::event::{EventId, EventOrigin};
 use crate::permissions::ToolGroup;
@@ -181,6 +182,37 @@ impl MessageTool {
     }
 }
 
+impl MessageTool {
+    /// The render format of the channel this tool writes to. `None` for a
+    /// threaded view: it serves many threads, and the format is a per-thread
+    /// channel property the tool cannot read synchronously.
+    fn format(&self) -> Option<TextFormat> {
+        match &self.target {
+            Target::Fixed(sender) => Some(sender.format()),
+            Target::Threaded(_) => None,
+        }
+    }
+
+    /// What `text` should say about rendering. It has to match what the send
+    /// path does, or the model writes markers the reader sees literally.
+    fn text_description(&self) -> &'static str {
+        match self.format() {
+            Some(TextFormat::Plain) => {
+                "Message body, sent as plain text: no markdown is rendered. Required for both actions and must be non-empty."
+            }
+            Some(TextFormat::Markdown) => {
+                "Message body, rendered as markdown: **bold**, *italic*, lists, `code`, and > quotes work; tables do not. Required for both actions and must be non-empty."
+            }
+            Some(TextFormat::Rich) => {
+                "Message body, rendered as GitHub-Flavored Markdown: headings, lists, **bold**, `code` fences, > quotes, and tables (a `| a | b |` row over a `|---|---|` row) are formatted. Required for both actions and must be non-empty."
+            }
+            None => {
+                "Message body. The target thread's channel renders it as markdown where it supports it and falls back to plain text otherwise. Required for both actions and must be non-empty."
+            }
+        }
+    }
+}
+
 /// Parse a projection message id such as `m42` into the stored event id.
 fn message_id_of(text: &str) -> Result<EventId> {
     text.strip_prefix('m')
@@ -227,7 +259,7 @@ impl Tool for MessageTool {
             },
             "text": {
               "type": "string",
-              "description": "Message body. Required for both actions and must be non-empty."
+              "description": self.text_description(),
             },
             "message_id": {
               "type": "string",

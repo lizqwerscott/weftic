@@ -121,6 +121,13 @@ pub fn markdown_paragraphs(text: &str) -> String {
 }
 
 impl ChannelSender for QqbotSender {
+    fn format(&self) -> crate::channel::capabilities::TextFormat {
+        match self.format {
+            MessageFormat::Markdown => crate::channel::capabilities::TextFormat::Markdown,
+            MessageFormat::Text => crate::channel::capabilities::TextFormat::Plain,
+        }
+    }
+
     fn send_message<'a>(
         &'a self,
         text: &'a str,

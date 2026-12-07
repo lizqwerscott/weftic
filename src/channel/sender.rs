@@ -4,6 +4,7 @@ use std::pin::Pin;
 
 use anyhow::Context;
 
+use crate::channel::capabilities::TextFormat;
 use crate::event::PlatformEvent;
 
 pub type BoxedSendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -143,6 +144,14 @@ impl<'a> OutboundFile<'a> {
 }
 
 pub trait ChannelSender: Send + Sync {
+    /// How this channel renders the text `send_message` receives. It must
+    /// agree with the runtime's [`ChannelCapabilities::format`], because the
+    /// prompt and the tool schema both read it to tell the model which markers
+    /// to write. Defaults to plain for senders that never render.
+    fn format(&self) -> TextFormat {
+        TextFormat::Plain
+    }
+
     /// Send `text`, optionally as an answer to the message `reply` names.
     fn send_message<'a>(
         &'a self,

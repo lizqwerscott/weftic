@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::channel::DeliveryTarget;
-use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode};
+use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode, TextFormat};
 use crate::channel::qqbot::adapter::QqbotAdapter;
 use crate::channel::qqbot::api::ApiClient;
 use crate::channel::qqbot::gateway::Gateway;
@@ -49,8 +49,12 @@ impl QqbotRuntime {
 
 impl ChannelRuntime for QqbotRuntime {
     fn capabilities(&self) -> ChannelCapabilities {
-        ChannelCapabilities::new(StreamMode::Off, ReplyMode::MessageTool)
-            .with_markdown(self.markdown)
+        let format = if self.markdown {
+            TextFormat::Markdown
+        } else {
+            TextFormat::Plain
+        };
+        ChannelCapabilities::new(StreamMode::Off, ReplyMode::MessageTool).with_format(format)
     }
 
     fn sender(&self, target: &DeliveryTarget) -> Option<Arc<dyn ChannelSender>> {
