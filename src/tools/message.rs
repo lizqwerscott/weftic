@@ -1,6 +1,4 @@
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use crate::llm::ToolResponse;
 use anyhow::{Result, anyhow};
@@ -8,8 +6,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::channel::capabilities::TextFormat;
+use crate::channel::draft::DraftPreview;
 use crate::channel::sender::{ChannelSender, ReplyAnchor, SentMessage};
-use crate::channel::text::to_plain_text;
 use crate::event::{EventId, EventOrigin};
 use crate::permissions::ToolGroup;
 use crate::thread::ThreadId;
@@ -36,47 +34,18 @@ enum Target {
     Threaded(Arc<dyn Outbound>),
 }
 
-/// Telegram wants a draft at most every so often, and rejects text past its
-/// own limit; a preview that lags the model by a frame is invisible.
-const DRAFT_INTERVAL: Duration = Duration::from_millis(150);
-/// Push early anyway once the text grew this much, so a fast model keeps
-/// typing on screen instead of waiting out the interval.
-const DRAFT_CHARS_STEP: usize = 24;
-/// `sendMessageDraft` accepts 4096 characters; leave room for the ellipse.
-const DRAFT_MAX_CHARS: usize = 4000;
-
 pub struct MessageTool {
     target: Target,
-    /// The draft preview of the call the model is writing. The stream and the
-    /// dispatch both touch it, and a `message` tool instance is per turn, so a
-    /// mutex is enough.
-    draft: Mutex<DraftState>,
-}
-
-#[derive(Default)]
-struct DraftState {
-    /// The argument JSON written so far for the call in flight.
-    args: String,
-    /// Which tool call `args` belongs to. Parallel calls stream interleaved, so
-    /// a fragment from another call starts over instead of corrupting this
-    /// one's JSON.
-    index: Option<usize>,
-    /// The id of the draft being written; `sendMessageDraft` requires nonzero.
-    id: u32,
-    /// The draft the channel's inbound side can stop. `None` on a channel that
-    /// does not track drafts.
-    handle: Option<Arc<crate::channel::draft::DraftHandle>>,
-    /// The empty "Thinking…" draft already went out for this call.
-    placeholder_shown: bool,
-    pushed_at: Option<Instant>,
-    pushed_chars: usize,
+    /// The draft preview of the call the model is writing, if the reader can
+    /// see one at all.
+    draft: DraftPreview,
 }
 
 impl MessageTool {
     pub fn new(sender: Arc<dyn ChannelSender>) -> Self {
         Self {
             target: Target::Fixed(sender),
-            draft: Mutex::new(DraftState::default()),
+            draft: DraftPreview::sends_only(),
         }
     }
 
@@ -84,7 +53,7 @@ impl MessageTool {
     pub fn threaded(outbound: Arc<dyn Outbound>) -> Self {
         Self {
             target: Target::Threaded(outbound),
-            draft: Mutex::new(DraftState::default()),
+            draft: DraftPreview::sends_only(),
         }
     }
 
@@ -253,103 +222,18 @@ impl MessageTool {
     /// refreshed now. `None` means: not yet, not this call's fragment, or
     /// nothing readable has been written yet.
     fn next_preview(&self, index: usize, delta: &str) -> Option<(u32, String)> {
-        let mut state = self.draft.lock().unwrap();
-        match state.index {
-            Some(current) if current != index => return None,
-            Some(_) => {}
-            None => {
-                state.index = Some(index);
-                state.placeholder_shown = false;
-                state.pushed_at = None;
-                state.pushed_chars = 0;
-                match self.draft_registry() {
-                    Some(registry) => {
-                        let handle = registry.start();
-                        state.id = handle.id();
-                        state.handle = Some(handle);
-                    }
-                    None => {
-                        state.id += 1;
-                        state.handle = None;
-                    }
-                }
-            }
-        }
-
-        // The reader pressed stop: no more previews, and the reply will not be
-        // sent (see `call`).
-        if state
-            .handle
-            .as_ref()
-            .is_some_and(|handle| handle.is_stopped())
-        {
-            return None;
-        }
-        state.args.push_str(delta);
-
-        // An `edit` replaces a message the reader already has; previewing its
-        // text as a fresh draft would look like a new message arriving.
-        if !previews_a_send(&state.args) {
-            return None;
-        }
-
-        let plain = partial_text_prefix(&state.args)
-            .as_deref()
-            .map(to_plain_text)
-            .unwrap_or_default();
-        let mut text: String = plain.chars().take(DRAFT_MAX_CHARS).collect();
-        if text.chars().count() < plain.chars().count() {
-            text.push('…');
-        }
-
-        // No text yet: an empty draft is Telegram's "Thinking…" placeholder.
-        // It goes out once per call and does not arm the throttle, so the
-        // first real words still show up immediately.
-        if text.trim().is_empty() {
-            if state.placeholder_shown {
-                return None;
-            }
-            state.placeholder_shown = true;
-            return Some((state.id, String::new()));
-        }
-
-        let chars = text.chars().count();
-        if let Some(pushed_at) = state.pushed_at
-            && pushed_at.elapsed() < DRAFT_INTERVAL
-            && chars < state.pushed_chars + DRAFT_CHARS_STEP
-        {
-            return None;
-        }
-
-        state.pushed_at = Some(Instant::now());
-        state.pushed_chars = chars;
-        Some((state.id, text))
+        self.draft.observe(index, delta, self.draft_registry())
     }
 
     /// The call arrived: the real message replaces the draft, so the next
     /// fragment belongs to a fresh one.
     fn finish_draft(&self) {
-        let mut state = self.draft.lock().unwrap();
-        if let Some(handle) = state.handle.take()
-            && let Some(registry) = self.draft_registry()
-        {
-            registry.finish(handle.id());
-        }
-        state.index = None;
-        state.args.clear();
-        state.placeholder_shown = false;
-        state.pushed_at = None;
-        state.pushed_chars = 0;
+        self.draft.finish(self.draft_registry());
     }
 
     /// Whether the reader pressed stop on the draft this call streamed.
     fn draft_was_stopped(&self) -> bool {
-        self.draft
-            .lock()
-            .unwrap()
-            .handle
-            .as_ref()
-            .is_some_and(|handle| handle.is_stopped())
+        self.draft.was_stopped()
     }
 
     /// What `text` should say about rendering. It has to match what the send
@@ -568,108 +452,6 @@ impl Tool for MessageTool {
     }
 }
 
-/// Read the `text` string out of a tool call's argument JSON, as far as the
-/// stream has written it. Only the value of a closed quote is readable, so a
-/// half-written escape or object simply yields the prefix so far.
-fn partial_text_prefix(args: &str) -> Option<String> {
-    partial_string_field(args, "text")
-}
-
-/// Whether the arguments streamed so far belong to a `send` call. Nothing is
-/// known before `action` starts, and a prefix of it that cannot become `send`
-/// (`"e"` for `edit`) settles it early.
-fn previews_a_send(args: &str) -> bool {
-    let Some(action) = partial_string_field(args, "action") else {
-        return false;
-    };
-
-    !action.is_empty() && "send".starts_with(action.as_str())
-}
-
-/// The value of a top-level string field, as far as the argument JSON has
-/// arrived. `None` means the field itself has not started.
-fn partial_string_field(args: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = args.find(&needle)?;
-    let rest: Vec<char> = args[start + needle.len()..].chars().collect();
-    let colon = rest.iter().position(|c| *c == ':')?;
-    let mut i = colon + 1;
-    while rest.get(i).is_some_and(|c| c.is_whitespace()) {
-        i += 1;
-    }
-    if rest.get(i) != Some(&'"') {
-        return None;
-    }
-    i += 1;
-
-    let mut out = String::new();
-    while i < rest.len() {
-        match rest[i] {
-            '"' => break,
-            '\\' => {
-                i += 1;
-                let Some(&escape) = rest.get(i) else {
-                    break;
-                };
-                match escape {
-                    'n' => out.push('\n'),
-                    't' => out.push('\t'),
-                    'r' => out.push('\r'),
-                    'b' => out.push('\u{8}'),
-                    'f' => out.push('\u{c}'),
-                    'u' => {
-                        let Some(code) = hex4(&rest, &mut i) else {
-                            break;
-                        };
-                        if let Some(character) =
-                            combine_surrogates(code, &rest, &mut i).and_then(char::from_u32)
-                        {
-                            out.push(character);
-                        }
-                    }
-                    other => out.push(other),
-                }
-                i += 1;
-            }
-            character => {
-                out.push(character);
-                i += 1;
-            }
-        }
-    }
-
-    Some(out)
-}
-
-/// A character outside the BMP arrives as a surrogate pair, and only the
-/// pair is a character: a lone high half is dropped instead of rendered as
-/// a replacement glyph.
-fn combine_surrogates(code: u32, chars: &[char], i: &mut usize) -> Option<u32> {
-    if !(0xD800..0xDC00).contains(&code) {
-        return Some(code);
-    }
-    if chars.get(*i + 1) != Some(&'\\') || chars.get(*i + 2) != Some(&'u') {
-        return None;
-    }
-    *i += 2;
-    let low = hex4(chars, i)?;
-    if !(0xDC00..0xE000).contains(&low) {
-        return None;
-    }
-
-    Some(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00))
-}
-
-/// Read four hex digits starting at `i + 1` and advance `i` past them.
-fn hex4(chars: &[char], i: &mut usize) -> Option<u32> {
-    let mut code = 0;
-    for _ in 0..4 {
-        *i += 1;
-        code = code * 16 + chars.get(*i)?.to_digit(16)?;
-    }
-    Some(code)
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -678,6 +460,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::channel::draft::DRAFT_MAX_CHARS;
     use crate::channel::sender::testing::{MockChannelSender, RecordedReply};
     use crate::channel::sender::{OutboundFile, SentMessage};
     use crate::channel::{Channel, DeliveryTarget, SessionKey};
@@ -1213,34 +996,6 @@ mod tests {
             outbound.sent_replies.lock().unwrap().as_slice(),
             &[Some(("777".to_string(), None))]
         );
-    }
-
-    #[test]
-    fn a_streamed_argument_json_yields_the_text_so_far() {
-        assert_eq!(
-            partial_text_prefix(r#"{"action":"send","text":"你好"#).unwrap(),
-            "你好"
-        );
-        // A raw string keeps the escape as two characters, which is exactly
-        // what the provider streams before anything unescapes it.
-        assert_eq!(
-            partial_text_prefix(r#"{"text":"line\none"#).unwrap(),
-            "line\none"
-        );
-        assert_eq!(
-            partial_text_prefix(r#"{"text":"a\u4f60\u597d"#).unwrap(),
-            "a你好"
-        );
-        // A character outside the BMP arrives as a surrogate pair; only the
-        // pair is a character.
-        assert_eq!(
-            partial_text_prefix(r#"{"text":"\ud83d\ude00"#).unwrap(),
-            "😀"
-        );
-        assert_eq!(partial_text_prefix(r#"{"text":"\ud83d"#).unwrap(), "");
-        // No value yet: the object has not reached \`text\`, or it is not a string.
-        assert!(partial_text_prefix(r#"{"action":"send""#).is_none());
-        assert!(partial_text_prefix(r#"{"text": nul"#).is_none());
     }
 
     #[test]
