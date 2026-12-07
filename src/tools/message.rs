@@ -416,6 +416,16 @@ impl Tool for MessageTool {
                 return;
             };
 
+            // One line per push makes the preview observable: whether the
+            // placeholder went out first, and how much text each refresh held.
+            tracing::debug!(
+                target: "message",
+                draft = draft_id,
+                chars = text.chars().count(),
+                placeholder = text.is_empty(),
+                "draft preview",
+            );
+
             // A preview is best effort: the message the user is owed is the
             // one `call` sends, and a failed draft must not fail the turn.
             if let Err(error) = sender.send_draft(draft_id, &text).await {

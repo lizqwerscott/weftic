@@ -4,6 +4,7 @@
 //! ```text
 //! cargo run --example telegram_draft_probe -- <token> <chat_id> [text...]
 //! cargo run --example telegram_draft_probe -- <token> <chat_id> --stop-button [text...]
+//! cargo run --example telegram_draft_probe -- <token> <chat_id> --hold=3000 [text...]
 //! ```
 //!
 //! `chat_id` must be a private chat id (positive). The probe posts the empty
@@ -29,6 +30,11 @@ const CHARS_PER_STEP: usize = 8;
 /// How long `--stop-button` waits for the reader to press it.
 const STOP_WAIT: Duration = Duration::from_secs(20);
 
+/// How long the empty draft stays up before the words start, so "Thinking…"
+/// is actually visible. The gateway replaces it the moment the first word
+/// arrives, which is milliseconds.
+const DEFAULT_HOLD: Duration = Duration::from_millis(1500);
+
 const DEFAULT_TEXT: &str = "这是草稿预览：**粗体**、`行内代码` 和列表\n\n- 第一条\n- 第二条";
 
 #[tokio::main]
@@ -42,6 +48,17 @@ async fn main() -> Result<()> {
     let token = positional[0].clone();
     let chat_id = positional[1].clone();
     let stop_button = args.iter().any(|arg| arg == "--stop-button");
+    let hold = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--hold="))
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .map(Duration::from_millis)
+                .map_err(|_| anyhow::anyhow!("--hold needs a number of milliseconds, got {value}"))
+        })
+        .transpose()?
+        .unwrap_or(DEFAULT_HOLD);
 
     let chat_number: i64 = chat_id
         .parse()
@@ -68,8 +85,8 @@ async fn main() -> Result<()> {
     // The empty draft is what shows "Thinking…" before the model has said
     // anything.
     post_draft(&client, &chat_id, 1, "", stop_button).await?;
-    println!("placeholder shown");
-    tokio::time::sleep(STEP).await;
+    println!("placeholder shown; holding it for {hold:?}");
+    tokio::time::sleep(hold).await;
 
     let chars: Vec<char> = text.chars().collect();
     let mut shown = 0;
