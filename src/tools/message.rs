@@ -63,6 +63,11 @@ struct DraftState {
     index: Option<usize>,
     /// The id of the draft being written; `sendMessageDraft` requires nonzero.
     id: u32,
+    /// The draft the channel's inbound side can stop. `None` on a channel that
+    /// does not track drafts.
+    handle: Option<Arc<crate::channel::draft::DraftHandle>>,
+    /// The empty "Thinking…" draft already went out for this call.
+    placeholder_shown: bool,
     pushed_at: Option<Instant>,
     pushed_chars: usize,
 }
@@ -235,6 +240,15 @@ impl MessageTool {
         }
     }
 
+    /// The registry the channel's inbound side shares, when a stop press can
+    /// reach this draft.
+    fn draft_registry(&self) -> Option<&Arc<crate::channel::draft::DraftRegistry>> {
+        match &self.target {
+            Target::Fixed(sender) => sender.draft_registry(),
+            Target::Threaded(_) => None,
+        }
+    }
+
     /// Append one streamed fragment and decide whether the draft should be
     /// refreshed now. `None` means: not yet, not this call's fragment, or
     /// nothing readable has been written yet.
@@ -245,21 +259,58 @@ impl MessageTool {
             Some(_) => {}
             None => {
                 state.index = Some(index);
-                state.id += 1;
+                state.placeholder_shown = false;
                 state.pushed_at = None;
                 state.pushed_chars = 0;
+                match self.draft_registry() {
+                    Some(registry) => {
+                        let handle = registry.start();
+                        state.id = handle.id();
+                        state.handle = Some(handle);
+                    }
+                    None => {
+                        state.id += 1;
+                        state.handle = None;
+                    }
+                }
             }
+        }
+
+        // The reader pressed stop: no more previews, and the reply will not be
+        // sent (see `call`).
+        if state
+            .handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_stopped())
+        {
+            return None;
         }
         state.args.push_str(delta);
 
-        let prefix = partial_text_prefix(&state.args)?;
-        let plain = to_plain_text(&prefix);
+        // An `edit` replaces a message the reader already has; previewing its
+        // text as a fresh draft would look like a new message arriving.
+        if !previews_a_send(&state.args) {
+            return None;
+        }
+
+        let plain = partial_text_prefix(&state.args)
+            .as_deref()
+            .map(to_plain_text)
+            .unwrap_or_default();
         let mut text: String = plain.chars().take(DRAFT_MAX_CHARS).collect();
         if text.chars().count() < plain.chars().count() {
             text.push('…');
         }
+
+        // No text yet: an empty draft is Telegram's "Thinking…" placeholder.
+        // It goes out once per call and does not arm the throttle, so the
+        // first real words still show up immediately.
         if text.trim().is_empty() {
-            return None;
+            if state.placeholder_shown {
+                return None;
+            }
+            state.placeholder_shown = true;
+            return Some((state.id, String::new()));
         }
 
         let chars = text.chars().count();
@@ -279,10 +330,26 @@ impl MessageTool {
     /// fragment belongs to a fresh one.
     fn finish_draft(&self) {
         let mut state = self.draft.lock().unwrap();
+        if let Some(handle) = state.handle.take()
+            && let Some(registry) = self.draft_registry()
+        {
+            registry.finish(handle.id());
+        }
         state.index = None;
         state.args.clear();
+        state.placeholder_shown = false;
         state.pushed_at = None;
         state.pushed_chars = 0;
+    }
+
+    /// Whether the reader pressed stop on the draft this call streamed.
+    fn draft_was_stopped(&self) -> bool {
+        self.draft
+            .lock()
+            .unwrap()
+            .handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_stopped())
     }
 
     /// What `text` should say about rendering. It has to match what the send
@@ -397,6 +464,16 @@ impl Tool for MessageTool {
         ctx: ToolContext,
     ) -> super::BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
+            // Stopping the streamed preview is a request to stop the reply,
+            // not just the animation: sending it anyway would ignore the one
+            // thing the reader asked for.
+            if self.draft_was_stopped() {
+                self.finish_draft();
+                return Err(anyhow!(
+                    "the reader stopped this reply while it was streaming; it was not sent, and you should not resend it"
+                ));
+            }
+
             // The real message is replacing the draft, so a later call starts
             // a new one instead of appending to this call's arguments.
             self.finish_draft();
@@ -485,8 +562,26 @@ impl Tool for MessageTool {
 /// stream has written it. Only the value of a closed quote is readable, so a
 /// half-written escape or object simply yields the prefix so far.
 fn partial_text_prefix(args: &str) -> Option<String> {
-    let start = args.find("\"text\"")?;
-    let rest: Vec<char> = args[start + 6..].chars().collect();
+    partial_string_field(args, "text")
+}
+
+/// Whether the arguments streamed so far belong to a `send` call. Nothing is
+/// known before `action` starts, and a prefix of it that cannot become `send`
+/// (`"e"` for `edit`) settles it early.
+fn previews_a_send(args: &str) -> bool {
+    let Some(action) = partial_string_field(args, "action") else {
+        return false;
+    };
+
+    !action.is_empty() && "send".starts_with(action.as_str())
+}
+
+/// The value of a top-level string field, as far as the argument JSON has
+/// arrived. `None` means the field itself has not started.
+fn partial_string_field(args: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = args.find(&needle)?;
+    let rest: Vec<char> = args[start + needle.len()..].chars().collect();
     let colon = rest.iter().position(|c| *c == ':')?;
     let mut i = colon + 1;
     while rest.get(i).is_some_and(|c| c.is_whitespace()) {
@@ -1139,11 +1234,24 @@ mod tests {
     }
 
     #[test]
-    fn a_preview_throttles_short_fragments() {
+    fn a_preview_shows_a_placeholder_before_the_first_words() {
         let tool = MessageTool::threaded(MockOutbound::new());
 
-        assert!(tool.next_preview(0, r#"{"action":"send","#).is_none());
-        assert!(tool.next_preview(0, r#""text":""#).is_none(), "empty text");
+        // The arguments are still `{"`: no action, so nothing is decided and
+        // an `edit` is still possible.
+        assert!(tool.next_preview(0, "{").is_none());
+
+        // `action` is on its way to `send`: the reader gets Telegram's
+        // "Thinking…" placeholder (an empty draft) while the model writes.
+        assert_eq!(
+            tool.next_preview(0, r#""action":"se"#),
+            Some((1, String::new()))
+        );
+
+        // Once per call, and it does not arm the throttle: the first words
+        // still show up immediately.
+        assert!(tool.next_preview(0, r#"nd","#).is_none());
+        assert!(tool.next_preview(0, r#""text":""#).is_none());
 
         let (id, text) = tool
             .next_preview(0, "你好")
@@ -1168,7 +1276,8 @@ mod tests {
         // instead of animating between two unrelated messages.
         tool.finish_draft();
         assert_eq!(
-            tool.next_preview(0, r#""text":"新一条"#).map(|p| p.0),
+            tool.next_preview(0, r#"{"action":"send","text":"新一条"#)
+                .map(|p| p.0),
             Some(2)
         );
     }
@@ -1219,12 +1328,17 @@ mod tests {
     fn a_preview_follows_one_call_when_calls_interleave() {
         let tool = MessageTool::threaded(MockOutbound::new());
 
-        let (id, text) = tool.next_preview(0, r#""text":"第一个"#).unwrap();
+        let (id, text) = tool
+            .next_preview(0, r#"{"action":"send","text":"第一个"#)
+            .unwrap();
         assert_eq!((id, text.as_str()), (1, "第一个"));
 
         // The other call's arguments cannot be appended: the JSON would be
         // garbage, and one chat cannot show two drafts at once.
-        assert!(tool.next_preview(1, r#""text":"第二个"#).is_none());
+        assert!(
+            tool.next_preview(1, r#"{"action":"send","text":"第二个"#)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1232,7 +1346,9 @@ mod tests {
         let tool = MessageTool::threaded(MockOutbound::new());
         let body = "字".repeat(DRAFT_MAX_CHARS + 500);
 
-        let (_, text) = tool.next_preview(0, &format!(r#""text":"{body}"#)).unwrap();
+        let (_, text) = tool
+            .next_preview(0, &format!(r#"{{"action":"send","text":"{body}"#))
+            .unwrap();
 
         assert_eq!(text.chars().count(), DRAFT_MAX_CHARS + 1);
         assert!(text.ends_with('…'));
@@ -1242,8 +1358,97 @@ mod tests {
     fn a_preview_shows_plain_text_not_markers() {
         let tool = MessageTool::threaded(MockOutbound::new());
 
-        let (_, text) = tool.next_preview(0, r#""text":"**粗体**"#).unwrap();
+        let (_, text) = tool
+            .next_preview(0, r#"{"action":"send","text":"**粗体**"#)
+            .unwrap();
 
         assert_eq!(text, "粗体");
+    }
+
+    #[test]
+    fn an_edit_call_never_previews() {
+        // The reader already has the message this replaces; a draft of the new
+        // text would look like a second message arriving before the edit.
+        let editing = MessageTool::threaded(MockOutbound::new());
+        assert!(
+            editing
+                .next_preview(0, r#"{"action":"edit","text":"改过的话"#)
+                .is_none()
+        );
+
+        // A partial `action` settles it just as early: `"e"` cannot become
+        // `send`.
+        let partial = MessageTool::threaded(MockOutbound::new());
+        assert!(partial.next_preview(0, r#"{"action":"e"#).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_streamed_send_shows_the_placeholder_first() {
+        use crate::channel::sender::testing::MockChannelSender;
+
+        let sender = MockChannelSender::with_drafts();
+        let mut router = ToolRouter::new();
+        router.register(MessageTool::new(sender.clone())).unwrap();
+
+        // The model has picked `send` but has not written a word yet.
+        router
+            .on_args_delta(0, "message", r#"{"action":"send","#)
+            .await;
+
+        assert_eq!(sender.drafts(), vec![(1, String::new())]);
+    }
+
+    #[tokio::test]
+    async fn stopping_the_draft_stops_the_reply() {
+        use crate::channel::draft::DraftRegistry;
+
+        let registry = DraftRegistry::new();
+        let sender = MockChannelSender::with_draft_registry(registry.clone());
+        let mut router = ToolRouter::new();
+        router.register(MessageTool::new(sender.clone())).unwrap();
+
+        router
+            .on_args_delta(0, "message", r#"{"action":"send","text":"先写"#)
+            .await;
+        assert_eq!(sender.drafts().len(), 1);
+
+        // The poller heard the press and marked the draft it named.
+        assert!(registry.stop(1));
+
+        let tail = "一点".repeat(20);
+        router.on_args_delta(0, "message", &tail).await;
+        assert_eq!(sender.drafts().len(), 1, "a stopped draft is not redrawn");
+
+        // Sending anyway would be the one thing the reader asked not to happen.
+        let response = call(&router, json!({"action": "send", "text": "先写" })).await;
+        assert_eq!(
+            response.content,
+            r#"{"error":"execution failed: the reader stopped this reply while it was streaming; it was not sent, and you should not resend it","tool":"message"}"#
+        );
+        assert!(sender.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stop_for_another_draft_leaves_this_reply_alone() {
+        use crate::channel::draft::DraftRegistry;
+
+        let registry = DraftRegistry::new();
+        let sender = MockChannelSender::with_draft_registry(registry.clone());
+        let mut router = ToolRouter::new();
+        router.register(MessageTool::new(sender.clone())).unwrap();
+
+        // Somebody else's draft is stopped; this call's draft keeps its id and
+        // its preview.
+        registry.start();
+        registry.start();
+        assert!(registry.stop(2));
+
+        router
+            .on_args_delta(0, "message", r#"{"action":"send","text":"继续"#)
+            .await;
+
+        assert_eq!(sender.drafts(), vec![(3, "继续".to_string())]);
+        let response = call(&router, json!({"action": "send", "text": "继续"})).await;
+        assert_eq!(response.content, "sent message msg_1");
     }
 }
