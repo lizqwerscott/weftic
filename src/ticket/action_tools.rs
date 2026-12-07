@@ -651,11 +651,11 @@ impl Tool for MessageAction {
     const GROUP: ToolGroup = ToolGroup::Router;
 
     fn description(&self) -> &str {
-        "Send one reply to events or reports in this batch. Use event_ids or report_ids, never both. files optionally attaches workspace files before the text."
+        "Send one reply to events or reports in this batch. Use event_ids or report_ids, never both. files optionally attaches workspace files: they go out in their own message just before this text."
     }
 
     fn system_description(&self) -> &str {
-        "message replies to this batch; it does not create a Ticket. text is the final user-visible reply. reply_to optionally names one of event_ids to quote: use it when the reply answers one specific message among several, never for the message right above the reply. files takes workspace paths (absolute, or relative to the workspace home): the files are sent to the same chat first, so a report's refs reach the user as attachments instead of a path inside the text. thread assigns the events to a conversation line: existing with a thread_id from [ambient threads] when the message continues that line, new when it opens one. Assigning a thread keeps the line recallable with read_thread even though nobody replies to it."
+        "message replies to this batch; it does not create a Ticket. text is the final user-visible reply. reply_to optionally names one of event_ids to quote: use it when the reply answers one specific message among several, never for the message right above the reply. files takes workspace paths (absolute, or relative to the workspace home): the files are sent to the same chat first, so a report's refs reach the user as attachments instead of a path inside the text. The reader sees those files before this text, so refer to them as already delivered (the file above, the attachment in the previous message): never say the files follow, come below, or are attached further down. thread assigns the events to a conversation line: existing with a thread_id from [ambient threads] when the message continues that line, new when it opens one. Assigning a thread keeps the line recallable with read_thread even though nobody replies to it."
     }
 
     fn parameters(&self) -> Value {
@@ -698,17 +698,20 @@ impl Tool for MessageAction {
                 return;
             };
 
+            // A preview is best effort: the reply the user is owed is the one
+            // this decision sends, and a failed draft must not fail the turn.
+            let started = std::time::Instant::now();
+            let sent = sender.send_draft(draft_id, &text).await;
             tracing::debug!(
                 target: "ticket",
                 draft = draft_id,
                 chars = text.chars().count(),
                 placeholder = text.is_empty(),
+                took_ms = started.elapsed().as_millis() as u64,
+                ok = sent.is_ok(),
                 "router draft preview",
             );
-
-            // A preview is best effort: the reply the user is owed is the one
-            // this decision sends, and a failed draft must not fail the turn.
-            if let Err(error) = sender.send_draft(draft_id, &text).await {
+            if let Err(error) = sent {
                 tracing::debug!(target: "ticket", "router draft preview failed: {error:#}");
             }
         })
@@ -1234,11 +1237,18 @@ mod tests {
     #[derive(Default)]
     struct FakeOutbound {
         files: std::sync::Mutex<Vec<(String, std::path::PathBuf)>>,
+        /// Everything that reached the chat, in order, so a test can say what
+        /// the reader saw first.
+        order: std::sync::Mutex<Vec<String>>,
     }
 
     impl FakeOutbound {
         fn files(&self) -> Vec<(String, std::path::PathBuf)> {
             self.files.lock().unwrap().clone()
+        }
+
+        fn order(&self) -> Vec<String> {
+            self.order.lock().unwrap().clone()
         }
     }
 
@@ -1246,8 +1256,9 @@ mod tests {
         fn send<'a>(
             &'a self,
             _conversation_id: &'a str,
-            _text: &'a str,
+            text: &'a str,
         ) -> OutboundFuture<'a, anyhow::Result<SentMessage>> {
+            self.order.lock().unwrap().push(format!("text:{text}"));
             Box::pin(async move { Ok(SentMessage::new("sent")) })
         }
 
@@ -1261,6 +1272,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((conversation_id.to_string(), path.to_path_buf()));
+            self.order
+                .lock()
+                .unwrap()
+                .push(format!("file:{}", path.display()));
             Box::pin(async move { Ok(SentMessage::new("file-sent")) })
         }
     }
@@ -1760,6 +1775,14 @@ mod tests {
         assert_eq!(
             outbound.files(),
             vec![("conv:1".to_string(), file.canonicalize().unwrap())]
+        );
+        assert_eq!(
+            outbound.order(),
+            vec![
+                format!("file:{}", file.canonicalize().unwrap().display()),
+                "text:画好了。".to_string(),
+            ],
+            "the file is its own message before the text, so the text can say the file is already there"
         );
         let (outcome, _) = draft.outcome().await;
         assert_eq!(outcome.applied, 1);

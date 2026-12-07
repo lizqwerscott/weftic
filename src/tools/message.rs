@@ -300,19 +300,23 @@ impl Tool for MessageTool {
                 return;
             };
 
+            // A preview is best effort: the message the user is owed is the
+            // one `call` sends, and a failed draft must not fail the turn.
+            let started = std::time::Instant::now();
+            let sent = sender.send_draft(draft_id, &text).await;
             // One line per push makes the preview observable: whether the
-            // placeholder went out first, and how much text each refresh held.
+            // placeholder went out first, how much text each refresh held, and
+            // how long the round trip took.
             tracing::debug!(
                 target: "message",
                 draft = draft_id,
                 chars = text.chars().count(),
                 placeholder = text.is_empty(),
+                took_ms = started.elapsed().as_millis() as u64,
+                ok = sent.is_ok(),
                 "draft preview",
             );
-
-            // A preview is best effort: the message the user is owed is the
-            // one `call` sends, and a failed draft must not fail the turn.
-            if let Err(error) = sender.send_draft(draft_id, &text).await {
+            if let Err(error) = sent {
                 tracing::debug!(target: "message", "draft preview failed: {error:#}");
             }
         })
