@@ -16,6 +16,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+use crate::channel::draft::DraftPreview;
+use crate::channel::sender::ChannelSender;
 use crate::database::Database;
 use crate::permissions::ToolGroup;
 use crate::ticket::{
@@ -80,6 +82,21 @@ impl RouterTurn {
 
     pub fn batch(&self) -> &RouterBatch {
         &self.batch
+    }
+
+    /// The conversation a reply to this batch lands in, for a live preview.
+    /// A batch of reports only has no event to name it, so nothing previews.
+    fn draft_conversation(&self) -> Option<String> {
+        self.batch
+            .events
+            .first()
+            .map(|event| event.conversation_id.clone())
+    }
+
+    /// The sender that can show a live draft in that conversation, when the
+    /// channel supports previews at all.
+    async fn draft_sender(&self, conversation_id: &str) -> Option<Arc<dyn ChannelSender>> {
+        self.outbound.draft_sender(conversation_id).await
     }
 
     /// Apply one decision and mark its ids covered on success.
@@ -399,6 +416,8 @@ pub fn action_tools(draft: Arc<RouterTurn>) -> Vec<Arc<dyn DynTool>> {
     vec![
         Arc::new(MessageAction {
             draft: draft.clone(),
+            preview: DraftPreview::new(),
+            preview_sender: std::sync::Mutex::new(None),
         }),
         Arc::new(AttachAction {
             draft: draft.clone(),
@@ -534,6 +553,34 @@ struct MessageArgs {
 
 struct MessageAction {
     draft: Arc<RouterTurn>,
+    /// The draft preview of the reply the model is writing. The stream and the
+    /// call both touch it, and one tool instance serves one Router turn.
+    preview: DraftPreview,
+    /// The sender a preview goes through, resolved once per turn: resolving it
+    /// reads the conversation and the channel runtime out of the database. The
+    /// outer option is "not resolved yet", the inner one "cannot preview".
+    preview_sender: std::sync::Mutex<Option<Option<Arc<dyn ChannelSender>>>>,
+}
+
+impl MessageAction {
+    /// The sender that shows this reply as a draft, when the channel supports
+    /// it. Best effort: a turn whose reader cannot see a preview just sends.
+    async fn preview_sender(&self) -> Option<Arc<dyn ChannelSender>> {
+        if let Some(cached) = self.preview_sender.lock().unwrap().clone() {
+            return cached;
+        }
+        let conversation_id = self.draft.draft_conversation()?;
+        let resolved = self.draft.draft_sender(&conversation_id).await;
+        *self.preview_sender.lock().unwrap() = Some(resolved.clone());
+        resolved
+    }
+
+    /// The registry the sender's inbound side shares, when a stop press can
+    /// reach this draft.
+    fn preview_registry(&self) -> Option<Arc<crate::channel::draft::DraftRegistry>> {
+        let sender = self.preview_sender.lock().unwrap().clone().flatten()?;
+        sender.draft_registry().cloned()
+    }
 }
 
 impl Tool for MessageAction {
@@ -575,9 +622,45 @@ impl Tool for MessageAction {
         })
     }
 
+    fn on_args_delta<'a>(&'a self, index: usize, delta: &'a str) -> BoxedFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(sender) = self.preview_sender().await else {
+                return;
+            };
+            let Some((draft_id, text)) =
+                self.preview.observe(index, delta, sender.draft_registry())
+            else {
+                return;
+            };
+
+            tracing::debug!(
+                target: "ticket",
+                draft = draft_id,
+                chars = text.chars().count(),
+                placeholder = text.is_empty(),
+                "router draft preview",
+            );
+
+            // A preview is best effort: the reply the user is owed is the one
+            // this decision sends, and a failed draft must not fail the turn.
+            if let Err(error) = sender.send_draft(draft_id, &text).await {
+                tracing::debug!(target: "ticket", "router draft preview failed: {error:#}");
+            }
+        })
+    }
+
     fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
             check_scope(&self.draft, &ctx)?;
+            // The reader watched this text arrive and pressed stop: sending it
+            // now would deliver exactly what they cancelled.
+            if self.preview.was_stopped() {
+                self.preview.finish(self.preview_registry().as_ref());
+                bail!(
+                    "the reader stopped this reply while it was streaming; it was not sent, and you should not resend it"
+                );
+            }
+            self.preview.finish(self.preview_registry().as_ref());
             let files = self
                 .draft
                 .send_files(
@@ -1076,7 +1159,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    use crate::channel::draft::DraftRegistry;
     use crate::channel::sender::SentMessage;
+    use crate::channel::sender::testing::MockChannelSender;
     use crate::ticket::outbound::OutboundFuture;
     use crate::ticket::{RouterBatch, Trigger, TriggerDraft, TriggerKind};
     use crate::tools::test_context;
@@ -1113,6 +1198,89 @@ mod tests {
                 .push((conversation_id.to_string(), path.to_path_buf()));
             Box::pin(async move { Ok(SentMessage::new("file-sent")) })
         }
+    }
+
+    /// An outbound whose channel can show drafts, for the preview path.
+    struct DraftOutbound {
+        sender: Arc<MockChannelSender>,
+    }
+
+    impl RouterOutbound for DraftOutbound {
+        fn send<'a>(
+            &'a self,
+            _conversation_id: &'a str,
+            _text: &'a str,
+        ) -> OutboundFuture<'a, anyhow::Result<SentMessage>> {
+            Box::pin(async move { Ok(SentMessage::new("sent")) })
+        }
+
+        fn draft_sender<'a>(
+            &'a self,
+            _conversation_id: &'a str,
+        ) -> OutboundFuture<'a, Option<Arc<dyn ChannelSender>>> {
+            Box::pin(async move { Some(self.sender.clone() as Arc<dyn ChannelSender>) })
+        }
+    }
+
+    async fn draft_turn(
+        sender: Arc<MockChannelSender>,
+    ) -> (Arc<RouterTurn>, Vec<Arc<dyn DynTool>>) {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let outbound = Arc::new(DraftOutbound { sender });
+        let turn = Arc::new(RouterTurn::new(
+            batch("chat:1", &["m1"]),
+            database,
+            outbound,
+            10,
+        ));
+        let tools = action_tools(turn.clone());
+        (turn, tools)
+    }
+
+    #[tokio::test]
+    async fn a_router_reply_previews_its_text_while_it_streams() {
+        let sender = MockChannelSender::with_drafts();
+        let (_turn, tools) = draft_turn(sender.clone()).await;
+
+        tool(&tools, "message")
+            .on_args_delta(0, r#"{"event_ids":["m1"],"text":"**你好**"}"#)
+            .await;
+
+        assert_eq!(
+            sender.drafts(),
+            vec![(1, "你好".to_string())],
+            "the preview is the text as the reader will see it, not the markers"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_preview_keeps_the_reply_unsent() {
+        let registry = DraftRegistry::new();
+        let sender = MockChannelSender::with_draft_registry(registry.clone());
+        let (turn, tools) = draft_turn(sender.clone()).await;
+
+        tool(&tools, "message")
+            .on_args_delta(0, r#"{"event_ids":["m1"],"text":"work in progress"}"#)
+            .await;
+        let (draft_id, text) = sender.drafts()[0].clone();
+        assert_eq!(text, "work in progress");
+        assert!(registry.stop(draft_id));
+
+        let error = tool(&tools, "message")
+            .call_json(
+                json!({"event_ids": ["m1"], "text": "work in progress"}),
+                ctx("chat:1"),
+            )
+            .await
+            .map_err(failure)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "Execution { tool: \"message\", message: \"the reader stopped this reply while it was streaming; it was not sent, and you should not resend it\" }"
+        );
+        let (outcome, _finished) = turn.outcome().await;
+        assert_eq!(outcome.applied, 0);
+        assert_eq!(sender.sent().len(), 0);
     }
 
     fn batch(scope: &str, events: &[&str]) -> RouterBatch {
