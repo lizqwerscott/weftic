@@ -9,6 +9,9 @@
 
 use serde_json::Value;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
 use crate::channel::adapter::{AdapterError, ChannelAdapter, RawUpdate};
 use crate::channel::{Channel, DeliveryTarget};
 use crate::event::{
@@ -137,6 +140,17 @@ impl QqbotAdapter {
         let platform_ref = scene_value(data, "msg_idx").map(str::to_string);
         let quote_ref = scene_value(data, "ref_msg_idx").map(str::to_string);
         let reply_to = quoted_message(data, quote_ref.as_deref());
+
+        // The attachment records carry the only stable thing QQ sends about
+        // media: the digest inside the url (see `content_id`). Dump them a
+        // trace level below the message line, since a report of "the wrong
+        // picture came back" is answered by these fields, not by the body.
+        let attachments = data
+            .get("attachments")
+            .filter(|value| value.as_array().is_none_or(|list| !list.is_empty()));
+        if let Some(attachments) = attachments {
+            tracing::trace!(target: "qq", attachments = %attachments, "inbound attachments");
+        }
 
         Ok(Event {
             delivery: Delivery::Durable,
@@ -398,6 +412,10 @@ fn attachment_part(item: &Value) -> Option<Part> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_ascii_lowercase();
+    // The declared size keys the identity together with the digest. For voice
+    // it describes the silk original, not the wav that gets downloaded, which
+    // is cosmetic: the key only has to stay stable across resends.
+    let size = item.get("size").and_then(Value::as_u64);
 
     if is_voice(&content_type) {
         // The wav URL is what a model can actually consume; the silk original
@@ -408,7 +426,7 @@ fn attachment_part(item: &Value) -> Option<Part> {
         };
 
         return Some(Part::Voice {
-            media: attachment_media(url, mime),
+            media: attachment_media(url, mime, size),
             duration_s: None,
             caption: item
                 .get("asr_refer_text")
@@ -420,7 +438,7 @@ fn attachment_part(item: &Value) -> Option<Part> {
 
     if let Some(mime) = photo_mime(&content_type, item) {
         return Some(Part::Photo {
-            media: attachment_media(attachment_url(item, "url")?, Some(mime)),
+            media: attachment_media(attachment_url(item, "url")?, Some(mime), size),
             caption: None,
         });
     }
@@ -429,6 +447,7 @@ fn attachment_part(item: &Value) -> Option<Part> {
         media: attachment_media(
             attachment_url(item, "url")?,
             (!content_type.is_empty()).then_some(content_type),
+            size,
         ),
         file_name: item
             .get("filename")
@@ -483,12 +502,95 @@ fn is_voice(content_type: &str) -> bool {
         || content_type.contains("amr")
 }
 
-/// The download handle is the URL itself: QQ hands out short-lived CDN links
-/// rather than stable file ids, so there is nothing else to key on.
-fn attachment_media(url: String, mime: Option<String>) -> Media {
+fn attachment_media(url: String, mime: Option<String>, size: Option<u64>) -> Media {
     let handle = MediaHandle(url);
 
-    Media::new(handle.clone(), handle, mime)
+    // The URL expires; the digest inside it does not. Keying on the URL would
+    // give one picture a new identity every time it is sent again.
+    let unique_id = content_id(&handle.0).map_or_else(
+        || handle.clone(),
+        |digest| {
+            MediaHandle(match size {
+                // The digest is the platform's word, not ours: folding the declared
+                // size into the key means a picture whose digest field drifted
+                // still lands on its own row instead of borrowing bytes the store
+                // already holds under the same key.
+                Some(size) => format!("{digest}:{size}"),
+                None => digest,
+            })
+        },
+    );
+
+    Media::new(handle, unique_id, mime)
+}
+
+/// The content address inside a QQ attachment URL.
+///
+/// The `fileid` query parameter is a base64url protobuf frame, and its field 2
+/// is the SHA-1 of the bytes: hashing two downloads gives exactly the frame's
+/// `fileid[2]`, and resending a picture mints a new `fileid` and `rkey`
+/// around the same digest. The URL itself expires, so the digest is the only
+/// stable identity an attachment has.
+fn content_id(url: &str) -> Option<String> {
+    let fileid = url.split_once("fileid=")?.1.split(['&', '#']).next()?;
+    let frame = URL_SAFE_NO_PAD.decode(fileid.trim_end_matches('=')).ok()?;
+    let digest = protobuf_field(&frame, CONTENT_DIGEST_FIELD)?;
+
+    (digest.len() == CONTENT_DIGEST_BYTES).then(|| hex(digest))
+}
+
+/// The SHA-1 of the attachment bytes, per the observed `fileid` layout.
+const CONTENT_DIGEST_FIELD: u64 = 2;
+const CONTENT_DIGEST_BYTES: usize = 20;
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Walk a protobuf frame and return the length-delimited field `wanted`.
+/// Unknown wire types end the walk: a frame we cannot read is not a frame we
+/// should guess at.
+fn protobuf_field(bytes: &[u8], wanted: u64) -> Option<&[u8]> {
+    let mut rest = bytes;
+
+    while !rest.is_empty() {
+        let (tag, used) = varint(rest)?;
+        rest = &rest[used..];
+
+        match tag & 7 {
+            0 => rest = &rest[varint(rest)?.1..],
+            1 => rest = rest.get(8..)?,
+            2 => {
+                let (length, used) = varint(rest)?;
+                let length = usize::try_from(length).ok()?;
+                let value = rest.get(used..)?.get(..length)?;
+
+                if tag >> 3 == wanted {
+                    return Some(value);
+                }
+
+                rest = &rest[used + length..];
+            }
+            5 => rest = rest.get(4..)?,
+            _ => return None,
+        }
+    }
+
+    None
+}
+
+fn varint(bytes: &[u8]) -> Option<(u64, usize)> {
+    let mut value = 0u64;
+
+    for (index, byte) in bytes.iter().enumerate().take(10) {
+        value |= u64::from(byte & 0x7f) << (7 * index);
+
+        if byte & 0x80 == 0 {
+            return Some((value, index + 1));
+        }
+    }
+
+    None
 }
 
 /// QQ sends protocol-relative URLs ("//host/path") often enough that the
@@ -571,6 +673,77 @@ mod tests {
 
     fn adapter() -> QqbotAdapter {
         QqbotAdapter::new("default")
+    }
+
+    #[test]
+    fn an_attachment_is_keyed_by_the_digest_inside_the_url() {
+        // One picture posted twice ten seconds apart: QQ minted a new `fileid`
+        // and a new `rkey` each time, while field 2 (the SHA-1 of the bytes)
+        // stayed the same. A different picture carries a different digest.
+        let first = concat!(
+            "https://multimedia.nt.qq.com.cn/download?appid=1406&fileid=",
+            "EhTyMMgKoo3va2zjw58f4xlEcNPqvRjgtwkg_goowtz73KDAmAMyBHByb2RQgLsvWhBz4Xql3_TBTjXMBCbTzeJ5egLEUYIBAm5q",
+            "&rkey=CAISONPsN0nSR8aLWAKthyUCuHZf_a-ELiSyBelSYxhGqHCeldPbBk717QcH92jiRF3-Hs44KWSgJZiL&spec=0",
+        );
+        let again = concat!(
+            "https://multimedia.nt.qq.com.cn/download?appid=1406&fileid=",
+            "EhTyMMgKoo3va2zjw58f4xlEcNPqvRjgtwkg_goozuGm36DAmAMyBHByb2RQgLsvWhBWbMz-teX4czVxX0JBV11segLhN4IBAm5q",
+            "&rkey=CAISONPsN0nSR8aLTehjKpJ-SLEsCEfYrdYSp6AwLAkvTEJQOhBVeXfaGB1xSd0UkBt88Snz2DObm0CA&spec=0",
+        );
+        let other = concat!(
+            "https://multimedia.nt.qq.com.cn/download?appid=1406&fileid=",
+            "EhRppJ3EvzJ5x81Xfo6hmg_9swArCRiwnQcg_goohNP73KDAmAMyBHByb2RQgLsvWhCFHoERm5AThDfdojr2DjpGegJVw4IBAm5q",
+            "&rkey=CAISONPsN0nSR8aLWAKthyUCuHZf_a-ELiSyBelSYxhGqHCeKK69wZxvOpTMB55MdZOoqi4GzmGHUISb&spec=0",
+        );
+
+        let key = |url: &str| attachment_media(url.to_string(), None, None).unique_id;
+
+        assert_eq!(
+            key(first).0,
+            "f230c80aa28def6b6ce3c39f1fe3194470d3eabd".to_string(),
+            "the digest is what sha1sum reports for the downloaded bytes",
+        );
+        assert_eq!(key(again), key(first), "a resend keeps the identity");
+        assert_ne!(key(other), key(first), "another picture is another key");
+    }
+
+    #[test]
+    fn the_declared_size_is_part_of_the_identity() {
+        // Field 2 is the platform's word, not ours. If it ever drifts to a
+        // value shared by two different pictures, the declared size keeps them
+        // apart, so a resend can never be answered with bytes already stored.
+        let url = concat!(
+            "https://multimedia.nt.qq.com.cn/download?appid=1406&fileid=",
+            "EhTyMMgKoo3va2zjw58f4xlEcNPqvRjgtwkg_goowtz73KDAmAMyBHByb2RQgLsvWhBz4Xql3_TBTjXMBCbTzeJ5egLEUYIBAm5q",
+            "&rkey=CAISONPsN0nSR8aLWAKthyUCuHZf_a-ELiSyBelSYxhGqHCeldPbBk717QcH92jiRF3-Hs44KWSgJZiL&spec=0",
+        );
+        let key = |size: Option<u64>| attachment_media(url.to_string(), None, size).unique_id;
+
+        assert_eq!(
+            key(Some(154_592)).0,
+            "f230c80aa28def6b6ce3c39f1fe3194470d3eabd:154592",
+        );
+        assert_eq!(key(Some(154_592)), key(Some(154_592)));
+        assert_ne!(key(Some(154_592)), key(Some(154_593)));
+        assert_ne!(key(None), key(Some(154_592)));
+    }
+
+    #[test]
+    fn an_attachment_url_without_a_fileid_is_its_own_key() {
+        // Nothing to decode: the old behaviour stays the fallback.
+        let url = "https://example.test/photo.jpg?x=1";
+        let media = attachment_media(url.to_string(), Some("image/jpeg".to_string()), None);
+
+        assert_eq!(media.unique_id.0, url);
+    }
+
+    #[test]
+    fn a_fileid_without_a_digest_field_falls_back_to_the_url() {
+        // `CgFh` decodes to field 1 = "a": valid protobuf, no field 2.
+        let url = "https://example.test/photo.jpg?fileid=CgFh";
+        let media = attachment_media(url.to_string(), None, None);
+
+        assert_eq!(media.unique_id.0, url);
     }
 
     fn direct_payload() -> Value {
