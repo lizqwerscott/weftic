@@ -1,4 +1,6 @@
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::llm::ToolResponse;
 use anyhow::{Result, anyhow};
@@ -7,6 +9,7 @@ use serde_json::json;
 
 use crate::channel::capabilities::TextFormat;
 use crate::channel::sender::{ChannelSender, ReplyAnchor, SentMessage};
+use crate::channel::text::to_plain_text;
 use crate::event::{EventId, EventOrigin};
 use crate::permissions::ToolGroup;
 use crate::thread::ThreadId;
@@ -33,14 +36,42 @@ enum Target {
     Threaded(Arc<dyn Outbound>),
 }
 
+/// Telegram wants a draft at most every so often, and rejects text past its
+/// own limit; a preview that lags the model by a frame is invisible.
+const DRAFT_INTERVAL: Duration = Duration::from_millis(150);
+/// Push early anyway once the text grew this much, so a fast model keeps
+/// typing on screen instead of waiting out the interval.
+const DRAFT_CHARS_STEP: usize = 24;
+/// `sendMessageDraft` accepts 4096 characters; leave room for the ellipse.
+const DRAFT_MAX_CHARS: usize = 4000;
+
 pub struct MessageTool {
     target: Target,
+    /// The draft preview of the call the model is writing. The stream and the
+    /// dispatch both touch it, and a `message` tool instance is per turn, so a
+    /// mutex is enough.
+    draft: Mutex<DraftState>,
+}
+
+#[derive(Default)]
+struct DraftState {
+    /// The argument JSON written so far for the call in flight.
+    args: String,
+    /// Which tool call `args` belongs to. Parallel calls stream interleaved, so
+    /// a fragment from another call starts over instead of corrupting this
+    /// one's JSON.
+    index: Option<usize>,
+    /// The id of the draft being written; `sendMessageDraft` requires nonzero.
+    id: u32,
+    pushed_at: Option<Instant>,
+    pushed_chars: usize,
 }
 
 impl MessageTool {
     pub fn new(sender: Arc<dyn ChannelSender>) -> Self {
         Self {
             target: Target::Fixed(sender),
+            draft: Mutex::new(DraftState::default()),
         }
     }
 
@@ -48,6 +79,7 @@ impl MessageTool {
     pub fn threaded(outbound: Arc<dyn Outbound>) -> Self {
         Self {
             target: Target::Threaded(outbound),
+            draft: Mutex::new(DraftState::default()),
         }
     }
 
@@ -193,6 +225,66 @@ impl MessageTool {
         }
     }
 
+    /// The sender that can show a live draft, when this view talks to one
+    /// chat that supports it. The threaded (router) view serves many threads
+    /// with different formats, so it never previews.
+    fn draft_sender(&self) -> Option<&Arc<dyn ChannelSender>> {
+        match &self.target {
+            Target::Fixed(sender) if sender.supports_drafts() => Some(sender),
+            _ => None,
+        }
+    }
+
+    /// Append one streamed fragment and decide whether the draft should be
+    /// refreshed now. `None` means: not yet, not this call's fragment, or
+    /// nothing readable has been written yet.
+    fn next_preview(&self, index: usize, delta: &str) -> Option<(u32, String)> {
+        let mut state = self.draft.lock().unwrap();
+        match state.index {
+            Some(current) if current != index => return None,
+            Some(_) => {}
+            None => {
+                state.index = Some(index);
+                state.id += 1;
+                state.pushed_at = None;
+                state.pushed_chars = 0;
+            }
+        }
+        state.args.push_str(delta);
+
+        let prefix = partial_text_prefix(&state.args)?;
+        let plain = to_plain_text(&prefix);
+        let mut text: String = plain.chars().take(DRAFT_MAX_CHARS).collect();
+        if text.chars().count() < plain.chars().count() {
+            text.push('…');
+        }
+        if text.trim().is_empty() {
+            return None;
+        }
+
+        let chars = text.chars().count();
+        if let Some(pushed_at) = state.pushed_at
+            && pushed_at.elapsed() < DRAFT_INTERVAL
+            && chars < state.pushed_chars + DRAFT_CHARS_STEP
+        {
+            return None;
+        }
+
+        state.pushed_at = Some(Instant::now());
+        state.pushed_chars = chars;
+        Some((state.id, text))
+    }
+
+    /// The call arrived: the real message replaces the draft, so the next
+    /// fragment belongs to a fresh one.
+    fn finish_draft(&self) {
+        let mut state = self.draft.lock().unwrap();
+        state.index = None;
+        state.args.clear();
+        state.pushed_at = None;
+        state.pushed_chars = 0;
+    }
+
     /// What `text` should say about rendering. It has to match what the send
     /// path does, or the model writes markers the reader sees literally.
     fn text_description(&self) -> &'static str {
@@ -248,6 +340,23 @@ impl Tool for MessageTool {
         }
     }
 
+    fn on_args_delta<'a>(&'a self, index: usize, delta: &'a str) -> super::BoxedFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(sender) = self.draft_sender() else {
+                return;
+            };
+            let Some((draft_id, text)) = self.next_preview(index, delta) else {
+                return;
+            };
+
+            // A preview is best effort: the message the user is owed is the
+            // one `call` sends, and a failed draft must not fail the turn.
+            if let Err(error) = sender.send_draft(draft_id, &text).await {
+                tracing::debug!(target: "message", "draft preview failed: {error:#}");
+            }
+        })
+    }
+
     fn parameters(&self) -> serde_json::Value {
         json!({
           "type": "object",
@@ -288,6 +397,10 @@ impl Tool for MessageTool {
         ctx: ToolContext,
     ) -> super::BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
+            // The real message is replacing the draft, so a later call starts
+            // a new one instead of appending to this call's arguments.
+            self.finish_draft();
+
             let text = args.text.clone().unwrap_or_default();
             if text.is_empty() {
                 return Err(anyhow!("text is empty"));
@@ -366,6 +479,90 @@ impl Tool for MessageTool {
             }
         })
     }
+}
+
+/// Read the `text` string out of a tool call's argument JSON, as far as the
+/// stream has written it. Only the value of a closed quote is readable, so a
+/// half-written escape or object simply yields the prefix so far.
+fn partial_text_prefix(args: &str) -> Option<String> {
+    let start = args.find("\"text\"")?;
+    let rest: Vec<char> = args[start + 6..].chars().collect();
+    let colon = rest.iter().position(|c| *c == ':')?;
+    let mut i = colon + 1;
+    while rest.get(i).is_some_and(|c| c.is_whitespace()) {
+        i += 1;
+    }
+    if rest.get(i) != Some(&'"') {
+        return None;
+    }
+    i += 1;
+
+    let mut out = String::new();
+    while i < rest.len() {
+        match rest[i] {
+            '"' => break,
+            '\\' => {
+                i += 1;
+                let Some(&escape) = rest.get(i) else {
+                    break;
+                };
+                match escape {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    'b' => out.push('\u{8}'),
+                    'f' => out.push('\u{c}'),
+                    'u' => {
+                        let Some(code) = hex4(&rest, &mut i) else {
+                            break;
+                        };
+                        if let Some(character) =
+                            combine_surrogates(code, &rest, &mut i).and_then(char::from_u32)
+                        {
+                            out.push(character);
+                        }
+                    }
+                    other => out.push(other),
+                }
+                i += 1;
+            }
+            character => {
+                out.push(character);
+                i += 1;
+            }
+        }
+    }
+
+    Some(out)
+}
+
+/// A character outside the BMP arrives as a surrogate pair, and only the
+/// pair is a character: a lone high half is dropped instead of rendered as
+/// a replacement glyph.
+fn combine_surrogates(code: u32, chars: &[char], i: &mut usize) -> Option<u32> {
+    if !(0xD800..0xDC00).contains(&code) {
+        return Some(code);
+    }
+    if chars.get(*i + 1) != Some(&'\\') || chars.get(*i + 2) != Some(&'u') {
+        return None;
+    }
+    *i += 2;
+    let low = hex4(chars, i)?;
+    if !(0xDC00..0xE000).contains(&low) {
+        return None;
+    }
+
+    Some(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00))
+}
+
+/// Read four hex digits starting at `i + 1` and advance `i` past them.
+fn hex4(chars: &[char], i: &mut usize) -> Option<u32> {
+    let mut code = 0;
+    for _ in 0..4 {
+        *i += 1;
+        code = code * 16 + chars.get(*i)?.to_digit(16)?;
+    }
+    Some(code)
 }
 
 #[cfg(test)]
@@ -911,5 +1108,142 @@ mod tests {
             outbound.sent_replies.lock().unwrap().as_slice(),
             &[Some(("777".to_string(), None))]
         );
+    }
+
+    #[test]
+    fn a_streamed_argument_json_yields_the_text_so_far() {
+        assert_eq!(
+            partial_text_prefix(r#"{"action":"send","text":"你好"#).unwrap(),
+            "你好"
+        );
+        // A raw string keeps the escape as two characters, which is exactly
+        // what the provider streams before anything unescapes it.
+        assert_eq!(
+            partial_text_prefix(r#"{"text":"line\none"#).unwrap(),
+            "line\none"
+        );
+        assert_eq!(
+            partial_text_prefix(r#"{"text":"a\u4f60\u597d"#).unwrap(),
+            "a你好"
+        );
+        // A character outside the BMP arrives as a surrogate pair; only the
+        // pair is a character.
+        assert_eq!(
+            partial_text_prefix(r#"{"text":"\ud83d\ude00"#).unwrap(),
+            "😀"
+        );
+        assert_eq!(partial_text_prefix(r#"{"text":"\ud83d"#).unwrap(), "");
+        // No value yet: the object has not reached \`text\`, or it is not a string.
+        assert!(partial_text_prefix(r#"{"action":"send""#).is_none());
+        assert!(partial_text_prefix(r#"{"text": nul"#).is_none());
+    }
+
+    #[test]
+    fn a_preview_throttles_short_fragments() {
+        let tool = MessageTool::threaded(MockOutbound::new());
+
+        assert!(tool.next_preview(0, r#"{"action":"send","#).is_none());
+        assert!(tool.next_preview(0, r#""text":""#).is_none(), "empty text");
+
+        let (id, text) = tool
+            .next_preview(0, "你好")
+            .expect("the first text goes out");
+        assert_eq!(id, 1);
+        assert_eq!(text, "你好");
+
+        // Same second, barely longer: waiting for the interval keeps the
+        // platform from seeing one edit per token.
+        assert!(tool.next_preview(0, "，世界").is_none());
+
+        // Growing by a step pushes anyway, so a fast model keeps typing on
+        // screen instead of waiting out the interval.
+        let long = "字".repeat(30);
+        let (again, text) = tool
+            .next_preview(0, &long)
+            .expect("a whole step of new text goes out");
+        assert_eq!(again, 1);
+        assert_eq!(text, "你好，世界".to_string() + &long);
+
+        // The next call gets a new draft, so the platform replaces the old one
+        // instead of animating between two unrelated messages.
+        tool.finish_draft();
+        assert_eq!(
+            tool.next_preview(0, r#""text":"新一条"#).map(|p| p.0),
+            Some(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_streamed_message_call_shows_a_draft() {
+        use crate::channel::sender::testing::MockChannelSender;
+
+        let sender = MockChannelSender::with_drafts();
+        let mut router = ToolRouter::new();
+        router.register(MessageTool::new(sender.clone())).unwrap();
+
+        router
+            .on_args_delta(0, "message", r#"{"action":"send","text":"先"#)
+            .await;
+
+        // A short follow-up waits for the interval; a whole step of text does
+        // not, so a fast model keeps typing on screen.
+        let tail = "写这一点".repeat(8);
+        router.on_args_delta(0, "message", &tail).await;
+
+        let drafts = sender.drafts();
+        assert_eq!(drafts.len(), 2, "short fragments are coalesced");
+        assert_eq!(drafts[0], (1, "先".to_string()));
+        assert_eq!(
+            drafts[1],
+            (1, "先".to_string() + &tail),
+            "the same draft grows instead of a new one appearing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_threaded_view_never_shows_a_draft() {
+        use crate::channel::sender::testing::MockChannelSender;
+
+        // The router serves many threads with different formats, so there is no
+        // single chat to preview into.
+        let sender = MockChannelSender::with_drafts();
+        let tool = MessageTool::threaded(MockOutbound::new());
+
+        tool.on_args_delta(0, r#"{"action":"send","text":"先写"#)
+            .await;
+
+        assert!(sender.drafts().is_empty());
+    }
+
+    #[test]
+    fn a_preview_follows_one_call_when_calls_interleave() {
+        let tool = MessageTool::threaded(MockOutbound::new());
+
+        let (id, text) = tool.next_preview(0, r#""text":"第一个"#).unwrap();
+        assert_eq!((id, text.as_str()), (1, "第一个"));
+
+        // The other call's arguments cannot be appended: the JSON would be
+        // garbage, and one chat cannot show two drafts at once.
+        assert!(tool.next_preview(1, r#""text":"第二个"#).is_none());
+    }
+
+    #[test]
+    fn a_long_preview_is_cut_with_an_ellipsis() {
+        let tool = MessageTool::threaded(MockOutbound::new());
+        let body = "字".repeat(DRAFT_MAX_CHARS + 500);
+
+        let (_, text) = tool.next_preview(0, &format!(r#""text":"{body}"#)).unwrap();
+
+        assert_eq!(text.chars().count(), DRAFT_MAX_CHARS + 1);
+        assert!(text.ends_with('…'));
+    }
+
+    #[test]
+    fn a_preview_shows_plain_text_not_markers() {
+        let tool = MessageTool::threaded(MockOutbound::new());
+
+        let (_, text) = tool.next_preview(0, r#""text":"**粗体**"#).unwrap();
+
+        assert_eq!(text, "粗体");
     }
 }

@@ -231,6 +231,15 @@ pub trait Tool: Send + Sync + 'static {
     ) -> BoxedFuture<'a, anyhow::Result<ToolOutput>> {
         Box::pin(async move { self.call(args, ctx).await.map(ToolOutput::from) })
     }
+
+    /// One streamed fragment of this tool's argument JSON, before the call is
+    /// dispatched. A tool that shows the user its own progress while the model
+    /// is still writing the arguments overrides this; everything else ignores
+    /// it. `name` may still be a prefix while the stream reveals it, so the
+    /// router only calls tools whose name is already complete.
+    fn on_args_delta<'a>(&'a self, _index: usize, _delta: &'a str) -> BoxedFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// What a tool call produced. `text` is what a text-only transport sends;
@@ -272,6 +281,7 @@ pub trait DynTool: Send + Sync {
     fn group(&self) -> ToolGroup;
     fn declaration(&self) -> GenaiTool;
     fn get_system_description(&self) -> &str;
+    fn on_args_delta<'a>(&'a self, index: usize, delta: &'a str) -> BoxedFuture<'a, ()>;
     fn call_json<'a>(
         &'a self,
         args: Value,
@@ -296,6 +306,10 @@ impl<T: Tool> DynTool for T {
 
     fn get_system_description(&self) -> &str {
         self.system_description()
+    }
+
+    fn on_args_delta<'a>(&'a self, index: usize, delta: &'a str) -> BoxedFuture<'a, ()> {
+        Tool::on_args_delta(self, index, delta)
     }
 
     fn call_json<'a>(
@@ -462,6 +476,15 @@ impl ToolRouter {
 
     pub async fn dispatch_all(&self, ctx: &ToolContext, calls: &[ToolCall]) -> Vec<ToolResponse> {
         futures::future::join_all(calls.iter().map(|call| self.dispatch(ctx, call))).await
+    }
+
+    /// Hand one streamed fragment of a tool call's arguments to the tool that
+    /// will receive the call. A preview is best effort: an unknown or
+    /// incomplete name is simply not a tool yet.
+    pub async fn on_args_delta(&self, index: usize, name: &str, delta: &str) {
+        if let Some(tool) = self.get(name) {
+            tool.on_args_delta(index, delta).await;
+        }
     }
 }
 

@@ -191,6 +191,23 @@ pub trait ChannelSender: Send + Sync {
     ) -> BoxedSendFuture<'a, anyhow::Result<SentMessage>> {
         Box::pin(async move { anyhow::bail!("this channel cannot send files") })
     }
+
+    /// Whether this channel can show a live draft of a message the model is
+    /// still writing. Only Telegram private chats can (`sendMessageDraft`).
+    fn supports_drafts(&self) -> bool {
+        false
+    }
+
+    /// Replace draft `draft_id` with `text`. The tool never has to clean up:
+    /// the platform drops the draft when the real message arrives, and expires
+    /// it on its own otherwise.
+    fn send_draft<'a>(
+        &'a self,
+        _draft_id: u32,
+        _text: &'a str,
+    ) -> BoxedSendFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move { anyhow::bail!("this channel cannot show a draft") })
+    }
 }
 
 #[cfg(test)]
@@ -232,6 +249,10 @@ pub mod testing {
         /// The handle the mock reports for a message it accepted, standing in
         /// for a platform that returns one on send (QQ's `ref_idx`).
         ref_key: Mutex<Option<String>>,
+        /// A sender that can show a live preview, for testing that a tool
+        /// streams its arguments into one.
+        drafts_supported: bool,
+        drafts: Mutex<Vec<(u32, String)>>,
     }
 
     impl MockChannelSender {
@@ -254,6 +275,19 @@ pub mod testing {
 
         pub fn files(&self) -> Vec<MockFile> {
             self.files.lock().unwrap().clone()
+        }
+
+        /// A sender that shows drafts.
+        pub fn with_drafts() -> Arc<Self> {
+            Arc::new(Self {
+                drafts_supported: true,
+                ..Self::default()
+            })
+        }
+
+        /// The drafts the sender was asked to show, in order.
+        pub fn drafts(&self) -> Vec<(u32, String)> {
+            self.drafts.lock().unwrap().clone()
         }
 
         /// A sender that refuses attachments.
@@ -311,6 +345,24 @@ pub mod testing {
 
         fn supports_files(&self) -> bool {
             !self.text_only
+        }
+
+        fn supports_drafts(&self) -> bool {
+            self.drafts_supported
+        }
+
+        fn send_draft<'a>(
+            &'a self,
+            draft_id: u32,
+            text: &'a str,
+        ) -> BoxedSendFuture<'a, anyhow::Result<()>> {
+            Box::pin(async move {
+                self.drafts
+                    .lock()
+                    .unwrap()
+                    .push((draft_id, text.to_owned()));
+                Ok(())
+            })
         }
 
         fn send_file<'a>(

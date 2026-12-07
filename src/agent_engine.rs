@@ -861,6 +861,15 @@ impl AgentEngine {
                 Ok(ChatStreamEvent::ReasoningChunk(chunk)) => {
                     state.sink.on_reasoning(&chunk.content);
                 }
+                // A tool may preview its call while the arguments are still
+                // streaming (Telegram writes them into a chat draft). The
+                // tool owns that delivery: the sink stays pure observation.
+                Ok(ChatStreamEvent::ToolCallArgsChunk(chunk)) => {
+                    state
+                        .router
+                        .on_args_delta(chunk.index, &chunk.name, &chunk.delta)
+                        .await;
+                }
                 Ok(ChatStreamEvent::End(end)) => {
                     let content = end.merged_content();
                     call.content = (!content.is_empty()).then_some(content);

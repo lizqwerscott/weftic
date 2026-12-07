@@ -1495,6 +1495,18 @@ pub struct ToolCallChunk {
     pub tool_call: ToolCall,
 }
 
+/// One streamed fragment of a tool call's argument JSON, exactly as the
+/// provider wrote it. `name` is what the stream has revealed so far: some
+/// providers send it in the first fragment only, so it can still be empty.
+#[derive(Debug, Clone)]
+pub struct ToolCallArgsChunk {
+    /// Which call in this response the fragment belongs to. Providers stream
+    /// parallel calls interleaved, so the arguments of two calls can alternate.
+    pub index: usize,
+    pub name: String,
+    pub delta: String,
+}
+
 /// What a finished stream adds up to.
 #[derive(Debug, Clone, Default)]
 pub struct StreamEnd {
@@ -1569,6 +1581,9 @@ pub enum ChatStreamEvent {
     ReasoningChunk(StreamChunk),
     ThoughtSignatureChunk(StreamChunk),
     ToolCallChunk(ToolCallChunk),
+    /// A fragment of the arguments of the tool call being streamed. A tool may
+    /// show it to the user before the call completes (Telegram drafts do).
+    ToolCallArgsChunk(ToolCallArgsChunk),
     End(StreamEnd),
 }
 

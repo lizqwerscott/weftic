@@ -262,6 +262,27 @@ impl ChannelSender for TelegramSender {
         MAX_FILE_BYTES as usize
     }
 
+    /// `sendMessageDraft` only works in a private chat, and Bot API ids make
+    /// that visible: users have positive ids, groups and channels negative.
+    fn supports_drafts(&self) -> bool {
+        self.chat_id.parse::<i64>().is_ok_and(|id| id > 0)
+    }
+
+    fn send_draft<'a>(&'a self, draft_id: u32, text: &'a str) -> BoxedSendFuture<'a, Result<()>> {
+        let body = serde_json::json!({
+            "chat_id": self.chat_id,
+            "draft_id": draft_id,
+            "text": text,
+        });
+
+        Box::pin(async move {
+            let response = self.client.post("sendMessageDraft", &body).await?;
+            Envelope::<Value>::decode("sendMessageDraft", &response)?
+                .into_result("sendMessageDraft")?;
+
+            Ok(())
+        })
+    }
     fn send_file<'a>(&'a self, file: OutboundFile<'a>) -> BoxedSendFuture<'a, Result<SentMessage>> {
         Box::pin(async move {
             check_file_size(file.len)?;
@@ -914,5 +935,94 @@ mod tests {
         // The markers are gone, the structure is kept: a reader gets the
         // words the model meant, not `**一**`.
         assert_eq!(body["text"], serde_json::json!("标题\n\n- 一\n- 二"));
+    }
+
+    #[test]
+    fn drafts_only_exist_in_a_private_chat() {
+        let client = Arc::new(TelegramClient::with_base("token", "http://127.0.0.1:1"));
+
+        assert!(TelegramSender::new(client.clone(), "12345", 1).supports_drafts());
+        assert!(!TelegramSender::new(client.clone(), "-100123", 1).supports_drafts());
+        assert!(!TelegramSender::new(client, "@a_channel", 1).supports_drafts());
+    }
+
+    #[tokio::test]
+    async fn a_draft_posts_the_text_and_its_id() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::body::Bytes;
+        use axum::http::Uri;
+
+        let captured: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+        let sink = captured.clone();
+
+        let app = axum::Router::new().fallback(move |uri: Uri, body: Bytes| {
+            let sink = sink.clone();
+            async move {
+                *sink.lock().unwrap() = Some((
+                    uri.path().to_string(),
+                    String::from_utf8_lossy(&body).into_owned(),
+                ));
+                axum::Json(serde_json::json!({"ok": true, "result": true}))
+            }
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = Arc::new(TelegramClient::with_base(
+            "token",
+            format!("http://{address}"),
+        ));
+        let sender = TelegramSender::new(client, "12345", 1);
+
+        sender.send_draft(7, "正在想").await.unwrap();
+
+        let (path, body) = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the draft was posted");
+        assert_eq!(path, "/bottoken/sendMessageDraft");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["chat_id"], serde_json::json!("12345"));
+        assert_eq!(body["draft_id"], serde_json::json!(7));
+        assert_eq!(body["text"], serde_json::json!("正在想"));
+    }
+
+    #[tokio::test]
+    async fn a_rejected_draft_reports_the_method() {
+        use std::sync::Arc;
+
+        use axum::body::Bytes;
+
+        let app = axum::Router::new().fallback(|_body: Bytes| async move {
+            axum::Json(serde_json::json!({
+                "ok": false,
+                "description": "Bad Request: draft_id must be nonzero",
+            }))
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = Arc::new(TelegramClient::with_base(
+            "token",
+            format!("http://{address}"),
+        ));
+        let sender = TelegramSender::new(client, "12345", 1);
+
+        let error = sender.send_draft(0, "x").await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "telegram sendMessageDraft failed: Bad Request: draft_id must be nonzero"
+        );
     }
 }

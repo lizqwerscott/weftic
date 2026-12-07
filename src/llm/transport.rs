@@ -351,6 +351,13 @@ impl ChatAccumulator {
                         }
                         if let Some(arguments) = function.arguments {
                             entry.arguments.push_str(&arguments);
+                            out.push_back(Ok(ChatStreamEvent::ToolCallArgsChunk(
+                                ToolCallArgsChunk {
+                                    index: call.index as usize,
+                                    name: entry.name.clone(),
+                                    delta: arguments,
+                                },
+                            )));
                         }
                     }
                 }
@@ -808,6 +815,11 @@ impl ResponseAccumulator {
             ResponseStreamEvent::ResponseFunctionCallArgumentsDelta(event) => {
                 let entry = self.calls.entry(event.output_index).or_default();
                 entry.arguments.push_str(&event.delta);
+                out.push_back(Ok(ChatStreamEvent::ToolCallArgsChunk(ToolCallArgsChunk {
+                    index: event.output_index as usize,
+                    name: entry.name.clone(),
+                    delta: event.delta,
+                })));
             }
             ResponseStreamEvent::ResponseFunctionCallArgumentsDone(event) => {
                 let entry = self.calls.entry(event.output_index).or_default();
@@ -1299,6 +1311,71 @@ mod tests {
                 .map(|text| text.texts().join("")),
             Some("答案".to_string())
         );
+    }
+
+    #[test]
+    fn a_chat_stream_hands_out_tool_arguments_as_they_arrive() {
+        let mut acc = ChatAccumulator::default();
+        let mut out = VecDeque::new();
+
+        acc.absorb(
+            json!({
+                "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "bonsai",
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0, "id": "call_1",
+                    "function": {"name": "message", "arguments": "{\"text\":\"你"},
+                }]}}],
+            }),
+            &mut out,
+        );
+
+        let chunk = out
+            .into_iter()
+            .find_map(|event| match event.expect("a stream event") {
+                ChatStreamEvent::ToolCallArgsChunk(chunk) => Some(chunk),
+                _ => None,
+            })
+            .expect("the arguments fragment was handed out");
+        assert_eq!(chunk.name, "message");
+        assert_eq!(chunk.delta, "{\"text\":\"你");
+    }
+
+    #[test]
+    fn a_responses_stream_hands_out_tool_arguments_as_they_arrive() {
+        let mut acc = ResponseAccumulator::default();
+        let mut out = VecDeque::new();
+
+        let added: ResponseStreamEvent = serde_json::from_value(json!({
+            "type": "response.output_item.added",
+            "sequence_number": 1,
+            "output_index": 0,
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "message", "arguments": "", "status": "in_progress",
+            },
+        }))
+        .unwrap();
+        acc.absorb(added, &mut out);
+
+        let delta: ResponseStreamEvent = serde_json::from_value(json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_1",
+            "output_index": 0,
+            "delta": "{\"text\":\"你",
+            "sequence_number": 2,
+        }))
+        .unwrap();
+        acc.absorb(delta, &mut out);
+
+        let chunk = out
+            .into_iter()
+            .find_map(|event| match event.expect("a stream event") {
+                ChatStreamEvent::ToolCallArgsChunk(chunk) => Some(chunk),
+                _ => None,
+            })
+            .expect("the arguments fragment was handed out");
+        assert_eq!(chunk.name, "message");
+        assert_eq!(chunk.delta, "{\"text\":\"你");
     }
 
     #[test]
