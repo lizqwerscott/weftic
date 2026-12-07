@@ -12,6 +12,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::channel::Channel;
 use crate::channel::adapter::{ChannelAdapter, RawUpdate};
+use crate::channel::draft::DraftRegistry;
 use crate::channel::registry::InboundDriver;
 use crate::channel::telegram::TelegramAdapter;
 use crate::channel::telegram::client::{BotMe, Envelope, TelegramClient};
@@ -62,6 +63,9 @@ impl UpdateSource for TelegramUpdates {
 pub struct TelegramPoller {
     source: Arc<dyn UpdateSource>,
     adapter: TelegramAdapter,
+    /// Set when the sender shares its registry: a stop press names a draft id,
+    /// and this is where that id is marked stopped.
+    drafts: Option<Arc<DraftRegistry>>,
 }
 
 impl TelegramPoller {
@@ -77,13 +81,27 @@ impl TelegramPoller {
         Self {
             source,
             adapter: TelegramAdapter::new(account_id, bot),
+            drafts: None,
         }
+    }
+
+    /// Share the registry the sender fills. Without it a stop press still
+    /// arrives, but no draft is waiting to hear it.
+    pub fn with_drafts(mut self, drafts: Arc<DraftRegistry>) -> Self {
+        self.drafts = Some(drafts);
+        self
     }
 
     pub fn normalize_batch(&self, updates: &[Value]) -> Vec<Event> {
         let mut events = Vec::new();
 
         for update in updates {
+            // A stop press is about a draft, not a bot message: it carries no
+            // sender and no content, so it must not become an event.
+            if is_draft_stop(update) {
+                continue;
+            }
+
             let raw = RawUpdate::new(Channel::Telegram, update.clone());
             match self.adapter.normalize(&raw) {
                 Ok(mut produced) => events.append(&mut produced),
@@ -114,8 +132,42 @@ impl TelegramPoller {
         );
 
         let next = next_offset(&updates, offset);
+        self.apply_draft_stops(&updates);
         Ok((next, self.normalize_batch(&updates)))
     }
+
+    /// Mark the drafts a reader stopped. The press is only meaningful to the
+    /// tool that is writing that draft, so nothing is delivered.
+    fn apply_draft_stops(&self, updates: &[Value]) {
+        let Some(drafts) = self.drafts.as_ref() else {
+            return;
+        };
+
+        for update in updates {
+            let Some(stop) = update.get("message_generation_stopped") else {
+                continue;
+            };
+            let Some(id) = stop
+                .get("draft_id")
+                .and_then(Value::as_u64)
+                .and_then(|id| u32::try_from(id).ok())
+            else {
+                warn!(target: "telegram", "draft stop without a usable draft_id: {stop}");
+                continue;
+            };
+
+            if drafts.stop(id) {
+                info!(target: "telegram", "reader stopped draft {id}");
+            } else {
+                debug!(target: "telegram", "stop for a draft nobody is writing: {id}");
+            }
+        }
+    }
+}
+
+/// Whether this update says the reader pressed stop on a draft.
+fn is_draft_stop(update: &Value) -> bool {
+    update.get("message_generation_stopped").is_some()
 }
 
 impl InboundDriver for TelegramPoller {
@@ -368,6 +420,44 @@ mod tests {
         assert_eq!(next, 501);
         assert_eq!(events.len(), 1);
         assert_eq!(source.offsets(), vec![0]);
+    }
+
+    #[tokio::test]
+    async fn a_stop_press_marks_the_draft_and_produces_no_event() {
+        use crate::channel::draft::DraftRegistry;
+
+        let drafts = DraftRegistry::new();
+        let handle = drafts.start();
+        let (poller, _) = poller(vec![Ok(vec![json!({
+            "update_id": 502,
+            "message_generation_stopped": {
+                "chat": {"id": 123456, "type": "private", "first_name": "Ali"},
+                "draft_id": handle.id(),
+            }
+        })])]);
+        let poller = poller.with_drafts(drafts.clone());
+
+        let (next, events) = poller.poll_once(0).await.unwrap();
+
+        assert_eq!(next, 503);
+        assert!(events.is_empty(), "a stop press is not a message");
+        assert!(handle.is_stopped());
+        assert_eq!(drafts.live_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_stop_press_without_a_registry_is_still_not_an_event() {
+        let (poller, _) = poller(vec![Ok(vec![json!({
+            "update_id": 503,
+            "message_generation_stopped": {
+                "chat": {"id": 123456, "type": "private", "first_name": "Ali"},
+                "draft_id": 9,
+            }
+        })])]);
+
+        let (_, events) = poller.poll_once(0).await.unwrap();
+
+        assert!(events.is_empty());
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@ use reqwest::multipart::{Form, Part};
 use serde_json::Value;
 use tokio::fs::File;
 
+use crate::channel::draft::DraftRegistry;
 use crate::channel::sender::{
     BoxedSendFuture, ChannelSender, FileSource, OutboundFile, ReplyAnchor, SentMessage,
 };
@@ -26,6 +27,9 @@ pub struct TelegramSender {
     client: Arc<TelegramClient>,
     chat_id: String,
     max_attempts: u32,
+    /// Shared with the poller: a stop press names a draft id, and this is where
+    /// that id is looked up.
+    drafts: Arc<DraftRegistry>,
 }
 
 impl TelegramSender {
@@ -34,7 +38,14 @@ impl TelegramSender {
             client,
             chat_id: chat_id.into(),
             max_attempts: max_attempts.max(1),
+            drafts: DraftRegistry::new(),
         }
+    }
+
+    /// Share the registry the poller fills when a reader presses stop.
+    pub fn with_drafts(mut self, drafts: Arc<DraftRegistry>) -> Self {
+        self.drafts = drafts;
+        self
     }
 
     async fn send_once(
@@ -268,11 +279,18 @@ impl ChannelSender for TelegramSender {
         self.chat_id.parse::<i64>().is_ok_and(|id| id > 0)
     }
 
+    fn draft_registry(&self) -> Option<&Arc<DraftRegistry>> {
+        Some(&self.drafts)
+    }
+
+    /// `can_stop` puts a stop button on the draft; pressing it makes Telegram
+    /// send `stopped_message_generation`, which the poller turns into a stop.
     fn send_draft<'a>(&'a self, draft_id: u32, text: &'a str) -> BoxedSendFuture<'a, Result<()>> {
         let body = serde_json::json!({
             "chat_id": self.chat_id,
             "draft_id": draft_id,
             "text": text,
+            "can_stop": true,
         });
 
         Box::pin(async move {
@@ -991,6 +1009,31 @@ mod tests {
         assert_eq!(body["chat_id"], serde_json::json!("12345"));
         assert_eq!(body["draft_id"], serde_json::json!(7));
         assert_eq!(body["text"], serde_json::json!("正在想"));
+        assert_eq!(
+            body["can_stop"],
+            serde_json::json!(true),
+            "the draft offers the reader a stop button"
+        );
+    }
+
+    #[test]
+    fn a_sender_shares_the_registry_it_was_given() {
+        use crate::channel::draft::DraftRegistry;
+
+        let client = Arc::new(TelegramClient::with_base("token", "http://127.0.0.1:1"));
+        let registry = DraftRegistry::new();
+        let sender = TelegramSender::new(client, "12345", 1).with_drafts(registry.clone());
+
+        let shared = sender
+            .draft_registry()
+            .expect("a sender that animates drafts shares their registry");
+        shared.start();
+
+        assert_eq!(
+            registry.live_count(),
+            1,
+            "the poller sees the same registry"
+        );
     }
 
     #[tokio::test]

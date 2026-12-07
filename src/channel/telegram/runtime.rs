@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::channel::DeliveryTarget;
 use crate::channel::capabilities::{ChannelCapabilities, ReplyMode, StreamMode, TextFormat};
+use crate::channel::draft::DraftRegistry;
 use crate::channel::registry::{ChannelRuntime, InboundDriver};
 use crate::channel::sender::ChannelSender;
 use crate::channel::telegram::client::{BotMe, TelegramClient};
@@ -44,6 +45,9 @@ pub struct TelegramRuntime {
     account_id: String,
     bot: BotMe,
     max_attempts: u32,
+    /// One registry for the channel: senders publish drafts here and the poller
+    /// marks them stopped, which is the only way those two sides meet.
+    drafts: Arc<DraftRegistry>,
 }
 
 impl TelegramRuntime {
@@ -58,6 +62,7 @@ impl TelegramRuntime {
             account_id: account_id.into(),
             bot,
             max_attempts,
+            drafts: DraftRegistry::new(),
         }
     }
 }
@@ -71,19 +76,17 @@ impl ChannelRuntime for TelegramRuntime {
     }
 
     fn sender(&self, target: &DeliveryTarget) -> Option<Arc<dyn ChannelSender>> {
-        Some(Arc::new(TelegramSender::new(
-            self.client.clone(),
-            target.target_id(),
-            self.max_attempts,
-        )))
+        Some(Arc::new(
+            TelegramSender::new(self.client.clone(), target.target_id(), self.max_attempts)
+                .with_drafts(self.drafts.clone()),
+        ))
     }
 
     fn inbound(&self) -> Option<Arc<dyn InboundDriver>> {
-        Some(Arc::new(TelegramPoller::new(
-            self.client.clone(),
-            self.account_id.clone(),
-            &self.bot,
-        )))
+        Some(Arc::new(
+            TelegramPoller::new(self.client.clone(), self.account_id.clone(), &self.bot)
+                .with_drafts(self.drafts.clone()),
+        ))
     }
 
     fn media_fetcher(&self) -> Option<Arc<dyn MediaFetcher>> {

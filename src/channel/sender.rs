@@ -1,10 +1,12 @@
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use anyhow::Context;
 
 use crate::channel::capabilities::TextFormat;
+use crate::channel::draft::DraftRegistry;
 use crate::event::PlatformEvent;
 
 pub type BoxedSendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -198,6 +200,13 @@ pub trait ChannelSender: Send + Sync {
         false
     }
 
+    /// The draft bookkeeping this channel shares with its inbound side, when
+    /// the reader can stop a streamed reply. Without it the tool still shows
+    /// previews, but a stop press has nowhere to land.
+    fn draft_registry(&self) -> Option<&Arc<DraftRegistry>> {
+        None
+    }
+
     /// Replace draft `draft_id` with `text`. The tool never has to clean up:
     /// the platform drops the draft when the real message arrives, and expires
     /// it on its own otherwise.
@@ -253,6 +262,9 @@ pub mod testing {
         /// streams its arguments into one.
         drafts_supported: bool,
         drafts: Mutex<Vec<(u32, String)>>,
+        /// The registry the channel's inbound side would share, when a test
+        /// wants to press stop on a live draft.
+        draft_registry: Option<Arc<DraftRegistry>>,
     }
 
     impl MockChannelSender {
@@ -288,6 +300,16 @@ pub mod testing {
         /// The drafts the sender was asked to show, in order.
         pub fn drafts(&self) -> Vec<(u32, String)> {
             self.drafts.lock().unwrap().clone()
+        }
+
+        /// A sender whose inbound side shares `registry`, so a stop press can
+        /// reach the draft it names.
+        pub fn with_draft_registry(registry: Arc<DraftRegistry>) -> Arc<Self> {
+            Arc::new(Self {
+                drafts_supported: true,
+                draft_registry: Some(registry),
+                ..Self::default()
+            })
         }
 
         /// A sender that refuses attachments.
@@ -349,6 +371,10 @@ pub mod testing {
 
         fn supports_drafts(&self) -> bool {
             self.drafts_supported
+        }
+
+        fn draft_registry(&self) -> Option<&Arc<DraftRegistry>> {
+            self.draft_registry.as_ref()
         }
 
         fn send_draft<'a>(
