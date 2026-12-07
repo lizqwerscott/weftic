@@ -373,10 +373,13 @@ fn message_ref_for(
 /// Used to move the inbound `message_refs` into the Thread a Router decision
 /// chose, so replies to that message resolve on the next fast path.
 ///
-/// A burst merges several platform messages into one Trigger, so this is a
-/// list rather than an id: every message the burst swallowed has to move, or
-/// quoting anything but the last one resolves to nothing and the reply falls
-/// back to the Router.
+/// A burst is a timing window, not a message: every event it holds becomes
+/// its own Trigger, so for anything ingested today this is a one-element
+/// list built from `message_id` / `platform_ref`. Rows written while a burst
+/// was still stored as one Trigger can carry the `message_ids` /
+/// `platform_refs` arrays, and those are read too: every message the burst
+/// swallowed has to move, or a reply to any but the last one resolves to
+/// nothing.
 pub(crate) fn message_ref_ids(trigger: &Trigger) -> Vec<String> {
     fn array(trigger: &Trigger, key: &str) -> Vec<String> {
         trigger
@@ -675,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn a_burst_lists_every_message_it_swallowed() {
+    fn a_row_from_the_merged_burst_era_lists_every_message_it_swallowed() {
         let mut draft = TriggerDraft::new("trig:1", "c-1", "chat:1", "qq", TriggerKind::Work, 5);
         draft.meta = json!({
             "message_ids": ["m-a", "m-b", "m-c"],
@@ -691,7 +694,7 @@ mod tests {
     }
 
     #[test]
-    fn a_burst_names_a_repeated_handle_once() {
+    fn a_row_from_the_merged_burst_era_names_a_repeated_handle_once() {
         let mut draft = TriggerDraft::new("trig:1", "c-1", "chat:1", "qq", TriggerKind::Work, 5);
         draft.meta = json!({ "message_ids": ["m-a", "m-a"] });
         let trigger = Trigger::new(draft).unwrap();
