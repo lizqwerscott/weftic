@@ -16,7 +16,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use crate::channel::draft::DraftPreview;
+use crate::channel::draft::{
+    DraftPreview, partial_string_array_first, partial_string_field_complete,
+};
 use crate::channel::sender::ChannelSender;
 use crate::database::Database;
 use crate::permissions::ToolGroup;
@@ -84,13 +86,29 @@ impl RouterTurn {
         &self.batch
     }
 
-    /// The conversation a reply to this batch lands in, for a live preview.
-    /// A batch of reports only has no event to name it, so nothing previews.
-    fn draft_conversation(&self) -> Option<String> {
+    /// The conversation behind one event of this batch. A preview asks about
+    /// the event its own reply names, because a batch can span conversations.
+    fn event_conversation(&self, event_id: &str) -> Option<String> {
         self.batch
             .events
-            .first()
+            .iter()
+            .find(|event| event.id == event_id)
             .map(|event| event.conversation_id.clone())
+    }
+
+    /// The conversation behind one report of this batch, resolved the same way
+    /// the decision itself will be (target included: a target overrides the
+    /// report's origin, so it can name a different conversation).
+    async fn report_conversation(
+        &self,
+        report_id: &str,
+        target_id: Option<&str>,
+    ) -> Option<String> {
+        self.database
+            .plan_report_message(&self.batch.scope, &[report_id.to_string()], target_id)
+            .await
+            .ok()
+            .map(|target| target.conversation_id)
     }
 
     /// The sender that can show a live draft in that conversation, when the
@@ -551,36 +569,80 @@ struct MessageArgs {
     reason: Option<String>,
 }
 
+/// The ids a preview's chat was resolved from: the first event, the first
+/// report, and the target. They arrive as the arguments stream, and each new
+/// value can name a different conversation, so the sender is cached per key.
+type PreviewKey = (Option<String>, Option<String>, Option<String>);
+
+/// The sender a preview goes through, with the ids it was resolved for. The
+/// inner option means "this channel cannot preview".
+type PreviewSender = std::sync::Mutex<Option<(PreviewKey, Option<Arc<dyn ChannelSender>>)>>;
+
 struct MessageAction {
     draft: Arc<RouterTurn>,
     /// The draft preview of the reply the model is writing. The stream and the
     /// call both touch it, and one tool instance serves one Router turn.
     preview: DraftPreview,
-    /// The sender a preview goes through, resolved once per turn: resolving it
-    /// reads the conversation and the channel runtime out of the database. The
-    /// outer option is "not resolved yet", the inner one "cannot preview".
-    preview_sender: std::sync::Mutex<Option<Option<Arc<dyn ChannelSender>>>>,
+    /// The sender a preview goes through, with the call index it belongs to:
+    /// resolving it reads the conversation and the channel runtime out of the
+    /// database. Parallel calls stream interleaved, and one batch can span
+    /// conversations, so a sender cached for another call would draft into the
+    /// wrong chat. The inner option means "cannot preview".
+    preview_sender: PreviewSender,
 }
 
 impl MessageAction {
-    /// The sender that shows this reply as a draft, when the channel supports
-    /// it. Best effort: a turn whose reader cannot see a preview just sends.
-    async fn preview_sender(&self) -> Option<Arc<dyn ChannelSender>> {
-        if let Some(cached) = self.preview_sender.lock().unwrap().clone() {
+    /// The sender that shows this call's reply as a draft, when the channel
+    /// supports it. Best effort: a turn whose reader cannot see a preview just
+    /// sends.
+    async fn preview_sender(&self, args: &str) -> Option<Arc<dyn ChannelSender>> {
+        let key = preview_key(args);
+        if let Some((cached_key, cached)) = self.preview_sender.lock().unwrap().clone()
+            && cached_key == key
+        {
             return cached;
         }
-        let conversation_id = self.draft.draft_conversation()?;
+        let conversation_id = self.preview_conversation(&key).await?;
         let resolved = self.draft.draft_sender(&conversation_id).await;
-        *self.preview_sender.lock().unwrap() = Some(resolved.clone());
+        *self.preview_sender.lock().unwrap() = Some((key, resolved.clone()));
         resolved
+    }
+
+    /// The conversation this call's reply lands in: the first event it names,
+    /// or else the ticket behind its first report (unless a target overrides
+    /// where that lands). A half-written id names nothing, so the preview waits
+    /// for a whole one instead of guessing a chat.
+    async fn preview_conversation(&self, key: &PreviewKey) -> Option<String> {
+        let (event, report, target) = key;
+        if let Some(event_id) = event
+            && let Some(conversation) = self.draft.event_conversation(event_id)
+        {
+            return Some(conversation);
+        }
+        let report_id = report.as_deref()?;
+        self.draft
+            .report_conversation(report_id, target.as_deref())
+            .await
     }
 
     /// The registry the sender's inbound side shares, when a stop press can
     /// reach this draft.
     fn preview_registry(&self) -> Option<Arc<crate::channel::draft::DraftRegistry>> {
-        let sender = self.preview_sender.lock().unwrap().clone().flatten()?;
-        sender.draft_registry().cloned()
+        let (_, sender) = self.preview_sender.lock().unwrap().clone()?;
+        sender?.draft_registry().cloned()
     }
+}
+
+/// What the chat a preview lands in is resolved from, as far as the arguments
+/// have streamed: the first event, the first report, and the target. The key
+/// changes when a later field arrives, which is what re-resolves the sender
+/// (a target can point at a different conversation than the report's origin).
+fn preview_key(args: &str) -> PreviewKey {
+    (
+        partial_string_array_first(args, "event_ids"),
+        partial_string_array_first(args, "report_ids"),
+        partial_string_field_complete(args, "target_id"),
+    )
 }
 
 impl Tool for MessageAction {
@@ -624,12 +686,15 @@ impl Tool for MessageAction {
 
     fn on_args_delta<'a>(&'a self, index: usize, delta: &'a str) -> BoxedFuture<'a, ()> {
         Box::pin(async move {
-            let Some(sender) = self.preview_sender().await else {
+            // The chat is only known once the call names an event or report,
+            // so the JSON comes back first and the draft id is claimed later.
+            let Some(args) = self.preview.push(index, delta) else {
                 return;
             };
-            let Some((draft_id, text)) =
-                self.preview.observe(index, delta, sender.draft_registry())
-            else {
+            let Some(sender) = self.preview_sender(&args).await else {
+                return;
+            };
+            let Some((draft_id, text)) = self.preview.take(sender.draft_registry()) else {
                 return;
             };
 
@@ -1200,9 +1265,11 @@ mod tests {
         }
     }
 
-    /// An outbound whose channel can show drafts, for the preview path.
+    /// An outbound whose channels can show drafts, one per conversation, for
+    /// the preview path. A batch can span conversations, so a preview has to
+    /// reach the sender of the chat its own reply names.
     struct DraftOutbound {
-        sender: Arc<MockChannelSender>,
+        senders: Vec<(String, Arc<MockChannelSender>)>,
     }
 
     impl RouterOutbound for DraftOutbound {
@@ -1216,23 +1283,34 @@ mod tests {
 
         fn draft_sender<'a>(
             &'a self,
-            _conversation_id: &'a str,
+            conversation_id: &'a str,
         ) -> OutboundFuture<'a, Option<Arc<dyn ChannelSender>>> {
-            Box::pin(async move { Some(self.sender.clone() as Arc<dyn ChannelSender>) })
+            let sender = self
+                .senders
+                .iter()
+                .find(|(id, _)| id == conversation_id)
+                .map(|(_, sender)| sender.clone() as Arc<dyn ChannelSender>);
+            Box::pin(async move { sender })
         }
     }
 
     async fn draft_turn(
         sender: Arc<MockChannelSender>,
     ) -> (Arc<RouterTurn>, Vec<Arc<dyn DynTool>>) {
-        let database = Arc::new(Database::in_memory().await.unwrap());
-        let outbound = Arc::new(DraftOutbound { sender });
-        let turn = Arc::new(RouterTurn::new(
+        draft_turn_in(
             batch("chat:1", &["m1"]),
-            database,
-            outbound,
-            10,
-        ));
+            vec![("conv:1".to_string(), sender)],
+        )
+        .await
+    }
+
+    async fn draft_turn_in(
+        batch: RouterBatch,
+        senders: Vec<(String, Arc<MockChannelSender>)>,
+    ) -> (Arc<RouterTurn>, Vec<Arc<dyn DynTool>>) {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let outbound = Arc::new(DraftOutbound { senders });
+        let turn = Arc::new(RouterTurn::new(batch, database, outbound, 10));
         let tools = action_tools(turn.clone());
         (turn, tools)
     }
@@ -1281,6 +1359,85 @@ mod tests {
         let (outcome, _finished) = turn.outcome().await;
         assert_eq!(outcome.applied, 0);
         assert_eq!(sender.sent().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_preview_follows_the_conversation_of_the_event_it_answers() {
+        let first_registry = DraftRegistry::new();
+        let first = MockChannelSender::with_draft_registry(first_registry.clone());
+        let second_registry = DraftRegistry::new();
+        let second = MockChannelSender::with_draft_registry(second_registry.clone());
+        let (turn, _tools) = draft_turn_in(
+            batch_across("chat:1", &[("m1", "conv:1"), ("m2", "conv:2")]),
+            vec![
+                ("conv:1".to_string(), first.clone()),
+                ("conv:2".to_string(), second.clone()),
+            ],
+        )
+        .await;
+        let action = MessageAction {
+            draft: turn,
+            preview: DraftPreview::new(),
+            preview_sender: std::sync::Mutex::new(None),
+        };
+
+        // A batch spans conversations, so each reply must preview where its
+        // own event lives instead of reusing the first chat's sender.
+        Tool::on_args_delta(&action, 0, r#"{"event_ids":["m1"],"text":"first"}"#).await;
+        // The first call landed, so the next one starts from an empty preview.
+        action.preview.finish(None);
+        Tool::on_args_delta(&action, 1, r#"{"event_ids":["m2"],"text":"second"}"#).await;
+
+        assert_eq!(
+            first.drafts(),
+            vec![(1, "first".to_string())],
+            "the reply to m1 previews where m1 lives"
+        );
+        assert_eq!(
+            second.drafts(),
+            vec![(1, "second".to_string())],
+            "the reply to m2 previews where m2 lives, not in the first chat"
+        );
+    }
+
+    #[test]
+    fn a_preview_key_only_names_whole_ids() {
+        assert_eq!(preview_key(""), (None, None, None));
+        assert_eq!(
+            preview_key(r#"{"event_ids":["m1","m2"],"report_ids":["r1"],"target_id":"t1"}"#),
+            (
+                Some("m1".to_string()),
+                Some("r1".to_string()),
+                Some("t1".to_string())
+            )
+        );
+        // A half-written target must not re-resolve the chat: the key would
+        // name a chat the decision never asked for.
+        assert_eq!(
+            preview_key(r#"{"report_ids":["r1"],"target_id":"t"#),
+            (None, Some("r1".to_string()), None)
+        );
+    }
+
+    /// A batch whose events live in different conversations, as a scope-wide
+    /// claim can hand it to one Router turn.
+    fn batch_across(scope: &str, events: &[(&str, &str)]) -> RouterBatch {
+        let events = events
+            .iter()
+            .map(|(id, conversation)| {
+                let mut draft =
+                    TriggerDraft::new(*id, *conversation, scope, "telegram", TriggerKind::Work, 10);
+                draft.human = true;
+                draft.addressed = true;
+                draft.text = Some(format!("event {id}"));
+                Trigger::new(draft).unwrap()
+            })
+            .collect();
+        RouterBatch {
+            scope: scope.to_string(),
+            events,
+            reports: Vec::new(),
+        }
     }
 
     fn batch(scope: &str, events: &[&str]) -> RouterBatch {

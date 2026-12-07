@@ -117,6 +117,8 @@ struct PreviewState {
     /// a fragment from another call starts over instead of corrupting this
     /// one's JSON.
     index: Option<usize>,
+    /// Whether the draft id and handle for this call have been claimed.
+    started: bool,
     /// The id of the draft being written; \`sendMessageDraft\` requires nonzero.
     id: u32,
     /// The draft the channel's inbound side can stop. \`None\` on a channel that
@@ -151,35 +153,24 @@ impl DraftPreview {
         }
     }
 
-    /// Append one streamed fragment and decide whether the draft should be
-    /// refreshed now. \`None\` means: not yet, not this call's fragment, or
-    /// nothing readable has been written yet.
-    pub fn observe(
-        &self,
-        index: usize,
-        delta: &str,
-        registry: Option<&Arc<DraftRegistry>>,
-    ) -> Option<(u32, String)> {
+    /// Append one streamed fragment and hand back the argument JSON so far.
+    /// None means: not yet, or not this call's fragment.
+    ///
+    /// The caller resolves the chat and the channel from this JSON before
+    /// asking take() what to send: one Router batch can span conversations,
+    /// so the preview has to follow the call's own ids.
+    pub fn push(&self, index: usize, delta: &str) -> Option<String> {
         let mut state = self.state.lock().unwrap();
         match state.index {
             Some(current) if current != index => return None,
             Some(_) => {}
             None => {
                 state.index = Some(index);
+                state.started = false;
+                state.args.clear();
                 state.placeholder_shown = false;
                 state.pushed_at = None;
                 state.pushed_chars = 0;
-                match registry {
-                    Some(registry) => {
-                        let handle = registry.start();
-                        state.id = handle.id();
-                        state.handle = Some(handle);
-                    }
-                    None => {
-                        state.id += 1;
-                        state.handle = None;
-                    }
-                }
             }
         }
 
@@ -195,6 +186,37 @@ impl DraftPreview {
         state.args.push_str(delta);
 
         if !(self.gate)(&state.args) {
+            return None;
+        }
+
+        Some(state.args.clone())
+    }
+
+    /// The draft to send for the call pushed above, if the throttle allows one
+    /// now. The registry is the one the caller resolved for this call; the
+    /// first take claims the id and the stop handle, so a fragment whose chat
+    /// is not known yet cannot burn a draft id.
+    pub fn take(&self, registry: Option<&Arc<DraftRegistry>>) -> Option<(u32, String)> {
+        let mut state = self.state.lock().unwrap();
+        if !state.started {
+            state.started = true;
+            match registry {
+                Some(registry) => {
+                    let handle = registry.start();
+                    state.id = handle.id();
+                    state.handle = Some(handle);
+                }
+                None => {
+                    state.id += 1;
+                    state.handle = None;
+                }
+            }
+        }
+        if state
+            .handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_stopped())
+        {
             return None;
         }
 
@@ -231,6 +253,19 @@ impl DraftPreview {
         Some((state.id, text))
     }
 
+    /// Push one fragment and take whatever should go out now. Only useful
+    /// when the caller already knows the chat (a fixed sender); the Router
+    /// resolves the chat from the JSON between push and take.
+    pub fn observe(
+        &self,
+        index: usize,
+        delta: &str,
+        registry: Option<&Arc<DraftRegistry>>,
+    ) -> Option<(u32, String)> {
+        self.push(index, delta)?;
+        self.take(registry)
+    }
+
     /// The call arrived: the real message replaces the draft, so the next
     /// fragment belongs to a fresh one.
     pub fn finish(&self, registry: Option<&Arc<DraftRegistry>>) {
@@ -241,6 +276,7 @@ impl DraftPreview {
             registry.finish(handle.id());
         }
         state.index = None;
+        state.started = false;
         state.args.clear();
         state.placeholder_shown = false;
         state.pushed_at = None;
@@ -279,6 +315,16 @@ fn previews_a_send(args: &str) -> bool {
 /// The value of a top-level string field, as far as the argument JSON has
 /// arrived. \`None\` means the field itself has not started.
 fn partial_string_field(args: &str, key: &str) -> Option<String> {
+    partial_string_value(args, key, false)
+}
+
+/// The value of a top-level string field, but only once its closing quote is
+/// written. Use this when a half-written value would name the wrong thing.
+pub(crate) fn partial_string_field_complete(args: &str, key: &str) -> Option<String> {
+    partial_string_value(args, key, true).filter(|value| !value.is_empty())
+}
+
+fn partial_string_value(args: &str, key: &str, closed_only: bool) -> Option<String> {
     let needle = format!("\"{key}\"");
     let start = args.find(&needle)?;
     let rest: Vec<char> = args[start + needle.len()..].chars().collect();
@@ -290,16 +336,52 @@ fn partial_string_field(args: &str, key: &str) -> Option<String> {
     if rest.get(i) != Some(&'"') {
         return None;
     }
-    i += 1;
+    let (out, closed) = read_quoted(&rest, &mut i);
+    (!closed_only || closed).then_some(out)
+}
 
+/// The first complete string in a top-level array field (`"event_ids": [_]`),
+/// as far as the argument JSON has arrived. `None` until that element's closing
+/// quote is written, so a half-written id never becomes a conversation key.
+pub(crate) fn partial_string_array_first(args: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = args.find(&needle)?;
+    let rest: Vec<char> = args[start + needle.len()..].chars().collect();
+    let colon = rest.iter().position(|c| *c == ':')?;
+    let mut i = colon + 1;
+    while rest.get(i).is_some_and(|c| c.is_whitespace()) {
+        i += 1;
+    }
+    if rest.get(i) != Some(&'[') {
+        return None;
+    }
+    i += 1;
+    while rest.get(i).is_some_and(|c| c.is_whitespace()) {
+        i += 1;
+    }
+    if rest.get(i) != Some(&'"') {
+        return None;
+    }
+    let (out, closed) = read_quoted(&rest, &mut i);
+    (closed && !out.is_empty()).then_some(out)
+}
+
+/// Read one JSON string starting at the quote at `i` and advance `i` past it.
+/// `closed` is false when the stream stopped mid-string, in which case the
+/// returned text is the readable prefix.
+fn read_quoted(chars: &[char], i: &mut usize) -> (String, bool) {
+    *i += 1;
     let mut out = String::new();
-    while i < rest.len() {
-        match rest[i] {
-            '"' => break,
+    while *i < chars.len() {
+        match chars[*i] {
+            '"' => {
+                *i += 1;
+                return (out, true);
+            }
             '\\' => {
-                i += 1;
-                let Some(&escape) = rest.get(i) else {
-                    break;
+                *i += 1;
+                let Some(&escape) = chars.get(*i) else {
+                    return (out, false);
                 };
                 match escape {
                     'n' => out.push('\n'),
@@ -308,27 +390,26 @@ fn partial_string_field(args: &str, key: &str) -> Option<String> {
                     'b' => out.push('\u{8}'),
                     'f' => out.push('\u{c}'),
                     'u' => {
-                        let Some(code) = hex4(&rest, &mut i) else {
-                            break;
+                        let Some(code) = hex4(chars, i) else {
+                            return (out, false);
                         };
                         if let Some(character) =
-                            combine_surrogates(code, &rest, &mut i).and_then(char::from_u32)
+                            combine_surrogates(code, chars, i).and_then(char::from_u32)
                         {
                             out.push(character);
                         }
                     }
                     other => out.push(other),
                 }
-                i += 1;
+                *i += 1;
             }
             character => {
                 out.push(character);
-                i += 1;
+                *i += 1;
             }
         }
     }
-
-    Some(out)
+    (out, false)
 }
 
 /// A character outside the BMP arrives as a surrogate pair, and only the pair
@@ -454,6 +535,48 @@ mod tests {
             preview.observe(0, r#"{"text":"next"}"#, None),
             Some((2, "next".to_string()))
         );
+    }
+
+    #[test]
+    fn an_event_id_is_only_read_once_its_quote_closes() {
+        assert_eq!(
+            partial_string_array_first(r#"{"event_ids":["m1","m2"]"#, "event_ids").unwrap(),
+            "m1"
+        );
+        // A half-written id must not pick a chat.
+        assert_eq!(
+            partial_string_array_first(r#"{"event_ids":["m1"#, "event_ids"),
+            None
+        );
+        assert_eq!(
+            partial_string_array_first(r#"{"event_ids":[""]}"#, "event_ids"),
+            None
+        );
+        assert_eq!(
+            partial_string_array_first(r#"{"event_ids":[]"#, "event_ids"),
+            None
+        );
+        assert_eq!(
+            partial_string_array_first(r#"{"event_ids":"m1""#, "event_ids"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_draft_is_claimed_on_the_take_not_on_the_push() {
+        let preview = DraftPreview::new();
+
+        // Pushing only records the JSON: the caller has not resolved the chat
+        // yet, so no draft id may be spent on a preview that cannot be sent.
+        assert_eq!(
+            preview.push(0, r#"{"text":"he"#),
+            Some(r#"{"text":"he"#.to_string())
+        );
+        assert_eq!(
+            preview.push(0, r#"llo"}"#),
+            Some(r#"{"text":"hello"}"#.to_string())
+        );
+        assert_eq!(preview.take(None), Some((1, "hello".to_string())));
     }
 
     #[test]
