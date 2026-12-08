@@ -77,6 +77,7 @@
 - 不能漏，不能重复，不能引用既不在这批、也没有为这个 scope 待决的 id（这类会被拒绝并给出原因）。
 - 中途插进来的卡片不在覆盖检查里：处理了就算，不处理留给下一轮。
 - 一条 action 可以覆盖多条 event；但 event 与 report 不能放在同一条 action 里。
+- `ignore` 除了逐个列 `event_ids`，还可以用 `select` 一次圈定这批里所有匹配的卡片：`{"mode":"ambient"}`、`{"thread_id":"..."}`、`{"actor":"telegram:acct:7"}`，字段可组合，可选 `mode` / `addressed` / `conversation_id` / `thread_id` / `actor`。`select` 只匹配本轮开头拿到的这批卡片，圈不到 report，也圈不到中途插进来的卡；已经处理过的 event 不要再圈一次。一个都没圈中会直接报错，不要拿它试探。`select` 和 `event_ids` 不能同时给。
 - `acknowledgement` 是 attach / dispatch 这条 action 的一部分，不是第二条 action；不要再为同一个 event 调用 message 确认。
 - `finish_batch` 失败时，按它列出的缺失 id 补 action；已经覆盖的不要重复。
 
@@ -113,6 +114,12 @@ finish_batch()
 群里的旁听，接得上某条闲聊线（不回复，但把消息放回那条线）：
 ```text
 ignore(event_ids=["m5","m6"], thread={"mode":"existing","thread_id":"thread:reply:trig:97"}, reason="硬件价格闲聊，没点我")
+finish_batch()
+```
+
+整批都是群里旁听，一次圈掉（不必逐条列 id）：
+```text
+ignore(select={"mode":"ambient","conversation_id":"telegram:-1003795145218"}, reason="整批旁听闲聊，没点我")
 finish_batch()
 ```
 

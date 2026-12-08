@@ -41,7 +41,7 @@ fn sender_name(event: &Trigger) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
-fn event_mode(event: &crate::ticket::Trigger) -> &'static str {
+pub(crate) fn event_mode(event: &crate::ticket::Trigger) -> &'static str {
     if event.kind == TriggerKind::Notify {
         "notify"
     } else if !event.human {

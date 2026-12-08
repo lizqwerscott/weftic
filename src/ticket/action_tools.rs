@@ -22,6 +22,7 @@ use crate::channel::draft::{
 use crate::channel::sender::ChannelSender;
 use crate::database::Database;
 use crate::permissions::ToolGroup;
+use crate::ticket::prompt::event_mode;
 use crate::ticket::{
     AppliedBatch, DecisionFailure, Deliverable, MandateIntent, Report, RouterBatch, RouterDecision,
     RouterOutbound, ThreadChoice, Trigger,
@@ -964,12 +965,74 @@ struct IgnoreArgs {
     event_ids: Vec<String>,
     #[serde(default)]
     report_ids: Vec<String>,
+    /// Cover every event in the claimed batch whose card matches these fields,
+    /// instead of listing ids. Never matches reports, and never sees cards
+    /// that arrived after the batch was claimed.
+    #[serde(default)]
+    select: Option<EventSelect>,
     /// Thread these events belong to, usually an existing line of chatter that
     /// the Router is deliberately leaving alone.
     #[serde(default)]
     thread: Option<ThreadArgs>,
     #[serde(default)]
     reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventSelect {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    addressed: Option<bool>,
+    #[serde(default)]
+    conversation_id: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    actor: Option<String>,
+}
+
+/// Every `mode` a card can carry, in the order `event_mode` documents them.
+const EVENT_MODES: [&str; 5] = ["explicit", "in_thread", "ambient", "notify", "service"];
+
+impl EventSelect {
+    fn is_empty(&self) -> bool {
+        self.mode.is_none()
+            && self.addressed.is_none()
+            && self.conversation_id.is_none()
+            && self.thread_id.is_none()
+            && self.actor.is_none()
+    }
+
+    fn matches(&self, event: &Trigger) -> bool {
+        if let Some(mode) = &self.mode
+            && event_mode(event) != mode.as_str()
+        {
+            return false;
+        }
+        if let Some(addressed) = self.addressed
+            && event.addressed != addressed
+        {
+            return false;
+        }
+        if let Some(conversation_id) = &self.conversation_id
+            && &event.conversation_id != conversation_id
+        {
+            return false;
+        }
+        if let Some(thread_id) = &self.thread_id
+            && event.thread_id.as_deref() != Some(thread_id.as_str())
+        {
+            return false;
+        }
+        if let Some(actor) = &self.actor
+            && event.actor_id.as_deref() != Some(actor.as_str())
+        {
+            return false;
+        }
+        true
+    }
 }
 
 struct IgnoreAction {
@@ -982,11 +1045,11 @@ impl Tool for IgnoreAction {
     const GROUP: ToolGroup = ToolGroup::Router;
 
     fn description(&self) -> &str {
-        "Mark events or reports as deliberately requiring no reply and no Ticket."
+        "Mark events or reports as deliberately requiring no reply and no Ticket. Pass select to cover every event in this batch that matches card fields."
     }
 
     fn system_description(&self) -> &str {
-        "ignore still covers the named ids; it is not silence. Give a short reason. Pass thread when the ignored events belong to a line of chatter, so the line stays recallable with read_thread."
+        "ignore still covers the named ids; it is not silence. Give a short reason. Pass thread when the ignored events belong to a line of chatter, so the line stays recallable with read_thread. select covers every event in this batch whose mode / addressed / conversation_id / thread_id / actor match; it never matches reports, cannot see cards that arrived after the batch was claimed, and must not be combined with event_ids."
     }
 
     fn parameters(&self) -> Value {
@@ -995,6 +1058,18 @@ impl Tool for IgnoreAction {
             "properties": {
                 "event_ids": {"type": "array", "items": {"type": "string"}},
                 "report_ids": {"type": "array", "items": {"type": "string"}},
+                "select": {
+                    "type": "object",
+                    "description": "Cover every event in this batch that matches these card fields. Use it instead of event_ids to leave a whole line of chatter alone without listing ids.",
+                    "properties": {
+                        "mode": {"type": "string", "enum": ["explicit", "in_thread", "ambient", "notify", "service"]},
+                        "addressed": {"type": "boolean"},
+                        "conversation_id": {"type": "string"},
+                        "thread_id": {"type": "string"},
+                        "actor": {"type": "string"}
+                    },
+                    "additionalProperties": false
+                },
                 "thread": {
                     "type": "object",
                     "properties": {
@@ -1013,6 +1088,7 @@ impl Tool for IgnoreAction {
     fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
             check_scope(&self.draft, &ctx)?;
+            let (event_ids, report_ids) = ignore_coverage(&self.draft, &args)?;
             applied(
                 &self.draft,
                 RouterDecision {
@@ -1022,8 +1098,8 @@ impl Tool for IgnoreAction {
                         None => None,
                     },
                     ticket_id: None,
-                    event_ids: args.event_ids,
-                    report_ids: args.report_ids,
+                    event_ids,
+                    report_ids,
                     target_id: None,
                     question_id: None,
                     text: None,
@@ -1038,6 +1114,43 @@ impl Tool for IgnoreAction {
             .await
         })
     }
+}
+
+/// What `ignore` covers: the ids the model named, or every event in the
+/// claimed batch that the `select` matches. Matching happens against the batch
+/// snapshot, so a card that arrived mid-turn is never swept up, and it never
+/// picks reports: those still have to be named.
+fn ignore_coverage(draft: &RouterTurn, args: &IgnoreArgs) -> Result<(Vec<String>, Vec<String>)> {
+    let Some(select) = &args.select else {
+        return Ok((args.event_ids.clone(), args.report_ids.clone()));
+    };
+    if !args.event_ids.is_empty() {
+        bail!("ignore takes event_ids or select, not both");
+    }
+    if !args.report_ids.is_empty() {
+        bail!("ignore select only picks events; name report_ids explicitly");
+    }
+    if select.is_empty() {
+        bail!(
+            "ignore select needs at least one of mode, addressed, conversation_id, thread_id, or actor"
+        );
+    }
+    if let Some(mode) = select.mode.as_deref()
+        && !EVENT_MODES.contains(&mode)
+    {
+        bail!("ignore select.mode must be one of {EVENT_MODES:?}, not {mode:?}");
+    }
+    let event_ids: Vec<String> = draft
+        .batch()
+        .events
+        .iter()
+        .filter(|event| select.matches(event))
+        .map(|event| event.id.clone())
+        .collect();
+    if event_ids.is_empty() {
+        bail!("ignore select matched no event in this batch");
+    }
+    Ok((event_ids, Vec::new()))
 }
 
 #[derive(Deserialize)]
@@ -1561,6 +1674,93 @@ mod tests {
         assert_eq!(outcome.applied, 2);
         assert!(finished);
         assert!(outcome.failures.is_empty());
+    }
+
+    /// A batch where `m2` and `m3` are ambient chatter in one thread and `m1`
+    /// is addressed, like a group whose second half is not for the bot.
+    fn mixed_batch(scope: &str) -> RouterBatch {
+        let mut batch = batch(scope, &["m1", "m2", "m3"]);
+        for event in &mut batch.events[1..] {
+            event.addressed = false;
+            event.thread_id = Some("thread:reply:trig:97".into());
+        }
+        batch
+    }
+
+    #[tokio::test]
+    async fn ignore_select_covers_every_matching_event() {
+        let draft = draft(mixed_batch("chat:1")).await;
+        let tools = action_tools(draft.clone());
+
+        let ignored = tool(&tools, "ignore")
+            .call_json(
+                json!({"select": {"mode": "ambient"}, "reason": "chatter"}),
+                ctx("chat:1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ignored.text, r#"{"applied":1,"ok":true}"#);
+
+        let error = tool(&tools, "finish_batch")
+            .call_json(json!({}), ctx("chat:1"))
+            .await
+            .unwrap_err();
+        let crate::tools::ToolError::Execution { tool, message } = error else {
+            panic!("finish_batch did not fail as an execution error");
+        };
+        assert_eq!(tool, "finish_batch");
+        assert_eq!(
+            message,
+            "batch is not covered: missing events [m1], missing reports []"
+        );
+    }
+
+    #[tokio::test]
+    async fn ignore_select_cannot_be_mixed_with_ids() {
+        let draft = draft(mixed_batch("chat:1")).await;
+        let tools = action_tools(draft);
+        let error = tool(&tools, "ignore")
+            .call_json(
+                json!({"event_ids": ["m1"], "select": {"mode": "ambient"}}),
+                ctx("chat:1"),
+            )
+            .await
+            .map_err(failure)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "Execution { tool: \"ignore\", message: \"ignore takes event_ids or select, not both\" }"
+        );
+    }
+
+    #[tokio::test]
+    async fn ignore_select_that_matches_nothing_fails_loudly() {
+        let draft = draft(mixed_batch("chat:1")).await;
+        let tools = action_tools(draft);
+        let error = tool(&tools, "ignore")
+            .call_json(json!({"select": {"mode": "in_thread"}}), ctx("chat:1"))
+            .await
+            .map_err(failure)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "Execution { tool: \"ignore\", message: \"ignore select matched no event in this batch\" }"
+        );
+    }
+
+    #[tokio::test]
+    async fn ignore_select_needs_at_least_one_field() {
+        let draft = draft(mixed_batch("chat:1")).await;
+        let tools = action_tools(draft);
+        let error = tool(&tools, "ignore")
+            .call_json(json!({"select": {}}), ctx("chat:1"))
+            .await
+            .map_err(failure)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "Execution { tool: \"ignore\", message: \"ignore select needs at least one of mode, addressed, conversation_id, thread_id, or actor\" }"
+        );
     }
 
     #[tokio::test]
