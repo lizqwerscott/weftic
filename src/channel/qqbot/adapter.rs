@@ -387,8 +387,18 @@ fn push_unique(pieces: &mut Vec<String>, value: &str) {
 /// The message body as parts: the text (always present, possibly empty) then
 /// one part per attachment, in the order QQ listed them.
 fn text_and_attachments(content: &str, data: &Value) -> Vec<Part> {
+    // A 表情 panel sticker arrives as a `faceType=6` token plus the picture as
+    // the message's only attachment. The token is not readable text and the
+    // picture is not a photo, so the pair becomes a `Sticker`: the burst timer
+    // does not count one as media, and a meme must not hold a window open for
+    // the photo settle.
+    let sticker = is_sticker_body(content);
     let mut parts = vec![Part::Text {
-        text: content.to_string(),
+        text: if sticker {
+            String::new()
+        } else {
+            render_faces(content)
+        },
         entities: Vec::new(),
     }];
 
@@ -398,15 +408,85 @@ fn text_and_attachments(content: &str, data: &Value) -> Vec<Part> {
         .map(Vec::as_slice)
         .unwrap_or_default();
 
-    parts.extend(attachments.iter().filter_map(attachment_part));
+    parts.extend(
+        attachments
+            .iter()
+            .filter_map(|item| attachment_part(item, sticker)),
+    );
 
     parts
+}
+
+/// Whether the whole body is one 表情 panel token. Text next to the token means
+/// the sender typed something too, and the attachment stays a photo.
+fn is_sticker_body(content: &str) -> bool {
+    let body = content.trim();
+
+    body.starts_with("<faceType=6,") && body.ends_with('>') && !body[1..].contains('<')
+}
+
+/// QQ inlines a face as `<faceType=<kind>,faceId="<id>",ext="<base64>">`. The
+/// `ext` is a small JSON object whose `text` names the face (`faceId="174"`
+/// is `无畏`), and `faceType=6,faceId="0"` is how a picture picked from the
+/// QQ 表情 panel is announced — the picture itself arrives as an ordinary
+/// attachment. Left verbatim the token is base64 noise in the prompt, so both
+/// kinds become a readable marker.
+fn render_faces(content: &str) -> String {
+    let mut text = String::with_capacity(content.len());
+    let mut rest = content;
+
+    while let Some(start) = rest.find("<faceType=") {
+        let Some(end) = rest[start..].find('>') else {
+            break;
+        };
+        text.push_str(&rest[..start]);
+        text.push_str(&face_marker(&rest[start..start + end + 1]));
+        rest = &rest[start + end + 1..];
+    }
+    text.push_str(rest);
+    text
+}
+
+fn face_marker(token: &str) -> String {
+    match face_text(token) {
+        Some(name) => format!("[表情:{name}]"),
+        None => "[表情]".to_string(),
+    }
+}
+
+/// The `text` field of a face's `ext` payload, when the platform sent one:
+/// `eyJ0ZXh0Ijoi5peg5aWIIn0=` decodes to `{"text":"无畏"}`. An empty text is
+/// the 表情 panel's own marker, so it stays unnamed.
+fn face_text(token: &str) -> Option<String> {
+    let ext = face_attribute(token, "ext")?;
+    let decoded = URL_SAFE_NO_PAD
+        .decode(ext.trim_end_matches('='))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(&ext))
+        .ok()?;
+    let value: Value = serde_json::from_slice(&decoded).ok()?;
+
+    value
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+/// One quoted attribute of a face token. The payload is a flat
+/// `key=value,key="value",…` list, and the values that matter are quoted.
+fn face_attribute(token: &str, wanted: &str) -> Option<String> {
+    let needle = format!("{wanted}=\"");
+    let start = token.find(&needle)? + needle.len();
+    let rest = &token[start..];
+    let end = rest.find('"')?;
+
+    Some(rest[..end].to_string())
 }
 
 /// One inbound attachment. QQ describes media with a flat record: a
 /// `content_type`, a (sometimes protocol-relative) `url`, and, for voice, a
 /// transcoded wav plus the platform's own speech-to-text.
-fn attachment_part(item: &Value) -> Option<Part> {
+fn attachment_part(item: &Value, sticker: bool) -> Option<Part> {
     let content_type = item
         .get("content_type")
         .and_then(Value::as_str)
@@ -433,6 +513,12 @@ fn attachment_part(item: &Value) -> Option<Part> {
                 .and_then(Value::as_str)
                 .filter(|text| !text.is_empty())
                 .map(str::to_string),
+        });
+    }
+
+    if sticker && let Some(mime) = photo_mime(&content_type, item) {
+        return Some(Part::Sticker {
+            media: attachment_media(attachment_url(item, "url")?, Some(mime), size),
         });
     }
 
@@ -779,6 +865,62 @@ mod tests {
         };
 
         assert_eq!(platform.envelope.sender_name.as_deref(), Some("小明"));
+    }
+
+    #[test]
+    fn a_system_face_token_becomes_its_name() {
+        // Captured from a live group: the platform sends the small face as an
+        // inline token whose `ext` names it. `5peg5aWI` is `无奈`.
+        let mut payload = group_payload();
+        payload["content"] = json!(r#"<faceType=1,faceId="174",ext="eyJ0ZXh0Ijoi5peg5aWIIn0=">"#);
+
+        let events = adapter()
+            .normalize(&raw(GROUP_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(
+            platform.parts,
+            vec![Part::Text {
+                text: "[表情:无奈]".to_string(),
+                entities: Vec::new(),
+            }],
+        );
+    }
+
+    #[test]
+    fn a_face_panel_sticker_becomes_a_sticker() {
+        // The 表情 panel announces a store sticker as `faceType=6,faceId="0"`
+        // with no name; the picture itself is a plain `image/jpeg` attachment.
+        // The token and the picture are one sticker, not text plus a photo.
+        let mut payload = group_payload();
+        payload["content"] = json!(r#"<faceType=6,faceId="0",ext="eyJ0ZXh0IjoiIn0=">"#);
+        payload["attachments"] = json!([{
+            "content_type": "image/jpeg",
+            "size": 23641,
+            "url": "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=EhRx6buLjHNQ_1c1ExfynM3K6qiwWxjZuAEg_wootpujovfAmAMyBHByb2RQgLsvWhA&rkey=probe&spec=0",
+        }]);
+
+        let events = adapter()
+            .normalize(&raw(GROUP_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(
+            platform.parts[0],
+            Part::Text {
+                text: String::new(),
+                entities: Vec::new(),
+            },
+        );
+        let Part::Sticker { media } = &platform.parts[1] else {
+            panic!("expected a sticker, got {:?}", platform.parts[1]);
+        };
+        assert_eq!(media.mime.as_deref(), Some("image/jpeg"));
     }
 
     #[test]

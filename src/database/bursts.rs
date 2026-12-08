@@ -632,17 +632,20 @@ fn burst_sender(platform: &PlatformEvent) -> String {
 }
 
 fn has_media(platform: &PlatformEvent) -> bool {
+    // A sticker is media the model can see, but not media worth waiting for:
+    // nobody follows a meme with the text that completes it, so one must not
+    // stretch the text window to the photo settle (nor the hard cap to 60s).
     platform
         .parts
         .iter()
-        .any(|part| !matches!(part, Part::Text { .. }))
+        .any(|part| !matches!(part, Part::Text { .. } | Part::Sticker { .. }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::channel::{Channel, DeliveryTarget};
-    use crate::event::{ActorRef, Event};
+    use crate::event::{ActorRef, Event, Media, MediaHandle};
     use crate::ticket::ingest::conversation_id_for;
 
     fn event(text: &str, sender: &str) -> Event {
@@ -755,6 +758,33 @@ mod tests {
         let burst = append_addressed(&db, &dm, 1, true, 1_000).await;
         let loaded = db.load_burst(&burst).await.unwrap().unwrap();
         assert_eq!(loaded.settle_at, 7_000);
+    }
+
+    #[tokio::test]
+    async fn a_sticker_does_not_stretch_the_window_as_media() {
+        // A meme is media the model can see, but nobody completes a sticker
+        // with text, so it keeps the text settle and the 30s hard cap.
+        let db = Database::in_memory().await.unwrap();
+        let mut sticker = event("", "alice");
+        let EventOrigin::Platform(platform) = &mut sticker.origin else {
+            panic!("helper must build a platform event");
+        };
+        platform.parts = vec![Part::Sticker {
+            media: Media::new(
+                MediaHandle("handle".to_string()),
+                MediaHandle("unique".to_string()),
+                None,
+            ),
+        }];
+
+        let burst = append(&db, &sticker, 1, 1_000).await;
+        let loaded = db.load_burst(&burst).await.unwrap().unwrap();
+
+        assert_eq!(loaded.settle_at, 9_000, "sticker keeps the text settle");
+        assert_eq!(
+            loaded.hard_cap_at, 31_000,
+            "sticker keeps the text hard cap"
+        );
     }
 
     #[tokio::test]
