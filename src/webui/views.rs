@@ -94,7 +94,7 @@ pub fn event_view(record: &EventRecord) -> EventView {
     }
 }
 
-fn parts_text(parts: &[Part]) -> String {
+pub(crate) fn parts_text(parts: &[Part]) -> String {
     let mut text = Vec::new();
     for part in parts {
         match part {

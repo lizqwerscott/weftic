@@ -15,6 +15,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::database::{
+    Database,
+    bursts::BurstConsoleWindow,
     route_decisions::RouteDecisionRecord,
     ticket_console::{
         TicketAssignmentRow, TicketConversationRow, TicketInputRow, TicketLinkRow, TicketListRow,
@@ -22,9 +24,13 @@ use crate::database::{
         TicketTriggerRow, TicketWorkerRow,
     },
 };
+use crate::event::EventOrigin;
 use crate::ticket::{Follow, Mandate, Subscription, Ticket, TicketEnd, TicketTarget};
 
-use super::{ApiError, AppState, views::iso};
+use super::{
+    ApiError, AppState,
+    views::{iso, parts_text},
+};
 
 const FLOW_CONVERSATIONS: usize = 200;
 const FLOW_TICKETS: usize = 100;
@@ -33,6 +39,7 @@ const DETAIL_REPORTS: usize = 50;
 const DETAIL_INPUTS: usize = 50;
 const DETAIL_DECISIONS: usize = 200;
 const ROUTER_DECISIONS: usize = 30;
+const BURST_WINDOWS: usize = 50;
 
 #[derive(Debug, Deserialize)]
 pub struct TicketParams {
@@ -391,6 +398,117 @@ pub async fn router(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         views.push(view);
     }
     Ok(Json(json!({ "scopes": views })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BurstParams {
+    limit: Option<usize>,
+}
+
+/// Windows waiting in the burst layer, plus header counters.
+///
+/// This is the transport-side view: it explains why a message has not reached
+/// the router yet. The router console shows the other side of the same queue.
+pub async fn bursts(
+    State(state): State<AppState>,
+    Query(params): Query<BurstParams>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = params.limit.unwrap_or(BURST_WINDOWS).clamp(1, 200);
+    let now = crate::event::Timestamp::now().as_millis();
+    let console = state
+        .db
+        .burst_console(now, limit)
+        .await
+        .map_err(ApiError::internal)?;
+    let mut windows = Vec::with_capacity(console.windows.len());
+    for window in &console.windows {
+        windows.push(burst_window_view(&state.db, window, now).await?);
+    }
+    let stats = &console.stats;
+    Ok(Json(json!({
+        "now": iso(now),
+        "stats": {
+            "open_windows": stats.open_windows,
+            "open_events": stats.open_events,
+            "due_windows": stats.due_windows,
+            "pending_flush": stats.pending_flush,
+            "oldest_first_at": stats.oldest_first_at.map(iso),
+            "flushed_24h": stats.flushed_24h,
+            "flushed_events_24h": stats.flushed_events_24h,
+        },
+        "count": windows.len(),
+        "windows": windows,
+    })))
+}
+
+async fn burst_window_view(
+    db: &Database,
+    window: &BurstConsoleWindow,
+    now: i64,
+) -> Result<Value, ApiError> {
+    let burst = &window.burst;
+    let mut events = Vec::with_capacity(window.events.len());
+    let mut has_media = false;
+    let mut has_addressed = false;
+    for event in &window.events {
+        has_media |= event.has_media;
+        has_addressed |= event.addressed;
+        let (actor, sender, text) = match db
+            .get_event(event.event_id)
+            .await
+            .map_err(ApiError::internal)?
+        {
+            Some(record) => match &record.event.origin {
+                EventOrigin::Platform(platform) => (
+                    Some(platform.envelope.sender_platform_id.clone()),
+                    platform.envelope.sender_name.clone(),
+                    parts_text(&platform.parts),
+                ),
+                EventOrigin::Runtime(_) => (None, None, String::new()),
+            },
+            None => (None, None, String::new()),
+        };
+        events.push(json!({
+            "event_id": event.event_id.0,
+            "at": iso(event.at),
+            "at_ms": event.at,
+            "addressed": event.addressed,
+            "has_media": event.has_media,
+            "actor": actor,
+            "sender": sender,
+            "text": text,
+        }));
+    }
+    let lifecycle = if burst.sealed_at.is_some() {
+        "sealed"
+    } else if burst.settle_at <= now || burst.hard_cap_at <= now {
+        "due"
+    } else {
+        "waiting"
+    };
+    Ok(json!({
+        "id": burst.id,
+        "scope": burst.scope,
+        "conversation_id": burst.conversation_id,
+        "platform_thread": burst.platform_thread,
+        "sender": burst.sender,
+        "state": lifecycle,
+        "first_at": iso(burst.first_at),
+        "first_at_ms": burst.first_at,
+        "last_at": iso(burst.last_at),
+        "last_at_ms": burst.last_at,
+        "settle_at": iso(burst.settle_at),
+        "settle_at_ms": burst.settle_at,
+        "hard_cap_at": iso(burst.hard_cap_at),
+        "hard_cap_at_ms": burst.hard_cap_at,
+        "sealed_at": burst.sealed_at.map(iso),
+        "remaining_ms": burst.settle_at - now,
+        "hard_remaining_ms": burst.hard_cap_at - now,
+        "event_count": events.len(),
+        "has_media": has_media,
+        "has_addressed": has_addressed,
+        "events": events,
+    }))
 }
 
 fn conversation_view(row: &TicketConversationRow) -> Value {

@@ -67,6 +67,34 @@ pub struct BurstEvent {
     pub has_media: bool,
 }
 
+/// Header counters for the burst console.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BurstConsoleStats {
+    /// Windows still accepting messages.
+    pub open_windows: usize,
+    pub open_events: usize,
+    /// Unflushed windows whose settle window or hard cap has passed.
+    pub due_windows: usize,
+    /// Sealed but not yet flushed into the router queue.
+    pub pending_flush: usize,
+    pub oldest_first_at: Option<i64>,
+    pub flushed_24h: usize,
+    pub flushed_events_24h: usize,
+}
+
+/// One unflushed window plus its events, as the console shows it.
+#[derive(Debug, Clone)]
+pub struct BurstConsoleWindow {
+    pub burst: Burst,
+    pub events: Vec<BurstEvent>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BurstConsole {
+    pub stats: BurstConsoleStats,
+    pub windows: Vec<BurstConsoleWindow>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BurstAppend {
     /// The event joined an open burst and will be routed when it seals.
@@ -447,6 +475,103 @@ impl Database {
         .await
     }
 
+    /// Unflushed windows (open or sealed) plus header counters, for the console.
+    ///
+    /// The window list is capped by `limit`; the counters always describe the
+    /// whole table so the header stays honest while the list scrolls.
+    pub async fn burst_console(&self, now: i64, limit: usize) -> Result<BurstConsole> {
+        self.read(move |conn| {
+            let open_windows = conn.query_row(
+                "SELECT COUNT(*) FROM bursts WHERE sealed_at IS NULL AND flushed_at IS NULL",
+                [],
+                |row| row.get::<_, i64>(0),
+            )? as usize;
+            let open_events = conn.query_row(
+                "SELECT COUNT(*) FROM burst_events e JOIN bursts b ON b.id = e.burst_id
+                  WHERE b.sealed_at IS NULL AND b.flushed_at IS NULL",
+                [],
+                |row| row.get::<_, i64>(0),
+            )? as usize;
+            let due_windows = conn.query_row(
+                "SELECT COUNT(*) FROM bursts
+                  WHERE flushed_at IS NULL AND next_attempt_at <= ?1
+                    AND (sealed_at IS NOT NULL OR settle_at <= ?1 OR hard_cap_at <= ?1)",
+                params![now],
+                |row| row.get::<_, i64>(0),
+            )? as usize;
+            let pending_flush = conn.query_row(
+                "SELECT COUNT(*) FROM bursts WHERE sealed_at IS NOT NULL AND flushed_at IS NULL",
+                [],
+                |row| row.get::<_, i64>(0),
+            )? as usize;
+            let oldest_first_at = conn.query_row(
+                "SELECT MIN(first_at) FROM bursts WHERE sealed_at IS NULL AND flushed_at IS NULL",
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )?;
+            let since = now - 86_400_000;
+            let flushed_24h = conn.query_row(
+                "SELECT COUNT(*) FROM bursts WHERE flushed_at IS NOT NULL AND flushed_at >= ?1",
+                params![since],
+                |row| row.get::<_, i64>(0),
+            )? as usize;
+            let flushed_events_24h = conn.query_row(
+                "SELECT COUNT(*) FROM burst_events e JOIN bursts b ON b.id = e.burst_id
+                  WHERE b.flushed_at IS NOT NULL AND b.flushed_at >= ?1",
+                params![since],
+                |row| row.get::<_, i64>(0),
+            )? as usize;
+            let stats = BurstConsoleStats {
+                open_windows,
+                open_events,
+                due_windows,
+                pending_flush,
+                oldest_first_at,
+                flushed_24h,
+                flushed_events_24h,
+            };
+
+            let mut windows = Vec::new();
+            {
+                let mut statement = conn.prepare(
+                    "SELECT id, conversation_id, scope, sender, platform_thread, first_at, last_at,
+                            settle_at, hard_cap_at, sealed_at, flushed_at, attempts,
+                            next_attempt_at, last_error
+                       FROM bursts
+                      WHERE flushed_at IS NULL
+                      ORDER BY first_at, id
+                      LIMIT ?1",
+                )?;
+                let rows = statement.query_map(params![limit as i64], row_to_burst)?;
+                for row in rows {
+                    windows.push(row?);
+                }
+            }
+            let mut out = Vec::with_capacity(windows.len());
+            for burst in windows {
+                let mut statement = conn.prepare(
+                    "SELECT event_id, at, addressed, has_media
+                       FROM burst_events WHERE burst_id = ?1 ORDER BY at, event_id",
+                )?;
+                let events = statement
+                    .query_map(params![burst.id.as_str()], |row| {
+                        Ok(BurstEvent {
+                            event_id: EventId(row.get::<_, i64>(0)? as u64),
+                            at: row.get(1)?,
+                            addressed: row.get::<_, i64>(2)? != 0,
+                            has_media: row.get::<_, i64>(3)? != 0,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                out.push(BurstConsoleWindow { burst, events });
+            }
+            Ok(BurstConsole {
+                stats,
+                windows: out,
+            })
+        })
+        .await
+    }
     pub async fn mark_burst_flushed(&self, burst_id: &str, now: i64) -> Result<()> {
         let burst_id = burst_id.to_string();
         self.write(move |conn| {
@@ -741,6 +866,35 @@ mod tests {
             .unwrap(),
             BurstAppend::NotBurstable
         );
+    }
+
+    #[tokio::test]
+    async fn the_console_lists_unflushed_windows_and_counts_them() {
+        let db = Database::in_memory().await.unwrap();
+        let burst = append(&db, &event("one", "alice"), 1, 1_000).await;
+        append(&db, &event("two", "bob"), 2, 2_000).await;
+
+        let console = db.burst_console(2_500, 50).await.unwrap();
+        assert_eq!(console.stats.open_windows, 1);
+        assert_eq!(console.stats.open_events, 2);
+        assert_eq!(console.stats.due_windows, 0);
+        assert_eq!(console.stats.pending_flush, 0);
+        assert_eq!(console.stats.oldest_first_at, Some(1_000));
+        assert_eq!(console.stats.flushed_24h, 0);
+        assert_eq!(console.windows.len(), 1);
+        assert_eq!(console.windows[0].burst.id, burst);
+        assert_eq!(console.windows[0].events.len(), 2);
+
+        let console = db.burst_console(99_999, 50).await.unwrap();
+        assert_eq!(console.stats.due_windows, 1);
+
+        db.mark_burst_flushed(&burst, 100_000).await.unwrap();
+        let console = db.burst_console(100_001, 50).await.unwrap();
+        assert_eq!(console.stats.open_windows, 0);
+        assert_eq!(console.stats.due_windows, 0);
+        assert!(console.windows.is_empty());
+        assert_eq!(console.stats.flushed_24h, 1);
+        assert_eq!(console.stats.flushed_events_24h, 2);
     }
 
     #[test]

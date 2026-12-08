@@ -172,6 +172,7 @@ pub fn router(
         .route("/api/ticket/tickets", get(ticket_api::tickets))
         .route("/api/ticket/tickets/{id}", get(ticket_api::ticket_detail))
         .route("/api/ticket/router", get(ticket_api::router))
+        .route("/api/ticket/bursts", get(ticket_api::bursts))
         .route("/api/ticket/outbox/dead", get(ticket_api::dead_outbox))
         .route(
             "/api/ticket/outbox/dead/{id}/requeue",
@@ -369,6 +370,13 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(router["scopes"], serde_json::json!([]));
 
+        let (status, bursts) = get_json(app.clone(), "/api/ticket/bursts").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bursts["count"], 0);
+        assert_eq!(bursts["windows"], serde_json::json!([]));
+        assert_eq!(bursts["stats"]["open_windows"], 0);
+        assert_eq!(bursts["stats"]["due_windows"], 0);
+
         let (status, missing) = get_json(app.clone(), "/api/ticket/conversations/nope").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(missing["error"], "not_found");
@@ -376,6 +384,58 @@ mod tests {
         let (status, missing) = get_json(app, "/api/ticket/tickets/nope").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(missing["error"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn the_burst_console_shows_open_windows_with_their_events() {
+        use crate::channel::{Channel, DeliveryTarget};
+        use crate::database::bursts::BurstSettings;
+        use crate::database::events::AppendOutcome;
+        use crate::event::{ActorRef, Event, EventOrigin};
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let mut event = Event::platform_text(
+            DeliveryTarget::group(Channel::Telegram, "default", "-100"),
+            ActorRef::new("member_a"),
+            "1".to_string(),
+            "在吗",
+        );
+        if let EventOrigin::Platform(platform) = &mut event.origin {
+            platform.envelope.sender_name = Some("阿伟".to_string());
+        }
+        let AppendOutcome::Appended(id) = db.append_event(&event).await.expect("append") else {
+            panic!("the event should be new");
+        };
+        let now = crate::event::Timestamp::now().as_millis();
+        db.append_to_burst(
+            &event,
+            id,
+            "chat:-100",
+            true,
+            &BurstSettings::default(),
+            now,
+        )
+        .await
+        .expect("burst");
+
+        let app = router(
+            db,
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        );
+        let (status, body) = get_json(app, "/api/ticket/bursts").await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["count"], 1);
+        assert_eq!(body["stats"]["open_windows"], 1);
+        assert_eq!(body["stats"]["open_events"], 1);
+        assert_eq!(body["windows"][0]["event_count"], 1);
+        assert_eq!(body["windows"][0]["state"], "waiting");
+        assert_eq!(body["windows"][0]["has_addressed"], true);
+        assert_eq!(body["windows"][0]["events"][0]["text"], "在吗");
+        assert_eq!(body["windows"][0]["events"][0]["sender"], "阿伟");
+        assert_eq!(body["windows"][0]["events"][0]["addressed"], true);
     }
 
     #[tokio::test]
