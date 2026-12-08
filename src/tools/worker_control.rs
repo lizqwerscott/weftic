@@ -1,10 +1,10 @@
-//! Worker session controls: triage, answer, ask, and handback.
+//! Worker session controls: answer, ask, and handback.
 //!
 //! These are session-only tools. The global catalog stays unchanged, so a
-//! normal chat session never sees them; `AgentWorkerRunner` adds the subset
-//! that matches the triaged mode.
+//! normal chat session never sees them; `AgentWorkerRunner` adds them to the
+//! worker's normal tool groups.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use serde::Deserialize;
@@ -13,73 +13,8 @@ use serde_json::{Value, json};
 use crate::database::Database;
 use crate::event::Timestamp;
 use crate::permissions::ToolGroup;
-use crate::ticket::{ReportState, WorkerMode};
+use crate::ticket::ReportState;
 use crate::tools::{BoxedFuture, Tool, ToolContext};
-
-/// Set once by the model, then read by the runner to choose the real tool set.
-pub struct TriageTool {
-    decision: Arc<Mutex<Option<WorkerMode>>>,
-}
-
-impl TriageTool {
-    pub fn new(decision: Arc<Mutex<Option<WorkerMode>>>) -> Self {
-        Self { decision }
-    }
-}
-
-#[derive(Deserialize)]
-pub struct TriageArgs {
-    /// query | work
-    pub intent: String,
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
-impl Tool for TriageTool {
-    type Args = TriageArgs;
-
-    const NAME: &'static str = "triage";
-    const GROUP: ToolGroup = ToolGroup::Report;
-
-    fn description(&self) -> &str {
-        "Classify this input before touching anything: query means the person is asking about existing work; work means they want something produced or changed. Call triage exactly once."
-    }
-
-    fn system_description(&self) -> &str {
-        "This is the first step of every Worker turn. Choose query for questions about status, results, workflow, models, or why something happened; choose work when the input asks you to create, modify, run, or produce something. A query turn is read-only: it may answer, ask for missing information, or hand the input back. A work turn uses the normal worker tools and must end with report. Never answer a question by guessing from the ticket goal alone; if the facts are not in the ticket or its inputs, use query and the read-only tools."
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "intent": {"type": "string", "enum": ["query", "work"]},
-                "reason": {"type": "string", "description": "one short sentence explaining the choice"}
-            },
-            "required": ["intent"],
-            "additionalProperties": false
-        })
-    }
-
-    fn call<'a>(&'a self, args: Self::Args, _ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
-        Box::pin(async move {
-            let mode = match args.intent.as_str() {
-                "query" => WorkerMode::Query,
-                "work" => WorkerMode::Work,
-                other => bail!("intent must be \"query\" or \"work\", got {other:?}"),
-            };
-            let mut decision = self
-                .decision
-                .lock()
-                .map_err(|_| anyhow::anyhow!("triage decision is poisoned"))?;
-            if decision.is_some() {
-                bail!("triage has already been decided for this turn");
-            }
-            *decision = Some(mode);
-            Ok(format!("triage recorded: {}", mode.as_str()))
-        })
-    }
-}
 
 async fn require_worker(database: &Database, ctx: &ToolContext) -> Result<crate::ticket::Worker> {
     database
@@ -104,6 +39,9 @@ pub struct AnswerArgs {
     pub facts: String,
     #[serde(default)]
     pub refs: Vec<String>,
+    /// What you observed while answering: tool results, status, command output.
+    #[serde(default)]
+    pub evidence: Vec<String>,
 }
 
 impl Tool for AnswerTool {
@@ -117,7 +55,7 @@ impl Tool for AnswerTool {
     }
 
     fn system_description(&self) -> &str {
-        "Use answer only in a query turn. Put the atomic facts in facts: what was run, what the result was, which file or model or workflow was used, and any refs the Router can quote. Do not add a greeting, an apology, or a persona; the Router owns the wording. This does not change the Ticket state. If you cannot answer from the ticket and its inputs, use ask instead of inventing."
+        "Use answer when the person asks about existing work — status, result, workflow, model, or why something happened — without starting a new job. Put the atomic facts in facts: what was run, what the result was, which file or model or workflow was used, and any refs the Router can quote. Put tool results or status observations in evidence, not in refs. Do not add a greeting, an apology, or a persona; the Router owns the wording. This does not change the Ticket state or end the Assignment; use report for finished work or progress. If you cannot answer from the ticket and its inputs, use ask instead of inventing."
     }
 
     fn parameters(&self) -> Value {
@@ -125,7 +63,8 @@ impl Tool for AnswerTool {
             "type": "object",
             "properties": {
                 "facts": {"type": "string", "description": "atomic facts and observations; no persona or final wording"},
-                "refs": {"type": "array", "items": {"type": "string"}, "description": "files, media, or message ids that support the facts"}
+                "refs": {"type": "array", "items": {"type": "string"}, "description": "files, media, or message ids that support the facts"},
+                "evidence": {"type": "array", "items": {"type": "string"}, "description": "tool results or observations that support the facts"}
             },
             "required": ["facts"],
             "additionalProperties": false
@@ -134,10 +73,15 @@ impl Tool for AnswerTool {
 
     fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
+            if args.facts.trim().is_empty() {
+                bail!("facts must not be empty");
+            }
             let database = self.database.as_ref();
             let worker = require_worker(database, &ctx).await?;
             let _ = worker;
-            let meta = json!({"worker_reply": "answer", "refs": args.refs}).to_string();
+            let meta =
+                json!({"worker_reply": "answer", "refs": args.refs, "evidence": args.evidence})
+                    .to_string();
             let id = database
                 .report_from_session(
                     ctx.session_key.as_str(),
@@ -197,6 +141,9 @@ impl Tool for AskTool {
 
     fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
+            if args.missing.trim().is_empty() {
+                bail!("missing must not be empty");
+            }
             let database = self.database.as_ref();
             let _ = require_worker(database, &ctx).await?;
             let meta = json!({"worker_reply": "ask"}).to_string();
@@ -259,6 +206,9 @@ impl Tool for HandbackTool {
 
     fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
         Box::pin(async move {
+            if args.reason.trim().is_empty() {
+                bail!("reason must not be empty");
+            }
             let database = self.database.as_ref();
             let worker = require_worker(database, &ctx).await?;
             let assignment = worker
@@ -331,36 +281,6 @@ impl Tool for HandbackTool {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn triage_accepts_one_decision() {
-        let decision = Arc::new(Mutex::new(None));
-        let tool = TriageTool::new(decision.clone());
-        let args = TriageArgs {
-            intent: "query".to_string(),
-            reason: None,
-        };
-        let ctx = crate::tools::test_context();
-        let result = tool.call(args, ctx).await.unwrap();
-        assert_eq!(result, "triage recorded: query");
-        assert_eq!(*decision.lock().unwrap(), Some(WorkerMode::Query));
-    }
-
-    #[tokio::test]
-    async fn triage_rejects_an_unknown_intent() {
-        let decision = Arc::new(Mutex::new(None));
-        let tool = TriageTool::new(decision);
-        let args = TriageArgs {
-            intent: "maybe".to_string(),
-            reason: None,
-        };
-        let ctx = crate::tools::test_context();
-        let error = tool.call(args, ctx).await.unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "intent must be \"query\" or \"work\", got \"maybe\""
-        );
-    }
-
     async fn fixture() -> (Arc<Database>, ToolContext) {
         let db = Arc::new(Database::in_memory().await.unwrap());
         let mut draft = crate::ticket::TicketDraft::new(
@@ -429,6 +349,7 @@ mod tests {
                 AnswerArgs {
                     facts: "workflow: ComfyUI; model: flux".to_string(),
                     refs: vec!["f1".to_string()],
+                    evidence: vec!["service_status(draw): up".to_string()],
                 },
                 ctx,
             )
@@ -446,6 +367,7 @@ mod tests {
             Some("workflow: ComfyUI; model: flux")
         );
         assert!(reports[0].meta.contains("\"worker_reply\":\"answer\""));
+        assert!(reports[0].meta.contains("service_status(draw): up"));
     }
 
     #[tokio::test]
@@ -507,32 +429,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn triage_cannot_be_changed() {
-        let decision = Arc::new(Mutex::new(None));
-        let tool = TriageTool::new(decision);
-        let ctx = crate::tools::test_context();
-        tool.call(
-            TriageArgs {
-                intent: "work".to_string(),
-                reason: None,
-            },
-            ctx.clone(),
-        )
-        .await
-        .unwrap();
-        let error = tool
+    async fn control_tools_reject_empty_payloads() {
+        let (db, ctx) = fixture().await;
+        let answer = AnswerTool::new(db.clone())
             .call(
-                TriageArgs {
-                    intent: "query".to_string(),
-                    reason: None,
+                AnswerArgs {
+                    facts: "   ".to_string(),
+                    refs: Vec::new(),
+                    evidence: Vec::new(),
+                },
+                ctx.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(answer.to_string(), "facts must not be empty");
+        let ask = AskTool::new(db.clone())
+            .call(
+                AskArgs {
+                    missing: "".to_string(),
+                },
+                ctx.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(ask.to_string(), "missing must not be empty");
+        let handback = HandbackTool::new(db.clone())
+            .call(
+                HandbackArgs {
+                    reason: "\n".to_string(),
                 },
                 ctx,
             )
             .await
             .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "triage has already been decided for this turn"
+        assert_eq!(handback.to_string(), "reason must not be empty");
+        assert!(
+            db.unrelayed_reports_in_scope("chat:1")
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }

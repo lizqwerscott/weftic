@@ -450,11 +450,6 @@ async fn dispatch(
                     .mandate
                     .as_ref()
                     .and_then(|mandate| mandate.reason.clone()),
-                expects: decision
-                    .mandate
-                    .as_ref()
-                    .map(|mandate| mandate.expects)
-                    .unwrap_or_default(),
                 note: decision.note.clone(),
                 now,
             },

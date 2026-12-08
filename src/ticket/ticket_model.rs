@@ -93,41 +93,6 @@ pub struct Mandate {
     pub expires_at: Option<i64>,
 }
 
-/// The shape of the deliverable a Ticket promises. It is part of the
-/// immutable goal, so a Worker cannot silently redefine "done" as "explained
-/// why it is not done".
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Deliverable {
-    /// No artifact is required; a text answer is enough.
-    #[default]
-    None,
-    Image,
-    Text,
-    Code,
-}
-
-impl Deliverable {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Image => "image",
-            Self::Text => "text",
-            Self::Code => "code",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Result<Self> {
-        match raw {
-            "none" => Ok(Self::None),
-            "image" => Ok(Self::Image),
-            "text" => Ok(Self::Text),
-            "code" => Ok(Self::Code),
-            other => bail!("unknown deliverable {other}; use none, image, text, or code"),
-        }
-    }
-}
-
 /// The immutable request a Ticket was created for.
 ///
 /// Follow-up inputs may add detail, but they never replace this text. Storing
@@ -138,8 +103,6 @@ impl Deliverable {
 pub struct TicketGoal {
     pub text: String,
     pub source_trigger_id: Option<String>,
-    #[serde(default)]
-    pub expects: Deliverable,
     pub created_at: i64,
 }
 
@@ -147,13 +110,11 @@ impl TicketGoal {
     pub fn new(
         text: impl Into<String>,
         source_trigger_id: Option<String>,
-        expects: Deliverable,
         created_at: i64,
     ) -> Self {
         Self {
             text: text.into(),
             source_trigger_id,
-            expects,
             created_at,
         }
     }
@@ -601,6 +562,17 @@ mod tests {
 
     fn make_report(state: ReportState) -> Report {
         Report::new("r1", "t1", "a1", state, "summary", 15)
+    }
+
+    #[test]
+    fn goals_written_before_the_expects_removal_still_load() {
+        let goal: TicketGoal = serde_json::from_str(
+            r#"{"text":"draw a mech","source_trigger_id":"tr-1","expects":"image","created_at":10}"#,
+        )
+        .unwrap();
+        assert_eq!(goal.text, "draw a mech");
+        assert_eq!(goal.source_trigger_id.as_deref(), Some("tr-1"));
+        assert_eq!(goal.created_at, 10);
     }
 
     #[test]

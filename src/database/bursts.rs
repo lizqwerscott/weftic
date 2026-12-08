@@ -2,7 +2,7 @@
 //!
 //! A burst is a short, ordered run of messages in one conversation/topic. It is
 //! deliberately a transport concern: it does not know about Threads, Tickets or
-//! query/work semantics. Sealing a burst produces one batch that ingest routes
+//! what an input asks for. Sealing a burst produces one batch that ingest routes
 //! exactly once. Senders are recorded, not used as a key: a switch of speaker
 //! only shortens the settle window.
 

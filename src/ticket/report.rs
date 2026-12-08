@@ -81,8 +81,7 @@ impl Report {
     }
 
     /// The files this report produced. They live in the report's `meta` JSON
-    /// so the Router can attach them and the Ticket runtime can refuse a
-    /// "done" report that promised an artifact but produced none.
+    /// so the Router can attach them and quote their paths to the person.
     pub fn refs(&self) -> Vec<String> {
         self.meta_strings("refs")
     }
@@ -94,7 +93,7 @@ impl Report {
     }
 
     /// Which worker-side action produced this report, when the report is a
-    /// query reply rather than a work update. `answer` / `ask` / `handback`
+    /// control reply rather than a work update. `answer` / `ask` / `handback`
     /// need different Router handling, so the value must reach the prompt.
     pub fn worker_reply(&self) -> Option<String> {
         serde_json::from_str::<serde_json::Value>(&self.meta)
@@ -123,8 +122,8 @@ impl Report {
     }
 
     /// Whether the Router must see this report. `progress` is silent unless
-    /// it carries an answer; every other state is visible. `waiting` is
-    /// included so a user asking for status gets an answer.
+    /// it carries an answer; every other state is visible. `waiting` comes
+    /// from `ask`, so it must reach the Router.
     pub fn should_relay(&self) -> bool {
         match self.state {
             ReportState::Progress => self

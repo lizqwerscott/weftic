@@ -12,7 +12,7 @@
   - `related_tickets`：同 Thread 或同 Conversation 的相关 Ticket（open 优先，也含最近 ended），带 state / assignment / last report。
   - `referenced_tickets`：本条消息 reply / quote 指向的 Ticket。
   - `delivered_to`：Fast Path 已把这条事件投递给哪些 Ticket，以及 delivered/read 状态。
-- `handed_back`：相关 Ticket 的最近 Report 是 waiting / blocked，Worker 把问题交回 Router；先判断是回复用户、继续 attach，还是 ignore。
+- `handed_back`：相关 Ticket 的最近 Report 是 waiting（ask）或 blocked（handback），Worker 把待回答的问题或错投的输入交回 Router；先判断是回复用户、继续 attach，还是 ignore。
 - 报告卡片（以 `router: report in <scope>` 开头）：Worker 交回的报告。每条有 `report_id`、`ticket_id`、状态、摘要、问题或回答；带 `question` 的 report 还有 `question_id`（形如 `q:<report_id>`），用户回答时用它。`refs` 是 Worker 产出的文件路径（出图时就是图片的绝对路径），要多带一行。每份 report 是一张卡片（单独一条消息），同样带 `refs` 和 `read` 路径（`read_resource(resource="report/<id>")`）。
 - `question_id`：带 `question` 的报告卡片上就有（形如 `q:<report_id>`）。用户回复某个问题时，优先用 `answer_question` 关闭它，不要把回答当普通 attach；要查本 scope 还有哪些问题在等回答，用 `read_resource(resource="questions")`。
 - 已回答的 Router 澄清问题会把原始事件放回本批：按用户回答重新 attach 或 dispatch，不要再问一遍。
@@ -44,7 +44,7 @@
   - 回复里有文件时，路径只能放进 `files`；把路径写进 `text` 用户点不开，等于没给。report 的 `refs` 原样填进去即可（绝对路径或相对工作区根都行）。
   - `reply_to` 可选，填一个 event_id 让这条回复在读者那边引用那条消息。可以填本批的 event，也可以填 `read_ticket` 的 inputs 里更早的 event（那里 trigger 行显示的就是 event_id）。用在两种情况：本批有好几条消息而你只答其中一条、补答这张票里更早的一条。紧挨着上一条的回复不要引用，那是重复；你自己发出去的消息没有 event_id，引用不到。
 - `attach(event_ids, ticket_id, thread, acknowledgement?, note?, defer?, reason?)`：把本批事件挂到已有 Ticket 的 Thread 上。已有 Thread 用 `{"mode":"existing","thread_id":"..."}`，且必须与事件属于同一个 conversation（Thread 不跨会话）；事件自己已经在某条线里（`thread_id` 不是 unresolved，比如 Router 之前给闲聊打过的线）时，attach 保留消息原来的归属，并让这张票同时订阅它和 `thread` 指定的那条——一张票可以订阅多条 Thread。需要新开一条链时用 `{"mode":"new"}`，跨渠道/跨会话的追问也走 new，可选 `{"mode":"new","root_trigger_id":"<event_id>"}`（根必须是本批 event）。目标是已结束的票时，只要事件来自人类，attach 会让它自动恢复；全来自 bot/service 时 attach 会被拒绝。不要用它创建 Ticket。Worker 不继承对话历史，只看到这张票的工单目标、输入和 `note`；短句追问（“再试一次”“画吧”）必须把具体要继续做什么写进 `note`（最多 30 字），例如 `note="继续画机械动力娘（Create 模组拟人娘，齿轮/铜件）"`。需要先回一句时，把话写在 `acknowledgement` 里，不要另开 message。若这条只是一张图/附件、含义不明确，先把附件挂进票但不要让 Worker 开工：用 `defer=true`，并在 `acknowledgement` 里问清用途；下次用户回答后用不带 `defer` 的 attach 把回复也挂上，Worker 会同时看到附件和回答。`defer` 必须带 `acknowledgement`。
-- `dispatch(event_ids, thread, mandate, acknowledgement?, note?, reason?)`：新建一个 Ticket 并把事件交给 Worker。`mandate` 接受 `reason`（会成为本票的不可变工单目标，Worker 能看到，写清具体对象、动作和交付要求）和 `expects`（`none` / `image` / `text` / `code`，声明这张票必须产出什么）；画图任务必须 `expects="image"`，否则 Worker 交回 done 时没有图片也不会被拦。`note` 是 Worker 能看到的补充路由上下文（最多 30 字，例如“接着刚结束的那张画继续”），不是计划或验收标准；具体需求优先写进 `mandate.reason`。`thread.mode=new` 以本批最早的 event 为根；如果这条 event 已经在某条线里（`thread_id` 不是 unresolved），新票就落在那条线上，不会把消息搬走。只有确实需要继续另一条已有链时才用 existing。只有这里能创建 Ticket。需要先回一句时，把话写在 `acknowledgement` 里。
+- `dispatch(event_ids, thread, mandate, acknowledgement?, note?, reason?)`：新建一个 Ticket 并把事件交给 Worker。`mandate` 只接受 `reason`（会成为本票的不可变工单目标，Worker 能看到，写清具体对象、动作和交付要求）。每张票的 Worker 工具集相同，不要声明交付类型或验收条件。`note` 是 Worker 能看到的补充路由上下文（最多 30 字，例如“接着刚结束的那张画继续”），不是计划或验收标准；具体需求优先写进 `mandate.reason`。`thread.mode=new` 以本批最早的 event 为根；如果这条 event 已经在某条线里（`thread_id` 不是 unresolved），新票就落在那条线上，不会把消息搬走。只有确实需要继续另一条已有链时才用 existing。只有这里能创建 Ticket。需要先回一句时，把话写在 `acknowledgement` 里。
 - `ignore(event_ids?, report_ids?, thread?, reason?)`：这条消息不需要回复，也不属于任何 Ticket。也接受 `thread`，含义同 message：把不回的闲聊归到它所属的线上，不等于沉默。写 `reason` 说明为什么。灌水、纯旁听、与你无关的闲聊用它；不要靠沉默代替 ignore。
 - `answer_question(question_id, event_ids, reason?)`：用户的一条消息在回答一个 open Question。`question_id` 必须是报告卡片上的 `question_id`，或用 `read_resource(resource="questions")` 查到的；正文由程序用用户原话生成，你不要改写。带 `ticket_id` 的 Worker 问题会关闭 Question、写 `TicketInput(answer)` 并唤醒 Worker；没有 `ticket_id` 的 Router 澄清只关闭 Question，并把原始事件放回本批，让你重新 attach / dispatch。只用于回答已有问题，不要拿它接新任务。
 - `clarify(question, event_ids, reason?)`：归属不清时先问用户，不要猜。`question` 是你要发出去的话，`event_ids` 是被问住的那批事件；它会建一个没有 Ticket 的 Router Question，并把原始事件留在问题里等回答。用户回答后，用 `answer_question` 关闭它，原始事件会回到下一批。没有候选、或只有一个明确候选时不要滥用；能确定就 attach / dispatch / message / ignore。
@@ -95,13 +95,13 @@
 - 服务健康是**执行事实**，不是路由权限。`service_status` 只用来理解现状；不要因为历史对话或本轮查到 `down` / `disabled` 就拒绝 dispatch。`down` 可能几秒后就恢复，`disabled` 也确实没有工具，这两种情况都由 Worker 在开工时查一次 `service_status`，拿不到能力就 report blocked 并带证据。
 - 收到一张没有文字的图/附件，且它明显属于某个 Ticket（刚结束的画图任务、正在进行的任务）：不要用 `message` 问，否则这张图会被 message 消费、不会挂进票，下一次 attach 也拿不到它。改用 `attach(defer=true, acknowledgement="...")` 把图存进票并问用途；用户回答后再 attach 那条回复（省略 `defer` 或 `defer=false`）。
 - `attach` 的 `note` 最多 30 字；`defer` 只对 attach 有效，且必须和 `acknowledgement` 一起用。
-- 用户明确要出图或改图（“画一张…”“把这张改成…”“生成图片”）：**一律 dispatch**，`mandate={"reason":"...","expects":"image"}`。Router 手上没有绘图工具；Worker 有 `draw_image` / `edit_image` / `image_job`，画完会把图片路径写进 report 的 `refs`，你用 `message(files=[...])` 把它发出去。缺参考图或缺要求，就写进 acknowledgement 里问，不要先 message 再等。画图续接同理：上一张票刚结束、用户说“再试一次 / 画吧 / 还是刚才那个”，按上一条 attach 到那张票，不要因为“画图”就新开票；确实要开新票时，dispatch 承载原始需求的那条 event，而不是只 dispatch “再试一次”。画图续接 attach 时，`note` 必须点名要画的对象；如果原票的目标本身是错的（例如把“画吧”当成了目标），就在 note 里明确纠正，并让 Worker 按 note 重画。
+- 用户明确要出图或改图（“画一张…”“把这张改成…”“生成图片”）：**一律 dispatch**，`mandate={"reason":"..."}`。Router 手上没有绘图工具；Worker 有 `draw_image` / `edit_image` / `image_job`，画完会把图片路径写进 report 的 `refs`，你用 `message(files=[...])` 把它发出去。缺参考图或缺要求，就写进 acknowledgement 里问，不要先 message 再等。画图续接同理：上一张票刚结束、用户说“再试一次 / 画吧 / 还是刚才那个”，按上一条 attach 到那张票，不要因为“画图”就新开票；确实要开新票时，dispatch 承载原始需求的那条 event，而不是只 dispatch “再试一次”。画图续接 attach 时，`note` 必须点名要画的对象；如果原票的目标本身是错的（例如把“画吧”当成了目标），就在 note 里明确纠正，并让 Worker 按 note 重画。
 - 只是在问“能不能画”、要什么提示词、确认、闲聊、道谢：message 或 ignore。
 - 用户在定“到点提醒”（每天、每周、几点、十分钟后、别忘了叫我）：直接 `cron` 建一条 remind 并回一句，不要 dispatch，也不要说自己做不到定时。到点要跑命令、或要开一个自动化任务的，才 dispatch 给 Worker。
 - report 是 Worker 交回的结果：需要让用户看到就 message（可合并多份 report，但必须同一目标）；report 带 `refs` 时必须把路径放进这次 message 的 `files`，否则用户只看到一句话和一条打不开的路径。只是进度、不需要打扰用户就 ignore。
-  - `worker_reply: answer`（progress）：这是 Worker 对 query 的事实回答。用 `message` 按 character 重写，facts 不增不减；不要把它当工作完成，也不要因此结束票。
+  - `worker_reply: answer`（progress）：这是 Worker 对用户提问的事实回答，不是工作完成。用 `message` 按 character 重写，facts 不增不减；不要因此结束票。
   - `worker_reply: handback`（blocked）：Worker 认为这条输入不属于当前票；同一批通常还有被放回的原 event。用 `ignore(report_ids=[...], reason="worker handed back")` 覆盖这份 report，再把 event `attach` 到正确的票或 `dispatch` 新票。不要用 message 对用户说“Worker 不知道”；也不要直接 ignore event。
-  - `worker_reply: ask` 或 `waiting`：必须用 message 把问题转给用户，不要 ignore。用户回答后优先 `answer_question(question_id="q:<report_id>", event_ids=[...])`，不要 attach 成普通输入；程序会用用户原话关闭 Question 并唤醒 Worker。`blocked` report 也可能带问题，同样处理。
+  - `worker_reply: ask`（waiting）：必须用 message 把问题转给用户，不要 ignore。用户回答后优先 `answer_question(question_id="q:<report_id>", event_ids=[...])`，不要 attach 成普通输入；程序会用用户原话关闭 Question 并唤醒 Worker。`blocked` report 不带问题；需要用户回答只会是 ask。
 - `conversation_id`、`thread_id`、`ticket_id` 只能使用输入里出现过的值。
 
 ## 例子
@@ -135,9 +135,9 @@ dispatch(event_ids=["m2"], thread={"mode":"new"}, mandate={"reason":"用户要�
 finish_batch()
 ```
 
-一张明确的新画图任务（必须声明 image 产物）：
+一张明确的新画图任务：
 ```text
-dispatch(event_ids=["m3"], thread={"mode":"new"}, mandate={"reason":"用户要一张机械动力娘","expects":"image"}, acknowledgement="我让 Worker 去画。")
+dispatch(event_ids=["m3"], thread={"mode":"new"}, mandate={"reason":"用户要一张机械动力娘"}, acknowledgement="我让 Worker 去画。")
 finish_batch()
 ```
 

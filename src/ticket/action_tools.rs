@@ -24,7 +24,7 @@ use crate::database::Database;
 use crate::permissions::ToolGroup;
 use crate::ticket::prompt::event_mode;
 use crate::ticket::{
-    AppliedBatch, DecisionFailure, Deliverable, MandateIntent, Report, RouterBatch, RouterDecision,
+    AppliedBatch, DecisionFailure, MandateIntent, Report, RouterBatch, RouterDecision,
     RouterOutbound, ThreadChoice, Trigger,
     decision::RouterAction,
     decision_runtime::{apply_decision, next_batch_id, plan_message_target, send_file_and_record},
@@ -540,8 +540,6 @@ impl ThreadArgs {
 struct MandateArgs {
     #[serde(default)]
     reason: Option<String>,
-    #[serde(default)]
-    expects: Deliverable,
 }
 
 #[derive(Deserialize)]
@@ -884,7 +882,7 @@ impl Tool for DispatchAction {
     }
 
     fn system_description(&self) -> &str {
-        "dispatch needs thread and mandate; acknowledgement is the optional user-visible confirmation sent after the Ticket exists. mandate.expects says what the Ticket must produce (none, image, text, code), and an image Ticket cannot be reported done without a file in report refs. note is a short piece of routing context (at most 30 characters) that the Worker can see; mandate.reason is audit-only and never reaches the Worker."
+        "dispatch needs thread and mandate; acknowledgement is the optional user-visible confirmation sent after the Ticket exists. mandate.reason becomes the Ticket's immutable goal and the Worker sees it, so state the concrete object, action and delivery requirement. note is additional routing context (at most 30 characters) that the Worker can also see. Do not decide what tools the Worker needs: every Ticket gets the same tool set."
     }
 
     fn parameters(&self) -> Value {
@@ -905,13 +903,7 @@ impl Tool for DispatchAction {
                 "mandate": {
                     "type": "object",
                     "properties": {
-                        "reason": {"type": "string"},
-                        "expects": {
-                            "type": "string",
-                            "enum": ["none", "image", "text", "code"],
-                            "default": "none",
-                            "description": "What the finished Ticket must produce; image requires an artifact in the done report."
-                        }
+                        "reason": {"type": "string"}
                     },
                     "additionalProperties": false
                 },
@@ -946,7 +938,6 @@ impl Tool for DispatchAction {
                     acknowledgement: args.acknowledgement,
                     mandate: Some(MandateIntent {
                         reason: args.mandate.reason,
-                        expects: args.mandate.expects,
                     }),
                     note: args.note,
                     defer: false,

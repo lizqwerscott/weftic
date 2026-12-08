@@ -46,7 +46,6 @@ pub mod ticket_model;
 pub mod trigger;
 pub mod wake;
 pub mod worker;
-pub mod worker_mode;
 pub mod worker_service;
 
 pub use ack::flush_pending_acks;
@@ -81,10 +80,9 @@ pub use thread::{
     AmbientThread, ScopeThread, Thread, ThreadKind, reply_chain_id, source_thread_id,
 };
 pub use ticket_model::{
-    Deliverable, Follow, FollowOutcome, Mandate, MandateStrength, Ticket, TicketDraft, TicketEnd,
-    TicketGoal, TicketKind, TicketOutcome, TicketService, TicketTarget, TicketTargetDraft,
+    Follow, FollowOutcome, Mandate, MandateStrength, Ticket, TicketDraft, TicketEnd, TicketGoal,
+    TicketKind, TicketOutcome, TicketService, TicketTarget, TicketTargetDraft,
 };
 pub use trigger::{MessageDirection, MessageRef, Trigger, TriggerDraft, TriggerKind};
 pub use worker::{Assignment, AssignmentState, Worker, WorkerKind, WorkerLifecycle};
-pub use worker_mode::WorkerMode;
 pub use worker_service::{AgentWorkerRunner, TicketWorkerService, WorkerRunner, WorkerTurnFuture};

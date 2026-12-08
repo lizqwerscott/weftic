@@ -13,9 +13,8 @@ pub struct TicketConfig {
     /// How often the Worker scheduler looks for deliverable Assignments.
     #[serde(default = "one_second")]
     pub worker_interval_secs: u64,
-    /// Outer deadline for one Worker delivery, including triage and the work
-    /// turn. A stuck tool or model call is abandoned instead of holding the
-    /// Assignment forever.
+    /// Outer deadline for one Worker delivery turn. A stuck tool or model
+    /// call is abandoned instead of holding the Assignment forever.
     #[serde(default = "default_worker_turn_timeout_secs")]
     pub worker_turn_timeout_secs: u64,
     /// Upper bound on one Router batch.

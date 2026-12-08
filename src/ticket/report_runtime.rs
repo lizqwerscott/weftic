@@ -15,7 +15,7 @@ use crate::database::router_pending::enqueue_router_item;
 use crate::database::ticket_threads::load_trigger;
 use crate::database::ticket_workers::{end_assignment_in_conn, load_assignment, save_report};
 use crate::database::tickets::save_ticket_graph;
-use crate::ticket::{Deliverable, Question, Report, ReportState, Ticket, TicketEnd, TicketService};
+use crate::ticket::{Question, Report, ReportState, TicketEnd, TicketService};
 
 /// A plain `progress` report is visible at most once per this window.
 const PROGRESS_RELAY_INTERVAL_MS: i64 = 120_000;
@@ -26,25 +26,6 @@ static REPORT_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct ReportSubmission {
     pub report: Report,
     pub ticket_ended: Option<TicketEnd>,
-}
-
-/// A Ticket that promised an image is not done until the Worker names at
-/// least one produced file. Without this check "the link works, the
-/// environment is fine" can end an image Ticket with nothing to deliver.
-fn require_artifacts(ticket: &Ticket, report: &Report) -> Result<()> {
-    if report.state != ReportState::Ready {
-        return Ok(());
-    }
-    let Some(goal) = &ticket.goal else {
-        return Ok(());
-    };
-    if goal.expects == Deliverable::Image && report.refs().is_empty() {
-        bail!(
-            "ticket {} expects an image, but this done report has no refs; put the image path in refs",
-            ticket.id
-        );
-    }
-    Ok(())
 }
 
 impl Database {
@@ -89,7 +70,6 @@ impl Database {
                             report.ticket_id
                         )
                     })?;
-                require_artifacts(&ticket, &report)?;
                 let ended = TicketService::end_for_report(&mut ticket, &report, now)?;
                 if ended.is_some() {
                     save_ticket_graph(&tx, &ticket)?;
@@ -227,26 +207,14 @@ impl Database {
 mod tests {
     use super::*;
     use crate::ticket::{
-        Deliverable, Mandate, MandateStrength, ReportState, TicketDraft, TicketGoal, TicketInput,
-        TicketInputKind, TicketKind, TicketService, TicketTargetDraft, Worker, WorkerKind,
+        Mandate, MandateStrength, ReportState, TicketDraft, TicketInput, TicketInputKind,
+        TicketKind, TicketService, TicketTargetDraft, Worker, WorkerKind,
     };
 
     async fn fixture() -> (Database, String) {
-        fixture_with_goal(None).await
-    }
-
-    async fn fixture_with_goal(expects: Option<Deliverable>) -> (Database, String) {
         let db = Database::in_memory().await.unwrap();
         let mut draft = TicketDraft::new("t1", "Fix", TicketKind::Conversation, "chat:1");
         draft.initial_thread_id = Some("th-1".to_string());
-        draft.goal = expects.map(|expects| {
-            TicketGoal::new(
-                "draw a mechanical girl",
-                Some("tr1".to_string()),
-                expects,
-                10,
-            )
-        });
         let ticket = TicketService::create(
             draft,
             Mandate {
@@ -422,42 +390,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_image_ticket_rejects_a_done_report_without_a_file() {
-        let (db, _) = fixture_with_goal(Some(Deliverable::Image)).await;
-        let error = db
-            .report_from_session(
-                "agent:worker:1",
-                ReportState::Ready,
-                "链路通、环境正常",
-                None,
-                None,
-                "{}",
-                50,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "ticket t1 expects an image, but this done report has no refs; put the image path in refs"
-        );
-
-        let id = db
-            .report_from_session(
-                "agent:worker:1",
-                ReportState::Ready,
-                "画好了",
-                None,
-                None,
-                r#"{"refs":["images/x.png"]}"#,
-                51,
-            )
-            .await
-            .unwrap();
-        assert!(db.load_ticket("t1").await.unwrap().unwrap().is_ended());
-        assert!(db.load_report(&id).await.unwrap().is_some());
-    }
-
-    #[tokio::test]
     async fn a_report_names_the_input_its_assignment_answered() {
         let (db, _) = fixture().await;
         let mut input =
@@ -591,50 +523,5 @@ mod tests {
             error.to_string(),
             "report r1 names assignment nope which does not exist"
         );
-    }
-
-    #[test]
-    fn an_image_ticket_cannot_finish_without_an_artifact() {
-        let mut draft = TicketDraft::new("t1", "Draw", TicketKind::Conversation, "chat:1");
-        draft.initial_thread_id = Some("th-1".to_string());
-        draft.goal = Some(TicketGoal::new(
-            "draw a mechanical girl",
-            Some("tr1".to_string()),
-            Deliverable::Image,
-            10,
-        ));
-        let ticket = TicketService::create(
-            draft,
-            Mandate {
-                id: "m1".to_string(),
-                ticket_id: "t1".to_string(),
-                actor: "owner".to_string(),
-                source: "telegram".to_string(),
-                basis_trigger_id: None,
-                scope: "chat:1".to_string(),
-                strength: MandateStrength::Explicit,
-                policy_version: "v1".to_string(),
-                created_at: 10,
-                expires_at: None,
-            },
-            TicketTargetDraft {
-                id: "tt1".to_string(),
-                conversation_id: "c-1".to_string(),
-                platform_thread_id: None,
-            },
-            20,
-        )
-        .unwrap();
-
-        let report = Report::new("r1", "t1", "a1", ReportState::Ready, "链路通", 30);
-        let error = require_artifacts(&ticket, &report).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "ticket t1 expects an image, but this done report has no refs; put the image path in refs"
-        );
-
-        let mut with_refs = report;
-        with_refs.meta = r#"{"refs":["images/x.png"]}"#.to_string();
-        require_artifacts(&ticket, &with_refs).unwrap();
     }
 }

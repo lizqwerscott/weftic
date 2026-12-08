@@ -126,7 +126,7 @@ character_path = "./characters/default.md"
 router_interval_secs = 1
 # How often the Worker scheduler looks for deliverable Assignments.
 worker_interval_secs = 1
-# Outer deadline for one Worker delivery, including triage and the work turn.
+# Outer deadline for one Worker delivery turn.
 # A stuck model/tool call is abandoned and reported as a failed turn.
 worker_turn_timeout_secs = 1800
 # Upper bound on one Router batch. A burst window is never split, so a claim

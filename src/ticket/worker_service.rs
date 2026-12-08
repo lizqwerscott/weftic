@@ -34,15 +34,10 @@ use crate::session::history::TurnStatus;
 use crate::session::inbox::SharedInbox;
 use crate::session::{ChannelBinding, Session, SessionSpec};
 use crate::ticket::{
-    Assignment, Deliverable, Report, ReportState, Ticket, TicketInput, TicketInputKind, Worker,
-    WorkerMode,
+    Assignment, Report, ReportState, Ticket, TicketInput, TicketInputKind, Worker,
 };
 use crate::tools::DynTool;
-use crate::tools::files::ReadTool;
-use crate::tools::glob::GlobTool;
-use crate::tools::grep::GrepTool;
-use crate::tools::router_read::{ReadThreadTool, ReadTicketTool};
-use crate::tools::worker_control::{AnswerTool, AskTool, HandbackTool, TriageTool};
+use crate::tools::worker_control::{AnswerTool, AskTool, HandbackTool};
 use crate::workspace::{Room, WorkspaceResolver};
 
 pub type WorkerTurnFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
@@ -251,56 +246,7 @@ impl WorkerRunner for AgentWorkerRunner {
                 last_progress,
             );
 
-            // First decide whether this input is a question or work. The triage
-            // session sees only the triage tool, so it cannot touch the ticket
-            // or infer an answer from the workspace.
-            let triage_gate = Arc::new(Mutex::new(None));
-            let triage_tool: Arc<dyn DynTool> = Arc::new(TriageTool::new(triage_gate.clone()));
-            let triage_spec = SessionSpec {
-                key: key.clone(),
-                workspace_policy: view.policy(),
-                template: self.template.clone(),
-                mode: Mode::Chat,
-                role: Role::Owner,
-                binding: ChannelBinding {
-                    capabilities: ChannelCapabilities::new(StreamMode::Off, ReplyMode::Automatic),
-                    sender: None,
-                },
-                groups: Vec::new(),
-                speaker: false,
-                outbound: None,
-                extra_tools: vec![triage_tool],
-            };
-            let triage_session = Session::new(triage_spec)?;
-            triage_session.set_scope(&worker.scope);
-            let triage = self
-                .engine
-                .run_turn(
-                    &triage_session,
-                    ChatMessage::user(render_worker_triage(ticket, inputs)),
-                    None,
-                    None,
-                    &sink,
-                    now,
-                )
-                .await
-                .map_err(|error| anyhow!("worker {} triage turn failed: {error}", worker.id))?;
-            if let TurnStatus::Failed(error) = triage.status() {
-                return Err(anyhow!("worker {} triage turn failed: {error}", worker.id));
-            }
-            let mode = triage_gate
-                .lock()
-                .map_err(|_| anyhow!("worker {} triage decision is poisoned", worker.id))?
-                .ok_or_else(|| {
-                    anyhow!("worker {} triage did not choose query or work", worker.id)
-                })?;
-
-            let expects = ticket
-                .goal
-                .as_ref()
-                .map(|goal| goal.expects)
-                .unwrap_or_default();
-            let (groups, extra_tools) = worker_tool_view(mode, expects, &self.database);
+            let (groups, extra_tools) = worker_tool_view(&self.database);
             let spec = SessionSpec {
                 key: key.clone(),
                 workspace_policy: view.policy(),
@@ -355,7 +301,7 @@ impl WorkerRunner for AgentWorkerRunner {
                 .engine
                 .run_turn_with_inbox(
                     &session,
-                    ChatMessage::user(render_worker_inputs(ticket, inputs, mode)),
+                    ChatMessage::user(render_worker_inputs(ticket, inputs)),
                     None,
                     None,
                     &sink,
@@ -464,7 +410,7 @@ impl TicketWorkerService {
         }
     }
 
-    /// Outer deadline for one delivery, including triage and the work turn.
+    /// Outer deadline for one delivery turn.
     pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
         self.turn_timeout = timeout;
         self
@@ -710,136 +656,45 @@ fn render_steered_input(input: &TicketInput, goal_source: Option<&str>) -> Optio
     ))
 }
 
-fn worker_tool_view(
-    mode: WorkerMode,
-    expects: Deliverable,
-    database: &Arc<Database>,
-) -> (Vec<ToolGroup>, Vec<Arc<dyn DynTool>>) {
-    match mode {
-        WorkerMode::Query => {
-            let extra: Vec<Arc<dyn DynTool>> = vec![
-                Arc::new(ReadTool),
-                Arc::new(GlobTool),
-                Arc::new(GrepTool),
-                Arc::new(ReadThreadTool),
-                Arc::new(ReadTicketTool),
-                Arc::new(AnswerTool::new(database.clone())),
-                Arc::new(AskTool::new(database.clone())),
-                Arc::new(HandbackTool::new(database.clone())),
-            ];
-            (vec![ToolGroup::Media], extra)
-        }
-        WorkerMode::Work => {
-            // Least privilege by deliverable: shell access is only for code
-            // tickets. Image/text tickets get file/media/web/skill tools but no
-            // Exec, so a prompt injection cannot turn a drawing request into a
-            // shell session. Scheduling is not shell access: every deliverable
-            // may set `cron` reminders (the tool checks Exec before kind=shell
-            // and the Worker assignment before kind=task).
-            let groups = match expects {
-                Deliverable::Code => vec![
-                    ToolGroup::File,
-                    ToolGroup::Exec,
-                    ToolGroup::Schedule,
-                    ToolGroup::Web,
-                    ToolGroup::Skill,
-                    ToolGroup::Report,
-                    ToolGroup::Media,
-                    ToolGroup::Diagnostics,
-                ],
-                Deliverable::Image => vec![
-                    ToolGroup::File,
-                    ToolGroup::Schedule,
-                    ToolGroup::Media,
-                    ToolGroup::Draw,
-                    ToolGroup::Web,
-                    ToolGroup::Skill,
-                    ToolGroup::Report,
-                    ToolGroup::Diagnostics,
-                ],
-                Deliverable::Text | Deliverable::None => vec![
-                    ToolGroup::File,
-                    ToolGroup::Schedule,
-                    ToolGroup::Web,
-                    ToolGroup::Skill,
-                    ToolGroup::Report,
-                    ToolGroup::Media,
-                    ToolGroup::Diagnostics,
-                ],
-            };
-            let extra: Vec<Arc<dyn DynTool>> = vec![
-                Arc::new(AskTool::new(database.clone())),
-                Arc::new(HandbackTool::new(database.clone())),
-            ];
-            (groups, extra)
-        }
-    }
+fn worker_tool_view(database: &Arc<Database>) -> (Vec<ToolGroup>, Vec<Arc<dyn DynTool>>) {
+    // A Worker is confined by Workspace::resolve and bwrap, not by a guess
+    // about the deliverable. Every Ticket gets the same tool set, so a
+    // mislabelled request cannot silently lose the ability to finish.
+    // Draw tools are still health-filtered when the router is built.
+    let groups = vec![
+        ToolGroup::File,
+        ToolGroup::Exec,
+        ToolGroup::Schedule,
+        ToolGroup::Web,
+        ToolGroup::Skill,
+        ToolGroup::Report,
+        ToolGroup::Media,
+        ToolGroup::Draw,
+        ToolGroup::Diagnostics,
+    ];
+    let extra: Vec<Arc<dyn DynTool>> = vec![
+        Arc::new(AnswerTool::new(database.clone())),
+        Arc::new(AskTool::new(database.clone())),
+        Arc::new(HandbackTool::new(database.clone())),
+    ];
+    (groups, extra)
 }
 
-fn render_worker_triage(ticket: &Ticket, inputs: &[TicketInput]) -> String {
+fn render_worker_inputs(ticket: &Ticket, inputs: &[TicketInput]) -> String {
     let mut prompt = format!(
-        "Ticket {} — {}\nScope: {}\nKind: {}\n\nYou classify one Worker delivery before doing anything. Choose exactly one mode.\n",
+        "Ticket {} — {}\nScope: {}\nKind: {}\n\nYou are the worker assigned to this Ticket.\n",
         ticket.id,
         ticket.title,
         ticket.scope,
         ticket.kind.as_str(),
     );
     prompt.push_str(
-        "\nquery: the person is asking about existing work — status, result, workflow, model, why something happened. A query is read-only and may answer from the Ticket and its inputs, ask for missing information, or hand the input back.\n",
+        "Do the work the goal and inputs ask for. You cannot message the person directly; when the work is done or blocked, call report with the outcome. When a follow-up asks about progress on this Ticket, answer with the facts while the same turn keeps working, so a question does not stop the job. If the input needs information only the person has, use ask. If it turns out not to belong to this Ticket, use handback.\n",
     );
-    prompt.push_str(
-        "work: the person wants something produced, changed, run, or fixed. Work uses the normal worker tools and ends with report.\n",
-    );
-    prompt.push_str(
-        "\nCall triage once with intent=\"query\" or intent=\"work\". Do not call any other tool.\n",
-    );
-    if let Some(goal) = &ticket.goal {
-        prompt.push_str("\n## 工单目标\n");
-        prompt.push_str(&goal.text);
-        prompt.push('\n');
-    }
-    prompt.push_str("\n## 本次输入\n");
-    for input in inputs {
-        if matches!(input.kind, TicketInputKind::Note) {
-            continue;
-        }
-        prompt.push_str(&format!(
-            "\n### {} {} at {}\n{}\n",
-            input.kind.as_str(),
-            input.id,
-            input.at,
-            input.body
-        ));
-    }
-    prompt
-}
-
-fn render_worker_inputs(ticket: &Ticket, inputs: &[TicketInput], mode: WorkerMode) -> String {
-    let mut prompt = format!(
-        "Ticket {} — {}\nScope: {}\nKind: {}\nMode: {}\n\nYou are the worker assigned to this Ticket.\n",
-        ticket.id,
-        ticket.title,
-        ticket.scope,
-        ticket.kind.as_str(),
-        mode.as_str(),
-    );
-    match mode {
-        WorkerMode::Query => {
-            prompt.push_str(
-                "This input is a question about existing work. Do not execute new work, write files, run commands, or draw. Answer from the Ticket, its inputs, and the read-only tools; if something is missing use ask, and if the input is not about this Ticket use handback. The Router rewrites your facts for the person, so answer with facts, not a finished script.\n",
-            );
-        }
-        WorkerMode::Work => {
-            prompt.push_str(
-                "Do the work the goal and inputs ask for. You cannot message the user directly; when the work is done or blocked, call report with the outcome. If the input needs information only the person has, use ask. If it turns out not to belong to this Ticket, use handback.\n",
-            );
-        }
-    }
     if let Some(goal) = &ticket.goal {
         prompt.push_str("\n## 工单目标（不可变）\n");
         prompt.push_str(&goal.text);
         prompt.push('\n');
-        prompt.push_str(&format!("交付形态: {}\n", goal.expects.as_str()));
         if let Some(source) = goal.source_trigger_id.as_deref() {
             prompt.push_str(&format!("来源事件: {source}\n"));
         }
@@ -901,11 +756,9 @@ fn render_worker_inputs(ticket: &Ticket, inputs: &[TicketInput], mode: WorkerMod
     prompt.push_str(
         "\nWork only from the goal, the inputs, and the route notes above. Do not invent a subject from unrelated files in the workspace: old inbox media is not a reference unless the goal or an input names it.\n",
     );
-    if mode == WorkerMode::Work {
-        prompt.push_str(
-            "\nWhen you report done, put every produced file in refs. If the goal says 交付形态: image, a done report with empty refs is rejected: produce the image, or report blocked with the concrete reason instead of claiming the link works.\n",
-        );
-    }
+    prompt.push_str(
+        "\nWhen you report done, put every produced file in refs so the router can recall it. refs is optional: reporting done without a file is fine when the result is text.\n",
+    );
     prompt
 }
 
@@ -915,7 +768,7 @@ mod tests {
 
     use super::*;
     use crate::ticket::{
-        Deliverable, Mandate, MandateStrength, ReportState, TicketDraft, TicketGoal, TicketInput,
+        Mandate, MandateStrength, ReportState, TicketDraft, TicketGoal, TicketInput,
         TicketInputKind, TicketKind, TicketService, TicketTargetDraft, WorkerKind,
     };
 
@@ -1224,7 +1077,6 @@ mod tests {
         draft.goal = Some(TicketGoal::new(
             "画一张机械动力娘",
             Some("tr1".to_string()),
-            Deliverable::Image,
             10,
         ));
         let ticket = TicketService::create(
@@ -1255,13 +1107,12 @@ mod tests {
             TicketInput::new("note1", "t1", TicketInputKind::Note, "接着上一张", 31).unwrap(),
         ];
 
-        let text = render_worker_inputs(&ticket, &inputs, WorkerMode::Work);
+        let text = render_worker_inputs(&ticket, &inputs);
         let goal_at = text.find("## 工单目标（不可变）").unwrap();
         let inputs_at = text.find("## 本次输入").unwrap();
         let note_at = text.find("## 路由备注").unwrap();
         assert!(goal_at < inputs_at, "{text}");
         assert!(inputs_at < note_at, "{text}");
-        assert!(text.contains("交付形态: image"), "{text}");
         // The dispatch input repeats the goal; it is not shown twice.
         assert_eq!(text.matches("画一张机械动力娘").count(), 1, "{text}");
         assert!(text.contains("现在试一试"), "{text}");
@@ -1306,49 +1157,26 @@ mod tests {
             .unwrap(),
         ];
 
-        let text = render_worker_inputs(&ticket, &inputs, WorkerMode::Work);
+        let text = render_worker_inputs(&ticket, &inputs);
         assert!(text.contains("这张票没有记录固定的工单目标"), "{text}");
         assert!(text.contains("继续画机械动力娘"), "{text}");
         assert!(text.contains("Do not invent a subject"), "{text}");
     }
 
     #[tokio::test]
-    async fn a_query_view_is_read_only_and_a_work_view_keeps_exec() {
+    async fn every_worker_view_has_the_full_tool_set_and_control_tools() {
         let db = Arc::new(Database::in_memory().await.unwrap());
-        let (groups, extra) = worker_tool_view(WorkerMode::Query, Deliverable::None, &db);
-        assert_eq!(groups, vec![ToolGroup::Media]);
-        assert!(!groups.contains(&ToolGroup::Schedule));
-        let names: Vec<&str> = extra.iter().map(|tool| tool.name()).collect();
-        assert!(names.contains(&"read"));
-        assert!(names.contains(&"read_ticket"));
-        assert!(names.contains(&"answer"));
-        assert!(names.contains(&"ask"));
-        assert!(names.contains(&"handback"));
-        assert!(!names.contains(&"bash"));
-        assert!(!names.contains(&"write"));
-        assert!(!names.contains(&"report"));
-
-        let (groups, extra) = worker_tool_view(WorkerMode::Work, Deliverable::Code, &db);
+        let (groups, extra) = worker_tool_view(&db);
+        assert!(groups.contains(&ToolGroup::File));
         assert!(groups.contains(&ToolGroup::Exec));
         assert!(groups.contains(&ToolGroup::Schedule));
         assert!(groups.contains(&ToolGroup::Report));
+        assert!(groups.contains(&ToolGroup::Draw));
+        assert!(groups.contains(&ToolGroup::Media));
         let names: Vec<&str> = extra.iter().map(|tool| tool.name()).collect();
+        assert!(names.contains(&"answer"));
         assert!(names.contains(&"ask"));
         assert!(names.contains(&"handback"));
-        assert!(!names.contains(&"answer"));
-
-        let (groups, _) = worker_tool_view(WorkerMode::Work, Deliverable::Image, &db);
-        assert!(!groups.contains(&ToolGroup::Exec));
-        assert!(groups.contains(&ToolGroup::Schedule));
-        assert!(groups.contains(&ToolGroup::Draw));
-        assert!(groups.contains(&ToolGroup::Report));
-
-        // A reminder is a conversation-level action, so even a text ticket whose
-        // Worker has no shell access can schedule one; the tool refuses the
-        // shell kind for it.
-        let (groups, _) = worker_tool_view(WorkerMode::Work, Deliverable::None, &db);
-        assert!(!groups.contains(&ToolGroup::Exec));
-        assert!(groups.contains(&ToolGroup::Schedule));
     }
 
     #[tokio::test]

@@ -141,7 +141,6 @@ mod tests {
         assert!(prompt.contains("finish_batch"), "{prompt}");
         assert!(prompt.contains("read_ticket"), "{prompt}");
         assert!(prompt.contains("service_status"), "{prompt}");
-        assert!(prompt.contains("\"expects\":\"image\""), "{prompt}");
         assert!(prompt.contains("draw_image"), "{prompt}");
         assert!(!prompt.contains("\"decisions\""), "{prompt}");
     }

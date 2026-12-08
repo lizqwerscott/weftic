@@ -813,7 +813,7 @@ fn parse_follow_outcome(raw: &str) -> Result<FollowOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ticket::{Deliverable, TicketDraft, TicketService, TicketTargetDraft};
+    use crate::ticket::{TicketDraft, TicketService, TicketTargetDraft};
 
     fn mandate(ticket_id: &str) -> Mandate {
         Mandate {
@@ -853,7 +853,6 @@ mod tests {
         ticket.goal = Some(TicketGoal::new(
             "fix the build",
             Some("tr-1".to_string()),
-            Deliverable::Code,
             25,
         ));
         ticket.follows.push(Follow::new("t1", "th-pr", true));
@@ -879,7 +878,6 @@ mod tests {
         ticket.goal = Some(TicketGoal::new(
             "draw a mechanical girl",
             Some("tr-1".to_string()),
-            Deliverable::Image,
             25,
         ));
         db.save_ticket(&ticket).await.unwrap();
@@ -888,7 +886,6 @@ mod tests {
         loaded.goal = Some(TicketGoal::new(
             "something else",
             Some("tr-1".to_string()),
-            Deliverable::Text,
             30,
         ));
         db.save_ticket(&loaded).await.unwrap();
@@ -896,7 +893,7 @@ mod tests {
         let reloaded = db.load_ticket("t1").await.unwrap().unwrap();
         let goal = reloaded.goal.unwrap();
         assert_eq!(goal.text, "draw a mechanical girl");
-        assert_eq!(goal.expects, Deliverable::Image);
+        assert_eq!(goal.source_trigger_id.as_deref(), Some("tr-1"));
     }
 
     #[tokio::test]

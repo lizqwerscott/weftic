@@ -12,8 +12,6 @@ use std::collections::BTreeSet;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 
-use crate::ticket::Deliverable;
-
 /// How an attach/dispatch decision names its Thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadChoice {
@@ -55,8 +53,6 @@ impl RouterAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MandateIntent {
     pub reason: Option<String>,
-    /// What the Ticket must produce before it can be reported done.
-    pub expects: Deliverable,
 }
 
 /// One decision. `text` is the model-authored reply for `message`; it is never
@@ -499,14 +495,8 @@ fn parse_mandate(value: &Value) -> Result<MandateIntent> {
     let object = value
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("decision.mandate must be a JSON object"))?;
-    let expects = match object.get("expects") {
-        None | Some(Value::Null) => Deliverable::None,
-        Some(Value::String(raw)) => Deliverable::parse(raw)?,
-        Some(_) => bail!("decision.mandate.expects must be a string"),
-    };
     Ok(MandateIntent {
         reason: optional_string(object, "reason", "decision.mandate")?,
-        expects,
     })
 }
 
@@ -722,23 +712,14 @@ mod tests {
     }
 
     #[test]
-    fn a_dispatch_declares_the_expected_artifact() {
+    fn a_dispatch_mandate_keeps_the_routers_reason() {
         let set = DecisionSet::parse(
-            r#"{"decisions":[{"action":"dispatch","thread":{"mode":"new"},"event_ids":["m1"],"mandate":{"reason":"draw it","expects":"image"}}]}"#,
+            r#"{"decisions":[{"action":"dispatch","thread":{"mode":"new"},"event_ids":["m1"],"mandate":{"reason":"draw it"}}]}"#,
         )
         .unwrap();
         assert_eq!(
-            set.decisions[0].mandate.as_ref().unwrap().expects,
-            Deliverable::Image
-        );
-
-        let error = DecisionSet::parse(
-            r#"{"decisions":[{"action":"dispatch","thread":{"mode":"new"},"event_ids":["m1"],"mandate":{"expects":"video"}}]}"#,
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "unknown deliverable video; use none, image, text, or code"
+            set.decisions[0].mandate.as_ref().unwrap().reason.as_deref(),
+            Some("draw it")
         );
     }
 
