@@ -35,6 +35,9 @@ pub struct MediaRecord {
     /// channel declared nothing.
     pub declared_mime: Option<String>,
     pub kind: String,
+    /// The coarse bucket this row browses under, computed by [`CLASS_SQL`] from
+    /// what the bytes are rather than from what the channel called them.
+    pub class: String,
     pub size: u64,
     pub bytes_done: u64,
     pub status: String,
@@ -90,6 +93,18 @@ pub fn human_bytes(bytes: u64) -> String {
     format!("{:.2} GiB", value / (KIB * KIB * KIB))
 }
 
+/// The `kind` an outbound send records, in the same words the inbound side
+/// uses (`photo`, `voice`, `video`, `document`), derived from the mime the
+/// channel puts on the wire.
+pub fn kind_of(mime: Option<&str>) -> &'static str {
+    match mime.unwrap_or_default().split('/').next() {
+        Some("image") => "photo",
+        Some("audio") => "voice",
+        Some("video") => "video",
+        _ => "document",
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NewMedia<'a> {
     pub id: &'a str,
@@ -117,14 +132,53 @@ pub fn is_available(status: &str) -> bool {
     matches!(status, STATUS_READY | STATUS_SENT)
 }
 
+/// How much one browse class holds. `files` and `bytes` count the rows whose
+/// bytes are on disk; `pending` counts the ones still being fetched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct MediaUsage {
+pub struct ClassUsage {
     pub files: u64,
     pub bytes: u64,
     pub pending: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MediaUsage {
+    pub files: u64,
+    pub bytes: u64,
+    pub pending: u64,
+    /// One entry per class that has rows, heaviest first.
+    pub classes: Vec<(String, ClassUsage)>,
+}
+
+/// What to list: an optional direction and an optional browse class, both of
+/// which the SQL treats as `NULL` = "every".
+#[derive(Debug, Clone, Default)]
+pub struct MediaFilter {
+    pub direction: Option<String>,
+    pub class: Option<String>,
+}
+
 const COLUMNS: &str = "id, direction, event_id, thread_id, channel, file_name, mime, declared_mime, kind, size, bytes_done, status, path, error, created_at, ready_at, last_used_at, digest";
+
+/// The coarse bucket a row browses under: `image`, `sticker`, `audio`, `video`
+/// or `file`.
+///
+/// `kind` alone is not enough to sort a ledger by. Two rows lie about what they
+/// hold: an outbound send records `document` for everything it ships, and a
+/// picture the user sent uncompressed arrives as a `document` whose mime says
+/// `image/jpeg`. So the class looks at both, and at the *declared* mime too,
+/// because a queued row has none of its own yet. A sticker still wins over
+/// image: a store sticker is an `image/webp` but nobody wants it in the photo
+/// grid.
+pub const CLASS_SQL: &str = "CASE \
+     WHEN kind = 'sticker' THEN 'sticker' \
+     WHEN kind = 'photo' OR mime LIKE 'image/%' OR declared_mime LIKE 'image/%' THEN 'image' \
+     WHEN kind = 'voice' OR mime LIKE 'audio/%' OR declared_mime LIKE 'audio/%' THEN 'audio' \
+     WHEN mime LIKE 'video/%' OR declared_mime LIKE 'video/%' THEN 'video' \
+     ELSE 'file' END";
+
+/// The classes the ledger can report, in the order the page shows them.
+pub const CLASSES: [&str; 5] = ["image", "sticker", "audio", "video", "file"];
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRecord> {
     Ok(MediaRecord {
@@ -146,6 +200,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRecord> {
         ready_at: row.get::<_, Option<i64>>(15)?.map(|at| at as u64),
         last_used_at: row.get::<_, Option<i64>>(16)?.map(|at| at as u64),
         digest: row.get(17)?,
+        class: row.get(18)?,
     })
 }
 
@@ -367,6 +422,10 @@ impl Database {
             size,
             path,
         } = sent;
+        // The ledger's `kind` is what the attachment *is*; a send used to record
+        // `document` for a photo and a voice note alike, which made the ledger
+        // unable to tell one outbound picture from another.
+        let kind = kind_of(mime);
         let (id, thread_id, channel, file_name, mime, path) = (
             id.to_owned(),
             thread_id.map(str::to_owned),
@@ -383,9 +442,11 @@ impl Database {
                 "INSERT OR REPLACE INTO media
                    (id, direction, event_id, thread_id, channel, file_name, mime, declared_mime,
                     kind, size, bytes_done, status, path, error, created_at, ready_at, last_used_at)
-                 VALUES (?1, 'outbound', NULL, ?2, ?3, ?4, ?5, COALESCE(?5, ''), 'file',
+                 VALUES (?1, 'outbound', NULL, ?2, ?3, ?4, ?5, COALESCE(?5, ''), ?9,
                          ?6, ?6, 'sent', ?7, NULL, ?8, ?8, ?8)",
-                params![id, thread_id, channel, file_name, mime, size, path, at],
+                params![
+                    id, thread_id, channel, file_name, mime, size, path, at, kind
+                ],
             )?;
             Ok(())
         })
@@ -395,7 +456,7 @@ impl Database {
     pub async fn media_record(&self, id: &str) -> Result<Option<MediaRecord>> {
         let id = id.to_owned();
         self.read(move |conn| {
-            let sql = format!("SELECT {COLUMNS} FROM media WHERE id = ?1");
+            let sql = format!("SELECT {COLUMNS}, {CLASS_SQL} AS class FROM media WHERE id = ?1");
             Ok(conn.query_row(&sql, params![id], row).optional()?)
         })
         .await
@@ -424,22 +485,19 @@ impl Database {
         .await
     }
 
-    pub async fn list_media(
-        &self,
-        direction: Option<&str>,
-        limit: u32,
-    ) -> Result<Vec<MediaRecord>> {
-        let direction = direction.map(str::to_owned);
+    pub async fn list_media(&self, filter: &MediaFilter, limit: u32) -> Result<Vec<MediaRecord>> {
+        let MediaFilter { direction, class } = filter.clone();
         self.read(move |conn| {
             let sql = format!(
-                "SELECT {COLUMNS} FROM media
+                "SELECT {COLUMNS}, {CLASS_SQL} AS class FROM media
                   WHERE (?1 IS NULL OR direction = ?1)
+                    AND (?2 IS NULL OR {CLASS_SQL} = ?2)
                   ORDER BY created_at DESC, id DESC
-                  LIMIT ?2"
+                  LIMIT ?3"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
-                .query_map(params![direction, limit as i64], row)?
+                .query_map(params![direction, class, limit as i64], row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })
@@ -451,7 +509,7 @@ impl Database {
     ///
     /// Rows still in flight are left alone: they have no bytes yet by design.
     pub async fn forget_missing_media(&self) -> Result<Vec<String>> {
-        let rows = self.list_media(None, 10_000).await?;
+        let rows = self.list_media(&MediaFilter::default(), 10_000).await?;
         let mut gone = Vec::new();
 
         for record in rows {
@@ -487,10 +545,34 @@ impl Database {
                 |row| row.get(0),
             )?;
 
+            let sql = format!(
+                "SELECT {CLASS_SQL} AS class,
+                        COALESCE(SUM(CASE WHEN status IN ('ready', 'sent') THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN status IN ('ready', 'sent') THEN size ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN status IN ('pending', 'downloading') THEN 1 ELSE 0 END), 0)
+                   FROM media
+                  GROUP BY 1
+                  ORDER BY 3 DESC, 1"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let classes = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        ClassUsage {
+                            files: row.get::<_, i64>(1)? as u64,
+                            bytes: row.get::<_, i64>(2)? as u64,
+                            pending: row.get::<_, i64>(3)? as u64,
+                        },
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
             Ok(MediaUsage {
                 files: files as u64,
                 bytes: bytes as u64,
                 pending: pending as u64,
+                classes,
             })
         })
         .await
@@ -526,7 +608,7 @@ impl Database {
     pub async fn stale_media(&self, cutoff: u64) -> Result<Vec<MediaRecord>> {
         self.read(move |conn| {
             let sql = format!(
-                "SELECT {COLUMNS} FROM media
+                "SELECT {COLUMNS}, {CLASS_SQL} AS class FROM media
                   WHERE status IN ('ready', 'failed')
                     AND COALESCE(last_used_at, ready_at, created_at) < ?1"
             );
@@ -537,5 +619,260 @@ impl Database {
             Ok(rows)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Six rows, one per way an attachment can be labelled: a store sticker
+    /// whose bytes are a plain image, a picture the channel filed as a
+    /// document, a voice note, a video filed as a document, an archive, and an
+    /// outbound audio send (which the ledger used to record as `document`).
+    async fn seeded() -> Database {
+        let db = Database::in_memory().await.expect("in-memory db");
+        let inbound = |id: &'static str, mime: Option<&'static str>, kind: &'static str| NewMedia {
+            id,
+            event_id: None,
+            thread_id: None,
+            channel: "telegram",
+            file_name: None,
+            mime,
+            kind,
+        };
+
+        db.insert_media_pending(inbound("s-1", Some("image/webp"), "sticker"))
+            .await
+            .expect("insert sticker");
+        db.mark_media_ready("s-1", 12, "/tmp/s-1", None, None)
+            .await
+            .expect("sticker ready");
+
+        db.insert_media_pending(inbound("p-1", None, "document"))
+            .await
+            .expect("insert picture");
+        db.set_media_mime("p-1", "", Some("image/jpeg"))
+            .await
+            .expect("sniffed picture");
+        db.mark_media_ready("p-1", 20, "/tmp/p-1", None, None)
+            .await
+            .expect("picture ready");
+
+        db.insert_media_pending(inbound("v-1", Some("audio/silk"), "voice"))
+            .await
+            .expect("insert voice");
+        db.mark_media_ready("v-1", 7, "/tmp/v-1", None, None)
+            .await
+            .expect("voice ready");
+
+        db.insert_media_pending(inbound("m-1", Some("video/mp4"), "document"))
+            .await
+            .expect("insert video");
+        db.mark_media_ready("m-1", 5, "/tmp/m-1", None, None)
+            .await
+            .expect("video ready");
+
+        db.insert_media_pending(inbound("d-1", Some("application/zip"), "document"))
+            .await
+            .expect("insert archive");
+        db.mark_media_ready("d-1", 3, "/tmp/d-1", None, None)
+            .await
+            .expect("archive ready");
+
+        db.record_media_sent(SentMedia {
+            id: "o-1",
+            thread_id: None,
+            channel: "qq",
+            file_name: "song.mp3",
+            mime: Some("audio/mpeg"),
+            size: 30,
+            path: "/tmp/o-1",
+        })
+        .await
+        .expect("record the send");
+
+        db
+    }
+
+    fn class_of(rows: &[MediaRecord], id: &str) -> String {
+        rows.iter()
+            .find(|row| row.id == id)
+            .map(|row| row.class.clone())
+            .unwrap_or_else(|| {
+                panic!(
+                    "no row `{id}` in {:?}",
+                    rows.iter().map(|r| &r.id).collect::<Vec<_>>()
+                )
+            })
+    }
+
+    #[tokio::test]
+    async fn a_row_browses_under_the_class_its_bytes_belong_to() {
+        let db = seeded().await;
+        let rows = db
+            .list_media(&MediaFilter::default(), 50)
+            .await
+            .expect("list the ledger");
+
+        assert_eq!(
+            class_of(&rows, "s-1"),
+            "sticker",
+            "a store sticker stays out of the photo grid"
+        );
+        assert_eq!(
+            class_of(&rows, "p-1"),
+            "image",
+            "a picture filed as a document is still an image"
+        );
+        assert_eq!(class_of(&rows, "v-1"), "audio");
+        assert_eq!(
+            class_of(&rows, "m-1"),
+            "video",
+            "a video filed as a document is still a video"
+        );
+        assert_eq!(class_of(&rows, "d-1"), "file");
+        assert_eq!(
+            class_of(&rows, "o-1"),
+            "audio",
+            "a sent song browses under audio"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_class_filter_returns_only_that_class_in_either_direction() {
+        let db = seeded().await;
+        let audio = MediaFilter {
+            direction: None,
+            class: Some("audio".to_string()),
+        };
+        let rows = db.list_media(&audio, 50).await.expect("list by class");
+        let mut ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["o-1", "v-1"]);
+
+        let inbound_audio = MediaFilter {
+            direction: Some(DIRECTION_INBOUND.to_string()),
+            class: Some("audio".to_string()),
+        };
+        let rows = db
+            .list_media(&inbound_audio, 50)
+            .await
+            .expect("list inbound audio");
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["v-1"],
+            "the direction and the class both narrow the list"
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_splits_the_ledger_by_class() {
+        let db = seeded().await;
+        let usage = db.media_usage().await.expect("usage");
+
+        let mut classes: Vec<(String, ClassUsage)> = usage.classes.clone();
+        classes.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            classes,
+            vec![
+                (
+                    "audio".to_string(),
+                    ClassUsage {
+                        files: 2,
+                        bytes: 37,
+                        pending: 0
+                    }
+                ),
+                (
+                    "file".to_string(),
+                    ClassUsage {
+                        files: 1,
+                        bytes: 3,
+                        pending: 0
+                    }
+                ),
+                (
+                    "image".to_string(),
+                    ClassUsage {
+                        files: 1,
+                        bytes: 20,
+                        pending: 0
+                    }
+                ),
+                (
+                    "sticker".to_string(),
+                    ClassUsage {
+                        files: 1,
+                        bytes: 12,
+                        pending: 0
+                    }
+                ),
+                (
+                    "video".to_string(),
+                    ClassUsage {
+                        files: 1,
+                        bytes: 5,
+                        pending: 0
+                    }
+                ),
+            ]
+        );
+        assert_eq!(usage.files, 6);
+        assert_eq!(usage.bytes, 77);
+        assert_eq!(usage.pending, 0);
+    }
+
+    #[tokio::test]
+    async fn a_row_still_arriving_counts_as_pending_in_its_class() {
+        let db = Database::in_memory().await.expect("in-memory db");
+        db.insert_media_pending(NewMedia {
+            id: "q-1",
+            event_id: None,
+            thread_id: None,
+            channel: "telegram",
+            file_name: None,
+            mime: Some("image/png"),
+            kind: "photo",
+        })
+        .await
+        .expect("insert");
+
+        let usage = db.media_usage().await.expect("usage");
+        assert_eq!(
+            usage.classes,
+            vec![(
+                "image".to_string(),
+                ClassUsage {
+                    files: 0,
+                    bytes: 0,
+                    pending: 1
+                }
+            )],
+            "a queued picture shows up under the class before its bytes land"
+        );
+        assert_eq!(usage.pending, 1);
+    }
+
+    #[tokio::test]
+    async fn an_outbound_send_records_the_kind_its_mime_implies() {
+        assert_eq!(kind_of(Some("audio/mpeg")), "voice");
+        assert_eq!(kind_of(Some("image/png")), "photo");
+        assert_eq!(kind_of(Some("video/mp4")), "video");
+        assert_eq!(kind_of(Some("application/pdf")), "document");
+        assert_eq!(kind_of(None), "document");
+
+        let db = seeded().await;
+        let record = db
+            .media_record("o-1")
+            .await
+            .expect("read the send")
+            .expect("the send is in the ledger");
+        assert_eq!(
+            record.kind, "voice",
+            "a sent song is no longer recorded as a document"
+        );
+        assert_eq!(record.class, "audio");
     }
 }

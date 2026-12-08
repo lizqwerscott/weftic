@@ -18,7 +18,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::database::media::{
-    DIRECTION_INBOUND, DIRECTION_OUTBOUND, MediaRecord, human_bytes, is_available,
+    CLASSES, DIRECTION_INBOUND, DIRECTION_OUTBOUND, MediaFilter, MediaRecord, human_bytes,
+    is_available,
 };
 use crate::event::Timestamp;
 use crate::media::MEDIA_TTL;
@@ -32,6 +33,7 @@ const MAX_LIMIT: u32 = 500;
 #[derive(Deserialize)]
 pub struct ListQuery {
     direction: Option<String>,
+    class: Option<String>,
     limit: Option<u32>,
 }
 
@@ -57,9 +59,24 @@ pub async fn list(
     };
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
 
+    let class = match query.class.as_deref() {
+        None | Some("") => None,
+        Some(other) if CLASSES.contains(&other) => Some(other),
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "class must be one of {}, got `{other}`",
+                CLASSES.join(", ")
+            )));
+        }
+    };
+    let filter = MediaFilter {
+        direction: direction.map(str::to_owned),
+        class: class.map(str::to_owned),
+    };
+
     let records = state
         .db
-        .list_media(direction, limit)
+        .list_media(&filter, limit)
         .await
         .map_err(ApiError::internal)?;
     let usage = state.db.media_usage().await.map_err(ApiError::internal)?;
@@ -70,6 +87,17 @@ pub async fn list(
             "bytes": usage.bytes,
             "human": human_bytes(usage.bytes),
             "pending": usage.pending,
+            "classes": usage
+                .classes
+                .iter()
+                .map(|(class, usage)| json!({
+                    "class": class,
+                    "files": usage.files,
+                    "bytes": usage.bytes,
+                    "human": human_bytes(usage.bytes),
+                    "pending": usage.pending,
+                }))
+                .collect::<Vec<_>>(),
         },
         "media": records.iter().map(record_json).collect::<Vec<_>>(),
     })))
@@ -191,6 +219,7 @@ fn record_json(record: &MediaRecord) -> Value {
         "mime": record.mime,
         "declared_mime": record.declared_mime,
         "kind": record.kind,
+        "class": record.class,
         "size": record.size,
         "size_human": human_bytes(record.size),
         "bytes_done": record.bytes_done,

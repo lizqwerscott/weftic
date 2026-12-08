@@ -6,7 +6,7 @@ use serde_json::json;
 
 use crate::database::Database;
 use crate::database::media::{
-    DIRECTION_INBOUND, MediaRecord, MediaUsage, human_bytes, is_available,
+    DIRECTION_INBOUND, MediaFilter, MediaRecord, MediaUsage, human_bytes, is_available,
 };
 use crate::permissions::ToolGroup;
 use crate::tools::scope_access::ScopeAccess;
@@ -112,7 +112,11 @@ async fn list(
     };
     let limit = limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
 
-    let records = db.list_media(direction, limit).await?;
+    let filter = MediaFilter {
+        direction: direction.map(str::to_owned),
+        class: None,
+    };
+    let records = db.list_media(&filter, limit).await?;
     let access = ScopeAccess::new(db, scope);
     let mut visible = Vec::with_capacity(records.len());
     for record in records {

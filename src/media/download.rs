@@ -19,7 +19,7 @@ use super::{
 use crate::database::Database;
 use crate::database::events::StoredEvent;
 use crate::database::media::{
-    DIRECTION_INBOUND, MediaRecord, NewMedia, STATUS_DOWNLOADING, STATUS_PENDING,
+    DIRECTION_INBOUND, MediaFilter, MediaRecord, NewMedia, STATUS_DOWNLOADING, STATUS_PENDING,
 };
 use crate::event::{EventOrigin, MediaHandle, Part};
 
@@ -386,7 +386,11 @@ fn link_over(source: &Path, destination: &Path) -> std::io::Result<()> {
 /// it anyway.
 pub async fn backfill_digests(db: &Database) -> Result<usize> {
     let mut filled = 0;
-    let mut records = db.list_media(Some(DIRECTION_INBOUND), 10_000).await?;
+    let filter = MediaFilter {
+        direction: Some(DIRECTION_INBOUND.to_string()),
+        class: None,
+    };
+    let mut records = db.list_media(&filter, 10_000).await?;
     // Oldest first, so the earliest copy of a picture keeps the bytes and later
     // duplicates become links to it.
     records.sort_by_key(|record| record.created_at);
@@ -425,7 +429,7 @@ pub async fn backfill_digests(db: &Database) -> Result<usize> {
 /// when they are committed.
 pub async fn backfill_mimes(db: &Database) -> Result<usize> {
     let mut relabelled = 0;
-    let records = db.list_media(None, 10_000).await?;
+    let records = db.list_media(&MediaFilter::default(), 10_000).await?;
 
     for record in records {
         if record.declared_mime.is_some() || !is_available(&record.status) {
