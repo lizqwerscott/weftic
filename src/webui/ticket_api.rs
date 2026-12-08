@@ -21,7 +21,7 @@ use crate::database::{
     ticket_console::{
         TicketAssignmentRow, TicketConversationRow, TicketInputRow, TicketLinkRow, TicketListRow,
         TicketReportRow, TicketRouterScopeRow, TicketThreadListRow, TicketThreadRow,
-        TicketTriggerRow, TicketWorkerRow,
+        TicketTriggerRow, TicketWorkerRow, TriggerPage, TriggerQuery,
     },
 };
 use crate::event::EventOrigin;
@@ -38,6 +38,9 @@ const DETAIL_TICKETS: usize = 100;
 const DETAIL_REPORTS: usize = 50;
 const DETAIL_INPUTS: usize = 50;
 const DETAIL_DECISIONS: usize = 200;
+/// One page of a Conversation's Triggers; the console walks back from there.
+const DETAIL_TRIGGERS: usize = 60;
+const DETAIL_TRIGGERS_MAX: usize = 200;
 const ROUTER_DECISIONS: usize = 30;
 const BURST_WINDOWS: usize = 50;
 
@@ -53,6 +56,34 @@ pub struct ThreadParams {
     scope: Option<String>,
     kind: Option<String>,
     limit: Option<usize>,
+}
+
+/// Window over one Conversation's Triggers.
+///
+/// `before` is the scroll-up cursor, a Trigger id: the query resolves it to the
+/// `(at, id)` row value so a page boundary inside one millisecond still moves.
+#[derive(Debug, Deserialize)]
+pub struct ConversationParams {
+    limit: Option<usize>,
+    since: Option<i64>,
+    until: Option<i64>,
+    before: Option<String>,
+    thread: Option<String>,
+}
+
+impl ConversationParams {
+    fn trigger_query(&self) -> TriggerQuery {
+        TriggerQuery {
+            since: self.since,
+            until: self.until,
+            thread: self.thread.clone(),
+            before: self.before.clone(),
+            limit: self
+                .limit
+                .unwrap_or(DETAIL_TRIGGERS)
+                .clamp(1, DETAIL_TRIGGERS_MAX),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -180,10 +211,12 @@ pub async fn flow(State(state): State<AppState>) -> Result<Json<Value>, ApiError
 pub async fn conversation_detail(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(params): Query<ConversationParams>,
 ) -> Result<Json<Value>, ApiError> {
     let db = &state.db;
-    let Some((conversation, threads, triggers, links)) = db
-        .ticket_conversation(&id)
+    let query = params.trigger_query();
+    let Some((conversation, threads, page, links)) = db
+        .ticket_conversation(&id, &query)
         .await
         .map_err(ApiError::internal)?
     else {
@@ -201,7 +234,11 @@ pub async fn conversation_detail(
         .last_route_decisions(&conversation.scope, DETAIL_DECISIONS)
         .await
         .map_err(ApiError::internal)?;
-    let trigger_ids: BTreeSet<&str> = triggers.iter().map(|trigger| trigger.id.as_str()).collect();
+    let trigger_ids: BTreeSet<&str> = page
+        .rows
+        .iter()
+        .map(|trigger| trigger.id.as_str())
+        .collect();
     let report_ids: BTreeSet<&str> = reports.iter().map(|report| report.id.as_str()).collect();
     let decisions = decisions
         .iter()
@@ -229,16 +266,23 @@ pub async fn conversation_detail(
             created_at: conversation.created_at,
             meta: conversation.meta.to_string(),
             thread_count: threads.len() as i64,
-            trigger_count: triggers.len() as i64,
+            trigger_count: page.tally.total,
             ticket_count: tickets.len() as i64,
             open_ticket_count: tickets.iter().filter(|ticket| ticket.ended_at.is_none()).count() as i64,
-            pending_count: triggers.iter().filter(|trigger| trigger.pending).count() as i64,
-            last_at: triggers.iter().map(|trigger| trigger.at).max(),
-            last_text: triggers.last().and_then(|trigger| trigger.text.clone()),
+            pending_count: page.tally.pending,
+            last_at: page.tally.last_at,
+            last_text: page.tally.last_text.clone(),
         }),
         "threads": threads.iter().map(thread_view).collect::<Vec<_>>(),
-        "triggers": triggers.iter().map(trigger_view).collect::<Vec<_>>(),
-        "links": links.iter().map(link_view).collect::<Vec<_>>(),
+        "triggers": page.rows.iter().map(trigger_view).collect::<Vec<_>>(),
+        "trigger_page": trigger_page_view(&page),
+        // The page is a window, so its links are too: a conversation-wide list
+        // would grow with every scroll-up and duplicate what the client holds.
+        "links": links
+            .iter()
+            .filter(|link| trigger_ids.contains(link.trigger_id.as_str()))
+            .map(link_view)
+            .collect::<Vec<_>>(),
         "tickets": tickets.iter().map(ticket_list_view).collect::<Vec<_>>(),
         "reports": reports.iter().map(report_view).collect::<Vec<_>>(),
         "decisions": decisions,
@@ -590,6 +634,14 @@ fn link_view(row: &TicketLinkRow) -> Value {
         "ticket_id": row.ticket_id,
         "title": row.title,
         "state": row.state,
+    })
+}
+
+fn trigger_page_view(page: &TriggerPage) -> Value {
+    json!({
+        "total": page.tally.total,
+        "pending": page.tally.pending,
+        "has_more": page.has_more,
     })
 }
 

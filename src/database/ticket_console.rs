@@ -6,7 +6,7 @@
 //! available for diagnostics.
 
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::database::Database;
 use crate::database::ticket_threads::load_conversation;
@@ -89,6 +89,50 @@ pub struct TicketLinkRow {
     pub ticket_id: String,
     pub title: String,
     pub state: String,
+}
+
+/// Which slice of a Conversation's Triggers to read.
+///
+/// A busy group chat can hold tens of thousands of Triggers, so the console
+/// never reads a whole conversation: it reads the newest page and walks
+/// backwards with `before`.
+#[derive(Debug, Clone, Default)]
+pub struct TriggerQuery {
+    /// Inclusive lower bound on `at` (epoch milliseconds).
+    pub since: Option<i64>,
+    /// Inclusive upper bound on `at` (epoch milliseconds).
+    pub until: Option<i64>,
+    pub thread: Option<String>,
+    /// Exclusive cursor: an id; only Triggers strictly older than it.
+    pub before: Option<String>,
+    pub limit: usize,
+}
+
+impl TriggerQuery {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            ..Self::default()
+        }
+    }
+}
+
+/// What a Conversation holds overall, independent of the page that was read.
+#[derive(Debug, Clone, Default)]
+pub struct TriggerTally {
+    pub total: i64,
+    pub pending: i64,
+    pub last_at: Option<i64>,
+    pub last_text: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TriggerPage {
+    /// Oldest first, so callers can render them in arrival order.
+    pub rows: Vec<TicketTriggerRow>,
+    pub tally: TriggerTally,
+    /// True when Triggers older than `rows[0]` still exist.
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -356,23 +400,25 @@ impl Database {
     pub async fn ticket_conversation(
         &self,
         id: &str,
+        query: &TriggerQuery,
     ) -> Result<
         Option<(
             Conversation,
             Vec<TicketThreadRow>,
-            Vec<TicketTriggerRow>,
+            TriggerPage,
             Vec<TicketLinkRow>,
         )>,
     > {
         let id = id.to_string();
+        let query = query.clone();
         self.read(move |conn| {
             let Some(conversation) = load_conversation(conn, &id)? else {
                 return Ok(None);
             };
             let threads = conversation_threads(conn, &id)?;
-            let triggers = conversation_triggers(conn, &id)?;
+            let page = conversation_triggers(conn, &id, &query)?;
             let links = conversation_ticket_links(conn, &id)?;
-            Ok(Some((conversation, threads, triggers, links)))
+            Ok(Some((conversation, threads, page, links)))
         })
         .await
     }
@@ -716,36 +762,114 @@ fn conversation_threads(conn: &Connection, conversation_id: &str) -> Result<Vec<
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+fn trigger_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TicketTriggerRow> {
+    Ok(TicketTriggerRow {
+        id: row.get(0)?,
+        conversation_id: row.get(1)?,
+        scope: row.get(2)?,
+        thread_id: row.get(3)?,
+        source: row.get(4)?,
+        kind: row.get(5)?,
+        actor_id: row.get(6)?,
+        human: row.get(7)?,
+        addressed: row.get(8)?,
+        reply_to: row.get(9)?,
+        quote_of: row.get(10)?,
+        at: row.get(11)?,
+        text: row.get(12)?,
+        pending: row.get(13)?,
+    })
+}
+
+/// Triggers in the conversation, oldest first, newest page included.
+///
+/// `query.limit` counts the page; `?5` is the cursor Trigger, compared as the
+/// row value `(at, id)` so Triggers sharing a timestamp cannot be skipped or
+/// repeated when a page boundary falls inside them.
 fn conversation_triggers(
     conn: &Connection,
     conversation_id: &str,
-) -> Result<Vec<TicketTriggerRow>> {
+    query: &TriggerQuery,
+) -> Result<TriggerPage> {
+    let limit = i64::try_from(query.limit.max(1)).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare(
         "SELECT tr.id, tr.conversation_id, tr.scope, tr.thread_id, tr.source, tr.kind,
                 tr.actor_id, tr.human, tr.addressed, tr.reply_to, tr.quote_of, tr.at, tr.text,
                 EXISTS (SELECT 1 FROM router_pending rp
                          WHERE rp.scope = tr.scope AND rp.kind = 'event' AND rp.item_id = tr.id)
-           FROM triggers tr WHERE tr.conversation_id = ?1 ORDER BY tr.at, tr.id",
+           FROM triggers tr
+          WHERE tr.conversation_id = ?1
+            AND (?2 IS NULL OR tr.at >= ?2)
+            AND (?3 IS NULL OR tr.at <= ?3)
+            AND (?4 IS NULL OR tr.thread_id = ?4)
+            AND (?5 IS NULL OR (tr.at, tr.id) <
+                 (SELECT c.at, c.id FROM triggers c WHERE c.id = ?5))
+          ORDER BY tr.at DESC, tr.id DESC
+          LIMIT ?6",
     )?;
-    let rows = stmt.query_map([conversation_id], |row| {
-        Ok(TicketTriggerRow {
-            id: row.get(0)?,
-            conversation_id: row.get(1)?,
-            scope: row.get(2)?,
-            thread_id: row.get(3)?,
-            source: row.get(4)?,
-            kind: row.get(5)?,
-            actor_id: row.get(6)?,
-            human: row.get(7)?,
-            addressed: row.get(8)?,
-            reply_to: row.get(9)?,
-            quote_of: row.get(10)?,
-            at: row.get(11)?,
-            text: row.get(12)?,
-            pending: row.get(13)?,
-        })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let mut rows = stmt
+        .query_map(
+            params![
+                conversation_id,
+                query.since,
+                query.until,
+                query.thread,
+                query.before,
+                limit + 1
+            ],
+            trigger_row,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // The extra row is only there to answer "is there more"; drop it before
+    // handing the page back, then flip into arrival order.
+    let has_more = rows.len() as i64 > limit;
+    if has_more {
+        rows.pop();
+    }
+    rows.reverse();
+    Ok(TriggerPage {
+        rows,
+        tally: trigger_tally(conn, conversation_id)?,
+        has_more,
+    })
+}
+
+/// Conversation-wide counts and the newest Trigger, whatever page was read.
+fn trigger_tally(conn: &Connection, conversation_id: &str) -> Result<TriggerTally> {
+    let (total, pending, last_at) = conn.query_row(
+        "SELECT COUNT(*),
+                COALESCE(SUM(EXISTS (SELECT 1 FROM router_pending rp
+                                      WHERE rp.scope = tr.scope AND rp.kind = 'event'
+                                        AND rp.item_id = tr.id)), 0),
+                MAX(tr.at)
+           FROM triggers tr WHERE tr.conversation_id = ?1",
+        [conversation_id],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        },
+    )?;
+    let last_text = match last_at {
+        Some(at) => conn
+            .query_row(
+                "SELECT text FROM triggers WHERE conversation_id = ?1 AND at = ?2
+                  ORDER BY id DESC LIMIT 1",
+                params![conversation_id, at],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten(),
+        None => None,
+    };
+    Ok(TriggerTally {
+        total,
+        pending,
+        last_at,
+        last_text,
+    })
 }
 
 fn conversation_ticket_links(
@@ -818,5 +942,145 @@ mod tests {
         assert_eq!(rows[0].trigger_count, 1);
         assert_eq!(rows[0].pending_count, 1);
         assert_eq!(rows[0].last_text.as_deref(), Some("hello"));
+    }
+
+    fn trigger_ids(page: &TriggerPage) -> Vec<&str> {
+        page.rows.iter().map(|row| row.id.as_str()).collect()
+    }
+
+    async fn seed_four_triggers(db: &Database) {
+        db.write(|conn| {
+            conn.execute(
+                "INSERT INTO conversations
+                   (id, source, account, external_id, kind, scope, created_at)
+                 VALUES ('c1', 'telegram', 'bot', 'dev', 'group', 'chat:dev', 10)",
+                [],
+            )?;
+            for (id, root) in [("th1", "tr1"), ("th2", "tr4")] {
+                conn.execute(
+                    "INSERT INTO threads
+                       (id, conversation_id, source, kind, root_trigger_id, created_at, last_at)
+                     VALUES (?1, 'c1', 'telegram', 'reply_chain', ?2, 10, 10)",
+                    params![id, root],
+                )?;
+            }
+            for (id, at, thread) in [
+                ("tr1", 10, "th1"),
+                ("tr2", 20, "th1"),
+                ("tr3", 30, "th1"),
+                ("tr4", 40, "th2"),
+            ] {
+                conn.execute(
+                    "INSERT INTO triggers
+                       (id, conversation_id, scope, thread_id, source, kind, human, at, text)
+                     VALUES (?1, 'c1', 'chat:dev', ?3, 'telegram', 'work', 1, ?2, ?1)",
+                    params![id, at, thread],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed");
+    }
+
+    #[tokio::test]
+    async fn a_trigger_page_is_the_newest_window_and_tallies_the_whole_conversation() {
+        let db = Database::in_memory().await.expect("in-memory db");
+        seed_four_triggers(&db).await;
+
+        let (_, _, page, _) = db
+            .ticket_conversation("c1", &TriggerQuery::new(2))
+            .await
+            .expect("query")
+            .expect("conversation");
+        assert_eq!(trigger_ids(&page), vec!["tr3", "tr4"]);
+        assert!(page.has_more);
+        // The tally is about the conversation, not the page.
+        assert_eq!(page.tally.total, 4);
+        assert_eq!(page.tally.last_at, Some(40));
+        assert_eq!(page.tally.last_text.as_deref(), Some("tr4"));
+
+        let (_, _, windowed, _) = db
+            .ticket_conversation(
+                "c1",
+                &TriggerQuery {
+                    since: Some(25),
+                    ..TriggerQuery::new(10)
+                },
+            )
+            .await
+            .expect("query")
+            .expect("conversation");
+        assert_eq!(trigger_ids(&windowed), vec!["tr3", "tr4"]);
+        assert!(!windowed.has_more);
+        assert_eq!(windowed.tally.total, 4);
+
+        let (_, _, threaded, _) = db
+            .ticket_conversation(
+                "c1",
+                &TriggerQuery {
+                    thread: Some("th2".to_string()),
+                    ..TriggerQuery::new(10)
+                },
+            )
+            .await
+            .expect("query")
+            .expect("conversation");
+        assert_eq!(trigger_ids(&threaded), vec!["tr4"]);
+    }
+
+    #[tokio::test]
+    async fn a_trigger_page_walks_back_from_its_cursor_id() {
+        let db = Database::in_memory().await.expect("in-memory db");
+        seed_four_triggers(&db).await;
+        // Same millisecond as tr3: the id has to break the tie, or a page
+        // boundary inside one timestamp drops or repeats a Trigger.
+        db.write(|conn| {
+            conn.execute(
+                "INSERT INTO triggers
+                   (id, conversation_id, scope, thread_id, source, kind, human, at, text)
+                 VALUES ('tr2b', 'c1', 'chat:dev', 'th1', 'telegram', 'work', 1, 20, 'tie')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed");
+
+        let (_, _, newest, _) = db
+            .ticket_conversation("c1", &TriggerQuery::new(2))
+            .await
+            .expect("query")
+            .expect("conversation");
+        assert_eq!(trigger_ids(&newest), vec!["tr3", "tr4"]);
+
+        let (_, _, older, _) = db
+            .ticket_conversation(
+                "c1",
+                &TriggerQuery {
+                    before: Some("tr3".to_string()),
+                    ..TriggerQuery::new(2)
+                },
+            )
+            .await
+            .expect("query")
+            .expect("conversation");
+        assert_eq!(trigger_ids(&older), vec!["tr2", "tr2b"]);
+        assert!(older.has_more);
+
+        // The client walks back from the oldest row it now holds, i.e. tr2.
+        let (_, _, oldest, _) = db
+            .ticket_conversation(
+                "c1",
+                &TriggerQuery {
+                    before: Some("tr2".to_string()),
+                    ..TriggerQuery::new(2)
+                },
+            )
+            .await
+            .expect("query")
+            .expect("conversation");
+        assert_eq!(trigger_ids(&oldest), vec!["tr1"]);
+        assert!(!oldest.has_more);
     }
 }
