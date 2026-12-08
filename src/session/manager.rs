@@ -113,8 +113,8 @@ pub struct SessionManager {
     downloads: Option<Arc<crate::media::download::MediaDownloads>>,
     /// Names that count as an address when they open a group message.
     bot_names: Vec<String>,
-    /// When set, short runs of messages from one sender are grouped before
-    /// routing. `None` keeps the old one-event-at-a-time path.
+    /// When set, short runs of messages in one conversation/topic are grouped
+    /// before routing. `None` keeps the old one-event-at-a-time path.
     burst: Option<BurstSettings>,
 }
 
@@ -171,8 +171,8 @@ impl SessionManager {
         self
     }
 
-    /// Group short runs of messages from one sender before ingest. The service
-    /// that seals and flushes them is started separately by main.
+    /// Group short runs of messages in one conversation/topic before ingest.
+    /// The service that seals and flushes them is started separately by main.
     pub fn with_burst(mut self, settings: BurstSettings) -> Self {
         self.burst = Some(settings);
         self

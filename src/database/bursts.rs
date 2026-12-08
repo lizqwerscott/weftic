@@ -1,13 +1,15 @@
 //! Transport-level burst grouping before the Ticket runtime sees an event.
 //!
-//! A burst is a short, ordered run of messages from the same sender in the same
-//! conversation/topic. It is deliberately a transport concern: it does not know
-//! about Threads, Tickets or query/work semantics. Sealing a burst produces one
-//! batch that ingest routes exactly once.
+//! A burst is a short, ordered run of messages in one conversation/topic. It is
+//! deliberately a transport concern: it does not know about Threads, Tickets or
+//! query/work semantics. Sealing a burst produces one batch that ingest routes
+//! exactly once. Senders are recorded, not used as a key: a switch of speaker
+//! only shortens the settle window.
 
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
+use crate::channel::ChannelChatType;
 use crate::database::Database;
 use crate::event::{Event, EventId, EventOrigin, Part, PlatformEvent, PlatformKind};
 
@@ -16,6 +18,9 @@ use crate::event::{Event, EventId, EventOrigin, Part, PlatformEvent, PlatformKin
 pub struct BurstSettings {
     pub text_settle_ms: i64,
     pub media_settle_ms: i64,
+    pub addressed_settle_ms: i64,
+    pub sender_switch_settle_ms: i64,
+    pub dm_settle_ms: i64,
     pub text_hard_cap_ms: i64,
     pub media_hard_cap_ms: i64,
     pub max_events: usize,
@@ -26,6 +31,9 @@ impl Default for BurstSettings {
         Self {
             text_settle_ms: 8_000,
             media_settle_ms: 15_000,
+            addressed_settle_ms: 3_500,
+            sender_switch_settle_ms: 1_000,
+            dm_settle_ms: 6_000,
             text_hard_cap_ms: 30_000,
             media_hard_cap_ms: 60_000,
             max_events: 50,
@@ -67,6 +75,41 @@ pub enum BurstAppend {
     NotBurstable,
 }
 
+/// Older databases key bursts by sender as well. Rebuild the open-burst
+/// unique index so one window covers a whole conversation/topic: keep the
+/// newest open window per key and seal the rest, so the new index can be
+/// created without losing buffered events.
+fn migrate_burst_open_index(conn: &rusqlite::Connection) -> Result<()> {
+    let old_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'bursts_open'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(sql) = old_sql else {
+        return Ok(());
+    };
+    if !sql.contains("sender") {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "DROP INDEX bursts_open;
+         UPDATE bursts
+            SET sealed_at = first_at, settle_at = MIN(settle_at, first_at)
+          WHERE sealed_at IS NULL AND flushed_at IS NULL
+            AND rowid NOT IN (
+                SELECT MAX(rowid) FROM bursts
+                 WHERE sealed_at IS NULL AND flushed_at IS NULL
+                 GROUP BY conversation_id, platform_thread
+            );
+         CREATE UNIQUE INDEX bursts_open
+             ON bursts(conversation_id, platform_thread)
+             WHERE sealed_at IS NULL AND flushed_at IS NULL;",
+    )?;
+    Ok(())
+}
+
 impl Database {
     pub(crate) async fn init_burst_schema(&self) -> Result<()> {
         self.write(|conn| {
@@ -88,7 +131,7 @@ impl Database {
                      last_error        TEXT
                  );
                  CREATE UNIQUE INDEX IF NOT EXISTS bursts_open
-                     ON bursts(conversation_id, sender, platform_thread)
+                     ON bursts(conversation_id, platform_thread)
                      WHERE sealed_at IS NULL AND flushed_at IS NULL;
                  CREATE INDEX IF NOT EXISTS bursts_due
                      ON bursts(flushed_at, next_attempt_at, settle_at, hard_cap_at);
@@ -102,13 +145,14 @@ impl Database {
                  );
                  CREATE INDEX IF NOT EXISTS burst_events_event ON burst_events(event_id);",
             )?;
+            migrate_burst_open_index(conn)?;
             Ok(())
         })
         .await
     }
 
-    /// Add one event to the open burst for its sender and conversation, or
-    /// start a new burst. The event itself is already durable in events.
+    /// Add one event to the open burst for its conversation/topic, or start a
+    /// new burst. The event itself is already durable in events.
     pub async fn append_to_burst(
         &self,
         event: &Event,
@@ -137,8 +181,11 @@ impl Database {
             .as_ref()
             .and_then(|thread| thread.topic.clone())
             .unwrap_or_default();
+        let is_dm = platform.target.chat_type() == ChannelChatType::Direct;
         let has_media = has_media(platform);
-        let settle_ms = if has_media {
+        let first_window = if is_dm {
+            settings.dm_settle_ms
+        } else if has_media {
             settings.media_settle_ms
         } else {
             settings.text_settle_ms
@@ -161,23 +208,25 @@ impl Database {
 
         self.write(move |conn| {
             let tx = conn.transaction()?;
-            let existing: Option<String> = tx
+            let existing: Option<(String, String, i64)> = tx
                 .query_row(
-                    "SELECT id
+                    "SELECT id, sender, settle_at
                        FROM bursts
-                      WHERE conversation_id = ?1 AND sender = ?2 AND platform_thread = ?3
+                      WHERE conversation_id = ?1 AND platform_thread = ?2
                         AND sealed_at IS NULL AND flushed_at IS NULL
                       ORDER BY first_at DESC LIMIT 1",
-                    params![
-                        conversation_id_for_write,
-                        sender_for_write,
-                        platform_thread_for_write
-                    ],
-                    |row| row.get(0),
+                    params![conversation_id_for_write, platform_thread_for_write],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
 
-            let mut burst_id = existing.unwrap_or_else(|| format!("burst:{event_id_i64}"));
+            let mut burst_id = existing
+                .as_ref()
+                .map(|(id, _, _)| id.clone())
+                .unwrap_or_else(|| format!("burst:{event_id_i64}"));
+            let mut switched = existing
+                .as_ref()
+                .is_some_and(|(_, last_sender, _)| last_sender != &sender_for_write);
 
             // The event may already be in this burst after a retry. Do not
             // extend a window or count it twice.
@@ -208,6 +257,7 @@ impl Database {
                     params![added_at, burst_id],
                 )?;
                 burst_id = format!("burst:{event_id_i64}");
+                switched = false;
             }
 
             let exists: Option<i64> = tx
@@ -230,7 +280,7 @@ impl Database {
                         sender_for_write,
                         platform_thread_for_write,
                         added_at,
-                        added_at + settle_ms,
+                        added_at + first_window,
                         added_at + hard_cap_ms,
                     ],
                 )?;
@@ -253,8 +303,12 @@ impl Database {
                 params![burst_id],
                 |row| row.get(0),
             )?;
-            let window = if media_now != 0 {
+            let window = if is_dm && media_now == 0 {
+                settings.dm_settle_ms
+            } else if media_now != 0 {
                 settings.media_settle_ms
+            } else if switched {
+                settings.sender_switch_settle_ms
             } else {
                 settings.text_settle_ms
             };
@@ -268,19 +322,56 @@ impl Database {
                 params![burst_id],
                 |row| row.get(0),
             )?;
+            // A window that is already due stops extending: a message that
+            // arrives in the tick gap still joins it, but it cannot push the
+            // deadline out again.
+            //
+            // Once a message in the window addresses the bot, the window may
+            // not outlive `addressed_settle_ms` counted from the first such
+            // message: a direct question should not wait out the ordinary
+            // text window. The cap only ever shortens an open burst; a later
+            // unaddressed message cannot push it back out. DMs are always
+            // addressed, so they are governed by `dm_settle_ms` instead.
+            let first_addressed: Option<i64> = tx.query_row(
+                "SELECT MIN(at) FROM burst_events WHERE burst_id = ?1 AND addressed = 1",
+                params![burst_id],
+                |row| row.get(0),
+            )?;
+            let current_settle: i64 = tx.query_row(
+                "SELECT settle_at FROM bursts WHERE id = ?1",
+                params![burst_id],
+                |row| row.get(0),
+            )?;
+            let settle = if current_settle <= added_at {
+                current_settle
+            } else {
+                let computed = added_at + window;
+                match first_addressed {
+                    // An addressed question only ever shortens the open
+                    // window. Everything else takes the newest message as
+                    // the new reference point: a switch resets the deadline
+                    // to now + sender_switch_settle_ms, so an active
+                    // back-and-forth keeps the window open instead of
+                    // cutting it one second after the first switch.
+                    Some(first) if !is_dm => computed
+                        .min(first + settings.addressed_settle_ms)
+                        .min(current_settle),
+                    _ => computed,
+                }
+            };
             tx.execute(
                 "UPDATE bursts
                     SET last_at = ?1,
-                        settle_at = MIN(?2, ?1 + ?3),
-                        hard_cap_at = MAX(hard_cap_at, ?4 + ?5)
-                  WHERE id = ?6",
+                        settle_at = MIN(?2, MAX(hard_cap_at, ?3)),
+                        hard_cap_at = MAX(hard_cap_at, ?3),
+                        sender = ?5
+                  WHERE id = ?4",
                 params![
                     added_at,
-                    added_at + window,
-                    window,
-                    first_at,
-                    hard_cap,
-                    burst_id
+                    settle,
+                    first_at + hard_cap,
+                    burst_id,
+                    sender_for_write
                 ],
             )?;
 
@@ -439,12 +530,22 @@ mod tests {
     }
 
     async fn append(db: &Database, event: &Event, id: u64, now: i64) -> String {
+        append_addressed(db, event, id, false, now).await
+    }
+
+    async fn append_addressed(
+        db: &Database,
+        event: &Event,
+        id: u64,
+        addressed: bool,
+        now: i64,
+    ) -> String {
         match db
             .append_to_burst(
                 event,
                 EventId(id),
                 "chat:-100",
-                false,
+                addressed,
                 &BurstSettings::default(),
                 now,
             )
@@ -471,13 +572,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_different_sender_gets_a_different_burst() {
+    async fn an_addressed_message_caps_its_own_window() {
         let db = Database::in_memory().await.unwrap();
-        let alice = event("one", "alice");
-        let bob = event("two", "bob");
-        let one = append(&db, &alice, 1, 1_000).await;
-        let two = append(&db, &bob, 2, 1_000).await;
-        assert_ne!(one, two);
+        let burst = append_addressed(&db, &event("hi", "alice"), 1, true, 1_000).await;
+        let loaded = db.load_burst(&burst).await.unwrap().unwrap();
+        assert_eq!(loaded.settle_at, 4_500);
+    }
+
+    #[tokio::test]
+    async fn later_messages_do_not_extend_an_addressed_burst() {
+        let db = Database::in_memory().await.unwrap();
+        let burst = append_addressed(&db, &event("hi", "alice"), 1, true, 1_000).await;
+        append(&db, &event("ps", "alice"), 2, 2_000).await;
+        let loaded = db.load_burst(&burst).await.unwrap().unwrap();
+        assert_eq!(loaded.settle_at, 4_500);
+    }
+
+    #[tokio::test]
+    async fn an_addressed_message_shortens_an_open_burst() {
+        let db = Database::in_memory().await.unwrap();
+        let burst = append(&db, &event("one", "alice"), 1, 1_000).await;
+        append_addressed(&db, &event("@bot", "alice"), 2, true, 5_000).await;
+        let loaded = db.load_burst(&burst).await.unwrap().unwrap();
+        assert_eq!(loaded.settle_at, 8_500);
+    }
+
+    #[tokio::test]
+    async fn a_different_sender_joins_the_same_burst_and_shortens_it() {
+        let db = Database::in_memory().await.unwrap();
+        let one = append(&db, &event("one", "alice"), 1, 1_000).await;
+        let two = append(&db, &event("two", "bob"), 2, 2_000).await;
+        assert_eq!(one, two);
+        let loaded = db.load_burst(&one).await.unwrap().unwrap();
+        assert_eq!(loaded.settle_at, 3_000);
+        // The next message from the first speaker is a switch again, so the
+        // window keeps tracking whoever spoke last.
+        let EventOrigin::Platform(last) = &event("x", "bob").origin else {
+            panic!()
+        };
+        assert_eq!(loaded.sender, burst_sender(last));
+        // A switch resets the deadline from the newest message; it can move
+        // it slightly later so an active back-and-forth is not cut off.
+        append(&db, &event("four", "alice"), 4, 2_500).await;
+        let loaded = db.load_burst(&one).await.unwrap().unwrap();
+        assert_eq!(loaded.settle_at, 3_500);
+    }
+
+    #[tokio::test]
+    async fn a_dm_window_uses_the_dm_settle_time() {
+        let db = Database::in_memory().await.unwrap();
+        let dm = Event::platform_text(
+            DeliveryTarget::direct(Channel::Telegram, "bot", "42"),
+            ActorRef::new("alice"),
+            "1".to_string(),
+            "hi",
+        );
+        let burst = append_addressed(&db, &dm, 1, true, 1_000).await;
+        let loaded = db.load_burst(&burst).await.unwrap().unwrap();
+        assert_eq!(loaded.settle_at, 7_000);
+    }
+
+    #[tokio::test]
+    async fn a_message_after_the_deadline_joins_but_does_not_extend() {
+        let db = Database::in_memory().await.unwrap();
+        let burst = append(&db, &event("one", "alice"), 1, 1_000).await;
+        append(&db, &event("late", "alice"), 2, 12_000).await;
+        let loaded = db.load_burst(&burst).await.unwrap().unwrap();
+        assert_eq!(loaded.settle_at, 9_000);
+        assert_eq!(loaded.last_at, 12_000);
     }
 
     #[tokio::test]
@@ -508,6 +670,55 @@ mod tests {
         assert_ne!(one, two);
         let old = db.load_burst(&one).await.unwrap().unwrap();
         assert!(old.sealed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn the_open_burst_index_is_rebuilt_without_the_sender() {
+        let db = Database::in_memory().await.unwrap();
+        db.write(|conn| {
+            conn.execute_batch(
+                "DROP INDEX bursts_open;
+                 CREATE UNIQUE INDEX bursts_open
+                     ON bursts(conversation_id, sender, platform_thread)
+                     WHERE sealed_at IS NULL AND flushed_at IS NULL;
+                 INSERT INTO bursts
+                     (id, conversation_id, scope, sender, platform_thread, first_at, last_at,
+                      settle_at, hard_cap_at)
+                 VALUES
+                     ('burst:old', 'conv:1', 'chat:1', 'alice', '', 1_000, 1_000, 9_000, 31_000),
+                     ('burst:new', 'conv:1', 'chat:1', 'bob', '', 2_000, 2_000, 10_000, 32_000);",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        db.init_burst_schema().await.unwrap();
+
+        let columns: Vec<String> = db
+            .read(|conn| {
+                let mut stmt = conn.prepare("SELECT name FROM pragma_index_info('bursts_open')")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            columns,
+            vec!["conversation_id".to_string(), "platform_thread".to_string()]
+        );
+
+        let open: i64 = db
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM bursts WHERE sealed_at IS NULL",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(open, 1, "the older open window must be sealed");
     }
 
     #[tokio::test]

@@ -30,7 +30,7 @@ pub struct TicketConfig {
     #[serde(default)]
     pub bot_names: Vec<String>,
     /// Transport-level burst grouping. On by default: a few seconds of
-    /// messages from one sender become one routed input.
+    /// messages in one conversation/topic become one routed input.
     #[serde(default)]
     pub burst: TicketBurstConfig,
     /// The Ticket runtime's own scheduler.
@@ -38,7 +38,8 @@ pub struct TicketConfig {
     pub cron: TicketCronConfig,
 }
 
-/// A short window of messages from one sender in one conversation/topic.
+/// A short window of messages in one conversation/topic. A change of speaker
+/// only shortens the wait; it never splits the window.
 ///
 /// Burst is a transport grouping, not a routing decision: it never looks at
 /// Threads or Tickets. It only decides when one input is complete.
@@ -52,7 +53,7 @@ pub struct TicketBurstConfig {
     #[serde(default = "default_burst_tick_ms")]
     pub tick_ms: u64,
     /// How many due bursts one tick may flush.
-    #[serde(default = "default_batch_limit")]
+    #[serde(default = "default_burst_batch_limit")]
     pub batch_limit: usize,
     /// Idle time after the last text message before a burst seals.
     #[serde(default = "default_burst_text_settle_ms")]
@@ -60,6 +61,21 @@ pub struct TicketBurstConfig {
     /// Idle time after the last message that contains media.
     #[serde(default = "default_burst_media_settle_ms")]
     pub media_settle_ms: u64,
+    /// Idle cap counted from the first message in the window that addresses
+    /// the bot (mention, reply, name prefix, quote). A direct question should
+    /// not wait out the ordinary text window.
+    #[serde(default = "default_burst_addressed_settle_ms")]
+    pub addressed_settle_ms: u64,
+    /// Idle time after a message from a different sender joins the window.
+    /// A burst groups one conversation/topic, not one sender; a new speaker
+    /// means the previous exchange is probably complete.
+    #[serde(default = "default_burst_sender_switch_settle_ms")]
+    pub sender_switch_settle_ms: u64,
+    /// Idle time for a direct-message window. DMs are always addressed, so the
+    /// addressed cap would otherwise cut every reply short; this lets a
+    /// one-on-one chat still accumulate a few lines.
+    #[serde(default = "default_burst_dm_settle_ms")]
+    pub dm_settle_ms: u64,
     /// Hard lifetime of a text-only burst, measured from its first event.
     #[serde(default = "default_burst_text_hard_cap_ms")]
     pub text_hard_cap_ms: u64,
@@ -111,6 +127,18 @@ fn default_burst_media_settle_ms() -> u64 {
     15_000
 }
 
+fn default_burst_addressed_settle_ms() -> u64 {
+    3_500
+}
+
+fn default_burst_sender_switch_settle_ms() -> u64 {
+    1_000
+}
+
+fn default_burst_dm_settle_ms() -> u64 {
+    6_000
+}
+
 fn default_burst_text_hard_cap_ms() -> u64 {
     30_000
 }
@@ -128,6 +156,10 @@ fn one_second() -> u64 {
 }
 
 fn default_batch_limit() -> usize {
+    50
+}
+
+fn default_burst_batch_limit() -> usize {
     20
 }
 
@@ -179,9 +211,12 @@ impl Default for TicketBurstConfig {
         Self {
             enabled: default_true(),
             tick_ms: default_burst_tick_ms(),
-            batch_limit: default_batch_limit(),
+            batch_limit: default_burst_batch_limit(),
             text_settle_ms: default_burst_text_settle_ms(),
             media_settle_ms: default_burst_media_settle_ms(),
+            addressed_settle_ms: default_burst_addressed_settle_ms(),
+            sender_switch_settle_ms: default_burst_sender_switch_settle_ms(),
+            dm_settle_ms: default_burst_dm_settle_ms(),
             text_hard_cap_ms: default_burst_text_hard_cap_ms(),
             media_hard_cap_ms: default_burst_media_hard_cap_ms(),
             max_events: default_burst_max_events(),
@@ -236,6 +271,9 @@ impl TicketBurstConfig {
         crate::database::bursts::BurstSettings {
             text_settle_ms: self.text_settle_ms as i64,
             media_settle_ms: self.media_settle_ms as i64,
+            addressed_settle_ms: self.addressed_settle_ms as i64,
+            sender_switch_settle_ms: self.sender_switch_settle_ms as i64,
+            dm_settle_ms: self.dm_settle_ms as i64,
             text_hard_cap_ms: self.text_hard_cap_ms as i64,
             media_hard_cap_ms: self.media_hard_cap_ms as i64,
             max_events: self.max_events,
@@ -251,6 +289,18 @@ impl TicketBurstConfig {
         }
         if self.text_settle_ms == 0 || self.media_settle_ms == 0 {
             bail!("ticket.burst settle windows must be greater than zero");
+        }
+        if self.addressed_settle_ms == 0 {
+            bail!("ticket.burst.addressed_settle_ms must be greater than zero");
+        }
+        if self.addressed_settle_ms > self.text_settle_ms {
+            bail!("ticket.burst.addressed_settle_ms must be at most text_settle_ms");
+        }
+        if self.sender_switch_settle_ms == 0 {
+            bail!("ticket.burst.sender_switch_settle_ms must be greater than zero");
+        }
+        if self.dm_settle_ms == 0 {
+            bail!("ticket.burst.dm_settle_ms must be greater than zero");
         }
         if self.text_hard_cap_ms < self.text_settle_ms {
             bail!("ticket.burst.text_hard_cap_ms must be at least text_settle_ms");
@@ -295,12 +345,16 @@ mod tests {
         let config = TicketConfig::default();
         assert_eq!(config.router_interval_secs, 1);
         assert_eq!(config.worker_interval_secs, 1);
-        assert_eq!(config.batch_limit, 20);
+        assert_eq!(config.batch_limit, 50);
         assert_eq!(config.worker_template, "worker_task");
         assert!(config.bot_names.is_empty());
         assert!(config.burst.enabled);
         assert_eq!(config.burst.text_settle_ms, 8_000);
         assert_eq!(config.burst.media_settle_ms, 15_000);
+        assert_eq!(config.burst.addressed_settle_ms, 3_500);
+        assert_eq!(config.burst.sender_switch_settle_ms, 1_000);
+        assert_eq!(config.burst.dm_settle_ms, 6_000);
+        assert_eq!(config.burst.batch_limit, 20);
         assert!(config.cron.enabled);
         config.validate().unwrap();
     }
@@ -339,6 +393,54 @@ mod tests {
         assert_eq!(
             config.validate().unwrap_err().to_string(),
             "ticket.burst.text_hard_cap_ms must be at least text_settle_ms"
+        );
+    }
+
+    #[test]
+    fn addressed_settle_cannot_exceed_the_text_window() {
+        let config = TicketBurstConfig {
+            addressed_settle_ms: 9_000,
+            ..TicketBurstConfig::default()
+        };
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "ticket.burst.addressed_settle_ms must be at most text_settle_ms"
+        );
+    }
+
+    #[test]
+    fn a_zero_addressed_settle_is_refused() {
+        let config = TicketBurstConfig {
+            addressed_settle_ms: 0,
+            ..TicketBurstConfig::default()
+        };
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "ticket.burst.addressed_settle_ms must be greater than zero"
+        );
+    }
+
+    #[test]
+    fn a_zero_sender_switch_settle_is_refused() {
+        let config = TicketBurstConfig {
+            sender_switch_settle_ms: 0,
+            ..TicketBurstConfig::default()
+        };
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "ticket.burst.sender_switch_settle_ms must be greater than zero"
+        );
+    }
+
+    #[test]
+    fn a_zero_dm_settle_is_refused() {
+        let config = TicketBurstConfig {
+            dm_settle_ms: 0,
+            ..TicketBurstConfig::default()
+        };
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "ticket.burst.dm_settle_ms must be greater than zero"
         );
     }
 

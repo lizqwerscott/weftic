@@ -547,12 +547,18 @@ fn triggers(envelope: &Envelope, parts: &[Part], names: &[String]) -> bool {
     })
 }
 
-/// Whether a message opens with a name the bot answers to, followed by
-/// whitespace. `@name` without a mention entity behaves the same as a plain
+/// Whether a message opens with a name the bot answers to, followed by a
+/// separator. `@name` without a mention entity behaves the same as a plain
 /// `name`: the separator is what makes the name an address rather than the
 /// first word of an ordinary sentence.
 fn starts_with_bot_name(text: &str, bot: Option<&crate::event::BotRef>, names: &[String]) -> bool {
-    let text = text.strip_prefix('@').unwrap_or(text);
+    // A name still opens the message when it is quoted or follows an
+    // interjection mark: 「铃喵」今天上线吗, ……铃喵, “铃喵”. Leading
+    // punctuation carries no content, so it does not hide the call. This
+    // also strips a leading '@' (an ASCII punctuation character).
+    let text = text.trim_start_matches(|character: char| {
+        character.is_whitespace() || is_punctuation(character)
+    });
     if names.iter().any(|name| starts_with_name(text, name)) {
         return true;
     }
@@ -574,10 +580,14 @@ fn starts_with_name(text: &str, name: &str) -> bool {
         return false;
     }
 
+    // Calling the bot by name and immediately asking a question is the common
+    // shape in Chinese chat ("小冰，你觉得呢"), where the separator is a comma
+    // rather than a space. A bare name is a call too; only a name glued to the
+    // next word ("小冰球") is part of an ordinary sentence.
     text[name.len()..]
         .chars()
         .next()
-        .is_some_and(char::is_whitespace)
+        .is_none_or(|next| next.is_whitespace() || is_mention_delimiter(next))
 }
 
 fn text_of(parts: &[Part]) -> Option<&str> {
@@ -906,6 +916,60 @@ mod tests {
         let event = platform_event(group("-100"), "铃喵 今天上线吗");
 
         assert_eq!(policy.decide(&event), Admission::Denied);
+    }
+
+    #[test]
+    fn a_name_prefix_with_punctuation_is_a_call() {
+        // The usual Chinese shape: the name, a comma, then the question. A
+        // whitespace-only separator would drop this message entirely.
+        let policy = policy(&[], &[("telegram:-100", &[])]);
+        let event = platform_event(group("-100"), "铃喵，今天上线吗");
+        let names = vec!["铃喵".to_string()];
+
+        assert!(AccessPolicy::default().addressed(&event, &names));
+        assert_eq!(
+            policy.decide_with_thread_names(&event, ReplyContext::default(), &names),
+            Admission::Granted
+        );
+    }
+
+    #[test]
+    fn a_bare_bot_name_is_a_call() {
+        let event = platform_event(group("-100"), "铃喵");
+
+        assert!(AccessPolicy::default().addressed(&event, &["铃喵".to_string()]));
+    }
+
+    #[test]
+    fn a_quoted_bot_name_is_a_call() {
+        // Leading punctuation is how a name gets quoted or prefixed by an
+        // interjection mark; it does not turn the call into an ordinary
+        // sentence.
+        let policy = policy(&[], &[("telegram:-100", &[])]);
+        let names = vec!["铃喵".to_string()];
+        for text in ["「铃喵」今天上线吗", "……铃喵，在吗", "“铃喵” 在吗"]
+        {
+            let event = platform_event(group("-100"), text);
+            assert!(AccessPolicy::default().addressed(&event, &names), "{text}");
+            assert_eq!(
+                policy.decide_with_thread_names(&event, ReplyContext::default(), &names),
+                Admission::Granted,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_glued_to_the_next_word_is_not_a_call() {
+        let policy = policy(&[], &[("telegram:-100", &[])]);
+        let event = platform_event(group("-100"), "铃喵喵今天上线吗");
+        let names = vec!["铃喵".to_string()];
+
+        assert!(!AccessPolicy::default().addressed(&event, &names));
+        assert_eq!(
+            policy.decide_with_thread_names(&event, ReplyContext::default(), &names),
+            Admission::Denied
+        );
     }
 
     #[test]

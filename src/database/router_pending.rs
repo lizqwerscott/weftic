@@ -129,7 +129,10 @@ impl Database {
         .await
     }
 
-    /// Claim at most `limit` unleased items for one scope and load them. The
+    /// Claim unleased items for one scope and load them. The batch holds at
+    /// least `limit` items, but never splits a burst: every item enqueued at
+    /// the same millisecond as the last one is claimed too, so one window is
+    /// always routed as one batch even if it is larger than the limit. The
     /// lease is committed with the loaded batch, so a second Router cannot see
     /// the same rows. A failed batch must release the lease; otherwise it
     /// expires on its own.
@@ -146,15 +149,21 @@ impl Database {
         self.write(move |conn| {
             let tx = conn.transaction()?;
             let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let last_offset = (limit - 1).max(0);
             let rows = {
                 let mut stmt = tx.prepare(
                     "SELECT kind, item_id FROM router_pending
                       WHERE scope = ?1
                         AND (lease_until IS NULL OR lease_until <= ?2)
-                      ORDER BY enqueued_at, item_id
-                      LIMIT ?3",
+                        AND enqueued_at <= COALESCE(
+                            (SELECT enqueued_at FROM router_pending
+                              WHERE scope = ?1
+                                AND (lease_until IS NULL OR lease_until <= ?2)
+                              ORDER BY enqueued_at, item_id
+                              LIMIT 1 OFFSET ?3), 9223372036854775807)
+                      ORDER BY enqueued_at, item_id",
                 )?;
-                stmt.query_map(params![scope, now, limit], |row| {
+                stmt.query_map(params![scope, now, last_offset], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
@@ -482,6 +491,44 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["trig:1", "trig:2"],
             "the whole window must be claimable as one batch"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claim_takes_the_whole_window_even_past_the_limit() {
+        let db = Database::in_memory().await.unwrap();
+        conversation(&db).await;
+        for id in ["trig:1", "trig:2", "trig:3", "trig:4"] {
+            db.save_trigger(&trigger(id)).await.unwrap();
+        }
+        // One burst window enqueues every member with the same timestamp; the
+        // next window starts later.
+        db.enqueue_router_events(
+            "chat:1",
+            &[
+                ("trig:1".to_string(), 10),
+                ("trig:2".to_string(), 10),
+                ("trig:3".to_string(), 10),
+            ],
+        )
+        .await
+        .unwrap();
+        db.enqueue_router_event("chat:1", "trig:4", 20)
+            .await
+            .unwrap();
+
+        let batch = db
+            .claim_router_batch("chat:1", 2, "router-a", 100, 200)
+            .await
+            .unwrap();
+        assert_eq!(
+            batch
+                .events
+                .iter()
+                .map(|event| event.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["trig:1", "trig:2", "trig:3"],
+            "the limit must not split a window"
         );
     }
 

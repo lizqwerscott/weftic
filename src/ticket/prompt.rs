@@ -30,6 +30,17 @@ fn report_refs(report: &crate::ticket::Report) -> Vec<String> {
 /// `ambient` is an unaddressed group message admitted by a soft or explicit
 /// `unaddressed` waiver (the default policy never admits one); `notify` is a
 /// scheduled reminder or cron result; `service` is a bot/service post.
+/// The display name the adapter recorded for the sender, if any. The card
+/// shows it beside the actor id so the Router can tell people apart without
+/// opening the conversation.
+fn sender_name(event: &Trigger) -> Option<&str> {
+    event
+        .meta
+        .get("sender_name")
+        .and_then(|value| value.as_str())
+        .filter(|name| !name.is_empty())
+}
+
 fn event_mode(event: &crate::ticket::Trigger) -> &'static str {
     if event.kind == TriggerKind::Notify {
         "notify"
@@ -375,7 +386,16 @@ fn render_event_body(
     out.push_str(event_mode(event));
     out.push('\n');
     out.push_str("  actor: ");
-    out.push_str(event.actor_id.as_deref().unwrap_or("(unknown)"));
+    let actor = event.actor_id.as_deref().unwrap_or("(unknown)");
+    match sender_name(event) {
+        Some(name) => {
+            out.push_str(name);
+            out.push_str(" (");
+            out.push_str(actor);
+            out.push(')');
+        }
+        None => out.push_str(actor),
+    }
     out.push_str("  at: ");
     out.push_str(&event.at.to_string());
     out.push('\n');
@@ -574,6 +594,39 @@ mod tests {
             .subscriptions
             .push(Subscription::member(ticket.id.clone(), "thread:reply:m1", 10).unwrap());
         ticket
+    }
+
+    #[test]
+    fn an_event_card_shows_the_sender_name_beside_the_actor_id() {
+        // Two people in a group are distinguishable only by name here: the
+        // actor id alone is a member ref the Router cannot read.
+        let mut draft =
+            TriggerDraft::new("m1", "conv:1", "chat:1", "telegram", TriggerKind::Work, 10);
+        draft.actor_id = Some("telegram:acct:7".to_string());
+        draft.meta = serde_json::json!({"sender_name": "阿伟"});
+        let event = Trigger::new(draft).unwrap();
+
+        let card = render_event_card(&event, &[], &HashMap::new());
+        let actor_line = card
+            .lines()
+            .find(|line| line.starts_with("  actor: "))
+            .expect("actor line");
+        assert_eq!(actor_line, "  actor: 阿伟 (telegram:acct:7)  at: 10");
+    }
+
+    #[test]
+    fn an_event_card_falls_back_to_the_actor_id_without_a_name() {
+        let mut draft =
+            TriggerDraft::new("m1", "conv:1", "chat:1", "telegram", TriggerKind::Work, 10);
+        draft.actor_id = Some("telegram:acct:7".to_string());
+        let event = Trigger::new(draft).unwrap();
+
+        let card = render_event_card(&event, &[], &HashMap::new());
+        let actor_line = card
+            .lines()
+            .find(|line| line.starts_with("  actor: "))
+            .expect("actor line");
+        assert_eq!(actor_line, "  actor: telegram:acct:7  at: 10");
     }
 
     #[test]

@@ -339,6 +339,7 @@ fn trigger_for(
         "message_id": platform.message_id,
         "platform_ref": platform.platform_ref,
         "chat_type": platform.target.chat_type().to_string(),
+        "sender_name": platform.envelope.sender_name,
     });
     Trigger::new(draft)
 }

@@ -129,8 +129,9 @@ worker_interval_secs = 1
 # Outer deadline for one Worker delivery, including triage and the work turn.
 # A stuck model/tool call is abandoned and reported as a failed turn.
 worker_turn_timeout_secs = 1800
-# Upper bound on one Router batch.
-batch_limit = 20
+# Upper bound on one Router batch. A burst window is never split, so a claim
+# may exceed this by the rest of that window; keep it at least max_events.
+batch_limit = 50
 # Prompt template under prompts/ for task workers (no character, no message).
 worker_template = "worker_task"
 # Names a group message may open with to address the bot, followed by a space.
@@ -139,9 +140,10 @@ worker_template = "worker_task"
 bot_names = []
 
 [ticket.burst]
-# A short run of messages from one sender in one conversation/topic is held
-# briefly and routed as one input. This is transport grouping, not routing.
-# Off means every event is ingested immediately.
+# A short run of messages in one conversation/topic is held briefly and
+# routed as one input. This is transport grouping, not routing; a change of
+# speaker only shortens the wait. Off means every event is ingested
+# immediately.
 enabled = true
 # How often sealed bursts are flushed, in milliseconds.
 tick_ms = 250
@@ -151,6 +153,17 @@ batch_limit = 20
 text_settle_ms = 8000
 # Idle time after the last message containing media.
 media_settle_ms = 15000
+# A window that addresses the bot (mention, reply, name prefix, quote) may not
+# outlive this many milliseconds counted from the first such message, so a
+# direct question is not held for the full text window. Direct messages are
+# always addressed and use dm_settle_ms instead.
+addressed_settle_ms = 3500
+# Idle time after a message from a different sender joins the window: the
+# previous speaker has probably finished.
+sender_switch_settle_ms = 1000
+# Idle time for a direct-message window. DMs are always addressed, so without
+# this every one-on-one reply would seal after addressed_settle_ms.
+dm_settle_ms = 6000
 # A burst also has a hard lifetime even if messages keep arriving.
 text_hard_cap_ms = 30000
 media_hard_cap_ms = 60000
