@@ -12,6 +12,8 @@ use std::collections::BTreeSet;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 
+use crate::stickers::Taxonomy;
+
 /// How an attach/dispatch decision names its Thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadChoice {
@@ -68,6 +70,11 @@ pub struct RouterDecision {
     pub target_id: Option<String>,
     pub question_id: Option<String>,
     pub text: Option<String>,
+    /// A bucket id whose sticker may ride along with this reply. The runtime
+    /// decides whether this one gets a picture (the per-picture cooldown, an
+    /// empty bucket, a channel that cannot carry it); the model only names how
+    /// the reply feels.
+    pub sticker: Option<String>,
     /// An event id whose platform message the reply should quote: one of
     /// `event_ids`, or an earlier message from a ticket this batch covers.
     /// The host resolves it and translates it; the model never sees a
@@ -114,6 +121,7 @@ impl RouterDecision {
                 "target_id",
                 "question_id",
                 "text",
+                "sticker",
                 "reply_to",
                 "acknowledgement",
                 "mandate",
@@ -149,6 +157,7 @@ impl RouterDecision {
             target_id: optional_string(object, "target_id", "decision")?,
             question_id: optional_string(object, "question_id", "decision")?,
             text: optional_string(object, "text", "decision")?,
+            sticker: optional_string(object, "sticker", "decision")?,
             reply_to: optional_string(object, "reply_to", "decision")?,
             acknowledgement: optional_string(object, "acknowledgement", "decision")?,
             mandate: match object.get("mandate") {
@@ -169,6 +178,19 @@ impl RouterDecision {
         let what = self.action.as_str();
         if self.event_ids.is_empty() && self.report_ids.is_empty() {
             bail!("{what} decision must name event_ids or report_ids");
+        }
+        if let Some(sticker) = &self.sticker {
+            if self.action != RouterAction::Message {
+                bail!("{what} decision cannot carry a sticker");
+            }
+            let taxonomy = Taxonomy::embedded();
+            if taxonomy.get(sticker).is_none() {
+                let buckets: Vec<&str> = taxonomy.all().iter().map(|e| e.id.as_str()).collect();
+                bail!(
+                    "{what} decision names sticker {sticker}, which is not a bucket: use one of {}",
+                    buckets.join(", ")
+                );
+            }
         }
         if !self.event_ids.is_empty() && !self.report_ids.is_empty() {
             bail!("{what} decision cannot mix event_ids and report_ids");
@@ -673,6 +695,38 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "ignore decision cannot quote a message");
+    }
+
+    #[test]
+    fn a_sticker_names_a_bucket_and_only_a_message_carries_one() {
+        let set = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","event_ids":["m1"],"text":"好耶","sticker":"celebrate"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(set.decisions[0].sticker.as_deref(), Some("celebrate"));
+
+        let error = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","event_ids":["m1"],"text":"hi","sticker":"happy"}]}"#,
+        )
+        .unwrap_err();
+        let buckets: Vec<&str> = Taxonomy::embedded()
+            .all()
+            .iter()
+            .map(|emotion| emotion.id.as_str())
+            .collect();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "message decision names sticker happy, which is not a bucket: use one of {}",
+                buckets.join(", ")
+            )
+        );
+
+        let error = DecisionSet::parse(
+            r#"{"decisions":[{"action":"ignore","event_ids":["m1"],"sticker":"laugh"}]}"#,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "ignore decision cannot carry a sticker");
     }
 
     #[test]

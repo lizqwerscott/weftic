@@ -18,6 +18,7 @@ use crate::database::Database;
 use crate::database::outbound_outbox::{DeliveryDraft, DeliveryKind};
 use crate::database::route_decisions::RouteDecisionWrite;
 use crate::database::router_acks::AckDraft;
+use crate::stickers::Taxonomy;
 use crate::ticket::ingest::message_ref_ids;
 use crate::ticket::outbox::{FailureKind, failure_kind};
 use crate::ticket::router_service::ticket_router_session_key;
@@ -759,13 +760,37 @@ async fn message(
     }
 
     let reply = reply_key(database, batch, decision, &target.conversation_id).await?;
+
+    // A sticker rides along with this reply, never on its own. Whether to send
+    // one at all is the model's call; only the per-picture cooldown sits in the
+    // pick. A bucket with nothing the channel can carry falls back to its emoji
+    // at the end of the text, so the reply still says how it feels.
+    let mut sent_text = text.to_string();
+    let mut sticker: Option<String> = None;
+    if let Some(emotion) = decision.sticker.as_deref() {
+        match outbound
+            .sticker_available(&target.conversation_id, emotion)
+            .await
+        {
+            Ok(true) => sticker = Some(emotion.to_string()),
+            Ok(false) => {
+                if let Some(bucket) = Taxonomy::embedded().get(emotion) {
+                    sent_text = format!("{sent_text} {}", bucket.emoji);
+                }
+            }
+            Err(error) => {
+                warn!(target: "outbound", "checking stickers for {emotion} failed: {error:#}");
+            }
+        }
+    }
+
     match send_text_once(
         database,
         outbound,
         &target.conversation_id,
         target.thread_id.as_deref(),
         reply.as_deref(),
-        text,
+        &sent_text,
         &decision.report_ids,
         &question_ids,
         &key,
@@ -787,6 +812,20 @@ async fn message(
                     database
                         .mark_question_asked(&question.id, &sent_ref)
                         .await?;
+                }
+            }
+            if let Some(emotion) = sticker.as_deref() {
+                // The words already landed; a sticker that cannot follow is
+                // worth a log line, not a failed decision.
+                match outbound
+                    .send_sticker(&target.conversation_id, emotion)
+                    .await
+                {
+                    Ok(Some(_sent)) => {}
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!(target: "outbound", "sticker {emotion} did not go out with {sent_id}: {error:#}");
+                    }
                 }
             }
             Ok(Some(key))
@@ -1163,6 +1202,7 @@ mod tests {
     use std::sync::Mutex;
 
     use crate::channel::sender::SentMessage;
+    use crate::ticket::outbound::SentSticker;
     use crate::ticket::{
         Conversation, ConversationKind, MessageDirection, Question, Report, ReportState,
         TicketDraft, TicketInput, TicketInputKind, TicketKind, TicketService, TicketTargetDraft,
@@ -1172,6 +1212,10 @@ mod tests {
     struct FakeOutbound {
         sent: Mutex<Vec<(String, String)>>,
         error: Option<String>,
+        /// The stickers that went out, as (conversation, emotion).
+        stickers: Mutex<Vec<(String, String)>>,
+        /// Whether the bucket has a sticker the channel can carry.
+        sticker_ready: bool,
     }
 
     impl FakeOutbound {
@@ -1179,6 +1223,17 @@ mod tests {
             Self {
                 sent: Mutex::new(Vec::new()),
                 error: None,
+                stickers: Mutex::new(Vec::new()),
+                sticker_ready: false,
+            }
+        }
+
+        fn with_stickers() -> Self {
+            Self {
+                sent: Mutex::new(Vec::new()),
+                error: None,
+                stickers: Mutex::new(Vec::new()),
+                sticker_ready: true,
             }
         }
 
@@ -1190,6 +1245,8 @@ mod tests {
             Self {
                 sent: Mutex::new(Vec::new()),
                 error: Some(error.to_string()),
+                stickers: Mutex::new(Vec::new()),
+                sticker_ready: false,
             }
         }
     }
@@ -1209,6 +1266,31 @@ mod tests {
                     .unwrap()
                     .push((conversation_id.to_string(), text.to_string()));
                 Ok(SentMessage::new(format!("sent-{}", conversation_id)))
+            })
+        }
+
+        fn sticker_available<'a>(
+            &'a self,
+            _conversation_id: &'a str,
+            _emotion: &'a str,
+        ) -> crate::ticket::outbound::OutboundFuture<'a, Result<bool>> {
+            Box::pin(async move { Ok(self.sticker_ready) })
+        }
+
+        fn send_sticker<'a>(
+            &'a self,
+            conversation_id: &'a str,
+            emotion: &'a str,
+        ) -> crate::ticket::outbound::OutboundFuture<'a, Result<Option<SentSticker>>> {
+            Box::pin(async move {
+                self.stickers
+                    .lock()
+                    .unwrap()
+                    .push((conversation_id.to_string(), emotion.to_string()));
+                Ok(Some(SentSticker {
+                    message: SentMessage::new(format!("sticker-{emotion}")),
+                    sticker_id: 1,
+                }))
             })
         }
     }
@@ -1683,6 +1765,57 @@ mod tests {
             "a plain reply must not look like a quote"
         );
     }
+
+    #[tokio::test]
+    async fn a_sticker_rides_after_the_reply_when_the_bucket_has_one() {
+        let db = seeded_database().await;
+        db.enqueue_router_event("chat:-100", "m1", 10)
+            .await
+            .unwrap();
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","event_ids":["m1"],"text":"好耶","sticker":"celebrate"}]}"#,
+        )
+        .unwrap();
+        let outbound = FakeOutbound::with_stickers();
+        let outcome = apply_decisions(&db, &batch(), &decisions, &outbound, 30)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 1);
+        assert_eq!(
+            outbound.sent.lock().unwrap().as_slice(),
+            &[("conv:1".to_string(), "好耶".to_string())],
+            "the words go out as written when a sticker can follow"
+        );
+        assert_eq!(
+            outbound.stickers.lock().unwrap().as_slice(),
+            &[("conv:1".to_string(), "celebrate".to_string())],
+            "the sticker follows the reply, never the other way round"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bucket_with_nothing_to_send_leaves_its_emoji_in_the_text() {
+        let db = seeded_database().await;
+        db.enqueue_router_event("chat:-100", "m1", 10)
+            .await
+            .unwrap();
+        let decisions = DecisionSet::parse(
+            r#"{"decisions":[{"action":"message","event_ids":["m1"],"text":"好耶","sticker":"celebrate"}]}"#,
+        )
+        .unwrap();
+        let outbound = FakeOutbound::working();
+        let outcome = apply_decisions(&db, &batch(), &decisions, &outbound, 30)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied, 1);
+        assert_eq!(
+            outbound.sent.lock().unwrap().as_slice(),
+            &[("conv:1".to_string(), "好耶 🎉".to_string())],
+            "an empty bucket degrades to its emoji, not to silence"
+        );
+        assert!(outbound.stickers.lock().unwrap().is_empty());
+    }
+
     async fn anchored(decisions: &str) -> (AppliedBatch, Vec<Option<String>>) {
         let db = seeded_database().await;
         db.enqueue_router_event("chat:-100", "m1", 10)

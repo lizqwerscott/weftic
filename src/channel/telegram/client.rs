@@ -107,6 +107,17 @@ impl TelegramClient {
             .ok_or_else(|| anyhow!("telegram getFile returned no file_path"))
     }
 
+    /// Expand a sticker set by its `set_name` (`getStickerSet`).
+    pub async fn get_sticker_set(&self, name: &str) -> Result<StickerSet> {
+        let body = self
+            .get("getStickerSet", &[("name", name.to_string())])
+            .await?;
+
+        Envelope::<StickerSet>::decode("getStickerSet", &body)?
+            .into_result("getStickerSet")?
+            .ok_or_else(|| anyhow!("telegram getStickerSet returned no result"))
+    }
+
     /// Download a file's bytes from the `/file/bot<token>/<file_path>` route.
     pub async fn download_file(&self, file_path: &str) -> Result<Vec<u8>> {
         let url = format!("{}/file/bot{}/{file_path}", self.base, self.token);
@@ -175,6 +186,31 @@ pub struct WebhookInfo {
     /// The webhook URL, empty when no webhook is set up.
     #[serde(default)]
     pub url: String,
+}
+
+/// A sticker set, as `getStickerSet` describes it.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StickerSet {
+    pub name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub stickers: Vec<SetSticker>,
+}
+
+/// One sticker of a set. Only the fields the library needs are read: the file
+/// handles, the author's emoji, and the kind (static webp, animated tgs, video
+/// webm).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SetSticker {
+    pub file_id: String,
+    pub file_unique_id: String,
+    #[serde(default)]
+    pub emoji: Option<String>,
+    #[serde(default)]
+    pub is_animated: bool,
+    #[serde(default)]
+    pub is_video: bool,
 }
 
 /// The `getFile` result: a server-side path to download from.

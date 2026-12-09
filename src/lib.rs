@@ -55,6 +55,7 @@ pub mod scope;
 pub mod session;
 pub mod skills;
 pub mod spill;
+pub mod stickers;
 pub mod system_prompt;
 pub mod thread;
 pub mod thread_judge;

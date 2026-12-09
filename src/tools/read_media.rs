@@ -12,6 +12,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::database::media::{MediaRecord, human_bytes, is_available};
+use crate::event::MediaHandle;
+use crate::media::MediaStore;
 use crate::permissions::ToolGroup;
 use crate::tools::scope_access::ScopeAccess;
 use crate::tools::{BoxedFuture, Tool, ToolContext, ToolOutput};
@@ -57,11 +59,11 @@ impl Tool for ReadMediaTool {
     const GROUP: ToolGroup = ToolGroup::Media;
 
     fn description(&self) -> &str {
-        "Show an attachment to the model as an image: pass the `media://inbound/<id>` handle from the conversation. The picture rides on this tool result, so the next step already sees it. Waits up to 30 seconds for a download in flight. A non-image, a picture over 4 MiB, or a model without image input answers with an explanation and the local path."
+        "Show an attachment to the model as an image: pass the `media://inbound/<id>` handle from the conversation. The picture rides on this tool result, so the next step already sees it. A video or a motion sticker arrives as one still frame pulled half a second in. Waits up to 30 seconds for a download in flight. A non-image, a picture over 4 MiB, or a model without image input answers with an explanation and the local path."
     }
 
     fn system_description(&self) -> &str {
-        "Use read_media when the decision depends on what an attachment shows and you hold only its `media://` handle. The image comes back with this tool result, so you can look at it in the same step; the text only names the file. Before saying an attachment cannot be read, call this tool: its answer separates a real capability limit (no image input, non-image file, over the 4 MiB per-image limit) from the content itself. A request carries at most four pictures and 8 MiB of them; older ones may arrive as a note naming the handle instead, and calling this tool again brings that one back first."
+        "Use read_media when the decision depends on what an attachment shows and you hold only its `media://` handle. The image comes back with this tool result, so you can look at it in the same step; the text only names the file. A video or a motion sticker (a webm, an mp4) comes back as one still frame instead of being refused: that is enough to tell what happens in the clip, not to follow motion. Before saying an attachment cannot be read, call this tool: its answer separates a real capability limit (no image input, non-image file, over the 4 MiB per-image limit) from the content itself. A request carries at most four pictures and 8 MiB of them; older ones may arrive as a note naming the handle instead, and calling this tool again brings that one back first."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -133,6 +135,52 @@ impl Tool for ReadMediaTool {
                 .mime
                 .clone()
                 .unwrap_or_else(|| "application/octet-stream".to_string());
+
+            // A video holds no frame a model can look at, so ffmpeg pulls one
+            // out and it joins the media store: the transcript keeps a handle
+            // and the request assembler reads the picture from disk once.
+            if mime.starts_with("video/") {
+                if !ctx.vision {
+                    return Ok(ToolOutput::text(format!(
+                        "the model for this session does not accept image input, so {name} is not attached; the file is at {}\nthat is a model capability limit, not a judgement about what the video shows",
+                        path.display()
+                    )));
+                }
+
+                let Some(frame) = crate::media::video_frame(&path).await else {
+                    return Ok(ToolOutput::text(format!(
+                        "could not pull a frame out of {name} ({mime}), so it is not attached; the file is at {}\nffmpeg is missing or the container is unreadable, so tell the user where the file is",
+                        path.display()
+                    )));
+                };
+
+                let frame_size = frame.len() as u64;
+                if frame_size > MAX_INLINE_BYTES {
+                    return Ok(ToolOutput::text(format!(
+                        "{name} is {mime} and its frame is {}, over the {} inline cap, so it is not attached; the file is at {}",
+                        human_bytes(frame_size),
+                        human_bytes(MAX_INLINE_BYTES),
+                        path.display()
+                    )));
+                }
+
+                let handle = MediaHandle(format!("frame-{}", record.id));
+                let frame_uri = MediaStore::uri(&handle, Some("image/png"));
+                let frame_id = MediaStore::uri_id(&frame_uri)?.to_string();
+                ctx.media.save(&frame_id, &frame)?;
+
+                let part = ContentPart::from_binary_media(
+                    "image/png".to_string(),
+                    frame_uri.clone(),
+                    Some(name.clone()),
+                );
+
+                return Ok(ToolOutput::text(format!(
+                    "attached one frame of {name} ({mime}) as image/png ({}); the frame travels with this tool result",
+                    human_bytes(frame_size)
+                ))
+                .with_attachments(vec![part]));
+            }
 
             if !mime.starts_with("image/") {
                 return Ok(ToolOutput::text(format!(
@@ -358,6 +406,84 @@ mod tests {
         assert!(
             ctx.take_attachments().is_empty(),
             "an over-cap image must not be attached"
+        );
+    }
+
+    /// A real webm on disk, or None when this machine cannot encode one.
+    async fn webm(ctx: &ToolContext, id: &str) -> Option<std::path::PathBuf> {
+        let path = ctx.media.path(id).expect("store path");
+        let made = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:d=1",
+                "-c:v",
+                "libvpx",
+            ])
+            .arg("-y")
+            .arg(&path)
+            .status()
+            .await
+            .map(|status| status.success())
+            .unwrap_or(false);
+        made.then_some(path)
+    }
+
+    #[tokio::test]
+    async fn a_motion_sticker_arrives_as_one_frame() {
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let ctx = context(db.clone()).await;
+        db.insert_media_pending(NewMedia {
+            id: "in-9.webm",
+            event_id: Some(1),
+            thread_id: None,
+            channel: "telegram",
+            file_name: Some("sticker.webm"),
+            mime: Some("video/webm"),
+            kind: "sticker",
+        })
+        .await
+        .expect("insert pending");
+        let Some(path) = webm(&ctx, "in-9.webm").await else {
+            eprintln!("no libvpx on this machine; the frame branch is untested here");
+            return;
+        };
+        let size = std::fs::metadata(&path).expect("written clip").len();
+        db.mark_media_ready("in-9.webm", size, &path.display().to_string(), None, None)
+            .await
+            .expect("mark ready");
+
+        let output = ReadMediaTool
+            .call_output(
+                ReadMediaArgs {
+                    media: handle("in-9.webm"),
+                },
+                ctx.clone(),
+            )
+            .await
+            .expect("attach a frame");
+
+        assert!(
+            output
+                .text
+                .starts_with("attached one frame of sticker.webm (video/webm) as image/png ("),
+            "unexpected answer: {}",
+            output.text
+        );
+        assert_eq!(output.attachments.len(), 1, "one frame expected");
+
+        let frame_uri = MediaStore::uri(
+            &MediaHandle("frame-in-9.webm".to_string()),
+            Some("image/png"),
+        );
+        let frame_id = MediaStore::uri_id(&frame_uri).expect("frame id");
+        assert!(
+            ctx.media.contains(frame_id),
+            "the frame must join the media store, so history keeps a handle: {}",
+            frame_uri
         );
     }
 

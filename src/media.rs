@@ -25,7 +25,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
 use crate::database::events::StoredEvent;
-use crate::event::{Event, EventOrigin, Media, MediaHandle, Part};
+use crate::event::{Event, EventOrigin, Media, MediaForm, MediaHandle, Part};
 use crate::identity::fnv1a;
 use crate::projection::InlineMedia;
 
@@ -70,6 +70,7 @@ impl MediaClass {
         match part {
             Part::Document { .. } => Self::File,
             Part::Photo { .. } | Part::Voice { .. } | Part::Sticker { .. } => Self::Media,
+            Part::Animation { .. } | Part::Video { .. } | Part::Audio { .. } => Self::Media,
             Part::Text { .. } => Self::Media,
         }
     }
@@ -321,6 +322,9 @@ impl InlineMedia for ImageInliner {
             .mime
             .as_deref()
             .is_some_and(|mime| mime.starts_with("image/"));
+        // Only pictures are inlined. A sticker's .tgs sniffs as gzip and a
+        // video container as itself, and neither is something the model can
+        // look at - the projection leaves those as a label.
         let sniffed = sniff_image_mime(&head_of(&path)?);
         if !claimed_image && sniffed.is_none() {
             return None;
@@ -700,6 +704,68 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     sniff_mime(bytes).filter(|mime| mime.starts_with("image/"))
 }
 
+/// How a media file behaves: a still picture, a frame animation, or a motion
+/// video. The container decides, not the platform's claim: a .gif stays
+/// animated even when it holds one frame, and a sticker's .tgs or .webm is
+/// never a still picture.
+pub fn sniff_media_form(bytes: &[u8]) -> MediaForm {
+    use MediaForm::{Animated, Motion, Still};
+
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Animated;
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        // Only an animated WEBP carries an ANIM chunk; a still one never does.
+        return if bytes.windows(4).any(|window| window == b"ANIM") {
+            Animated
+        } else {
+            Still
+        };
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        // APNG marks itself with an acTL chunk beside IHDR.
+        return if bytes.windows(4).any(|window| window == b"acTL") {
+            Animated
+        } else {
+            Still
+        };
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return Motion;
+    }
+    // Matroska/WebM: the EBML header.
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Motion;
+    }
+
+    Still
+}
+
+/// One still frame from a video or a motion sticker.
+///
+/// A model looks at pictures, not at containers: a webm sticker has to become
+/// a PNG before anyone can see it. The frame half a second in is usually the
+/// pose that carries the emotion, while the first frame of a cut-in is often
+/// an empty background; short clips fall back to their very first frame.
+///
+/// Returns `None` when ffmpeg is missing or the file cannot be decoded, so the
+/// caller can say why instead of attaching nothing.
+pub async fn video_frame(path: &Path) -> Option<Vec<u8>> {
+    for seek in ["0.5", "0"] {
+        let output = tokio::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-ss", seek, "-i"])
+            .arg(path)
+            .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
+            .output()
+            .await
+            .ok()?;
+        if output.status.success() && !output.stdout.is_empty() {
+            return Some(output.stdout);
+        }
+    }
+    None
+}
+
 /// How much of a file the sniffer looks at. Every signature below lives in the
 /// first block, so a document at the 200 MiB cap is never read into memory.
 pub const SNIFF_BYTES: usize = 4096;
@@ -878,7 +944,10 @@ pub fn tag_event(event: &mut Event) {
             Part::Photo { media, .. }
             | Part::Voice { media, .. }
             | Part::Document { media, .. }
-            | Part::Sticker { media } => media,
+            | Part::Sticker { media, .. }
+            | Part::Animation { media, .. }
+            | Part::Video { media, .. }
+            | Part::Audio { media, .. } => media,
             Part::Text { .. } => continue,
         };
 
@@ -894,7 +963,10 @@ pub fn part_media(part: &Part) -> Option<&Media> {
         Part::Photo { media, .. }
         | Part::Voice { media, .. }
         | Part::Document { media, .. }
-        | Part::Sticker { media } => Some(media),
+        | Part::Sticker { media, .. }
+        | Part::Animation { media, .. }
+        | Part::Video { media, .. }
+        | Part::Audio { media, .. } => Some(media),
         Part::Text { .. } => None,
     }
 }
@@ -915,6 +987,7 @@ mod tests {
 
     fn media_part(file_id: &str, uri: Option<String>) -> Part {
         Part::Photo {
+            form: crate::event::MediaForm::Still,
             media: Media {
                 handle: handle(file_id),
                 unique_id: MediaHandle::default(),
@@ -1267,6 +1340,41 @@ mod tests {
         assert_eq!(sniff_mime(b"PK"), None);
         // A WAV is a recognised type, but still not something to inline.
         assert_eq!(sniff_image_mime(b"RIFF\x24\x00\x00\x00WAVEfmt "), None);
+    }
+
+    #[test]
+    fn the_container_decides_whether_media_is_still_or_moving() {
+        assert_eq!(sniff_media_form(b"GIF89a\x01\x00"), MediaForm::Animated);
+        assert_eq!(
+            sniff_media_form(b"\x89PNG\r\n\x1A\n\x00\x00\x00\rIHDR"),
+            MediaForm::Still,
+        );
+        // An APNG carries the animation-control chunk beside IHDR.
+        assert_eq!(
+            sniff_media_form(b"\x89PNG\r\n\x1A\n\x00\x00\x00\racTL"),
+            MediaForm::Animated,
+        );
+        assert_eq!(
+            sniff_media_form(b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+            MediaForm::Still,
+        );
+        assert_eq!(
+            sniff_media_form(b"RIFF\x24\x00\x00\x00WEBPVP8XANIM"),
+            MediaForm::Animated,
+        );
+        assert_eq!(
+            sniff_media_form(b"\x00\x00\x00\x18ftypmp42"),
+            MediaForm::Motion,
+        );
+        // Matroska/WebM, which is what a video sticker arrives as.
+        assert_eq!(
+            sniff_media_form(b"\x1A\x45\xDF\xA3\x01\x00"),
+            MediaForm::Motion,
+        );
+        // A gzip stream (a .tgs sticker) is not a picture and not a video.
+        assert_eq!(sniff_media_form(b"\x1F\x8B\x08\x00"), MediaForm::Still);
+        assert_eq!(sniff_media_form(b""), MediaForm::Still);
+        assert_eq!(sniff_media_form(b"just some text"), MediaForm::Still);
     }
 
     fn picture(store: &MediaStore, id: &str, size: usize) -> (String, ContentPart) {

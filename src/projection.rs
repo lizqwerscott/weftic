@@ -13,8 +13,8 @@ use crate::channel::ChannelChatType;
 use crate::clock::Clock;
 use crate::database::events::StoredEvent;
 use crate::event::{
-    ActorRef, Envelope, Event, EventId, EventOrigin, ExternalReply, Media, Part, PlatformEvent,
-    PlatformKind, ReplyOrigin, ReplyRef,
+    ActorRef, Envelope, Event, EventId, EventOrigin, ExternalReply, Media, MediaForm, Part,
+    PlatformEvent, PlatformKind, ReplyOrigin, ReplyRef,
 };
 
 /// Same-sender plain-text messages this close merge into one block.
@@ -399,7 +399,9 @@ fn caption_of(part: &Part) -> Option<&str> {
     match part {
         Part::Photo { caption, .. }
         | Part::Voice { caption, .. }
-        | Part::Document { caption, .. } => caption.as_deref(),
+        | Part::Document { caption, .. }
+        | Part::Animation { caption, .. }
+        | Part::Video { caption, .. } => caption.as_deref(),
         _ => None,
     }
 }
@@ -410,7 +412,14 @@ fn caption_of(part: &Part) -> Option<&str> {
 /// brief, so a handle never degrades differently per reader.
 fn media_text(part: &Part) -> Option<(&Media, &'static str, String)> {
     let (media, kind, detail, placeholder) = match part {
-        Part::Photo { media, .. } => (media, "photo", None, "photo".to_string()),
+        Part::Photo { media, form, .. } => {
+            let detail = match form {
+                MediaForm::Still => None,
+                MediaForm::Animated => Some("animated".to_string()),
+                MediaForm::Motion => Some("motion".to_string()),
+            };
+            (media, "photo", detail, "photo".to_string())
+        }
         Part::Voice {
             media, duration_s, ..
         } => {
@@ -430,7 +439,44 @@ fn media_text(part: &Part) -> Option<(&Media, &'static str, String)> {
             };
             (media, "document", file_name.clone(), placeholder)
         }
-        Part::Sticker { media } => (media, "sticker", None, "sticker".to_string()),
+        Part::Sticker {
+            media,
+            label,
+            emoji,
+            ..
+        } => {
+            // The emoji is the platform's own caption; the set name only says
+            // where the sticker came from. Fold the emoji into a bucket so a
+            // reader gets an emotion word without opening the picture.
+            let detail = match emoji {
+                Some(emoji) => match crate::stickers::Taxonomy::embedded()
+                    .classify(Some(emoji), label.as_deref())
+                {
+                    Some(bucket) => Some(format!("{emoji} {}", bucket.name)),
+                    None => Some(emoji.clone()),
+                },
+                None => label.clone(),
+            };
+            let placeholder = detail.clone().unwrap_or_else(|| "sticker".to_string());
+            (media, "sticker", detail, placeholder)
+        }
+        Part::Animation { media, .. } => (media, "animation", None, "animation".to_string()),
+        Part::Video { media, note, .. } => (
+            media,
+            "video",
+            note.then(|| "note".to_string()),
+            if *note {
+                "video note".to_string()
+            } else {
+                "video".to_string()
+            },
+        ),
+        Part::Audio { media, title, .. } => (
+            media,
+            "audio",
+            title.clone(),
+            title.clone().unwrap_or_else(|| "audio".to_string()),
+        ),
         Part::Text { .. } => return None,
     };
 
@@ -1260,6 +1306,7 @@ mod tests {
             panic!("helper must build a platform event");
         };
         platform.parts = vec![Part::Photo {
+            form: crate::event::MediaForm::Still,
             media: Media::new(
                 MediaHandle("file".to_string()),
                 MediaHandle("unique".to_string()),
@@ -1299,6 +1346,7 @@ mod tests {
                 entities: vec![],
             },
             Part::Photo {
+                form: crate::event::MediaForm::Still,
                 media: stored_media,
                 caption: None,
             },
@@ -1319,6 +1367,10 @@ mod tests {
             panic!("helper must build a platform event");
         };
         platform.parts = vec![Part::Sticker {
+            form: crate::event::MediaForm::Still,
+            origin: crate::event::StickerOrigin::Set,
+            label: None,
+            emoji: None,
             media: Media {
                 handle: MediaHandle("file".to_string()),
                 unique_id: MediaHandle("unique".to_string()),
@@ -1332,6 +1384,33 @@ mod tests {
         assert_eq!(
             content(&projected),
             "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\n[media: media://inbound/x.tgs (application/x-tgsticker) sticker]"
+        );
+    }
+
+    #[test]
+    fn a_sticker_line_names_the_emotion_its_emoji_stands_for() {
+        let mut media = text_event("", 0);
+        let EventOrigin::Platform(platform) = &mut media.origin else {
+            panic!("helper must build a platform event");
+        };
+        platform.parts = vec![Part::Sticker {
+            form: crate::event::MediaForm::Motion,
+            origin: crate::event::StickerOrigin::Set,
+            label: Some("WeChat_HatsuneMiku2020".to_string()),
+            emoji: Some("😅".to_string()),
+            media: Media {
+                handle: MediaHandle("file".to_string()),
+                unique_id: MediaHandle("unique".to_string()),
+                uri: Some("media://inbound/x.webm".to_string()),
+                mime: Some("video/webm".to_string()),
+            },
+        }];
+
+        let projected = project(&[stored(1, media)], &Roster::default(), &Clock::utc());
+
+        assert_eq!(
+            content(&projected),
+            "<msg id=\"m1\" from=\"member_a\" t=\"00:00:00\" self=\"false\">\n[media: media://inbound/x.webm (video/webm) sticker \"😅 无语\"]"
         );
     }
 
@@ -1397,6 +1476,7 @@ mod tests {
             panic!("helper must build a platform event");
         };
         platform.parts.push(Part::Photo {
+            form: crate::event::MediaForm::Still,
             media: Media {
                 handle: MediaHandle("file".to_string()),
                 unique_id: MediaHandle("unique".to_string()),
@@ -1440,6 +1520,7 @@ mod tests {
                 entities: vec![],
             },
             Part::Photo {
+                form: MediaForm::Still,
                 media,
                 caption: caption.map(str::to_string),
             },

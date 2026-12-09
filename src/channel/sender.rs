@@ -79,6 +79,24 @@ pub enum FileSource<'a> {
     Path(&'a Path),
 }
 
+/// What a file should arrive as. The channel decides what it can honour; an
+/// intent it cannot express falls back to its document path rather than
+/// silently becoming something else.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SendIntent {
+    /// Let the channel pick from the mime and the size.
+    #[default]
+    Auto,
+    /// Always an attachment, never an inline preview.
+    Document,
+    /// A silent looping clip (Telegram's `sendAnimation`).
+    Animation,
+    /// A sticker, sent natively where the platform has stickers.
+    Sticker,
+    /// An inline picture.
+    Photo,
+}
+
 /// One outbound file: where the bytes come from, their size, the name the
 /// platform shows, an optional mime (which is what picks the QQ upload class),
 /// and an optional caption that becomes the message text.
@@ -89,6 +107,7 @@ pub struct OutboundFile<'a> {
     pub file_name: &'a str,
     pub mime: Option<&'a str>,
     pub caption: Option<&'a str>,
+    pub intent: SendIntent,
 }
 
 impl<'a> OutboundFile<'a> {
@@ -99,6 +118,7 @@ impl<'a> OutboundFile<'a> {
             file_name,
             mime: None,
             caption: None,
+            intent: SendIntent::Auto,
         }
     }
 
@@ -109,6 +129,7 @@ impl<'a> OutboundFile<'a> {
             file_name,
             mime: None,
             caption: None,
+            intent: SendIntent::Auto,
         }
     }
 
@@ -119,6 +140,13 @@ impl<'a> OutboundFile<'a> {
 
     pub fn with_caption(mut self, caption: Option<&'a str>) -> Self {
         self.caption = caption;
+        self
+    }
+
+    /// Say how the file should arrive. A channel that cannot honour the
+    /// intent still sends the file, as a document.
+    pub fn with_intent(mut self, intent: SendIntent) -> Self {
+        self.intent = intent;
         self
     }
 
@@ -194,6 +222,35 @@ pub trait ChannelSender: Send + Sync {
         Box::pin(async move { anyhow::bail!("this channel cannot send files") })
     }
 
+    /// Whether `SendIntent::Sticker` means anything here. Telegram stores
+    /// stickers natively; QQ can only show the file as an image, so it leaves
+    /// this false and still sends the picture.
+    fn supports_stickers(&self) -> bool {
+        false
+    }
+
+    /// The largest file this channel accepts as a sticker, for the channel's
+    /// own sticker limits (Telegram caps an upload at 512 KiB).
+    fn max_sticker_bytes(&self) -> usize {
+        crate::media::MEDIA_MAX_BYTES
+    }
+
+    /// Whether this channel can put a reaction on a message it can see.
+    fn supports_reactions(&self) -> bool {
+        false
+    }
+
+    /// React to the platform message `key` (the handle `reply_key` returns)
+    /// with `emoji`. A reaction is not a message: nothing goes into the
+    /// transcript.
+    fn react<'a>(
+        &'a self,
+        _key: &'a str,
+        _emoji: &'a str,
+    ) -> BoxedSendFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move { anyhow::bail!("this channel cannot react to messages") })
+    }
+
     /// Whether this channel can show a live draft of a message the model is
     /// still writing. Only Telegram private chats can (`sendMessageDraft`).
     fn supports_drafts(&self) -> bool {
@@ -241,6 +298,7 @@ pub mod testing {
         pub mime: Option<String>,
         pub caption: Option<String>,
         pub bytes: Vec<u8>,
+        pub intent: SendIntent,
     }
 
     #[derive(Default)]
@@ -265,6 +323,15 @@ pub mod testing {
         /// The registry the channel's inbound side would share, when a test
         /// wants to press stop on a live draft.
         draft_registry: Option<Arc<DraftRegistry>>,
+        /// A sender that stores stickers natively (Telegram), for testing the
+        /// per-channel advertisement.
+        stickers_supported: bool,
+        /// A sender that can react (Telegram), for testing the tool view.
+        reactions_supported: bool,
+        reactions: Mutex<Vec<(String, String)>>,
+        /// A sticker cap smaller than the platform default, so a test can
+        /// show a sticker is measured against the sticker limit.
+        sticker_max_bytes: Option<usize>,
     }
 
     impl MockChannelSender {
@@ -287,6 +354,11 @@ pub mod testing {
 
         pub fn files(&self) -> Vec<MockFile> {
             self.files.lock().unwrap().clone()
+        }
+
+        /// The (message key, emoji) pairs the sender was asked to react with.
+        pub fn reactions(&self) -> Vec<(String, String)> {
+            self.reactions.lock().unwrap().clone()
         }
 
         /// A sender that shows drafts.
@@ -334,6 +406,31 @@ pub mod testing {
         pub fn text_only() -> Arc<Self> {
             Arc::new(Self {
                 text_only: true,
+                ..Self::default()
+            })
+        }
+
+        /// A sender that stores stickers natively.
+        pub fn with_stickers() -> Arc<Self> {
+            Arc::new(Self {
+                stickers_supported: true,
+                ..Self::default()
+            })
+        }
+
+        /// A sender that stores stickers natively and caps them at `bytes`.
+        pub fn with_sticker_limit(bytes: usize) -> Arc<Self> {
+            Arc::new(Self {
+                stickers_supported: true,
+                sticker_max_bytes: Some(bytes),
+                ..Self::default()
+            })
+        }
+
+        /// A sender that can react to messages.
+        pub fn with_reactions() -> Arc<Self> {
+            Arc::new(Self {
+                reactions_supported: true,
                 ..Self::default()
             })
         }
@@ -387,6 +484,33 @@ pub mod testing {
             !self.text_only
         }
 
+        fn supports_stickers(&self) -> bool {
+            self.stickers_supported
+        }
+
+        fn max_sticker_bytes(&self) -> usize {
+            self.sticker_max_bytes
+                .unwrap_or(crate::media::MEDIA_MAX_BYTES)
+        }
+
+        fn supports_reactions(&self) -> bool {
+            self.reactions_supported
+        }
+
+        fn react<'a>(
+            &'a self,
+            key: &'a str,
+            emoji: &'a str,
+        ) -> BoxedSendFuture<'a, anyhow::Result<()>> {
+            Box::pin(async move {
+                self.reactions
+                    .lock()
+                    .unwrap()
+                    .push((key.to_owned(), emoji.to_owned()));
+                Ok(())
+            })
+        }
+
         fn supports_drafts(&self) -> bool {
             self.drafts_supported
         }
@@ -423,6 +547,7 @@ pub mod testing {
                     mime: file.mime.map(str::to_owned),
                     caption: file.caption.map(str::to_owned),
                     bytes: file.read_all()?,
+                    intent: file.intent,
                 });
                 Ok(SentMessage::new(id))
             })

@@ -350,6 +350,9 @@ pub fn part_kind(part: &Part) -> &'static str {
         Part::Voice { .. } => "voice",
         Part::Document { .. } => "document",
         Part::Sticker { .. } => "sticker",
+        Part::Animation { .. } => "animation",
+        Part::Video { .. } => "video",
+        Part::Audio { .. } => "audio",
         Part::Text { .. } => "text",
     }
 }

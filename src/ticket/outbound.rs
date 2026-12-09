@@ -5,7 +5,7 @@
 //! channel runtime's `DeliveryTarget`.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -13,14 +13,24 @@ use anyhow::{Result, anyhow, bail};
 use tracing::warn;
 
 use crate::channel::registry::ChannelRegistry;
-use crate::channel::sender::{ChannelSender, OutboundFile, ReplyAnchor, SentMessage};
+use crate::channel::sender::{ChannelSender, OutboundFile, ReplyAnchor, SendIntent, SentMessage};
 use crate::channel::{Channel, DeliveryTarget};
 use crate::database::Database;
 use crate::database::media::SentMedia;
+use crate::event::Timestamp;
+use crate::media::MediaStore;
 use crate::ticket::{ConversationKind, MessageDirection, MessageRef};
 use crate::tools::send_file::{attachment_len, file_name_of, mime_for};
 
 pub type OutboundFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// One sticker that went out, with the row it came from: the cooldown ledger
+/// remembers the row, not just the bucket.
+#[derive(Debug, Clone)]
+pub struct SentSticker {
+    pub message: SentMessage,
+    pub sticker_id: i64,
+}
 
 /// The seam between decision execution and a concrete channel.
 pub trait RouterOutbound: Send + Sync {
@@ -62,17 +72,48 @@ pub trait RouterOutbound: Send + Sync {
     ) -> OutboundFuture<'a, Result<SentMessage>> {
         Box::pin(async move { bail!("this outbound cannot send files") })
     }
+
+    /// Whether `emotion`'s bucket has a sticker this Conversation could
+    /// receive right now. The default says no: a transport that cannot carry a
+    /// sticker (or a test double) has nothing to show, so the reply falls back
+    /// to the bucket's emoji in its text.
+    fn sticker_available<'a>(
+        &'a self,
+        _conversation_id: &'a str,
+        _emotion: &'a str,
+    ) -> OutboundFuture<'a, Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// Send one sticker from `emotion`'s bucket as its own message. `None`
+    /// means the bucket had nothing to send. The default refuses.
+    fn send_sticker<'a>(
+        &'a self,
+        _conversation_id: &'a str,
+        _emotion: &'a str,
+    ) -> OutboundFuture<'a, Result<Option<SentSticker>>> {
+        Box::pin(async move { bail!("this outbound cannot send stickers") })
+    }
 }
 
 /// Sends through whichever runtime owns the Conversation's source.
 pub struct ChannelRouterOutbound {
     registry: Arc<ChannelRegistry>,
     database: Arc<Database>,
+    media: Arc<MediaStore>,
 }
 
 impl ChannelRouterOutbound {
-    pub fn new(registry: Arc<ChannelRegistry>, database: Arc<Database>) -> Self {
-        Self { registry, database }
+    pub fn new(
+        registry: Arc<ChannelRegistry>,
+        database: Arc<Database>,
+        media: Arc<MediaStore>,
+    ) -> Self {
+        Self {
+            registry,
+            database,
+            media,
+        }
     }
 
     /// Turn a Conversation into the chat its source runtime delivers into.
@@ -175,6 +216,54 @@ impl ChannelRouterOutbound {
 
         Ok(sent)
     }
+
+    /// The stickers `emotion` can offer this chat right now: oldest sent first,
+    /// skipping rows whose bytes are gone or too big for the channel. Empty
+    /// means this reply gets the bucket's emoji in its text instead.
+    async fn sticker_picks(
+        &self,
+        source: &str,
+        sender: &Arc<dyn ChannelSender>,
+        emotion: &str,
+        scope: &str,
+    ) -> Result<Vec<(PathBuf, u64, i64, Option<String>)>> {
+        let native = sender.supports_stickers();
+        // Without native stickers the picture travels as a photo, so the file
+        // cap is the one that applies; with them the platform's sticker cap is.
+        let cap = if native {
+            sender.max_sticker_bytes()
+        } else {
+            sender.max_file_bytes()
+        };
+        // A Conversation gets a fresh picture every time: the one it saw last
+        // sits out a cooldown. A bucket too small to honour that falls back to
+        // the plain rotation, because a repeated sticker beats no sticker.
+        let now = Timestamp::now().as_millis();
+        let mut records = self
+            .database
+            .pick_sticker_for_reply(source, emotion, native, scope, 8, now)
+            .await?;
+        if records.is_empty() {
+            records = self
+                .database
+                .pick_stickers(source, emotion, native, 8)
+                .await?;
+        }
+        let mut picks = Vec::new();
+        for record in records {
+            let Ok(path) = self.media.resolve(&record.handle) else {
+                continue;
+            };
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(len) = attachment_len(&path, cap) else {
+                continue;
+            };
+            picks.push((path, len, record.id, record.mime));
+        }
+        Ok(picks)
+    }
 }
 
 impl RouterOutbound for ChannelRouterOutbound {
@@ -224,6 +313,55 @@ impl RouterOutbound for ChannelRouterOutbound {
         caption: Option<&'a str>,
     ) -> OutboundFuture<'a, Result<SentMessage>> {
         Box::pin(self.deliver_file(conversation_id, path, caption))
+    }
+
+    fn sticker_available<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        emotion: &'a str,
+    ) -> OutboundFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let (source, channel, target) = self.route(conversation_id).await?;
+            let sender = self.sender(channel, &target)?;
+            Ok(!self
+                .sticker_picks(&source, &sender, emotion, conversation_id)
+                .await?
+                .is_empty())
+        })
+    }
+
+    fn send_sticker<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        emotion: &'a str,
+    ) -> OutboundFuture<'a, Result<Option<SentSticker>>> {
+        Box::pin(async move {
+            let (source, channel, target) = self.route(conversation_id).await?;
+            let sender = self.sender(channel, &target)?;
+            let Some((path, len, id, mime)) = self
+                .sticker_picks(&source, &sender, emotion, conversation_id)
+                .await?
+                .into_iter()
+                .next()
+            else {
+                return Ok(None);
+            };
+            let file_name = file_name_of(&path)?;
+            let mime = mime.as_deref().or_else(|| mime_for(&file_name));
+            let file = OutboundFile::from_path(&path, len, &file_name)
+                .with_mime(mime)
+                .with_intent(SendIntent::Sticker);
+            let sent = sender.send_file(file).await?;
+            self.database.mark_sticker_sent(id).await?;
+            let now = Timestamp::now().as_millis();
+            self.database
+                .record_sticker_send(conversation_id, emotion, Some(&sent.id), Some(id), now)
+                .await?;
+            Ok(Some(SentSticker {
+                message: sent,
+                sticker_id: id,
+            }))
+        })
     }
 }
 

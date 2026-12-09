@@ -770,6 +770,10 @@ mod tests {
             panic!("helper must build a platform event");
         };
         platform.parts = vec![Part::Sticker {
+            form: crate::event::MediaForm::Still,
+            origin: crate::event::StickerOrigin::Set,
+            label: None,
+            emoji: None,
             media: Media::new(
                 MediaHandle("handle".to_string()),
                 MediaHandle("unique".to_string()),

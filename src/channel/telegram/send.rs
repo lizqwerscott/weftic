@@ -11,7 +11,7 @@ use tokio::fs::File;
 
 use crate::channel::draft::DraftRegistry;
 use crate::channel::sender::{
-    BoxedSendFuture, ChannelSender, FileSource, OutboundFile, ReplyAnchor, SentMessage,
+    BoxedSendFuture, ChannelSender, FileSource, OutboundFile, ReplyAnchor, SendIntent, SentMessage,
 };
 use crate::channel::telegram::client::{Envelope, TelegramClient};
 use crate::channel::text::to_plain_text;
@@ -20,6 +20,12 @@ use crate::channel::text::to_plain_text;
 const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// `sendPhoto` is capped lower than documents; larger images go as documents.
 const PHOTO_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// `sendSticker` takes a webp, tgs or webm of at most this many bytes.
+const STICKER_MAX_BYTES: u64 = 512 * 1024;
+/// A video sticker (VP9 webm) is capped at 256 KB and a tgs (gzipped Lottie)
+/// at 64 KB; only a still webp/png may use the full 512 KB.
+const VIDEO_STICKER_MAX_BYTES: u64 = 256 * 1024;
+const ANIMATED_STICKER_MAX_BYTES: u64 = 64 * 1024;
 /// The Bot API rejects captions longer than this.
 const CAPTION_MAX_CHARS: usize = 1024;
 
@@ -199,7 +205,13 @@ impl TelegramSender {
             .map_err(|error| anyhow!("invalid mime `{mime}` for {}: {error}", file.file_name))?;
 
         let mut form = Form::new().text("chat_id", self.chat_id.clone());
-        if let Some(caption) = file.caption.map(truncate_caption).filter(|c| !c.is_empty()) {
+        // `sendSticker` has no caption: a sticker is a message of its own.
+        if let Some(caption) = file
+            .caption
+            .filter(|_| file.intent != SendIntent::Sticker)
+            .map(truncate_caption)
+            .filter(|c| !c.is_empty())
+        {
             form = form.text("caption", caption);
         }
 
@@ -276,6 +288,46 @@ impl ChannelSender for TelegramSender {
         MAX_FILE_BYTES as usize
     }
 
+    fn supports_stickers(&self) -> bool {
+        true
+    }
+
+    fn max_sticker_bytes(&self) -> usize {
+        STICKER_MAX_BYTES as usize
+    }
+
+    fn supports_reactions(&self) -> bool {
+        true
+    }
+
+    /// `setMessageReaction`, with one emoji. Telegram ignores a reaction the
+    /// chat does not allow, and reports a message it cannot see as an error.
+    fn react<'a>(&'a self, key: &'a str, emoji: &'a str) -> BoxedSendFuture<'a, Result<()>> {
+        let message_id = match key.parse::<i64>() {
+            Ok(id) => id,
+            Err(_) => {
+                return Box::pin(async move {
+                    Err(anyhow!(
+                        "telegram reacts by numeric message id, but got `{key}`"
+                    ))
+                });
+            }
+        };
+        let body = serde_json::json!({
+            "chat_id": self.chat_id,
+            "message_id": message_id,
+            "reaction": [{ "type": "emoji", "emoji": emoji }],
+        });
+
+        Box::pin(async move {
+            let response = self.client.post("setMessageReaction", &body).await?;
+            Envelope::<Value>::decode("setMessageReaction", &response)?
+                .into_result("setMessageReaction")?;
+
+            Ok(())
+        })
+    }
+
     /// `sendMessageDraft` only works in a private chat, and Bot API ids make
     /// that visible: users have positive ids, groups and channels negative.
     fn supports_drafts(&self) -> bool {
@@ -308,7 +360,10 @@ impl ChannelSender for TelegramSender {
     }
     fn send_file<'a>(&'a self, file: OutboundFile<'a>) -> BoxedSendFuture<'a, Result<SentMessage>> {
         Box::pin(async move {
-            check_file_size(file.len)?;
+            match file.intent {
+                SendIntent::Sticker => check_sticker_size(file.len, file.mime, file.file_name)?,
+                _ => check_file_size(file.len)?,
+            }
             let mut attempt = 0;
 
             loop {
@@ -477,6 +532,17 @@ fn parse_sent_with(method: &str, body: &str) -> Result<SentMessage> {
 /// The Bot API method and the multipart field that carries the bytes. The mime
 /// decides; the extension is only a fallback for callers that did not set one.
 fn upload_method(file: &OutboundFile<'_>) -> (&'static str, &'static str) {
+    // An explicit intent wins over the mime: the caller knows what it wants
+    // the file to arrive as, and a sticker is not a document however it is
+    // labelled.
+    match file.intent {
+        SendIntent::Auto => {}
+        SendIntent::Document => return ("sendDocument", "document"),
+        SendIntent::Animation => return ("sendAnimation", "animation"),
+        SendIntent::Sticker => return ("sendSticker", "sticker"),
+        SendIntent::Photo => return ("sendPhoto", "photo"),
+    }
+
     let mime = file.mime.unwrap_or_default();
     let extension = file
         .file_name
@@ -520,6 +586,41 @@ fn check_file_size(len: u64) -> Result<()> {
     Ok(())
 }
 
+/// The sticker path has its own, much smaller cap.
+fn check_sticker_size(len: u64, mime: Option<&str>, name: &str) -> Result<()> {
+    let (cap, format) = match sticker_format(mime, name) {
+        Format::Still => (STICKER_MAX_BYTES, "webp"),
+        Format::Video => (VIDEO_STICKER_MAX_BYTES, "webm"),
+        Format::Animated => (ANIMATED_STICKER_MAX_BYTES, "tgs"),
+    };
+    if len > cap {
+        return Err(anyhow!(
+            "sticker is {len} bytes, telegram accepts at most {cap} bytes for a {format} sticker"
+        ));
+    }
+
+    Ok(())
+}
+
+enum Format {
+    Still,
+    Video,
+    Animated,
+}
+
+// The mime is authoritative, but a sticker picked from the library may carry
+// only a name; the extension is the same fact in that case.
+fn sticker_format(mime: Option<&str>, name: &str) -> Format {
+    match mime {
+        Some("video/webm") => Format::Video,
+        Some("application/x-tgsticker") => Format::Animated,
+        Some(_) => Format::Still,
+        None if name.ends_with(".webm") => Format::Video,
+        None if name.ends_with(".tgs") => Format::Animated,
+        None => Format::Still,
+    }
+}
+
 fn parse_edited(body: &str) -> Result<()> {
     Envelope::<Value>::decode("editMessageText", body)?.into_result("editMessageText")?;
 
@@ -529,6 +630,73 @@ fn parse_edited(body: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explicit_intent_wins_over_the_mime() {
+        let sticker = OutboundFile::from_bytes(b"x", "a.webp")
+            .with_mime(Some("image/webp"))
+            .with_intent(SendIntent::Sticker);
+        assert_eq!(upload_method(&sticker), ("sendSticker", "sticker"));
+
+        let animation = OutboundFile::from_bytes(b"x", "a.gif")
+            .with_mime(Some("image/gif"))
+            .with_intent(SendIntent::Animation);
+        assert_eq!(upload_method(&animation), ("sendAnimation", "animation"));
+
+        let document = OutboundFile::from_bytes(b"x", "a.png")
+            .with_mime(Some("image/png"))
+            .with_intent(SendIntent::Document);
+        assert_eq!(upload_method(&document), ("sendDocument", "document"));
+
+        let photo = OutboundFile::from_bytes(b"x", "a.mp4")
+            .with_mime(Some("video/mp4"))
+            .with_intent(SendIntent::Photo);
+        assert_eq!(upload_method(&photo), ("sendPhoto", "photo"));
+    }
+
+    #[test]
+    fn an_auto_intent_keeps_the_mime_decision() {
+        let gif = OutboundFile::from_bytes(b"x", "a.gif").with_mime(Some("image/gif"));
+        assert_eq!(upload_method(&gif), ("sendAnimation", "animation"));
+
+        let png = OutboundFile::from_bytes(b"x", "a.png").with_mime(Some("image/png"));
+        assert_eq!(upload_method(&png), ("sendPhoto", "photo"));
+    }
+
+    #[test]
+    fn a_sticker_is_capped_by_the_sticker_limit_not_the_file_limit() {
+        check_sticker_size(STICKER_MAX_BYTES, Some("image/webp"), "a.webp").unwrap();
+        check_sticker_size(VIDEO_STICKER_MAX_BYTES, Some("video/webm"), "a.webm").unwrap();
+        check_sticker_size(ANIMATED_STICKER_MAX_BYTES, None, "a.tgs").unwrap();
+
+        assert_eq!(
+            check_sticker_size(STICKER_MAX_BYTES + 1, Some("image/webp"), "a.webp")
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "sticker is {} bytes, telegram accepts at most {STICKER_MAX_BYTES} bytes for a webp sticker",
+                STICKER_MAX_BYTES + 1
+            )
+        );
+        assert_eq!(
+            check_sticker_size(VIDEO_STICKER_MAX_BYTES + 1, Some("video/webm"), "b.webm")
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "sticker is {} bytes, telegram accepts at most {VIDEO_STICKER_MAX_BYTES} bytes for a webm sticker",
+                VIDEO_STICKER_MAX_BYTES + 1
+            )
+        );
+        assert_eq!(
+            check_sticker_size(ANIMATED_STICKER_MAX_BYTES + 1, None, "c.tgs")
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "sticker is {} bytes, telegram accepts at most {ANIMATED_STICKER_MAX_BYTES} bytes for a tgs sticker",
+                ANIMATED_STICKER_MAX_BYTES + 1
+            )
+        );
+    }
 
     #[test]
     fn parse_sent_reads_the_message_id() {

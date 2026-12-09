@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::channel::sender::{ChannelSender, OutboundFile};
+use crate::channel::sender::{ChannelSender, OutboundFile, SendIntent};
 use crate::permissions::ToolGroup;
 use crate::thread::ThreadId;
 use crate::tools::outbound::Outbound;
@@ -15,6 +15,11 @@ use super::{Tool, ToolContext};
 pub struct SendFileToolArgs {
     path: String,
     caption: Option<String>,
+    /// How the file should arrive; `auto` lets the channel decide from the
+    /// mime. A sticker is sent natively where the platform has stickers and
+    /// as a picture where it does not.
+    #[serde(rename = "as")]
+    intent: Option<String>,
     /// Required when the router is the sender: one router speaks to many
     /// threads. Platform sessions have a bound chat and may omit it.
     thread: Option<String>,
@@ -100,6 +105,11 @@ impl Tool for SendFileTool {
               "type": "string",
               "description": "Optional message text sent with the file."
             },
+            "as": {
+              "type": "string",
+              "enum": ["auto", "document", "animation", "sticker", "photo"],
+              "description": "How the file should arrive. auto (the default) lets the channel choose from the mime: a GIF becomes an animation, a picture a photo, anything else a document. sticker sends a picture as a sticker where the channel has native stickers; document always sends an attachment."
+            },
             "thread": {
               "type": "string",
               "description": "Thread id from the runtime context (for example telegram:group:default:-100:topic%3A42). Required when sending as the router."
@@ -119,13 +129,23 @@ impl Tool for SendFileTool {
             let file_name = file_name_of(&path)?;
             let mime = mime_for(&file_name).map(str::to_string);
             let caption = args.caption.as_deref().filter(|text| !text.is_empty());
+            let intent = parse_intent(args.intent.as_deref())?;
 
             let (sent, thread, len) = match &self.target {
                 Target::Fixed(sender) => {
-                    let len = attachment_len(&path, sender.max_file_bytes())?;
+                    // A native sticker has its own, smaller cap; a channel
+                    // without stickers carries the picture under the file cap.
+                    let limit = match intent {
+                        SendIntent::Sticker if sender.supports_stickers() => {
+                            sender.max_sticker_bytes()
+                        }
+                        _ => sender.max_file_bytes(),
+                    };
+                    let len = attachment_len(&path, limit)?;
                     let file = OutboundFile::from_path(&path, len, &file_name)
                         .with_mime(mime.as_deref())
-                        .with_caption(caption);
+                        .with_caption(caption)
+                        .with_intent(intent);
                     (sender.send_file(file).await?, None, len)
                 }
                 Target::Threaded(outbound) => {
@@ -138,7 +158,8 @@ impl Tool for SendFileTool {
                     let len = attachment_len(&path, outbound.file_limit(&thread).await?)?;
                     let file = OutboundFile::from_path(&path, len, &file_name)
                         .with_mime(mime.as_deref())
-                        .with_caption(caption);
+                        .with_caption(caption)
+                        .with_intent(intent);
                     let sent = outbound.send_file(&thread, file).await?;
                     (sent, Some(thread), len)
                 }
@@ -169,9 +190,23 @@ impl Tool for SendFileTool {
     }
 }
 
-/// `agent:{agent}:{channel}:...` — the ledger only needs the channel part.
+/// `agent:{agent}:{channel}:...` - the ledger only needs the channel part.
 fn channel_of(session_key: &str) -> &str {
     session_key.split(':').nth(2).unwrap_or("unknown")
+}
+
+/// The `as` argument, as the channel's send intent.
+fn parse_intent(text: Option<&str>) -> Result<SendIntent> {
+    match text.unwrap_or("auto").trim().to_ascii_lowercase().as_str() {
+        "auto" | "" => Ok(SendIntent::Auto),
+        "document" | "file" => Ok(SendIntent::Document),
+        "animation" | "gif" => Ok(SendIntent::Animation),
+        "sticker" => Ok(SendIntent::Sticker),
+        "photo" | "image" => Ok(SendIntent::Photo),
+        other => Err(anyhow!(
+            "unknown as value `{other}`: use auto, document, animation, sticker, or photo"
+        )),
+    }
 }
 
 pub(crate) fn file_name_of(path: &Path) -> Result<String> {
@@ -522,6 +557,76 @@ mod tests {
             "{\"error\":\"execution failed: file is 5 bytes; the channel limit is 2 bytes\",\"tool\":\"send_file\"}"
         );
         assert!(outbound.files.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_explicit_as_reaches_the_channel_as_an_intent() {
+        let (ctx, root) = context("send-file-intent");
+        std::fs::write(root.join("a.gif"), b"GIF89a").unwrap();
+        let sender = MockChannelSender::new();
+
+        dispatch(
+            &ctx,
+            sender.clone(),
+            json!({"path": "a.gif", "as": "animation"}),
+        )
+        .await;
+
+        assert_eq!(sender.files()[0].intent, SendIntent::Animation);
+    }
+
+    #[tokio::test]
+    async fn a_sticker_is_measured_against_the_sticker_limit() {
+        let (ctx, root) = context("send-file-sticker-limit");
+        std::fs::write(root.join("a.webp"), b"12345").unwrap();
+        let sender = MockChannelSender::with_sticker_limit(2);
+
+        let content = dispatch(
+            &ctx,
+            sender.clone(),
+            json!({"path": "a.webp", "as": "sticker"}),
+        )
+        .await;
+
+        assert_eq!(
+            content,
+            "{\"error\":\"execution failed: file is 5 bytes; the channel limit is 2 bytes\",\"tool\":\"send_file\"}"
+        );
+        assert!(sender.files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_sticker_intent_still_travels_where_stickers_are_not_native() {
+        let (ctx, root) = context("send-file-sticker-degraded");
+        std::fs::write(root.join("a.webp"), b"x").unwrap();
+        let sender = MockChannelSender::new();
+
+        dispatch(
+            &ctx,
+            sender.clone(),
+            json!({"path": "a.webp", "as": "sticker"}),
+        )
+        .await;
+
+        // The channel has no native stickers, so it carries the picture under
+        // the file cap; the intent still says what the model asked for.
+        assert_eq!(sender.files()[0].intent, SendIntent::Sticker);
+    }
+
+    #[test]
+    fn as_values_map_to_intents_and_unknown_ones_are_rejected() {
+        assert_eq!(parse_intent(None).unwrap(), SendIntent::Auto);
+        assert_eq!(parse_intent(Some("auto")).unwrap(), SendIntent::Auto);
+        assert_eq!(parse_intent(Some("")).unwrap(), SendIntent::Auto);
+        assert_eq!(parse_intent(Some("file")).unwrap(), SendIntent::Document);
+        assert_eq!(parse_intent(Some("GIF")).unwrap(), SendIntent::Animation);
+        assert_eq!(parse_intent(Some("sticker")).unwrap(), SendIntent::Sticker);
+        assert_eq!(parse_intent(Some("image")).unwrap(), SendIntent::Photo);
+
+        assert_eq!(
+            parse_intent(Some("video")).unwrap_err().to_string(),
+            "unknown as value `video`: use auto, document, animation, sticker, or photo"
+        );
     }
 
     #[test]

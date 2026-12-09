@@ -130,6 +130,14 @@ async fn main() -> Result<()> {
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "could not read the media headers"),
     }
+    // The sticker library files new messages as they arrive; the messages that
+    // came before it existed are scanned once, so their platform labels seed the
+    // buckets without another model call.
+    match database.backfill_stickers().await {
+        Ok(found) if found > 0 => info!("filed {found} sticker(s) from earlier messages"),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "could not file the earlier stickers"),
+    }
     match database.interrupt_orphaned_workers().await {
         Ok(0) => {}
         Ok(count) => info!("closed {count} worker(s) left running by the previous process"),
@@ -188,6 +196,52 @@ async fn main() -> Result<()> {
         Err(error) => {
             tracing::warn!(%error, "could not reconcile the scopes of configured people")
         }
+    }
+
+    // Stickers are filed in the background by their own small call, so no turn
+    // pays for reading a picture nobody asked about. `off` keeps the labels a
+    // platform already gave us and nothing else.
+    let tagger_model =
+        if config.stickers.enabled {
+            match config.stickers.tag_model.as_str() {
+                "off" => None,
+                "main" => Some(model.clone()),
+                spec => Some(Arc::new(config.model_register.resolve_spec(spec, &probe)?)
+                    as Arc<dyn ChatModel>),
+            }
+        } else {
+            None
+        };
+    if let Some(tagger_model) = tagger_model {
+        let tagger = weftic::stickers::tag::StickerTagger::new(
+            database.clone(),
+            media.clone(),
+            tagger_model,
+            config.stickers.clone(),
+        );
+        info!(target: "stickers", "tagging with `{}`", tagger.model_id());
+        tokio::spawn(tagger.run());
+    }
+
+    // A sticker carries the name of its set, so the first sticker of a set the
+    // gateway ever sees puts that set in the import queue. The importer needs
+    // the Telegram API and nothing else from the channel layer, so it builds its
+    // own client instead of reaching into the running registry.
+    if config.stickers.enabled
+        && config.is_channel_enabled("telegram")
+        && let Some(token) = config.channel_token("telegram")?
+    {
+        let client = Arc::new(weftic::channel::telegram::client::TelegramClient::new(
+            token,
+        ));
+        let source = weftic::channel::telegram::stickers::TelegramStickerSource::new(client);
+        let importer = weftic::stickers::import::StickerImporter::new(
+            database.clone(),
+            media.clone(),
+            source,
+            config.stickers.clone(),
+        );
+        tokio::spawn(importer.run());
     }
 
     let downloads =
@@ -382,6 +436,7 @@ async fn main() -> Result<()> {
     let outbound = Arc::new(weftic::ticket::ChannelRouterOutbound::new(
         registry.clone(),
         database.clone(),
+        media.clone(),
     ));
     let maker = Arc::new(weftic::ticket::AgentDecisionMaker::new(
         engine.clone(),

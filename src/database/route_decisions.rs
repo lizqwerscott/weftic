@@ -325,6 +325,7 @@ mod tests {
             target_id: None,
             question_id: None,
             text: None,
+            sticker: None,
             reply_to: None,
             acknowledgement: None,
             mandate: None,

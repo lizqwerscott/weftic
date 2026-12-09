@@ -222,7 +222,10 @@ fn report(event: &Event) {
             Part::Photo { media, .. } => media_line("photo", media),
             Part::Voice { media, .. } => media_line("voice", media),
             Part::Document { media, .. } => media_line("file", media),
-            Part::Sticker { media } => media_line("sticker", media),
+            Part::Sticker { media, .. } => media_line("sticker", media),
+            Part::Animation { media, .. } => media_line("animation", media),
+            Part::Video { media, .. } => media_line("video", media),
+            Part::Audio { media, .. } => media_line("audio", media),
         }
     }
 }

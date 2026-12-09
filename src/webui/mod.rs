@@ -7,6 +7,7 @@
 
 pub mod handlers;
 pub mod media;
+pub mod stickers;
 pub mod ticket_api;
 pub mod views;
 
@@ -185,6 +186,30 @@ pub fn router(
         .route("/api/media", get(media::list))
         .route("/api/media/prune", axum::routing::post(media::prune))
         .route("/api/media/{id}", axum::routing::delete(media::delete))
+        .route("/api/stickers", get(stickers::list))
+        .route("/api/stickers/queue", get(stickers::queue))
+        .route(
+            "/api/stickers/prune-missing",
+            axum::routing::post(stickers::prune_missing),
+        )
+        .route(
+            "/api/stickers/{id}",
+            axum::routing::post(stickers::set_emotion).delete(stickers::delete),
+        )
+        .route("/api/stickers/{id}/bytes", get(stickers::bytes))
+        .route(
+            "/api/stickers/{id}/describe",
+            axum::routing::post(stickers::describe),
+        )
+        .route("/api/stickers/sets", get(stickers::sets))
+        .route(
+            "/api/stickers/sets/{set_name}/import",
+            axum::routing::post(stickers::retry_set),
+        )
+        .route(
+            "/api/stickers/sets/{set_name}/describe",
+            axum::routing::post(stickers::describe_set),
+        )
         .route("/media/{id}", get(media::file))
         .route("/api/{*rest}", any(api_not_found))
         .layer(middleware::from_fn_with_state(state.clone(), auth))
@@ -1792,5 +1817,375 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert_eq!(body_json(response).await["error"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn the_sticker_library_lists_buckets_and_takes_a_manual_one() {
+        use crate::channel::{Channel, DeliveryTarget};
+        use crate::event::{
+            ActorRef, Event, EventOrigin, Media, MediaForm, MediaHandle, Part, StickerOrigin,
+        };
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let mut event = Event::platform_text(
+            DeliveryTarget::group(Channel::Telegram, "default", "-100"),
+            ActorRef::new("member_a"),
+            "1".to_string(),
+            "",
+        );
+        let EventOrigin::Platform(platform) = &mut event.origin else {
+            panic!("a platform event");
+        };
+        platform.parts.clear();
+        platform.parts.push(Part::Sticker {
+            media: Media::new(
+                MediaHandle("file-id".to_string()),
+                MediaHandle("unique-1".to_string()),
+                Some("image/webp".to_string()),
+            ),
+            form: MediaForm::Animated,
+            origin: StickerOrigin::Set,
+            label: Some("Old memes".to_string()),
+            emoji: Some("😅".to_string()),
+        });
+        crate::media::tag_event(&mut event);
+        db.append_event(&event).await.expect("append");
+
+        let app = router(
+            db,
+            media_store(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        );
+
+        let (status, listing) = get_json(app.clone(), "/api/stickers").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listing["total"], 1);
+        assert_eq!(listing["untagged"], 0);
+        assert_eq!(listing["buckets"][0]["id"], "speechless");
+        assert_eq!(listing["buckets"][0]["count"], 1);
+        assert_eq!(listing["stickers"][0]["emotion"], "speechless");
+        // The bytes were never fetched, so the row is listed as missing.
+        assert_eq!(listing["stickers"][0]["missing"], true);
+        let id = listing["stickers"][0]["id"].as_i64().expect("id");
+
+        // The set the sticker came from has no ledger row yet, so it is waiting
+        // for the importer; a manual retry just puts it back in that queue.
+        let (status, sets) = get_json(app.clone(), "/api/stickers/sets").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(sets["pending"], json!(["Old memes"]));
+        assert_eq!(sets["sets"].as_array().map(Vec::len), Some(0));
+
+        let retried = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/stickers/sets/Old%20memes/import")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("retry");
+        assert_eq!(retried.status(), StatusCode::OK);
+
+        let moved = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/stickers/{id}"))
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"emotion":"laugh"}"#))
+                    .unwrap(),
+            )
+            .await
+            .expect("move");
+        assert_eq!(moved.status(), StatusCode::OK);
+
+        let (status, listing) = get_json(app.clone(), "/api/stickers?emotion=laugh").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listing["stickers"].as_array().map(Vec::len), Some(1));
+        assert_eq!(listing["stickers"][0]["emotion"], "laugh");
+        // It got a free bucket from its emoji, but no description: the manual
+        // queue lists it, and asking for a description simply marks the row.
+        assert_eq!(listing["undescribed"], 1);
+        let (status, queue) = get_json(app.clone(), "/api/stickers/queue?source=inbound").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(queue["total"], 1);
+        assert_eq!(queue["stickers"][0]["requested"], false);
+
+        let asked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/stickers/{id}/describe"))
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("describe");
+        assert_eq!(asked.status(), StatusCode::OK);
+        let (_, queue) = get_json(app.clone(), "/api/stickers/queue").await;
+        assert_eq!(queue["stickers"][0]["requested"], true);
+
+        let asked_set = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/stickers/sets/Old%20memes/describe")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("describe set");
+        assert_eq!(asked_set.status(), StatusCode::OK);
+        assert_eq!(body_json(asked_set).await["queued"], 1);
+
+        let unknown = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/stickers/9999/describe")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("unknown sticker");
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+        let (bad, body) = get_json(app.clone(), "/api/stickers/queue?source=elsewhere").await;
+        assert_eq!(bad, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["message"],
+            "source must be `inbound`, `import`, or omitted; got `elsewhere`"
+        );
+
+        let rejected = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/stickers/{id}"))
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"emotion":"nope"}"#))
+                    .unwrap(),
+            )
+            .await
+            .expect("reject");
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_json(rejected).await["message"],
+            "emotion must be a bucket id or null; got `nope`"
+        );
+
+        let deleted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/stickers/{id}"))
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("delete");
+        assert_eq!(deleted.status(), StatusCode::OK);
+
+        let (_, listing) = get_json(app, "/api/stickers").await;
+        assert_eq!(listing["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn pruning_missing_stickers_keeps_the_rows_whose_bytes_are_there() {
+        use crate::channel::{Channel, DeliveryTarget};
+        use crate::event::{
+            ActorRef, Event, EventOrigin, Media, MediaForm, MediaHandle, Part, StickerOrigin,
+        };
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let store = media_store();
+        for key in ["kept", "gone"] {
+            let mut event = Event::platform_text(
+                DeliveryTarget::group(Channel::Telegram, "default", "-100"),
+                ActorRef::new("member_a"),
+                key.to_string(),
+                "",
+            );
+            let EventOrigin::Platform(platform) = &mut event.origin else {
+                panic!("a platform event");
+            };
+            platform.parts.clear();
+            platform.parts.push(Part::Sticker {
+                media: Media::new(
+                    MediaHandle(format!("file-{key}")),
+                    MediaHandle(format!("unique-{key}")),
+                    Some("image/webp".to_string()),
+                ),
+                form: MediaForm::Still,
+                origin: StickerOrigin::Set,
+                label: Some("Old memes".to_string()),
+                emoji: Some("😅".to_string()),
+            });
+            crate::media::tag_event(&mut event);
+            db.append_event(&event).await.expect("append");
+        }
+        // Only one of the two ever reached the store, as after a download that
+        // never came back.
+        let kept_id =
+            MediaStore::id_for(&MediaHandle("unique-kept".to_string()), Some("image/webp"));
+        store.save(&kept_id, b"RIFF").expect("save bytes");
+
+        let app = router(db, store, Arc::new(AccessStore::default()), "secret-token");
+
+        let (status, listing) = get_json(app.clone(), "/api/stickers").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listing["total"], 2);
+        assert_eq!(listing["missing"], 1);
+        let rows = listing["stickers"].as_array().expect("rows");
+        let kept = rows
+            .iter()
+            .find(|row| row["media"].as_str() == Some(kept_id.as_str()))
+            .expect("the row with bytes");
+        assert_eq!(kept["missing"], false);
+        assert_eq!(kept["references"], 1);
+        let gone = rows
+            .iter()
+            .find(|row| row["media"].as_str() != Some(kept_id.as_str()))
+            .expect("the row without bytes");
+        assert_eq!(gone["missing"], true);
+        // The message that carried it is still in the event log.
+        assert_eq!(gone["references"], 1);
+
+        let pruned = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/stickers/prune-missing")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("prune");
+        assert_eq!(pruned.status(), StatusCode::OK);
+        let body = body_json(pruned).await;
+        assert_eq!(body["pruned"], 1);
+        assert_eq!(body["ids"][0], gone["id"]);
+
+        let (_, listing) = get_json(app, "/api/stickers").await;
+        assert_eq!(listing["total"], 1);
+        assert_eq!(listing["missing"], 0);
+        assert_eq!(
+            listing["stickers"][0]["media"].as_str(),
+            Some(kept_id.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn sticker_bytes_come_from_the_library_not_the_media_ledger() {
+        use crate::channel::{Channel, DeliveryTarget};
+        use crate::event::{
+            ActorRef, Event, EventOrigin, Media, MediaForm, MediaHandle, Part, StickerOrigin,
+        };
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let media = media_store();
+        let mut event = Event::platform_text(
+            DeliveryTarget::group(Channel::Telegram, "default", "-100"),
+            ActorRef::new("member_b"),
+            "2".to_string(),
+            "",
+        );
+        let EventOrigin::Platform(platform) = &mut event.origin else {
+            panic!("a platform event");
+        };
+        platform.parts.clear();
+        platform.parts.push(Part::Sticker {
+            media: Media::new(
+                MediaHandle("file-id".to_string()),
+                MediaHandle("unique-bytes".to_string()),
+                Some("image/webp".to_string()),
+            ),
+            form: MediaForm::Still,
+            origin: StickerOrigin::Set,
+            label: None,
+            emoji: Some("😅".to_string()),
+        });
+        crate::media::tag_event(&mut event);
+        db.append_event(&event).await.expect("append");
+
+        let id = db
+            .list_stickers(crate::database::stickers::StickerFilter::All, 10, 0)
+            .await
+            .expect("list")
+            .first()
+            .expect("one sticker")
+            .id;
+        let app = router(
+            db,
+            media.clone(),
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        );
+
+        // Imported stickers have no ledger row; the library row is the only
+        // link from the id to the bytes.
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/stickers/{id}/bytes"))
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("missing bytes");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            body_json(missing).await["message"],
+            format!("the bytes of sticker {id} are gone")
+        );
+
+        let handle = MediaHandle("unique-bytes".to_string());
+        let media_id = MediaStore::id_for(&handle, Some("image/webp"));
+        media.save(&media_id, b"webp-bytes").expect("save bytes");
+
+        let served = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/stickers/{id}/bytes"))
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("bytes");
+        assert_eq!(served.status(), StatusCode::OK);
+        assert_eq!(
+            served
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .expect("content type"),
+            "image/webp"
+        );
+        assert_eq!(
+            axum::body::to_bytes(served.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+            b"webp-bytes".as_slice()
+        );
     }
 }

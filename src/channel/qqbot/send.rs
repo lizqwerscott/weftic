@@ -14,7 +14,7 @@ use crate::channel::qqbot::api::{
 };
 use crate::channel::qqbot::msgid::MsgIdCache;
 use crate::channel::sender::{
-    BoxedSendFuture, ChannelSender, FileSource, OutboundFile, ReplyAnchor, SentMessage,
+    BoxedSendFuture, ChannelSender, FileSource, OutboundFile, ReplyAnchor, SendIntent, SentMessage,
 };
 
 /// QQ rejects longer content; anything longer is split into several messages.
@@ -70,6 +70,9 @@ impl QqbotSender {
 /// Classify a file the way QQ wants. Voice is silk-only on this platform, so
 /// ordinary audio (wav, mp3) goes up as a document instead of being rejected.
 pub fn file_type_for(mime: Option<&str>, file_name: &str) -> MediaFileType {
+    // QQ has no sticker message type, so a sticker travels as the picture it
+    // is (and a GIF as an image, which QQ shows animated). An explicit
+    // document intent overrides the mime, so a picture can be sent as a file.
     let mime = mime.unwrap_or_default().to_ascii_lowercase();
     let file_name = file_name.to_ascii_lowercase();
 
@@ -81,6 +84,23 @@ pub fn file_type_for(mime: Option<&str>, file_name: &str) -> MediaFileType {
         MediaFileType::Voice
     } else {
         MediaFileType::File
+    }
+}
+
+/// The upload class an intent asks for. QQ honours the picture/animation
+/// split but has no native sticker, so a sticker is an image.
+fn file_type_for_intent(file: &OutboundFile<'_>) -> MediaFileType {
+    match file.intent {
+        SendIntent::Auto => file_type_for(file.mime, file.file_name),
+        SendIntent::Document => MediaFileType::File,
+        SendIntent::Photo | SendIntent::Sticker => MediaFileType::Image,
+        SendIntent::Animation => {
+            if file.mime.is_some_and(|mime| mime.starts_with("image/")) {
+                MediaFileType::Image
+            } else {
+                MediaFileType::Video
+            }
+        }
     }
 }
 
@@ -198,7 +218,7 @@ impl ChannelSender for QqbotSender {
     fn send_file<'a>(&'a self, file: OutboundFile<'a>) -> BoxedSendFuture<'a, Result<SentMessage>> {
         Box::pin(async move {
             check_file_size(file.len)?;
-            let file_type = file_type_for(file.mime, file.file_name);
+            let file_type = file_type_for_intent(&file);
             let file_info = self.upload(file_type, &file).await?;
 
             // A media message is one passive reply like any other text one.
@@ -316,6 +336,42 @@ mod tests {
     use super::*;
     use crate::channel::Channel;
     use crate::channel::qqbot::token::TokenManager;
+
+    fn outbound<'a>(name: &'a str, mime: &'a str) -> OutboundFile<'a> {
+        OutboundFile::from_bytes(b"x", name).with_mime(Some(mime))
+    }
+
+    #[test]
+    fn an_explicit_intent_picks_the_upload_class() {
+        let png = |intent| outbound("a.png", "image/png").with_intent(intent);
+
+        assert_eq!(
+            file_type_for_intent(&png(SendIntent::Auto)),
+            MediaFileType::Image
+        );
+        assert_eq!(
+            file_type_for_intent(&png(SendIntent::Document)),
+            MediaFileType::File
+        );
+        assert_eq!(
+            file_type_for_intent(&png(SendIntent::Photo)),
+            MediaFileType::Image
+        );
+        // QQ has no native sticker: a sticker travels as the picture it is.
+        assert_eq!(
+            file_type_for_intent(&png(SendIntent::Sticker)),
+            MediaFileType::Image
+        );
+    }
+
+    #[test]
+    fn an_animation_stays_an_image_when_the_mime_is_a_picture() {
+        let gif = outbound("a.gif", "image/gif").with_intent(SendIntent::Animation);
+        assert_eq!(file_type_for_intent(&gif), MediaFileType::Image);
+
+        let mp4 = outbound("a.mp4", "video/mp4").with_intent(SendIntent::Animation);
+        assert_eq!(file_type_for_intent(&mp4), MediaFileType::Video);
+    }
 
     #[test]
     fn a_file_upload_advertises_the_platform_hard_limit() {

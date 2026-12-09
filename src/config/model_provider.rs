@@ -313,17 +313,38 @@ pub struct ModelRegister {
 
 impl ModelRegister {
     pub fn resolve(&self, probe: &ProbeReport) -> Result<ResolvedModel> {
-        let (provider_name, model_name) = self.route.main.split_once('/').with_context(|| {
-            format!(
-                "malformed route.main `{}` (expected `provider/model`)",
-                self.route.main
-            )
-        })?;
+        self.resolve_route(
+            &self.route.main,
+            "route.main",
+            &format!("route.main `{}`", self.route.main),
+            probe,
+        )
+    }
+
+    /// Resolves a `provider/model` pair that is not the main route: the sticker
+    /// tagger may name a cheaper model than the one that answers turns.
+    pub fn resolve_spec(&self, spec: &str, probe: &ProbeReport) -> Result<ResolvedModel> {
+        let named = format!("`{spec}`");
+        self.resolve_route(spec, &named, &named, probe)
+    }
+
+    /// The one resolver both entry points share. `in_where` and `named` only
+    /// shape the error messages, so a bad route says which setting named it.
+    fn resolve_route(
+        &self,
+        spec: &str,
+        in_where: &str,
+        named: &str,
+        probe: &ProbeReport,
+    ) -> Result<ResolvedModel> {
+        let (provider_name, model_name) = spec
+            .split_once('/')
+            .with_context(|| format!("malformed {named} (expected `provider/model`)"))?;
 
         let provider = self
             .providers
             .get(provider_name)
-            .with_context(|| format!("unknown provider `{provider_name}` in route.main"))?;
+            .with_context(|| format!("unknown provider `{provider_name}` in {in_where}"))?;
 
         let model = provider.find_model(model_name).with_context(|| {
             format!("unknown model `{model_name}` in provider `{provider_name}`")
@@ -1399,6 +1420,23 @@ mod tests {
             "model `custom-1` has no context window: set `context_window` in models.toml \
              (the `p` endpoint does not report one)"
         );
+    }
+
+    #[test]
+    fn resolve_spec_names_the_setting_that_pointed_at_a_bad_route() {
+        let register = register(openai_model(Some(128_000), None), "p/m");
+
+        let error = match register.resolve_spec("nope", &ProbeReport::default()) {
+            Ok(_) => panic!("expected a malformed route to be rejected"),
+            Err(error) => error.to_string(),
+        };
+        assert_eq!(error, "malformed `nope` (expected `provider/model`)");
+
+        let error = match register.resolve_spec("q/m", &ProbeReport::default()) {
+            Ok(_) => panic!("expected an unknown provider to be rejected"),
+            Err(error) => error.to_string(),
+        };
+        assert_eq!(error, "unknown provider `q` in `q/m`");
     }
 
     #[test]

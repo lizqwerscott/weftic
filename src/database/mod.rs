@@ -32,6 +32,7 @@ pub mod router_cards;
 pub mod router_context;
 pub mod router_pending;
 pub mod scopes;
+pub mod stickers;
 pub mod threads;
 pub mod ticket_console;
 pub mod ticket_crons;
@@ -131,6 +132,7 @@ impl Database {
         database.init_jobs_schema().await?;
         database.init_media_schema().await?;
         database.init_media_files_schema().await?;
+        database.init_sticker_schema().await?;
         database.init_watch_schema().await?;
         database.init_reply_decision_schema().await?;
         database.init_reply_eval_schema().await?;

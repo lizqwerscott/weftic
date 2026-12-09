@@ -99,21 +99,7 @@ pub(crate) fn parts_text(parts: &[Part]) -> String {
     for part in parts {
         match part {
             Part::Text { text: body, .. } => text.push(body.clone()),
-            Part::Photo { caption, .. } => {
-                text.push(caption.clone().unwrap_or_else(|| "[photo]".to_string()));
-            }
-            Part::Voice { caption, .. } => {
-                text.push(caption.clone().unwrap_or_else(|| "[voice]".to_string()));
-            }
-            Part::Document {
-                caption, file_name, ..
-            } => text.push(
-                caption
-                    .clone()
-                    .or_else(|| file_name.clone())
-                    .unwrap_or_else(|| "[document]".to_string()),
-            ),
-            Part::Sticker { .. } => text.push("[sticker]".to_string()),
+            other => text.push(other.placeholder().unwrap_or_default()),
         }
     }
     text.join("\n")

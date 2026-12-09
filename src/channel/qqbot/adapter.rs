@@ -387,42 +387,54 @@ fn push_unique(pieces: &mut Vec<String>, value: &str) {
 /// The message body as parts: the text (always present, possibly empty) then
 /// one part per attachment, in the order QQ listed them.
 fn text_and_attachments(content: &str, data: &Value) -> Vec<Part> {
-    // A 表情 panel sticker arrives as a `faceType=6` token plus the picture as
-    // the message's only attachment. The token is not readable text and the
-    // picture is not a photo, so the pair becomes a `Sticker`: the burst timer
-    // does not count one as media, and a meme must not hold a window open for
-    // the photo settle.
-    let sticker = is_sticker_body(content);
-    let mut parts = vec![Part::Text {
-        text: if sticker {
-            String::new()
-        } else {
-            render_faces(content)
-        },
-        entities: Vec::new(),
-    }];
-
     let attachments = data
         .get("attachments")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
 
+    // A 表情 panel sticker arrives as a `faceType=6` token plus the picture.
+    // The token is not readable text and the picture is not a photo, so the
+    // pair becomes a `Sticker`. A caption typed next to the sticker stays
+    // text: only the token is dropped, never the words around it.
+    let images: Vec<usize> = attachments
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| is_image(item))
+        .map(|(index, _)| index)
+        .collect();
+    let sticker = (has_panel_token(content) && images.len() == 1).then(|| images[0]);
+
+    let mut parts = vec![Part::Text {
+        text: render_faces(content, sticker.is_some()),
+        entities: Vec::new(),
+    }];
+
     parts.extend(
         attachments
             .iter()
-            .filter_map(|item| attachment_part(item, sticker)),
+            .enumerate()
+            .filter_map(|(index, item)| attachment_part(item, Some(index) == sticker)),
     );
 
     parts
 }
 
-/// Whether the whole body is one 表情 panel token. Text next to the token means
-/// the sender typed something too, and the attachment stays a photo.
-fn is_sticker_body(content: &str) -> bool {
-    let body = content.trim();
+/// Whether an attachment is an image, using the same rules that pick its mime.
+fn is_image(item: &Value) -> bool {
+    photo_mime(content_type(item), item).is_some()
+}
 
-    body.starts_with("<faceType=6,") && body.ends_with('>') && !body[1..].contains('<')
+fn content_type(item: &Value) -> &str {
+    item.get("content_type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+/// Whether the body mentions the 表情 panel marker. The panel sends
+/// `faceType=6` with no name; the picture is the sticker.
+fn has_panel_token(content: &str) -> bool {
+    content.contains("<faceType=6,")
 }
 
 /// QQ inlines a face as `<faceType=<kind>,faceId="<id>",ext="<base64>">`. The
@@ -431,7 +443,7 @@ fn is_sticker_body(content: &str) -> bool {
 /// QQ 表情 panel is announced — the picture itself arrives as an ordinary
 /// attachment. Left verbatim the token is base64 noise in the prompt, so both
 /// kinds become a readable marker.
-fn render_faces(content: &str) -> String {
+fn render_faces(content: &str, drop_panel: bool) -> String {
     let mut text = String::with_capacity(content.len());
     let mut rest = content;
 
@@ -440,7 +452,11 @@ fn render_faces(content: &str) -> String {
             break;
         };
         text.push_str(&rest[..start]);
-        text.push_str(&face_marker(&rest[start..start + end + 1]));
+        let token = &rest[start..start + end + 1];
+        // The panel token is replaced by the `Sticker` part, not shown twice.
+        if !(drop_panel && token.starts_with("<faceType=6,")) {
+            text.push_str(&face_marker(token));
+        }
         rest = &rest[start + end + 1..];
     }
     text.push_str(rest);
@@ -486,7 +502,7 @@ fn face_attribute(token: &str, wanted: &str) -> Option<String> {
 /// One inbound attachment. QQ describes media with a flat record: a
 /// `content_type`, a (sometimes protocol-relative) `url`, and, for voice, a
 /// transcoded wav plus the platform's own speech-to-text.
-fn attachment_part(item: &Value, sticker: bool) -> Option<Part> {
+fn attachment_part(item: &Value, as_sticker: bool) -> Option<Part> {
     let content_type = item
         .get("content_type")
         .and_then(Value::as_str)
@@ -516,14 +532,26 @@ fn attachment_part(item: &Value, sticker: bool) -> Option<Part> {
         });
     }
 
-    if sticker && let Some(mime) = photo_mime(&content_type, item) {
+    if as_sticker && let Some(mime) = photo_mime(&content_type, item) {
+        // The panel's own images are gifs as often as not; the bytes confirm
+        // the form later, the mime is the first opinion.
+        let form = if mime == "image/gif" {
+            crate::event::MediaForm::Animated
+        } else {
+            crate::event::MediaForm::Still
+        };
         return Some(Part::Sticker {
+            form,
+            origin: crate::event::StickerOrigin::Panel,
+            label: None,
+            emoji: None,
             media: attachment_media(attachment_url(item, "url")?, Some(mime), size),
         });
     }
 
     if let Some(mime) = photo_mime(&content_type, item) {
         return Some(Part::Photo {
+            form: crate::event::MediaForm::Still,
             media: attachment_media(attachment_url(item, "url")?, Some(mime), size),
             caption: None,
         });
@@ -917,10 +945,53 @@ mod tests {
                 entities: Vec::new(),
             },
         );
-        let Part::Sticker { media } = &platform.parts[1] else {
+        let Part::Sticker {
+            media,
+            form,
+            origin,
+            ..
+        } = &platform.parts[1]
+        else {
             panic!("expected a sticker, got {:?}", platform.parts[1]);
         };
         assert_eq!(media.mime.as_deref(), Some("image/jpeg"));
+        assert_eq!(*form, crate::event::MediaForm::Still);
+        assert_eq!(*origin, crate::event::StickerOrigin::Panel);
+    }
+
+    #[test]
+    fn a_panel_sticker_beside_words_keeps_the_words_and_the_picture() {
+        // The panel token and a picture can share a message with text: the
+        // words are the sentence and the picture is its reaction. Dropping
+        // either one loses part of what was said.
+        let mut payload = group_payload();
+        payload["content"] = json!(r#"哈哈哈<faceType=6,faceId="0",ext="eyJ0ZXh0IjoiIn0=">"#);
+        payload["attachments"] = json!([{
+            "content_type": "image/gif",
+            "size": 1024,
+            "url": "https://multimedia.nt.qq.com.cn/download?fileid=gif",
+        }]);
+
+        let events = adapter()
+            .normalize(&raw(GROUP_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(
+            platform.parts[0],
+            Part::Text {
+                text: "哈哈哈".to_string(),
+                entities: Vec::new(),
+            },
+        );
+        let Part::Sticker { form, origin, .. } = &platform.parts[1] else {
+            panic!("expected a sticker, got {:?}", platform.parts[1]);
+        };
+        // A panel sticker can be a GIF; the bytes decide that, not the token.
+        assert_eq!(*form, crate::event::MediaForm::Animated);
+        assert_eq!(*origin, crate::event::StickerOrigin::Panel);
     }
 
     #[test]
@@ -1443,6 +1514,7 @@ mod tests {
         assert_eq!(
             platform.parts[1],
             Part::Photo {
+                form: crate::event::MediaForm::Still,
                 media: Media::new(
                     handle("https://gchat.qpic.cn/x.png"),
                     handle("https://gchat.qpic.cn/x.png"),
@@ -1474,6 +1546,7 @@ mod tests {
         assert_eq!(
             platform.parts[1],
             Part::Photo {
+                form: crate::event::MediaForm::Still,
                 media: Media::new(
                     handle("https://multimedia.nt.qq.com.cn/a.jpg"),
                     handle("https://multimedia.nt.qq.com.cn/a.jpg"),
@@ -1502,6 +1575,7 @@ mod tests {
         assert_eq!(
             platform.parts[1],
             Part::Photo {
+                form: crate::event::MediaForm::Still,
                 media: Media::new(
                     handle("https://multimedia.nt.qq.com.cn/a"),
                     handle("https://multimedia.nt.qq.com.cn/a"),
@@ -1530,6 +1604,7 @@ mod tests {
         assert_eq!(
             platform.parts[1],
             Part::Photo {
+                form: crate::event::MediaForm::Still,
                 media: Media::new(
                     handle("https://multimedia.nt.qq.com.cn/a"),
                     handle("https://multimedia.nt.qq.com.cn/a"),

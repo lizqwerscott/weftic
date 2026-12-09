@@ -1,0 +1,149 @@
+# The sticker taxonomy: the closed set of emotion buckets the model may choose
+# from when it sends a sticker. It is part of the program, not a user setting —
+# edit it here and rebuild. Every bucket puts a representative emoji in the
+# prompt; the aliases exist so a name the platform gives us (Telegram's sticker
+# emoji, QQ's face text, a manual tag in the webui) can be folded into a bucket
+# without a model call.
+#
+# Keep aliases globally unique: the first matching bucket wins, and an
+# ambiguous alias is a bug the tests catch.
+
+[[emotion]]
+id = "speechless"
+emoji = "😅"
+emojis = ["😑", "😒", "😐", "😶", "🙄", "💧", "😓", "🤐"]
+name = "无语"
+aliases = ["流汗", "擦汗", "无奈", "白眼", "摊手", "抠鼻", "汗颜", "无语", "汗", "耸肩", "服了", "你开心就好", "沉默"]
+
+[[emotion]]
+id = "laugh"
+emoji = "😂"
+emojis = ["🤣", "😆", "😄", "😁", "😃", "😹", "🤭", "😸"]
+name = "笑死"
+aliases = ["哈哈", "大笑", "笑哭", "呲牙", "偷笑", "憨笑", "愉快", "破涕为笑", "笑死", "绷不住", "笑喷", "乐", "忍俊不禁"]
+
+[[emotion]]
+id = "grin"
+emoji = "🥲"
+emojis = ["😊", "🙂", "☺️", "😇", "😌", "😺"]
+name = "苦笑"
+aliases = ["尴尬笑", "干笑", "强颜欢笑", "苦笑", "尬笑", "笑不出来", "陪笑", "礼貌微笑", "微笑"]
+
+[[emotion]]
+id = "cry"
+emoji = "😭"
+emojis = ["😢", "🥹", "😿"]
+name = "哭"
+aliases = ["大哭", "流泪", "委屈", "快哭了", "难过", "悲伤", "痛哭", "泪奔", "眼泪", "卑微", "呜呜", "破防", "心碎", "凋谢"]
+
+[[emotion]]
+id = "angry"
+emoji = "😡"
+emojis = ["😠", "🤬", "💢", "👿", "😤", "😾", "👊"]
+name = "生气"
+aliases = ["发怒", "愤怒", "抓狂", "咒骂", "敲打", "菜刀", "炸弹", "生气", "气死", "火大", "拍桌", "怒", "刀", "爆炸"]
+
+[[emotion]]
+id = "smug"
+emoji = "😎"
+emojis = ["😏", "🤠", "😼", "🕶️", "🎩"]
+name = "得意"
+aliases = ["得意", "酷", "傲慢", "墨镜", "装酷", "骄傲", "凡尔赛", "拽", "甩头", "自信", "叼"]
+
+[[emotion]]
+id = "shy"
+emoji = "🥺"
+emojis = ["😳", "😚", "😙", "🙈"]
+name = "害羞"
+aliases = ["害羞", "脸红", "可怜", "勾引", "求", "拜托", "眼巴巴", "卖萌", "撒娇", "凝视", "求求", "羞涩"]
+
+[[emotion]]
+id = "shock"
+emoji = "🤯"
+emojis = ["😱", "😲", "😮", "😵", "🫨", "‼️"]
+name = "震惊"
+aliases = ["惊讶", "晕", "卧槽", "傻眼", "裂开", "震惊", "目瞪口呆", "晴天霹雳", "好家伙", "离谱"]
+
+[[emotion]]
+id = "puzzle"
+emoji = "🤔"
+emojis = ["🤨", "🧐", "❓", "❔", "🤷", "🫤", "💭"]
+name = "疑问"
+aliases = ["疑问", "问号", "思考", "挠头", "疑惑", "不懂", "纳闷", "什么意思", "装傻", "嗯?"]
+
+[[emotion]]
+id = "tired"
+emoji = "😴"
+emojis = ["🥱", "😪", "😮‍💨", "😩", "🛌"]
+name = "累了"
+aliases = ["睡", "困", "哈欠", "懒", "摆烂", "躺平", "累了", "咖啡", "月亮", "疲惫", "摸鱼", "没电"]
+
+[[emotion]]
+id = "love"
+emoji = "❤️"
+emojis = ["🧡", "💛", "💚", "💙", "💜", "🖤", "💕", "💖", "💗", "😍", "🥰", "😘", "💋", "💞"]
+name = "喜欢"
+aliases = ["爱心", "亲亲", "献吻", "玫瑰", "爱你", "示爱", "拥抱", "心动", "贴贴", "心", "喜欢"]
+
+[[emotion]]
+id = "approve"
+emoji = "👍"
+emojis = ["👌", "👏", "🙌", "💯", "✅", "🆗", "🤝", "✌️"]
+name = "赞"
+aliases = ["强", "OK", "赞", "鼓掌", "拳头", "好", "牛", "厉害", "到位", "满分", "顶", "支持"]
+
+[[emotion]]
+id = "reject"
+emoji = "👎"
+emojis = ["❌", "🙅", "🚫", "💔", "😖"]
+name = "不行"
+aliases = ["弱", "不行", "鄙视", "衰", "吐", "闭嘴", "拒绝", "反对", "差评", "嫌弃", "NO", "拉倒"]
+
+[[emotion]]
+id = "mock"
+emoji = "🤡"
+emojis = ["🖕", "😜", "😝", "😛", "🤪", "🫵"]
+name = "嘲讽"
+aliases = ["坏笑", "阴险", "猪头", "便便", "小丑", "就这", "呵呵", "左哼哼", "右哼哼", "嘲讽", "阴阳", "滑稽"]
+
+[[emotion]]
+id = "fear"
+emoji = "😨"
+emojis = ["😰", "😧", "😦", "😟", "🫣", "😬"]
+name = "害怕"
+aliases = ["惊恐", "冷汗", "怕", "吓", "骷髅", "闪电", "瑟瑟发抖", "救命", "恐怖", "毛骨悚然"]
+
+[[emotion]]
+id = "melt"
+emoji = "🫠"
+emojis = ["🙃", "🥴", "😵‍💫", "💀", "☠️", "🤦", "🫥"]
+name = "社死"
+aliases = ["糗大了", "折磨", "融化", "社死", "尴尬", "脚趾抠地", "窘", "完蛋", "翻车", "脸红脖子粗"]
+
+[[emotion]]
+id = "celebrate"
+emoji = "🎉"
+emojis = ["🎊", "🥳", "🎂", "🍾", "🥂", "✨", "🎁", "🏆"]
+name = "庆祝"
+aliases = ["撒花", "鞭炮", "干杯", "胜利", "啤酒", "蛋糕", "激动", "转圈", "庆祝", "赢", "放烟花", "生日"]
+
+[[emotion]]
+id = "thanks"
+emoji = "🙏"
+emojis = ["🤲", "💐", "🌹", "🫶", "🙇"]
+name = "谢了"
+aliases = ["抱拳", "握手", "谢谢", "感谢", "磕头", "鞠躬", "辛苦了", "拜托了", "求求了", "感恩"]
+
+[[emotion]]
+id = "watch"
+emoji = "👀"
+emojis = ["🍿", "👁️", "🔍", "👁‍🗨", "📺"]
+name = "看戏"
+aliases = ["吃瓜", "围观", "西瓜", "盯", "看戏", "板凳", "前排", "吃瓜群众", "围观中", "暗中观察"]
+
+[[emotion]]
+id = "bye"
+emoji = "🫡"
+emojis = ["👋", "🤚", "✋", "🖐️", "🙋", "🏃", "🚪"]
+name = "告辞"
+aliases = ["再见", "挥手", "回头", "溜了", "下班", "跑路", "告辞", "撤了", "拜拜", "晚安"]

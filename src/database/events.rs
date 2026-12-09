@@ -154,6 +154,9 @@ impl Database {
             EventOrigin::Platform(platform) => Some(platform.target.channel().to_string()),
             EventOrigin::Runtime(_) => None,
         };
+        // A sticker carries free tags (Telegram's emoji, a platform name); the
+        // library records them with the event, without touching a model.
+        let stickers = crate::database::stickers::stickers_in_event(event);
 
         self.write(move |conn| {
             let changed = conn.execute(
@@ -171,6 +174,7 @@ impl Database {
             )?;
 
             if changed == 1 {
+                crate::database::stickers::insert_stickers(conn, &stickers)?;
                 let id = EventId(conn.last_insert_rowid() as u64);
                 return Ok(AppendOutcome::Appended(id));
             }

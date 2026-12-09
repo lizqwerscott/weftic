@@ -565,6 +565,11 @@ struct MessageArgs {
     /// event id shown by `read_ticket`.
     #[serde(default)]
     reply_to: Option<String>,
+    /// A bucket id (see the sticker list in your prompt) whose sticker may go
+    /// out right after the text. The runtime decides whether this reply gets
+    /// one; naming a bucket is a suggestion, not a guarantee.
+    #[serde(default)]
+    sticker: Option<String>,
     #[serde(default)]
     reason: Option<String>,
 }
@@ -651,11 +656,11 @@ impl Tool for MessageAction {
     const GROUP: ToolGroup = ToolGroup::Router;
 
     fn description(&self) -> &str {
-        "Send one reply to events or reports in this batch. Use event_ids or report_ids, never both. files optionally attaches workspace files: they go out in their own message just before this text."
+        "Send one reply to events or reports in this batch. Use event_ids or report_ids, never both. files optionally attaches workspace files: they go out in their own message just before this text. sticker optionally names how the reply feels, for a sticker after the text; the runtime may skip it."
     }
 
     fn system_description(&self) -> &str {
-        "message replies to this batch; it does not create a Ticket. text is the final user-visible reply. reply_to optionally names an event to quote: one of event_ids, or an earlier event id shown in the inputs of read_ticket. Use it when the reply answers one specific message among several in this batch, or when it answers an earlier message this ticket was tracking. Never quote the message directly above the reply: that is the message being answered already. Messages you sent yourself carry no event id, so you cannot quote them. files takes workspace paths (absolute, or relative to the workspace home): the files are sent to the same chat first, so a report's refs reach the user as attachments instead of a path inside the text. The reader sees those files before this text, so refer to them as already delivered (the file above, the attachment in the previous message): never say the files follow, come below, or are attached further down. thread assigns the events to a conversation line: existing with a thread_id from [ambient threads] when the message continues that line, new when it opens one. Assigning a thread keeps the line recallable with read_thread even though nobody replies to it."
+        "message replies to this batch; it does not create a Ticket. text is the final user-visible reply. reply_to optionally names an event to quote: one of event_ids, or an earlier event id shown in the inputs of read_ticket. Use it when the reply answers one specific message among several in this batch, or when it answers an earlier message this ticket was tracking. Never quote the message directly above the reply: that is the message being answered already. Messages you sent yourself carry no event id, so you cannot quote them. files takes workspace paths (absolute, or relative to the workspace home): the files are sent to the same chat first, so a report's refs reach the user as attachments instead of a path inside the text. The reader sees those files before this text, so refer to them as already delivered (the file above, the attachment in the previous message): never say the files follow, come below, or are attached further down. thread assigns the events to a conversation line: existing with a thread_id from [ambient threads] when the message continues that line, new when it opens one. Assigning a thread keeps the line recallable with read_thread even though nobody replies to it. sticker names one bucket from the sticker list in your prompt: the runtime sends a matching sticker right after this text when this conversation has earned one and the bucket has one, so it may send nothing. Ask for it when the reply really is that feeling (a joke landed, a plan finished, a small celebration) and leave it out for serious news, an apology, a complaint, or a plain answer."
     }
 
     fn parameters(&self) -> Value {
@@ -667,6 +672,10 @@ impl Tool for MessageAction {
                 "target_id": {"type": "string"},
                 "text": {"type": "string"},
                 "reply_to": {"type": "string"},
+                "sticker": {
+                    "type": "string",
+                    "enum": ["speechless", "laugh", "grin", "cry", "angry", "smug", "shy", "shock", "puzzle", "tired", "love", "approve", "reject", "mock", "fear", "melt", "celebrate", "thanks", "watch", "bye"]
+                },
                 "files": {"type": "array", "items": {"type": "string"}},
                 "thread": {
                     "type": "object",
@@ -741,6 +750,7 @@ impl Tool for MessageAction {
                     target_id: args.target_id,
                     question_id: None,
                     text: Some(args.text),
+                    sticker: args.sticker,
                     reply_to: args.reply_to,
                     acknowledgement: None,
                     mandate: None,
@@ -840,6 +850,7 @@ impl Tool for AttachAction {
                     target_id: None,
                     question_id: None,
                     text: None,
+                    sticker: None,
                     reply_to: None,
                     acknowledgement: args.acknowledgement,
                     mandate: None,
@@ -934,6 +945,7 @@ impl Tool for DispatchAction {
                     target_id: None,
                     question_id: None,
                     text: None,
+                    sticker: None,
                     reply_to: None,
                     acknowledgement: args.acknowledgement,
                     mandate: Some(MandateIntent {
@@ -1094,6 +1106,7 @@ impl Tool for IgnoreAction {
                     target_id: None,
                     question_id: None,
                     text: None,
+                    sticker: None,
                     reply_to: None,
                     acknowledgement: None,
                     mandate: None,
@@ -1197,6 +1210,7 @@ impl Tool for AnswerQuestionAction {
                     target_id: None,
                     question_id: Some(args.question_id),
                     text: None,
+                    sticker: None,
                     reply_to: None,
                     acknowledgement: None,
                     mandate: None,
@@ -1264,6 +1278,7 @@ impl Tool for ClarifyAction {
                     target_id: None,
                     question_id: None,
                     text: Some(args.question),
+                    sticker: None,
                     reply_to: None,
                     acknowledgement: None,
                     mandate: None,

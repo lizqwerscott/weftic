@@ -17,6 +17,7 @@ pub mod media;
 pub mod memory;
 pub mod message;
 pub mod outbound;
+pub mod react;
 pub mod read;
 pub mod read_media;
 pub mod report;
@@ -24,6 +25,7 @@ pub mod resume;
 pub mod router_read;
 pub mod scope_access;
 pub mod send_file;
+pub mod send_sticker;
 pub mod service_status;
 pub mod skill;
 pub mod ticket_cron;
@@ -51,9 +53,11 @@ use crate::tools::{
     job::{JobKillTool, JobListTool, JobOutputTool},
     media::MediaTool,
     message::MessageTool,
+    react::ReactTool,
     read_media::ReadMediaTool,
     router_read::{ReadThreadTool, ReadTicketTool, ReadTool as RouterReadTool},
     send_file::SendFileTool,
+    send_sticker::SendStickerTool,
 };
 use crate::workspace::Workspace;
 
@@ -407,15 +411,23 @@ impl ToolRouter {
                 let _ = view.register(MessageTool::threaded(outbound.clone()));
                 // The router delivers what workers produce, so it needs the
                 // file half of the same seam.
+                let _ = view.register(ReactTool::threaded(outbound.clone()));
+                let _ = view.register(SendStickerTool::threaded(outbound.clone()));
                 let _ = view.register(SendFileTool::threaded(outbound));
             } else if reply == ReplyMode::MessageTool
                 && let Some(sender) = sender
             {
                 let files = sender.supports_files();
+                let reactions = sender.supports_reactions();
                 let _ = view.register(MessageTool::new(sender.clone()));
 
                 if files {
-                    let _ = view.register(SendFileTool::new(sender));
+                    let _ = view.register(SendFileTool::new(sender.clone()));
+                    let _ = view.register(SendStickerTool::new(sender.clone()));
+                }
+
+                if reactions {
+                    let _ = view.register(ReactTool::new(sender));
                 }
             }
         }
@@ -588,7 +600,8 @@ mod tests {
                 "job_kill",
                 "media",
                 "message",
-                "send_file"
+                "send_file",
+                "send_sticker"
             ]
         );
     }
@@ -603,7 +616,7 @@ mod tests {
             None,
         );
 
-        assert_eq!(view.names(), vec!["message", "send_file"]);
+        assert_eq!(view.names(), vec!["message", "send_file", "send_sticker"]);
     }
 
     #[test]

@@ -621,6 +621,7 @@ mod tests {
             panic!("expected a platform event");
         };
         platform.parts = vec![Part::Photo {
+            form: crate::event::MediaForm::Still,
             media: crate::event::Media {
                 handle: crate::event::MediaHandle("file-id".to_string()),
                 unique_id: crate::event::MediaHandle("unique-id".to_string()),

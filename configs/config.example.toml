@@ -337,3 +337,37 @@ enabled = true
 stream_dir = "stream"
 # Delete spilled files older than this many days; 0 disables pruning.
 cleanup_days = 7
+[stickers]
+# The sticker library. Ingest records every sticker it sees together with the
+# labels the platform shipped (a Telegram sticker's emoji, a QQ face's name);
+# the service below reads the picture itself and files it under one emotion
+# bucket, so a later `send_sticker(emotion)` has something to pick from.
+# Off: the library still fills in, but only with the free labels.
+enabled = true
+
+# Whose stickers get a description (the free label already picks a bucket; the
+# description is the searchable one-liner):
+#   "received" - only stickers a person sent here; imported sets keep the free
+#                label and wait in the webui queue until asked for.
+#   "all"      - every imported sticker too, which is one model call per file.
+#   "none"     - nothing automatic; the webui queue is the only way in.
+# describe = "received"
+
+# Which model looks at a sticker: `main`, `off`, or `provider/model`. It must
+# accept images; a text-only model leaves the free labels as the only tags.
+# Tagging is off the turn path: one tiny request per sticker, no character, no
+# history, no tools.
+# tag_model = "main"
+
+# How many stickers one tick claims. Calls run one at a time, because two
+# pictures in one request tempt a model to swap their labels.
+# tag_batch = 4
+
+# Seconds between two tagging ticks.
+# tick_secs = 5
+
+# Deadline for one tagging call, in seconds.
+# tag_timeout_secs = 45
+
+# Cap on the stickers a single imported Telegram set may contribute.
+# max_import_per_set = 120

@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use tokio::sync::oneshot;
@@ -20,6 +21,11 @@ use crate::session::manager::{IngestOutcome, SessionManager};
 
 /// Enough headroom for a burst of dispatches without unbounded buffering.
 const DISPATCH_BUFFER: usize = 64;
+/// How long one dispatch may keep the gateway busy before it is abandoned.
+///
+/// Ingest normally takes milliseconds; the guard exists so a wedged await on one
+/// dispatch cannot mute the gateway until the next restart.
+const INGEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct QqbotDriver {
     gateway: Arc<Gateway>,
@@ -101,7 +107,26 @@ impl QqbotDriver {
 async fn deliver(manager: &SessionManager, event: Event, sink: &Arc<dyn OutputSink>) {
     let (reply, reply_rx) = oneshot::channel();
 
-    match manager.ingest(event, sink.clone(), reply).await {
+    // One dispatch may not mute the gateway: a wedged await is abandoned after
+    // the guard, and the next dispatch is taken off the queue.
+    let ingested = match tokio::time::timeout(
+        INGEST_TIMEOUT,
+        manager.ingest(event, sink.clone(), reply),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            error!(
+                target: "qq",
+                "ingest did not finish within {}s; resuming the gateway",
+                INGEST_TIMEOUT.as_secs()
+            );
+            return;
+        }
+    };
+
+    match ingested {
         Ok(IngestOutcome::Turn { .. }) => match reply_rx.await {
             Ok(Ok(())) => info!(target: "qq", "turn finished"),
             Ok(Err(error)) => error!(target: "qq", "turn failed: {error:#}"),

@@ -19,6 +19,7 @@ use crate::config::{
     model_provider::{ModelRegister, load_model_config},
     skills::SkillsConfig,
     spill::SpillConfig,
+    stickers::StickerConfig,
     storage::StorageConfig,
     system_prompt::SystemPromptConfig,
     ticket::TicketConfig,
@@ -41,6 +42,7 @@ pub mod model_provider;
 pub mod reply_decision;
 pub mod skills;
 pub mod spill;
+pub mod stickers;
 pub mod storage;
 pub mod super_agent;
 pub mod system_prompt;
@@ -69,6 +71,7 @@ pub struct Config {
     pub ticket: TicketConfig,
     pub memory: MemoryConfig,
     pub skills: SkillsConfig,
+    pub stickers: StickerConfig,
     pub draw: DrawConfig,
     pub web: WebConfig,
     pub webui: WebuiConfig,
@@ -154,6 +157,13 @@ impl Config {
             SkillsConfig::default()
         };
         skills.validate()?;
+
+        let stickers = if app_config.contains("stickers") {
+            app_config.extract_inner("stickers")?
+        } else {
+            StickerConfig::default()
+        };
+        stickers.validate()?;
 
         let mut web = if app_config.contains("web") {
             app_config.extract_inner("web")?
@@ -248,6 +258,7 @@ impl Config {
             ticket,
             memory,
             skills,
+            stickers,
             draw,
             web,
             webui,

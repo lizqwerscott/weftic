@@ -2507,6 +2507,7 @@ mod tests {
             panic!("helper must build a platform event");
         };
         platform.parts = vec![Part::Photo {
+            form: crate::event::MediaForm::Still,
             media: Media::new(
                 MediaHandle("file".to_string()),
                 MediaHandle("stable".to_string()),
@@ -2562,6 +2563,7 @@ mod tests {
             panic!("helper must build a platform event");
         };
         platform.parts = vec![Part::Photo {
+            form: crate::event::MediaForm::Still,
             media: Media::new(
                 MediaHandle("file".to_string()),
                 stable,
@@ -2831,6 +2833,7 @@ mod tests {
             panic!("helper must build a platform event");
         };
         platform.parts = vec![Part::Photo {
+            form: crate::event::MediaForm::Still,
             media: Media::new(
                 MediaHandle("group-photo".to_string()),
                 MediaHandle("group-photo".to_string()),

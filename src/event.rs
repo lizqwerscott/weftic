@@ -29,19 +29,7 @@ impl Event {
             .iter()
             .map(|part| match part {
                 Part::Text { text, .. } => text.clone(),
-                Part::Photo { caption, .. } => {
-                    caption.clone().unwrap_or_else(|| "[photo]".to_string())
-                }
-                Part::Voice { caption, .. } => {
-                    caption.clone().unwrap_or_else(|| "[voice]".to_string())
-                }
-                Part::Document {
-                    file_name, caption, ..
-                } => caption
-                    .clone()
-                    .or_else(|| file_name.clone())
-                    .unwrap_or_else(|| "[document]".to_string()),
-                Part::Sticker { .. } => "[sticker]".to_string(),
+                other => other.placeholder().unwrap_or_default(),
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -342,6 +330,8 @@ pub enum Part {
     },
     Photo {
         media: Media,
+        #[serde(default)]
+        form: MediaForm,
         caption: Option<String>,
     },
     Voice {
@@ -356,7 +346,96 @@ pub enum Part {
     },
     Sticker {
         media: Media,
+        #[serde(default)]
+        form: MediaForm,
+        #[serde(default)]
+        origin: StickerOrigin,
+        /// The platform's own name for the sticker: Telegram's set name, QQ's
+        /// face text. Free labelling that needs no vision model.
+        #[serde(default)]
+        label: Option<String>,
+        /// The emoji the platform associates with the sticker (Telegram's
+        /// `emoji` field), when it sends one.
+        #[serde(default)]
+        emoji: Option<String>,
     },
+    /// A silent looping GIF: Telegram's `animation`, or a GIF that arrived as a
+    /// plain picture. It is media with a caption, not a reaction sticker.
+    Animation {
+        media: Media,
+        caption: Option<String>,
+    },
+    Video {
+        media: Media,
+        /// Telegram's round `video_note`.
+        #[serde(default)]
+        note: bool,
+        caption: Option<String>,
+    },
+    Audio {
+        media: Media,
+        title: Option<String>,
+        performer: Option<String>,
+    },
+}
+
+impl Part {
+    /// The short marker a text-only reader shows for a media part: its caption
+    /// when it has one, else a bracketed kind. `None` for text, which renders
+    /// as itself.
+    pub fn placeholder(&self) -> Option<String> {
+        let text = match self {
+            Part::Text { .. } => return None,
+            Part::Photo { caption, .. } => caption.clone().unwrap_or_else(|| "[photo]".to_string()),
+            Part::Voice { caption, .. } => caption.clone().unwrap_or_else(|| "[voice]".to_string()),
+            Part::Document {
+                file_name, caption, ..
+            } => caption
+                .clone()
+                .or_else(|| file_name.clone())
+                .unwrap_or_else(|| "[document]".to_string()),
+            Part::Sticker { label, emoji, .. } => match (label, emoji) {
+                (Some(label), _) => format!("[sticker: {label}]"),
+                (None, Some(emoji)) => format!("[sticker: {emoji}]"),
+                (None, None) => "[sticker]".to_string(),
+            },
+            Part::Animation { caption, .. } => {
+                caption.clone().unwrap_or_else(|| "[animation]".to_string())
+            }
+            Part::Video { note, caption, .. } => caption.clone().unwrap_or_else(|| {
+                if *note {
+                    "[video note]".to_string()
+                } else {
+                    "[video]".to_string()
+                }
+            }),
+            Part::Audio { title, .. } => title.clone().unwrap_or_else(|| "[audio]".to_string()),
+        };
+
+        Some(text)
+    }
+}
+
+/// How a media file behaves when played. The container and codec stay in
+/// [`Media::mime`]; this is what the renderer and the sender branch on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MediaForm {
+    #[default]
+    Still,
+    /// Frames inside an image container: GIF, APNG, animated WebP, Telegram `.tgs`.
+    Animated,
+    /// A video container: MP4, WebM.
+    Motion,
+}
+
+/// Where a sticker came from, which decides how it may be sent back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StickerOrigin {
+    /// A Telegram sticker set.
+    #[default]
+    Set,
+    /// A QQ 表情面板 picture, announced by a `faceType=6` token.
+    Panel,
 }
 
 /// A media part: the raw platform handle for fetching plus the gateway's own
@@ -579,5 +658,42 @@ mod tests {
             Timestamp::from_millis(1_700_000_000_000).as_millis(),
             1_700_000_000_000
         );
+    }
+    #[test]
+    fn parts_written_before_the_form_field_still_decode() {
+        // `events` keeps raw JSON, so a row written before `MediaForm`
+        // existed must still deserialize: the missing fields default to a
+        // still, set sticker.
+        let photo: Part = serde_json::from_str(
+            r#"{"Photo":{"media":{"handle":"h1","uri":null,"mime":"image/webp"},"caption":null}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            photo,
+            Part::Photo {
+                form: MediaForm::Still,
+                ..
+            }
+        ));
+
+        let sticker: Part = serde_json::from_str(
+            r#"{"Sticker":{"media":{"handle":"h2","uri":null,"mime":"image/webp"}}}"#,
+        )
+        .unwrap();
+        match sticker {
+            Part::Sticker {
+                form,
+                origin,
+                label,
+                emoji,
+                ..
+            } => {
+                assert_eq!(form, MediaForm::Still);
+                assert_eq!(origin, StickerOrigin::Set);
+                assert_eq!(label, None);
+                assert_eq!(emoji, None);
+            }
+            other => panic!("expected a sticker, got {other:?}"),
+        }
     }
 }

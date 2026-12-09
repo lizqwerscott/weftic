@@ -46,6 +46,31 @@ pub trait Outbound: Send + Sync {
     /// The largest file the thread's channel takes in one `send_file`, so the
     /// tool can reject an oversized file before reading it.
     fn file_limit<'a>(&'a self, thread: &'a ThreadId) -> BoxedFuture<'a, Result<usize>>;
+
+    /// Whether the thread's channel sends a sticker natively. A channel that
+    /// cannot carries the picture under its ordinary file rules, so the sticker
+    /// library must pick a form the channel can actually show.
+    fn supports_stickers<'a>(&'a self, _thread: &'a ThreadId) -> BoxedFuture<'a, Result<bool>> {
+        Box::pin(async move { Ok(false) })
+    }
+
+    /// The largest sticker the thread's channel takes. A channel that carries
+    /// the picture as an ordinary file keeps its file limit.
+    fn sticker_limit<'a>(&'a self, thread: &'a ThreadId) -> BoxedFuture<'a, Result<usize>> {
+        self.file_limit(thread)
+    }
+
+    /// Put a reaction on the message `key` the thread's channel can address.
+    /// A reaction is not a message: nothing joins the transcript. Channels
+    /// that cannot react return an error here.
+    fn react<'a>(
+        &'a self,
+        _thread: &'a ThreadId,
+        _key: &'a str,
+        _emoji: &'a str,
+    ) -> BoxedFuture<'a, Result<()>> {
+        Box::pin(async move { Err(anyhow!("this channel cannot react to messages")) })
+    }
 }
 
 /// Sends through the channel runtime that owns the thread's delivery target.
@@ -132,6 +157,32 @@ impl Outbound for ChannelOutbound {
         Box::pin(async move {
             let sender = self.sender(thread).await?;
             Ok(sender.max_file_bytes())
+        })
+    }
+
+    fn supports_stickers<'a>(&'a self, thread: &'a ThreadId) -> BoxedFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let sender = self.sender(thread).await?;
+            Ok(sender.supports_stickers())
+        })
+    }
+
+    fn sticker_limit<'a>(&'a self, thread: &'a ThreadId) -> BoxedFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let sender = self.sender(thread).await?;
+            Ok(sender.max_sticker_bytes())
+        })
+    }
+
+    fn react<'a>(
+        &'a self,
+        thread: &'a ThreadId,
+        key: &'a str,
+        emoji: &'a str,
+    ) -> BoxedFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let sender = self.sender(thread).await?;
+            sender.react(key, emoji).await
         })
     }
 }

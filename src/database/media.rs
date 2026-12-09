@@ -610,7 +610,11 @@ impl Database {
             let sql = format!(
                 "SELECT {COLUMNS}, {CLASS_SQL} AS class FROM media
                   WHERE status IN ('ready', 'failed')
-                    AND COALESCE(last_used_at, ready_at, created_at) < ?1"
+                    AND COALESCE(last_used_at, ready_at, created_at) < ?1
+                    AND NOT EXISTS (
+                        SELECT 1 FROM stickers s
+                         WHERE s.handle = 'media://inbound/' || media.id
+                    )"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
@@ -874,5 +878,57 @@ mod tests {
             "a sent song is no longer recorded as a document"
         );
         assert_eq!(record.class, "audio");
+    }
+
+    /// The sticker library keeps its own rows, so the media sweep must not be
+    /// what empties it: a picture the library still points at is the user's to
+    /// delete from the sticker page, not the ledger's to forget.
+    #[tokio::test]
+    async fn a_sticker_the_library_kept_is_not_swept_as_stale_media() {
+        let db = Database::in_memory().await.expect("in-memory db");
+        let handle = crate::event::MediaHandle("unique-9".to_string());
+        let id = crate::media::MediaStore::id_for(&handle, Some("image/webp"));
+        db.insert_media_pending(NewMedia {
+            id: &id,
+            event_id: None,
+            thread_id: None,
+            channel: "telegram",
+            file_name: None,
+            mime: Some("image/webp"),
+            kind: "sticker",
+        })
+        .await
+        .expect("insert the sticker media");
+        db.mark_media_ready(&id, 5, "/tmp/unique-9.webp", None, None)
+            .await
+            .expect("sticker ready");
+
+        let uri = crate::media::MediaStore::uri(&handle, Some("image/webp"));
+        db.write(move |conn| {
+            crate::database::stickers::insert_stickers(
+                conn,
+                &[crate::database::stickers::NewSticker {
+                    platform: "telegram".to_string(),
+                    key: "unique-9".to_string(),
+                    handle: uri,
+                    mime: Some("image/webp".to_string()),
+                    form: "still",
+                    origin: "set",
+                    emoji: None,
+                    label: None,
+                    emotion: None,
+                    source: "import",
+                }],
+            )
+        })
+        .await
+        .expect("record the sticker");
+
+        let stale = db.stale_media(u64::MAX).await.expect("stale media");
+        assert!(
+            stale.iter().all(|row| row.id != id),
+            "a sticker the library still points at must outlive the media ttl: {:?}",
+            stale.iter().map(|row| &row.id).collect::<Vec<_>>()
+        );
     }
 }

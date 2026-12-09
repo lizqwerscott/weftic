@@ -4,6 +4,7 @@ pub mod client;
 pub mod poll;
 pub mod runtime;
 pub mod send;
+pub mod stickers;
 
 use serde::Deserialize;
 
@@ -275,8 +276,19 @@ fn media_placeholder(message: &Message) -> Option<String> {
         Some("[document]".to_string())
     } else if message.sticker.is_some() {
         Some("[sticker]".to_string())
+    } else if message.animation.is_some() {
+        Some("[animation]".to_string())
+    } else if message.video.is_some() {
+        Some("[video]".to_string())
+    } else if message.video_note.is_some() {
+        Some("[video note]".to_string())
+    } else if message.audio.is_some() {
+        Some("[audio]".to_string())
     } else {
-        None
+        message
+            .dice
+            .as_ref()
+            .map(|dice| format!("[dice {}]", dice.emoji))
     }
 }
 
@@ -305,6 +317,7 @@ fn build_parts(message: &Message) -> Vec<Part> {
         && let Some(largest) = photos.iter().max_by_key(|photo| photo.width * photo.height)
     {
         parts.push(Part::Photo {
+            form: crate::event::MediaForm::Still,
             media: Media::new(
                 MediaHandle(largest.file_id.clone()),
                 MediaHandle(largest.file_unique_id.clone()),
@@ -340,20 +353,77 @@ fn build_parts(message: &Message) -> Vec<Part> {
 
     if let Some(sticker) = &message.sticker {
         // A sticker is a static webp, an animated `.tgs`, or a video `.webm`.
-        let mime = if sticker.is_video {
-            "video/webm"
+        let (mime, form) = if sticker.is_video {
+            ("video/webm", crate::event::MediaForm::Motion)
         } else if sticker.is_animated {
-            "application/x-tgsticker"
+            ("application/x-tgsticker", crate::event::MediaForm::Animated)
         } else {
-            "image/webp"
+            ("image/webp", crate::event::MediaForm::Still)
         };
 
         parts.push(Part::Sticker {
+            form,
+            origin: crate::event::StickerOrigin::Set,
+            label: sticker.set_name.clone(),
+            emoji: sticker.emoji.clone(),
             media: Media::new(
                 MediaHandle(sticker.file_id.clone()),
                 MediaHandle(sticker.file_unique_id.clone()),
                 Some(mime.to_string()),
             ),
+        });
+    }
+
+    if let Some(animation) = &message.animation {
+        parts.push(Part::Animation {
+            media: Media::new(
+                MediaHandle(animation.file_id.clone()),
+                MediaHandle(animation.file_unique_id.clone()),
+                animation
+                    .mime_type
+                    .clone()
+                    .or_else(|| Some("video/mp4".to_string())),
+            ),
+            caption: caption.clone(),
+        });
+    }
+
+    if let Some(video) = &message.video {
+        parts.push(Part::Video {
+            media: Media::new(
+                MediaHandle(video.file_id.clone()),
+                MediaHandle(video.file_unique_id.clone()),
+                video
+                    .mime_type
+                    .clone()
+                    .or_else(|| Some("video/mp4".to_string())),
+            ),
+            note: false,
+            caption: caption.clone(),
+        });
+    }
+
+    if let Some(video_note) = &message.video_note {
+        parts.push(Part::Video {
+            media: Media::new(
+                MediaHandle(video_note.file_id.clone()),
+                MediaHandle(video_note.file_unique_id.clone()),
+                Some("video/mp4".to_string()),
+            ),
+            note: true,
+            caption: None,
+        });
+    }
+
+    if let Some(audio) = &message.audio {
+        parts.push(Part::Audio {
+            media: Media::new(
+                MediaHandle(audio.file_id.clone()),
+                MediaHandle(audio.file_unique_id.clone()),
+                audio.mime_type.clone(),
+            ),
+            title: audio.title.clone(),
+            performer: audio.performer.clone(),
         });
     }
 
@@ -503,6 +573,11 @@ struct Message {
     voice: Option<Voice>,
     document: Option<Document>,
     sticker: Option<Sticker>,
+    animation: Option<Animation>,
+    video: Option<Video>,
+    video_note: Option<VideoNote>,
+    audio: Option<Audio>,
+    dice: Option<Dice>,
     new_chat_members: Option<Vec<User>>,
     left_chat_member: Option<User>,
     new_chat_title: Option<String>,
@@ -574,6 +649,48 @@ struct Sticker {
     is_animated: bool,
     #[serde(default)]
     is_video: bool,
+    /// The emoji this sticker stands for, as the set author tagged it.
+    emoji: Option<String>,
+    /// The sticker set it belongs to; `getStickerSet` expands it.
+    set_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Animation {
+    file_id: String,
+    #[serde(default)]
+    file_unique_id: String,
+    mime_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Video {
+    file_id: String,
+    #[serde(default)]
+    file_unique_id: String,
+    mime_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VideoNote {
+    file_id: String,
+    #[serde(default)]
+    file_unique_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Audio {
+    file_id: String,
+    #[serde(default)]
+    file_unique_id: String,
+    performer: Option<String>,
+    title: Option<String>,
+    mime_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Dice {
+    emoji: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -850,6 +967,7 @@ mod tests {
                 None,
                 "8",
                 vec![Part::Photo {
+                    form: crate::event::MediaForm::Still,
                     media: Media::new(
                         MediaHandle("large".to_string()),
                         MediaHandle("large-u".to_string()),
@@ -864,15 +982,27 @@ mod tests {
     }
 
     #[test]
-    fn a_sticker_mime_reflects_its_kind() {
+    fn a_sticker_carries_its_kind_emoji_and_set() {
         let cases = [
-            (None, "image/webp"),
-            (Some("is_animated"), "application/x-tgsticker"),
-            (Some("is_video"), "video/webm"),
+            (None, "image/webp", crate::event::MediaForm::Still),
+            (
+                Some("is_animated"),
+                "application/x-tgsticker",
+                crate::event::MediaForm::Animated,
+            ),
+            (
+                Some("is_video"),
+                "video/webm",
+                crate::event::MediaForm::Motion,
+            ),
         ];
 
-        for (flag, expected) in cases {
-            let mut sticker = json!({"file_id": "s"});
+        for (flag, expected_mime, expected_form) in cases {
+            let mut sticker = json!({
+                "file_id": "s",
+                "emoji": "😀",
+                "set_name": "TestSet",
+            });
             if let Some(flag) = flag {
                 sticker[flag] = json!(true);
             }
@@ -893,14 +1023,79 @@ mod tests {
             let EventOrigin::Platform(platform) = &events[0].origin else {
                 panic!("expected a platform event");
             };
-            let Part::Sticker { media } = &platform.parts[0] else {
+            let Part::Sticker {
+                media,
+                form,
+                origin,
+                label,
+                emoji,
+            } = &platform.parts[0]
+            else {
                 panic!("expected a sticker part");
             };
 
-            assert_eq!(media.mime.as_deref(), Some(expected));
+            assert_eq!(media.mime.as_deref(), Some(expected_mime));
+            assert_eq!(*form, expected_form);
+            assert_eq!(*origin, crate::event::StickerOrigin::Set);
+            assert_eq!(label.as_deref(), Some("TestSet"));
+            assert_eq!(emoji.as_deref(), Some("😀"));
         }
     }
 
+    #[test]
+    fn animation_video_notes_and_audio_become_media_parts() {
+        let payload = json!({
+            "update_id": 105,
+            "message": {
+                "message_id": 10,
+                "from": {"id": 5, "is_bot": false, "first_name": "Dee"},
+                "date": 1_700_000_500,
+                "chat": {"id": 5, "type": "private", "first_name": "Dee"},
+                "animation": {"file_id": "an", "file_unique_id": "an-u"},
+                "video": {"file_id": "v", "file_unique_id": "v-u", "mime_type": "video/quicktime"},
+                "video_note": {"file_id": "vn", "file_unique_id": "vn-u"},
+                "audio": {"file_id": "au", "file_unique_id": "au-u", "title": "Song", "performer": "Band"}
+            }
+        });
+        let raw = RawUpdate::new(Channel::Telegram, payload);
+
+        let events = adapter().normalize(&raw).unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        // A GIF lands in `animation` (a silent mp4 the server produced), so it
+        // is playable media rather than a sticker.
+        let Part::Animation { media, caption } = &platform.parts[0] else {
+            panic!("expected an animation, got {:?}", platform.parts[0]);
+        };
+        assert_eq!(media.mime.as_deref(), Some("video/mp4"));
+        assert_eq!(*caption, None);
+
+        let Part::Video { media, note, .. } = &platform.parts[1] else {
+            panic!("expected a video, got {:?}", platform.parts[1]);
+        };
+        assert_eq!(media.mime.as_deref(), Some("video/quicktime"));
+        assert!(!*note);
+
+        let Part::Video { media, note, .. } = &platform.parts[2] else {
+            panic!("expected a video note, got {:?}", platform.parts[2]);
+        };
+        assert_eq!(media.mime.as_deref(), Some("video/mp4"));
+        assert!(*note);
+
+        let Part::Audio {
+            media,
+            title,
+            performer,
+        } = &platform.parts[3]
+        else {
+            panic!("expected an audio, got {:?}", platform.parts[3]);
+        };
+        assert_eq!(media.mime, None);
+        assert_eq!(title.as_deref(), Some("Song"));
+        assert_eq!(performer.as_deref(), Some("Band"));
+    }
     #[test]
     fn reply_message_is_recorded_as_a_structured_reference() {
         let payload = json!({

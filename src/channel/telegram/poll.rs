@@ -24,6 +24,11 @@ use crate::session::manager::{IngestOutcome, SessionManager};
 const POLL_TIMEOUT_SECS: u32 = 30;
 /// Backoff after a failed poll before trying again.
 const ERROR_BACKOFF: Duration = Duration::from_secs(5);
+/// How long one update may keep the poller busy before it is abandoned.
+///
+/// Ingest normally takes milliseconds; the guard exists so a wedged await on one
+/// update cannot mute the channel until the next restart.
+const INGEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub type BoxedUpdatesFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -203,7 +208,24 @@ impl InboundDriver for TelegramPoller {
 async fn deliver(manager: &SessionManager, event: Event, sink: &Arc<dyn OutputSink>) {
     let (reply, reply_rx) = oneshot::channel();
 
-    match manager.ingest(event, sink.clone(), reply).await {
+    let ingested = match tokio::time::timeout(
+        INGEST_TIMEOUT,
+        manager.ingest(event, sink.clone(), reply),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            error!(
+                target: "telegram",
+                "ingest did not finish within {}s; resuming the poll",
+                INGEST_TIMEOUT.as_secs()
+            );
+            return;
+        }
+    };
+
+    match ingested {
         Ok(IngestOutcome::Turn { .. }) => match reply_rx.await {
             Ok(Ok(())) => info!(target: "telegram", "turn finished"),
             Ok(Err(error)) => error!(target: "telegram", "turn failed: {error:#}"),
