@@ -41,6 +41,14 @@ impl Default for BurstSettings {
     }
 }
 
+/// How many failed flushes a window gets before it stops being retried.
+///
+/// A burst whose events disagree with its conversation's scope can never
+/// flush, so retrying it forever only burns a tick every 5s and floods the
+/// log. After this many attempts the window is parked: `next_attempt_at`
+/// moves out of reach and the console keeps showing it with its last error.
+pub const MAX_BURST_FLUSH_ATTEMPTS: i64 = 12;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Burst {
     pub id: String,
@@ -236,25 +244,41 @@ impl Database {
 
         self.write(move |conn| {
             let tx = conn.transaction()?;
-            let existing: Option<(String, String, i64)> = tx
+            let existing: Option<(String, String, i64, String)> = tx
                 .query_row(
-                    "SELECT id, sender, settle_at
+                    "SELECT id, sender, settle_at, scope
                        FROM bursts
                       WHERE conversation_id = ?1 AND platform_thread = ?2
                         AND sealed_at IS NULL AND flushed_at IS NULL
                       ORDER BY first_at DESC LIMIT 1",
                     params![conversation_id_for_write, platform_thread_for_write],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()?;
 
             let mut burst_id = existing
                 .as_ref()
-                .map(|(id, _, _)| id.clone())
+                .map(|(id, ..)| id.clone())
                 .unwrap_or_else(|| format!("burst:{event_id_i64}"));
             let mut switched = existing
                 .as_ref()
-                .is_some_and(|(_, last_sender, _)| last_sender != &sender_for_write);
+                .is_some_and(|(_, last_sender, ..)| last_sender != &sender_for_write);
+            // A window must never hold two authorization scopes: a burst that
+            // mixes them can never flush (the conversation owns one scope).
+            // Seal the stale window and open a fresh one instead of appending.
+            let scope_changed = existing
+                .as_ref()
+                .is_some_and(|(_, _, _, open_scope)| open_scope != &scope);
+            if scope_changed {
+                tx.execute(
+                    "UPDATE bursts
+                        SET sealed_at = ?1, settle_at = MIN(settle_at, ?1)
+                      WHERE id = ?2",
+                    params![added_at, burst_id],
+                )?;
+                burst_id = format!("burst:{event_id_i64}");
+                switched = false;
+            }
 
             // The event may already be in this burst after a retry. Do not
             // extend a window or count it twice.
@@ -593,10 +617,19 @@ impl Database {
             conn.execute(
                 "UPDATE bursts
                     SET attempts = attempts + 1,
-                        next_attempt_at = ?1,
-                        last_error = ?2
-                  WHERE id = ?3",
-                params![now + 5_000, error, burst_id],
+                        next_attempt_at = CASE
+                            WHEN attempts + 1 >= ?1 THEN ?2
+                            ELSE ?3
+                        END,
+                        last_error = ?4
+                  WHERE id = ?5",
+                params![
+                    MAX_BURST_FLUSH_ATTEMPTS,
+                    i64::MAX,
+                    now + 5_000,
+                    error,
+                    burst_id
+                ],
             )?;
             Ok(())
         })
@@ -697,6 +730,54 @@ mod tests {
         let loaded = db.load_burst(&burst).await.unwrap().unwrap();
         assert_eq!(loaded.last_at, 2_000);
         assert_eq!(loaded.settle_at, 10_000);
+    }
+
+    #[tokio::test]
+    async fn a_scope_change_opens_a_new_window() {
+        let db = Database::in_memory().await.unwrap();
+        let first = append(&db, &event("one", "alice"), 1, 1_000).await;
+        let second = match db
+            .append_to_burst(
+                &event("two", "alice"),
+                EventId(2),
+                "chat:-200",
+                false,
+                &BurstSettings::default(),
+                2_000,
+            )
+            .await
+            .unwrap()
+        {
+            BurstAppend::Buffered { burst_id } => burst_id,
+            BurstAppend::NotBurstable => panic!("event should be burstable"),
+        };
+        assert_ne!(first, second);
+        let sealed = db.load_burst(&first).await.unwrap().unwrap();
+        assert_eq!(sealed.sealed_at, Some(2_000));
+        assert_eq!(sealed.scope, "chat:-100");
+        let opened = db.load_burst(&second).await.unwrap().unwrap();
+        assert_eq!(opened.scope, "chat:-200");
+        assert_eq!(db.burst_events(&second).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_burst_stops_retrying_after_too_many_failed_flushes() {
+        let db = Database::in_memory().await.unwrap();
+        let burst = append(&db, &event("one", "alice"), 1, 1_000).await;
+        for attempt in 0..MAX_BURST_FLUSH_ATTEMPTS {
+            db.mark_burst_error(&burst, 1_000 + attempt, "refusing to mix scopes")
+                .await
+                .unwrap();
+        }
+        let parked = db.load_burst(&burst).await.unwrap().unwrap();
+        assert_eq!(parked.attempts, MAX_BURST_FLUSH_ATTEMPTS);
+        assert_eq!(parked.next_attempt_at, i64::MAX);
+        let due = db.due_bursts(10_000_000, 10).await.unwrap();
+        assert!(
+            due.is_empty(),
+            "a parked burst must not be picked up again, but the scan returned {:?}",
+            due.iter().map(|burst| burst.id.clone()).collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]

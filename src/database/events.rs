@@ -174,8 +174,13 @@ impl Database {
             )?;
 
             if changed == 1 {
-                crate::database::stickers::insert_stickers(conn, &stickers)?;
+                // Read the id before touching another table: `insert_stickers`
+                // inserts rows of its own, and `last_insert_rowid` would then
+                // name the sticker, not this event. Ingest would go on to set
+                // the scope, the burst and the downloads on an unrelated
+                // message while this one stayed empty.
                 let id = EventId(conn.last_insert_rowid() as u64);
+                crate::database::stickers::insert_stickers(conn, &stickers)?;
                 return Ok(AppendOutcome::Appended(id));
             }
 
@@ -519,7 +524,9 @@ fn now_millis() -> i64 {
 mod tests {
     use super::*;
     use crate::channel::{Channel, DeliveryTarget};
-    use crate::event::{ActorRef, DedupKey, EventOrigin};
+    use crate::event::{
+        ActorRef, DedupKey, EventOrigin, Media, MediaForm, MediaHandle, Part, StickerOrigin,
+    };
 
     #[tokio::test]
     async fn last_router_event_at_only_counts_routed_events() {
@@ -550,6 +557,59 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sticker_event_reports_its_own_id_not_the_sticker_row() {
+        let database = Database::in_memory().await.unwrap();
+        database
+            .append_event(&Event::platform_text(
+                DeliveryTarget::group(Channel::Telegram, "default", "-100"),
+                ActorRef::new("member"),
+                "1".to_string(),
+                "first",
+            ))
+            .await
+            .unwrap();
+
+        let mut sticker = Event::platform_text(
+            DeliveryTarget::group(Channel::Telegram, "default", "-100"),
+            ActorRef::new("member"),
+            "2".to_string(),
+            "",
+        );
+        let EventOrigin::Platform(platform) = &mut sticker.origin else {
+            panic!("a platform event");
+        };
+        platform.parts.clear();
+        platform.parts.push(Part::Sticker {
+            media: Media::new(
+                MediaHandle("file-id".to_string()),
+                MediaHandle("unique-1".to_string()),
+                Some("image/webp".to_string()),
+            ),
+            form: MediaForm::Still,
+            origin: StickerOrigin::Set,
+            label: None,
+            emoji: Some("😅".to_string()),
+        });
+        crate::media::tag_event(&mut sticker);
+
+        let AppendOutcome::Appended(id) = database.append_event(&sticker).await.unwrap() else {
+            panic!("the event should be new");
+        };
+        let stored = database
+            .get_event(id)
+            .await
+            .unwrap()
+            .expect("the reported id names a stored event");
+        let EventOrigin::Platform(platform) = &stored.event.origin else {
+            panic!("a platform event");
+        };
+        assert!(
+            matches!(platform.parts.last(), Some(Part::Sticker { .. })),
+            "the append reported an event without the sticker; the id names another row"
         );
     }
 

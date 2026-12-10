@@ -2,17 +2,19 @@
 //!
 //! It is intentionally separate from Router and Worker: a burst is a transport
 //! window, so its failure does not block routing or execution. A failed flush is
-//! retried; the events remain durable and the burst row keeps the error.
+//! retried a bounded number of times; the events remain durable and the burst row
+//! keeps the error. A window that can never flush (its events disagree with the
+//! conversation's scope) is parked instead of retried every tick.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use tokio::time::sleep;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::database::Database;
-use crate::database::bursts::BurstSettings;
+use crate::database::bursts::{BurstSettings, MAX_BURST_FLUSH_ATTEMPTS};
 use crate::event::Timestamp;
 
 pub struct BurstService {
@@ -61,9 +63,10 @@ impl BurstService {
             match self.database.record_ingested_burst(&burst.id, now).await {
                 Ok(()) => flushed += 1,
                 Err(error) => {
+                    let attempt = burst.attempts + 1;
                     warn!(
                         target: "ticket_burst",
-                        "burst {} failed to flush: {error:#}",
+                        "burst {} failed to flush ({attempt}/{MAX_BURST_FLUSH_ATTEMPTS}): {error:#}",
                         burst.id
                     );
                     if let Err(mark_error) = self
@@ -74,6 +77,12 @@ impl BurstService {
                         warn!(
                             target: "ticket_burst",
                             "burst {} could not record its flush error: {mark_error:#}",
+                            burst.id
+                        );
+                    } else if attempt >= MAX_BURST_FLUSH_ATTEMPTS {
+                        error!(
+                            target: "ticket_burst",
+                            "burst {} gave up after {attempt} failed flushes: {error:#}; it stays in the burst console with this error",
                             burst.id
                         );
                     }
