@@ -7,7 +7,7 @@
 //! A row whose file is gone is reported as missing rather than hidden, so the
 //! user can delete it here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::{
     Json,
@@ -108,6 +108,7 @@ pub async fn list(
 
     let references = references_for(&state, &stickers).await?;
     let missing = missing_sticker_ids(&state).await?;
+    let fetched = ledgered_handles(&state, &stickers).await?;
 
     Ok(Json(json!({
         "total": total,
@@ -117,7 +118,7 @@ pub async fn list(
         "buckets": buckets,
         "stickers": stickers
             .iter()
-            .map(|sticker| sticker_json(sticker, &state, &references))
+            .map(|sticker| sticker_json(sticker, &state, &references, &fetched))
             .collect::<Vec<_>>(),
     })))
 }
@@ -238,12 +239,13 @@ pub async fn queue(
         .map_err(ApiError::internal)?;
 
     let references = references_for(&state, &stickers).await?;
+    let fetched = ledgered_handles(&state, &stickers).await?;
 
     Ok(Json(json!({
         "total": total,
         "stickers": stickers
             .iter()
-            .map(|sticker| sticker_json(sticker, &state, &references))
+            .map(|sticker| sticker_json(sticker, &state, &references, &fetched))
             .collect::<Vec<_>>(),
     })))
 }
@@ -415,6 +417,40 @@ async fn missing_sticker_ids(state: &AppState) -> Result<Vec<i64>, ApiError> {
         .collect())
 }
 
+/// Handles of the missing rows whose bytes the ledger once had.
+///
+/// A row with no file reads the same whatever happened to it, but the two
+/// cases are not the same story: the ledger had a row when the gateway fetched
+/// the bytes, so a miss here means a cleanup took the file; no ledger row at
+/// all means the gateway never fetched anything (an imported sticker keeps its
+/// bytes outside the ledger by design, and a chat the gate turns away never
+/// gets here in the first place). The page says which one it is rather than
+/// blaming a cleanup that may never have run.
+async fn ledgered_handles(
+    state: &AppState,
+    stickers: &[StickerRecord],
+) -> Result<HashSet<String>, ApiError> {
+    let mut ledgered = HashSet::new();
+    for sticker in stickers {
+        if !is_missing(state, sticker) {
+            continue;
+        }
+        let Some(id) = sticker_media_id(sticker) else {
+            continue;
+        };
+        if state
+            .db
+            .media_record(&id)
+            .await
+            .map_err(ApiError::internal)?
+            .is_some()
+        {
+            ledgered.insert(sticker.handle.clone());
+        }
+    }
+    Ok(ledgered)
+}
+
 /// How many stored messages carry each missing sticker. The scan is only worth
 /// it when the page has something missing to explain.
 async fn references_for(
@@ -439,6 +475,7 @@ fn sticker_json(
     sticker: &StickerRecord,
     state: &AppState,
     references: &HashMap<String, i64>,
+    ledgered: &HashSet<String>,
 ) -> Value {
     let media = sticker_media_id(sticker);
     let url = Some(format!("/api/stickers/{}/bytes", sticker.id));
@@ -461,6 +498,7 @@ fn sticker_json(
         "media": media,
         "url": url,
         "missing": missing,
+        "pruned": missing && ledgered.contains(&sticker.handle),
         "references": references.get(&sticker.handle).copied().unwrap_or(0),
     })
 }

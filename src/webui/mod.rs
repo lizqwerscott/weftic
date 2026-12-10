@@ -2046,7 +2046,12 @@ mod tests {
             MediaStore::id_for(&MediaHandle("unique-kept".to_string()), Some("image/webp"));
         store.save(&kept_id, b"RIFF").expect("save bytes");
 
-        let app = router(db, store, Arc::new(AccessStore::default()), "secret-token");
+        let app = router(
+            db.clone(),
+            store,
+            Arc::new(AccessStore::default()),
+            "secret-token",
+        );
 
         let (status, listing) = get_json(app.clone(), "/api/stickers").await;
         assert_eq!(status, StatusCode::OK);
@@ -2064,8 +2069,39 @@ mod tests {
             .find(|row| row["media"].as_str() != Some(kept_id.as_str()))
             .expect("the row without bytes");
         assert_eq!(gone["missing"], true);
+        // No ledger row means the bytes never arrived, which is not the same
+        // thing as a cleanup having taken them.
+        assert_eq!(gone["pruned"], false);
         // The message that carried it is still in the event log.
         assert_eq!(gone["references"], 1);
+
+        // Give the ledger a row for it and the same sticker reads as one whose
+        // bytes are gone rather than one that was never fetched.
+        let gone_id = gone["media"].as_str().expect("handle");
+        db.insert_media_pending(crate::database::media::NewMedia {
+            id: gone_id,
+            event_id: None,
+            thread_id: None,
+            channel: "telegram",
+            file_name: None,
+            mime: Some("image/webp"),
+            kind: "sticker",
+        })
+        .await
+        .expect("ledger row");
+        db.mark_media_ready(gone_id, 4, "gone.webp", None, None)
+            .await
+            .expect("ready");
+        let (_, listing) = get_json(app.clone(), "/api/stickers").await;
+        let gone = listing["stickers"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|row| row["media"].as_str() != Some(kept_id.as_str()))
+            .expect("the row without bytes")
+            .clone();
+        assert_eq!(gone["missing"], true);
+        assert_eq!(gone["pruned"], true);
 
         let pruned = app
             .clone()

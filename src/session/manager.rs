@@ -301,6 +301,14 @@ impl SessionManager {
                     let admitted_chat = self.resolver.chat_admitted(&stored.event);
                     if admitted_chat {
                         self.enqueue_media(&stored).await;
+                    } else {
+                        // The library holds stickers it can send, not handles:
+                        // the event filed one on its way into the ledger, long
+                        // before any bytes existed, and this chat keeps
+                        // nothing. Left alone, the row would sit in the webui
+                        // with a dead handle, reported as bytes someone
+                        // cleaned.
+                        self.forget_unbacked_stickers(&stored).await;
                     }
                     let why = if admitted_chat {
                         "no trigger"
@@ -866,6 +874,38 @@ impl SessionManager {
 
             if let Err(error) = downloads.enqueue(request).await {
                 warn!(target: "media", "queueing {uri} failed: {error:#}");
+            }
+        }
+    }
+
+    /// Fold back the sticker rows a dropped event filed.
+    ///
+    /// `append_event` files a sticker from the event alone, before anyone has
+    /// bytes; a chat the gate does not admit never gets any, so the row would
+    /// sit there with a `media://` handle and nothing behind it. A row that
+    /// still has bytes stays: the same sticker may have reached an admitted
+    /// chat first.
+    async fn forget_unbacked_stickers(&self, stored: &StoredEvent) {
+        for sticker in crate::database::stickers::stickers_in_event(&stored.event) {
+            let filed = match self
+                .database
+                .sticker_by_key(&sticker.platform, &sticker.key)
+                .await
+            {
+                Ok(filed) => filed,
+                Err(error) => {
+                    warn!(target: "stickers", "looking up a sticker from a dropped event failed: {error:#}");
+                    continue;
+                }
+            };
+            let Some(record) = filed else {
+                continue;
+            };
+            if MediaStore::uri_id(&record.handle).is_ok_and(|id| self.media.contains(id)) {
+                continue;
+            }
+            if let Err(error) = self.database.delete_sticker(record.id).await {
+                warn!(target: "stickers", "forgetting a sticker from a dropped event failed: {error:#}");
             }
         }
     }
@@ -2860,5 +2900,58 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].status, STATUS_READY);
         assert!(media.contains(&id));
+    }
+
+    /// A sticker from a chat the gate does not admit has no bytes and never
+    /// will; filing it leaves a library row the webui reports as bytes someone
+    /// cleaned.
+    #[tokio::test]
+    async fn a_sticker_from_an_unadmitted_chat_never_reaches_the_library() {
+        let model = ScriptedModel::new(vec![text_events("should not run")]);
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let (manager, _downloads, _media) = manager_with_media_in(
+            Channel::Telegram,
+            AccessPolicy::default(),
+            model,
+            database.clone(),
+        )
+        .await;
+
+        let mut event = Event::platform_text(
+            DeliveryTarget::group(Channel::Telegram, "default", "-999"),
+            ActorRef::new("member_x"),
+            "0".to_string(),
+            "",
+        );
+        let EventOrigin::Platform(platform) = &mut event.origin else {
+            panic!("helper must build a platform event");
+        };
+        platform.parts = vec![Part::Sticker {
+            media: Media::new(
+                MediaHandle("sticker-file".to_string()),
+                MediaHandle("sticker-unique".to_string()),
+                Some("application/x-tgsticker".to_string()),
+            ),
+            form: crate::event::MediaForm::Still,
+            origin: crate::event::StickerOrigin::Set,
+            label: None,
+            emoji: Some("😅".to_string()),
+        }];
+
+        let (reply, _reply_rx) = oneshot::channel();
+        let outcome = manager
+            .ingest(event, Arc::new(RecordingSink::default()), reply)
+            .await
+            .unwrap();
+
+        assert!(matches!(outcome, IngestOutcome::Ignored { .. }));
+        assert_eq!(
+            database
+                .sticker_by_key("telegram", "sticker-unique")
+                .await
+                .unwrap(),
+            None,
+            "a sticker with no bytes behind its handle must not stay in the library"
+        );
     }
 }
