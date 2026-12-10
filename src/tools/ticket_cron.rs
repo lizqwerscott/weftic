@@ -161,11 +161,11 @@ impl Tool for TicketCronTool {
     const GROUP: ToolGroup = ToolGroup::Schedule;
 
     fn description(&self) -> &str {
-        "Schedule work for a conversation: run a shell command, say a line, or start a Worker, either on a cron expression, once at a given time, or at a fixed interval. Jobs survive restarts; notifications come back through the Router."
+        "Schedule work for a conversation: a command, a line to say, or a Worker, on a cron expression, once, or at an interval."
     }
 
     fn system_description(&self) -> &str {
-        "cron belongs to one Conversation, which is where notifications are sent; pass conversation= when the scope has more than one. kind=shell runs a command in the scope workspace and records stdout, stderr and exit code; kind=remind hands the Router a line to say; kind=task creates an automation Ticket and starts a Worker with brief. In the Router only kind=remind is available; shell and task need a Worker, and shell also needs shell access. `schedule` is a five-field cron expression, `at` is one time (+2m, 22:00, 2026-11-26 09:00) and disables the job after firing, `every` is a fixed interval of at least one minute. times=N stops after N firings. notify is always, on_failure, on_change or never (default: on_failure for shell, always otherwise). overlap is skip, queue, replace or parallel (default skip). Nothing fires while the process is down; a missed occurrence runs once on restart, never the backlog."
+        "cron belongs to one Conversation, which is where notifications are sent; pass conversation when the scope has more than one. In the Router only kind=remind is available; shell and task need a Worker, and shell also needs shell access. notify defaults to on_failure for shell and always otherwise. Jobs survive restarts, but nothing fires while the process is down: a missed occurrence runs once on restart, never the backlog."
     }
 
     fn parameters(&self) -> Value {

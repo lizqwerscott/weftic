@@ -67,11 +67,11 @@ impl Tool for MemoryRecallTool {
     const GROUP: ToolGroup = ToolGroup::Supervisor;
 
     fn description(&self) -> &str {
-        "Read folded memory for this scope: search it by word, list segments, open one by handle, page the original messages of an event range, or list what is known about one person."
+        "Read folded memory of this scope: search it, list segments, open one, page messages, or list one person's facts."
     }
 
     fn system_description(&self) -> &str {
-        "memory_recall answers what the [memory] block in runtime context only summarises. With query it searches the folded segments of this scope by word: every word must appear in a segment's summary, decisions, open loops, cues or people; Chinese words match as character sequences and English words match by prefix. It returns the best few segments as s<id> with a score, so open one to read what was said. With no arguments it lists the newest segments of this scope as s<id> with the event range each covers. With a segment it prints that segment's digest (summary, decisions, open loops, people, cues) and the messages behind it, so you can quote what was said instead of guessing. With from_event and to_event it pages messages by id. With person it lists the stable facts recorded about that person across every chat they were seen in — profiles are per person, not per scope. Segments and messages are scope-bound: a segment of another chat is refused."
+        "memory_recall answers what the [memory] block only summarises: query searches this scope's folded segments (every word must match; Chinese matches character sequences, English by prefix) and returns handles to open; no arguments lists the newest segments; a segment prints its digest and the messages behind it; from_event/to_event pages messages; person lists facts recorded across every chat that person was seen in. Segments and messages are scope-bound."
     }
 
     fn parameters(&self) -> Value {

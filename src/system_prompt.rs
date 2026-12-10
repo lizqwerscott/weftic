@@ -4,11 +4,12 @@ use anyhow::{Context, Result, anyhow};
 use minijinja::{Environment, context};
 
 use crate::channel::capabilities::TextFormat;
+use crate::character::Character;
 use crate::config::system_prompt::SystemPromptConfig;
 
 pub struct SystemPromptManager {
     env: Environment<'static>,
-    character: String,
+    character: Character,
     /// The skill catalog exactly as the prompt shows it; empty when no skill is
     /// installed. Static for the process: it is part of the cached prefix, so a
     /// per-turn reload would move tokens around for nothing.
@@ -34,7 +35,7 @@ impl SystemPromptManager {
             ));
         }
 
-        let character = fs::read_to_string(path)?;
+        let character = Character::load(path)?;
 
         let prompt_dir_path = Path::new("./prompts");
 
@@ -86,9 +87,22 @@ impl SystemPromptManager {
         let prompt_template = self.env.get_template(name)?;
 
         let tool_description = tools.join("\n\n");
+        let character_card = self.character.rendered();
 
         let prompt = prompt_template.render(context! {
-            character_card => self.character,
+            // `character_card` is the whole personality block; the addressable
+            // fields below are the same card, projected for a template that
+            // wants to place one part of it (for example the voice) separately.
+            character_card => character_card,
+            character => character_card,
+            character_name => self.character.name(),
+            character_self => self.character.self_description(),
+            character_creator => self.character.creator(),
+            character_owner => self.character.owner(),
+            character_boundaries => self.character.boundaries(),
+            character_policy => self.character.policy(),
+            character_voice => self.character.voice(),
+            character_examples => self.character.examples(),
             tool_description => tool_description,
             skills => self.skills.as_str(),
             // `markdown` gates the markers, `tables` the GFM tables: QQ renders
@@ -135,8 +149,9 @@ mod tests {
             character_path: std::path::PathBuf::from("./characters/default.md"),
         };
         let manager = SystemPromptManager::new(&config, ["ticket_router".to_string()]).unwrap();
+        let tools = vec!["read_ticket".to_string(), "service_status".to_string()];
         let prompt = manager
-            .render("ticket_router", &[], TextFormat::Plain)
+            .render("ticket_router", &tools, TextFormat::Plain)
             .unwrap();
         assert!(prompt.contains("finish_batch"), "{prompt}");
         assert!(prompt.contains("read_ticket"), "{prompt}");

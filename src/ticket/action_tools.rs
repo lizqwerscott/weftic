@@ -542,6 +542,45 @@ struct MandateArgs {
     reason: Option<String>,
 }
 
+/// Longest `note` the Worker accepts: it is routing context, not a plan.
+const NOTE_MAX_CHARS: usize = 30;
+
+/// The `thread` argument every Router action shares. The parameter semantics
+/// live here once; the prompt only says which action to pick.
+fn thread_parameter() -> Value {
+    json!({
+        "type": "object",
+        "description": "The conversation line these events belong to.",
+        "properties": {
+            "mode": {
+                "type": "string",
+                "enum": ["new", "existing"],
+                "description": "new opens a line rooted at this batch's earliest event; existing continues a thread_id you saw on a card or read."
+            },
+            "thread_id": {
+                "type": "string",
+                "description": "With existing: the Thread id. It must belong to the same conversation as the events; a Ticket may subscribe to several Threads."
+            },
+            "root_trigger_id": {
+                "type": "string",
+                "description": "With new: an event id from this batch to root the line; omit to use the earliest one."
+            }
+        },
+        "required": ["mode"],
+        "additionalProperties": false
+    })
+}
+
+fn note_parameter() -> Value {
+    json!({
+        "type": "string",
+        "maxLength": NOTE_MAX_CHARS,
+        "description": format!(
+            "What the Worker should do or continue, in at most {NOTE_MAX_CHARS} characters. It does not inherit the conversation, so a short follow-up must be spelled out here. Routing context, not a plan or acceptance criteria."
+        )
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MessageArgs {
@@ -656,37 +695,54 @@ impl Tool for MessageAction {
     const GROUP: ToolGroup = ToolGroup::Router;
 
     fn description(&self) -> &str {
-        "Send one reply to events or reports in this batch. Use event_ids or report_ids, never both. files optionally attaches workspace files: they go out in their own message just before this text. sticker optionally names how the reply feels, for a sticker after the text; the runtime may skip it."
+        "Send the final reply to the user, covering events or reports in this batch."
     }
 
     fn system_description(&self) -> &str {
-        "message replies to this batch; it does not create a Ticket. text is the final user-visible reply. reply_to optionally names an event to quote: one of event_ids, or an earlier event id shown in the inputs of read_ticket. Use it when the reply answers one specific message among several in this batch, or when it answers an earlier message this ticket was tracking. Never quote the message directly above the reply: that is the message being answered already. Messages you sent yourself carry no event id, so you cannot quote them. files takes workspace paths (absolute, or relative to the workspace home): the files are sent to the same chat first, so a report's refs reach the user as attachments instead of a path inside the text. The reader sees those files before this text, so refer to them as already delivered (the file above, the attachment in the previous message): never say the files follow, come below, or are attached further down. thread assigns the events to a conversation line: existing with a thread_id from [ambient threads] when the message continues that line, new when it opens one. Assigning a thread keeps the line recallable with read_thread even though nobody replies to it. sticker names one bucket from the sticker list in your prompt: the runtime sends a matching sticker right after this text when this conversation has earned one and the bucket has one, so it may send nothing. Ask for it when the reply really is that feeling (a joke landed, a plan finished, a small celebration) and leave it out for serious news, an apology, a complaint, or a plain answer."
+        "message is the user-visible reply and covers what it names. It never creates a Ticket and never hands work to a Worker. A reply covers events or reports, never both; when the work should continue, choose attach or dispatch instead."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "event_ids": {"type": "array", "items": {"type": "string"}},
-                "report_ids": {"type": "array", "items": {"type": "string"}},
-                "target_id": {"type": "string"},
-                "text": {"type": "string"},
-                "reply_to": {"type": "string"},
+                "event_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Events this reply answers. Use event_ids or report_ids, never both."
+                },
+                "report_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Reports this reply answers. Use event_ids or report_ids, never both."
+                },
+                "target_id": {
+                    "type": "string",
+                    "description": "With report_ids only: a target id of the report's Ticket naming where the reply goes, used when the reports span conversations."
+                },
+                "text": {
+                    "type": "string",
+                    "description": "The reply exactly as the user reads it."
+                },
+                "reply_to": {
+                    "type": "string",
+                    "description": "An event to quote: one of event_ids, or an earlier event id seen in read_ticket. Never quote the message directly above the reply, and never a message you sent yourself (those carry no event id)."
+                },
                 "sticker": {
                     "type": "string",
-                    "enum": ["speechless", "laugh", "grin", "cry", "angry", "smug", "shy", "shock", "puzzle", "tired", "love", "approve", "reject", "mock", "fear", "melt", "celebrate", "thanks", "watch", "bye"]
+                    "enum": ["speechless", "laugh", "grin", "cry", "angry", "smug", "shy", "shock", "puzzle", "tired", "love", "approve", "reject", "mock", "fear", "melt", "celebrate", "thanks", "watch", "bye"],
+                    "description": "A bucket from the sticker list in your prompt. The runtime may send a matching sticker right after the text, or nothing at all."
                 },
-                "files": {"type": "array", "items": {"type": "string"}},
-                "thread": {
-                    "type": "object",
-                    "properties": {
-                        "mode": {"type": "string", "enum": ["new", "existing"]},
-                        "thread_id": {"type": "string"},
-                        "root_trigger_id": {"type": "string"}
-                    },
-                    "required": ["mode"]
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Workspace files sent to the same chat in their own message just before the text; a report's refs belong here. The reader sees them first, so refer to them as already delivered, never as coming below."
                 },
-                "reason": {"type": "string"}
+                "thread": thread_parameter(),
+                "reason": {
+                    "type": "string",
+                    "description": "Why this reply, for the audit log."
+                }
             },
             "required": ["text"],
             "additionalProperties": false
@@ -800,36 +856,36 @@ impl Tool for AttachAction {
     }
 
     fn system_description(&self) -> &str {
-        "attach needs ticket_id and thread; acknowledgement is part of this same decision and is sent after the attach succeeds. Set defer with an acknowledgement to save the events on the Ticket, ask the user, and start the Worker only on the next attach."
+        "attach continues an existing Ticket and never creates one. The Worker resumes with these events as new inputs, so say what to continue in note. acknowledgement is part of this same action and is sent after the attach succeeds; never follow it with a separate message. defer saves the events on the Ticket and asks the user before the Worker starts."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "event_ids": {"type": "array", "items": {"type": "string"}},
-                "ticket_id": {"type": "string"},
-                "thread": {
-                    "type": "object",
-                    "properties": {
-                        "mode": {"type": "string", "enum": ["new", "existing"]},
-                        "thread_id": {"type": "string"},
-                        "root_trigger_id": {"type": "string"}
-                    },
-                    "required": ["mode"],
-                    "additionalProperties": false
+                "event_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Events to attach, as new inputs to the Worker."
                 },
-                "acknowledgement": {"type": "string"},
-                "note": {
+                "ticket_id": {
                     "type": "string",
-                    "maxLength": 30,
-                    "description": "Routing context for the fresh Worker (at most 30 characters). Not a plan or acceptance criteria."
+                    "description": "The existing Ticket to attach to."
                 },
+                "thread": thread_parameter(),
+                "acknowledgement": {
+                    "type": "string",
+                    "description": "A short user-visible confirmation, sent only after the attach succeeds."
+                },
+                "note": note_parameter(),
                 "defer": {
                     "type": "boolean",
-                    "description": "Save the events and media on the Ticket without starting the Worker. Requires acknowledgement; a later attach without defer starts the Worker with all undelivered inputs."
+                    "description": "Save the events and media on the Ticket without starting the Worker, after asking the user. Requires acknowledgement; a later attach without defer starts the Worker with all undelivered inputs."
                 },
-                "reason": {"type": "string"}
+                "reason": {
+                    "type": "string",
+                    "description": "Why this attach, for the audit log."
+                },
             },
             "required": ["event_ids", "ticket_id", "thread"],
             "additionalProperties": false
@@ -893,38 +949,39 @@ impl Tool for DispatchAction {
     }
 
     fn system_description(&self) -> &str {
-        "dispatch needs thread and mandate; acknowledgement is the optional user-visible confirmation sent after the Ticket exists. mandate.reason becomes the Ticket's immutable goal and the Worker sees it, so state the concrete object, action and delivery requirement. note is additional routing context (at most 30 characters) that the Worker can also see. Do not decide what tools the Worker needs: every Ticket gets the same tool set."
+        "dispatch creates a Ticket and hands it to a fresh Worker; it is the only way to create one. mandate.reason is the Ticket's immutable goal and, with note, all the Worker inherits: name the concrete object, action and delivery. acknowledgement is sent after the Ticket exists. Every Ticket gets the same tool set, so never plan which tools it needs."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "event_ids": {"type": "array", "items": {"type": "string"}},
-                "thread": {
-                    "type": "object",
-                    "properties": {
-                        "mode": {"type": "string", "enum": ["new", "existing"]},
-                        "thread_id": {"type": "string"},
-                        "root_trigger_id": {"type": "string"}
-                    },
-                    "required": ["mode"],
-                    "additionalProperties": false
+                "event_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Events this Ticket starts with."
                 },
+                "thread": thread_parameter(),
                 "mandate": {
                     "type": "object",
+                    "description": "What this Ticket is for. The Worker inherits nothing else.",
                     "properties": {
-                        "reason": {"type": "string"}
+                        "reason": {
+                            "type": "string",
+                            "description": "The Ticket's immutable goal: the concrete object, the action and what delivery must satisfy."
+                        }
                     },
                     "additionalProperties": false
                 },
-                "acknowledgement": {"type": "string"},
-                "note": {
+                "acknowledgement": {
                     "type": "string",
-                    "maxLength": 30,
-                    "description": "Routing context for the fresh Worker (at most 30 characters). Not a plan or acceptance criteria."
+                    "description": "A short user-visible confirmation, sent only after the Ticket exists."
                 },
-                "reason": {"type": "string"}
+                "note": note_parameter(),
+                "reason": {
+                    "type": "string",
+                    "description": "Why this dispatch, for the audit log."
+                },
             },
             "required": ["event_ids", "thread", "mandate"],
             "additionalProperties": false
@@ -1048,41 +1105,60 @@ impl Tool for IgnoreAction {
     const GROUP: ToolGroup = ToolGroup::Router;
 
     fn description(&self) -> &str {
-        "Mark events or reports as deliberately requiring no reply and no Ticket. Pass select to cover every event in this batch that matches card fields."
+        "Cover events or reports with no reply and no Ticket. select sweeps a whole line of chatter at once."
     }
 
     fn system_description(&self) -> &str {
-        "ignore still covers the named ids; it is not silence. Give a short reason. Pass thread when the ignored events belong to a line of chatter, so the line stays recallable with read_thread. select covers every event in this batch whose mode / addressed / conversation_id / thread_id / actor match; it never matches reports, cannot see cards that arrived after the batch was claimed, and must not be combined with event_ids."
+        "ignore still covers the named items: it means the input needs no reply and no Ticket, not that it is invisible. Give a short reason. Pass thread so a line of chatter stays recallable with read_thread. select sweeps every event in this batch whose mode, addressed, conversation_id, thread_id or actor match; it never picks reports, cannot see cards that arrived after the batch was claimed, and cannot be combined with event_ids."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "event_ids": {"type": "array", "items": {"type": "string"}},
-                "report_ids": {"type": "array", "items": {"type": "string"}},
+                "event_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Events this decision covers."
+                },
+                "report_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Reports this decision covers."
+                },
                 "select": {
                     "type": "object",
                     "description": "Cover every event in this batch that matches these card fields. Use it instead of event_ids to leave a whole line of chatter alone without listing ids.",
                     "properties": {
-                        "mode": {"type": "string", "enum": ["explicit", "in_thread", "ambient", "notify", "service"]},
-                        "addressed": {"type": "boolean"},
-                        "conversation_id": {"type": "string"},
-                        "thread_id": {"type": "string"},
-                        "actor": {"type": "string"}
+                        "mode": {
+                            "type": "string",
+                            "enum": ["explicit", "in_thread", "ambient", "notify", "service"],
+                            "description": "Only events with this mode."
+                        },
+                        "addressed": {
+                            "type": "boolean",
+                            "description": "Only events with this addressed flag."
+                        },
+                        "conversation_id": {
+                            "type": "string",
+                            "description": "Only events in this conversation."
+                        },
+                        "thread_id": {
+                            "type": "string",
+                            "description": "Only events on this Thread."
+                        },
+                        "actor": {
+                            "type": "string",
+                            "description": "Only events from this actor id."
+                        }
                     },
                     "additionalProperties": false
                 },
-                "thread": {
-                    "type": "object",
-                    "properties": {
-                        "mode": {"type": "string", "enum": ["new", "existing"]},
-                        "thread_id": {"type": "string"},
-                        "root_trigger_id": {"type": "string"}
-                    },
-                    "required": ["mode"]
+                "thread": thread_parameter(),
+                "reason": {
+                    "type": "string",
+                    "description": "Why no reply, for the audit log."
                 },
-                "reason": {"type": "string"}
             },
             "additionalProperties": false
         })
@@ -1176,20 +1252,30 @@ impl Tool for AnswerQuestionAction {
     const GROUP: ToolGroup = ToolGroup::Router;
 
     fn description(&self) -> &str {
-        "Answer an open Question with this batch's user events. The answer body is the user's original message, not Router-written."
+        "Close an open Question with the user's own words. The answer is their original text, never a Router rewrite."
     }
 
     fn system_description(&self) -> &str {
-        "answer_question needs question_id and event_ids. Use it when a user message answers an open Question from a Worker; it closes the Question and writes a TicketInput(answer) from the user's original text, then wakes the Worker. Do not use it for a new request: attach or dispatch that instead."
+        "answer_question closes a Question a Worker is waiting on and writes the user's original text as the answer, then wakes the Worker. Use it only when the message answers a question already asked; a new request is attach or dispatch."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "question_id": {"type": "string"},
-                "event_ids": {"type": "array", "items": {"type": "string"}},
-                "reason": {"type": "string"}
+                "question_id": {
+                    "type": "string",
+                    "description": "The open Question, written q:<report_id> on its report card."
+                },
+                "event_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "The user events carrying the answer; their original text is written as-is."
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Why this closes the question, for the audit log."
+                }
             },
             "required": ["question_id", "event_ids"],
             "additionalProperties": false
@@ -1244,20 +1330,30 @@ impl Tool for ClarifyAction {
     const GROUP: ToolGroup = ToolGroup::Router;
 
     fn description(&self) -> &str {
-        "Ask the user which Thread or Ticket an unresolved input belongs to. The question becomes an open Question; the original events wait for the answer."
+        "Ask which Thread or Ticket an input belongs to; the events wait for the answer."
     }
 
     fn system_description(&self) -> &str {
-        "clarify needs a question and event_ids. Use it when several Tickets/Threads are plausible or ownership is genuinely unclear; do not guess. It creates a Router Question (no Ticket), sends the question, and holds the original events. When the user answers, answer_question puts those events back in the batch so you can attach or dispatch them."
+        "clarify asks instead of guessing when several Tickets or Threads are plausible or ownership is genuinely unclear. It sends the question, opens a Question without a Ticket, and holds the original events; once the user answers, answer_question puts those events back in the batch to attach or dispatch."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "question": {"type": "string"},
-                "event_ids": {"type": "array", "items": {"type": "string"}},
-                "reason": {"type": "string"}
+                "question": {
+                    "type": "string",
+                    "description": "The question to the user, in your own voice."
+                },
+                "event_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Events held until the user answers."
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Why this needs asking, for the audit log."
+                }
             },
             "required": ["question", "event_ids"],
             "additionalProperties": false
@@ -1306,11 +1402,11 @@ impl Tool for FinishAction {
     const GROUP: ToolGroup = ToolGroup::Router;
 
     fn description(&self) -> &str {
-        "Finish the batch. Errors and lists ids if any event or report is still uncovered."
+        "Finish the batch; errors and lists ids if anything is still uncovered."
     }
 
     fn system_description(&self) -> &str {
-        "Call finish_batch when every event and report has exactly one action. It checks coverage; it does not execute actions."
+        "Call finish_batch once every event and report has exactly one action. It checks coverage and does not execute actions."
     }
 
     fn parameters(&self) -> Value {

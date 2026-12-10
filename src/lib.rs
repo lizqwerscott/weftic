@@ -27,6 +27,7 @@ pub mod access;
 pub mod agent_engine;
 pub mod budget;
 pub mod channel;
+pub mod character;
 pub mod clock;
 pub mod command;
 pub mod config;

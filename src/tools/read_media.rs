@@ -63,11 +63,11 @@ impl Tool for ReadMediaTool {
     const GROUP: ToolGroup = ToolGroup::Media;
 
     fn description(&self) -> &str {
-        "Show an attachment to the model as an image: pass the `media://inbound/<id>` handle from the conversation. The picture rides on this tool result, so the next step already sees it. A video or a motion sticker arrives as a strip of evenly spaced frames tiled into one image, so a short clip can be followed and a long one is still one picture. A picture over 4 MiB is shrunk to fit instead of being refused; only one that cannot be shrunk (or a non-image, or a model without image input) answers with an explanation and the local path. Waits up to 30 seconds for a download in flight."
+        "Show an attachment from a `media://` handle as an image on this tool result."
     }
 
     fn system_description(&self) -> &str {
-        "Use read_media when the decision depends on what an attachment shows and you hold only its `media://` handle. The image comes back with this tool result, so you can look at it in the same step; the text only names the file. A video or a motion sticker (a webm, an mp4) comes back as a strip of frames from across the clip, left to right then top to bottom, instead of being refused: that is enough to tell what happens in the clip, not to follow motion frame by frame. A heavy picture is shrunk to fit (longest side 1536, PNG while it fits, then JPEG) rather than refused — the text says when that happened. Before saying an attachment cannot be read, call this tool: its answer separates a real capability limit (no image input, non-image file, a picture that could not be shrunk) from the content itself. A request carries at most four pictures and 8 MiB of them; older ones may arrive as a note naming the handle instead, and calling this tool again brings that one back first."
+        "Use read_media when a decision depends on what an attachment shows and you hold only its handle: the picture rides on this result, so the next step already sees it. A video or motion sticker comes back as a strip of evenly spaced frames, left to right then top to bottom; a picture over 4 MiB is shrunk, not refused. A request carries at most four pictures and 8 MiB, so an older one may arrive as a note naming its handle — calling read_media again brings that one back first. Before saying an attachment cannot be read, call this tool: its answer separates a capability limit from the content."
     }
 
     fn parameters(&self) -> serde_json::Value {

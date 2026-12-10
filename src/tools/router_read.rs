@@ -14,6 +14,7 @@ use crate::permissions::ToolGroup;
 use crate::tools::{BoxedFuture, Tool, ToolContext};
 
 const MAX_THREAD_MESSAGES: usize = 50;
+const DEFAULT_PAGE: usize = 20;
 const MAX_INPUTS: usize = 20;
 const MAX_BODY: usize = 2_000;
 const MAX_READ_BODY: usize = 4_000;
@@ -36,11 +37,11 @@ impl Tool for ReadThreadTool {
     const GROUP: ToolGroup = ToolGroup::Router;
 
     fn description(&self) -> &str {
-        "Read the recent messages of one Thread in the current scope. Use it when an event refers to earlier context that the summary does not explain."
+        "Read the recent messages of one Thread."
     }
 
     fn system_description(&self) -> &str {
-        "Read-only. Returns messages from one Thread (oldest first), including Fast Path and Ticket messages. It does not consume events, produce decisions, or change a Ticket. Use it only for a specific ambiguous reference; a read result is not a batch item."
+        "read_thread is read-only: messages come oldest first, including Fast Path ones. A read result is not a batch item and never covers an event; use it only for a specific ambiguous reference."
     }
 
     fn parameters(&self) -> Value {
@@ -48,7 +49,7 @@ impl Tool for ReadThreadTool {
             "type": "object",
             "properties": {
                 "thread_id": {"type": "string", "description": "Thread id from an event card or an observable read handle."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_THREAD_MESSAGES, "description": "Maximum messages, defaults to 20."}
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_THREAD_MESSAGES, "description": format!("Maximum messages to return, defaults to {DEFAULT_PAGE}.")}
             },
             "required": ["thread_id"],
             "additionalProperties": false
@@ -61,7 +62,10 @@ impl Tool for ReadThreadTool {
                 .db
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("read_thread requires the ticket database"))?;
-            let limit = args.limit.unwrap_or(20).clamp(1, MAX_THREAD_MESSAGES);
+            let limit = args
+                .limit
+                .unwrap_or(DEFAULT_PAGE)
+                .clamp(1, MAX_THREAD_MESSAGES);
             let Some((conversation_id, turns)) = db
                 .router_thread_messages(&ctx.scope, &args.thread_id, limit)
                 .await?
@@ -108,11 +112,11 @@ impl Tool for ReadTicketTool {
     const GROUP: ToolGroup = ToolGroup::Router;
 
     fn description(&self) -> &str {
-        "Read one Ticket's state, mandate, inputs, reports and assignments. Use it before replying to or re-dispatching a Ticket whose history is not clear from its card."
+        "Read one Ticket: state, goal, inputs, reports and assignments."
     }
 
     fn system_description(&self) -> &str {
-        "Read-only. Returns a Ticket in the current scope. It does not send a message, attach a Thread, or change the Ticket; after reading, still submit a decision for the batch item that led you here."
+        "read_ticket is read-only and changes nothing. Reading is context, not an action: still submit a decision for the batch item that led you here."
     }
 
     fn parameters(&self) -> Value {
@@ -314,11 +318,11 @@ impl Tool for ReadTool {
     const GROUP: ToolGroup = ToolGroup::Router;
 
     fn description(&self) -> &str {
-        "Read one resource by path: thread/<id>, message/<id>, ticket/<id>, ticket/<id>/reports or report/<id>. Paths tickets, threads, questions and reports list the ids of this scope."
+        "Read one resource by path: lists, a Thread, a message, a Ticket, a Ticket's reports or a report."
     }
 
     fn system_description(&self) -> &str {
-        "Read-only. resource=\"thread/<id>\" returns one page of a Thread (oldest first), \"message/<id>\" one event's whole body, \"ticket/<id>\" a Ticket's metadata, inputs, report cards and assignments, \"ticket/<id>/reports\" that Ticket's report cards, \"report/<id>\" one report in full including its refs. Thread and Ticket pages take the opaque cursor from the previous read. resource=\"tickets\"/\"threads\"/\"questions\"/\"reports\" lists one line per id in this scope, so you can find out which Ticket, Thread, Question or Report exists before reading or attaching. It does not consume events, produce decisions, or change a Ticket. A read result is not a batch item."
+        "read_resource is read-only context and never a batch item. The list paths (tickets, threads, questions, reports) show which ids exist in this scope; report/<id> is the only place that shows a report's refs. Thread and Ticket paths return one page and an opaque cursor for the next."
     }
 
     fn parameters(&self) -> Value {
@@ -331,11 +335,11 @@ impl Tool for ReadTool {
                 },
                 "cursor": {
                     "type": "string",
-                    "description": "Opaque cursor from a previous read of the same resource."
+                    "description": "Opaque cursor from a previous read of the same resource; only paginated paths return one."
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum entries to return (default 20, max 50)."
+                    "description": format!("Maximum entries to return, defaults to {DEFAULT_PAGE}.")
                 }
             },
             "required": ["resource"]
@@ -353,7 +357,10 @@ impl Tool for ReadTool {
                 bail!("read_resource needs a resource; {RESOURCE_HINT}");
             }
             let resource = parse_resource(path)?;
-            let limit = args.limit.unwrap_or(20).clamp(1, MAX_THREAD_MESSAGES);
+            let limit = args
+                .limit
+                .unwrap_or(DEFAULT_PAGE)
+                .clamp(1, MAX_THREAD_MESSAGES);
             let offset = match args.cursor.as_deref() {
                 Some(cursor) if resource.paginates() => decode_cursor(cursor, path)?,
                 Some(_) => bail!("resource {path} does not paginate"),

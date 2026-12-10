@@ -123,11 +123,11 @@ impl Tool for ServiceStatusTool {
     const GROUP: ToolGroup = ToolGroup::Diagnostics;
 
     fn description(&self) -> &str {
-        "Check the local services this gateway depends on: draw (ComfyUI), sandbox (bubblewrap, required by bash), and database (SQLite). Omit service to check all three. Read-only: it never starts, stops, or restarts anything, and it does not call arbitrary URLs. The draw answer is the same health probe that decides whether drawing tools are in the catalog, refreshed every 15 seconds; it is not a fresh render test. The sandbox answer only says whether the bwrap binary was found, not whether a trial sandbox starts."
+        "Check the local services this gateway depends on: draw (ComfyUI), sandbox (bubblewrap), database (SQLite)."
     }
 
     fn system_description(&self) -> &str {
-        "Use service_status before promising or refusing a service-dependent action, especially drawing. It reports only draw, sandbox, and database; model providers and chat channels are not probed. A draw status of disabled means [draw] is off on this gateway; down means it is configured but not answering. The sandbox check only means the bwrap binary is installed. Do not infer a service's state from earlier conversation or from whether a tool appears in your catalog."
+        "Use service_status before promising or refusing a service-dependent action, especially drawing. The draw answer is the same 15-second health probe that decides whether drawing tools exist, not a render test: disabled means [draw] is off here, down means configured but not answering. The sandbox check only means the bwrap binary is installed. Never infer a service's state from earlier conversation or from the tool catalog."
     }
 
     fn parameters(&self) -> Value {
