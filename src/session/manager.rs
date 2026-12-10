@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -846,10 +847,8 @@ impl SessionManager {
             if self.media.contains(id) {
                 if let Some(dir) = &inbox_dir {
                     let name = inbox_file_name(download::part_file_name(part), id);
-                    let destination = dir.join(name);
-                    let _ = std::fs::create_dir_all(dir);
                     if let Ok(source) = self.media.path(id) {
-                        let _ = std::fs::copy(&source, &destination);
+                        copy_into_inbox(&source, &dir.join(name));
                     }
                 }
                 continue;
@@ -926,6 +925,48 @@ fn inbox_file_name(raw: Option<&str>, id: &str) -> String {
     } else {
         candidate.to_owned()
     }
+}
+
+/// Copy a stored attachment into the scope inbox without ever emptying the
+/// source.
+///
+/// The inbox entry is normally a hard link to the very same bytes, so
+/// `std::fs::copy` onto it writes the source inode while it reads it: the copy
+/// truncates the destination, and the destination is the source. Copying under
+/// a staging name and renaming it into place keeps the old bytes visible until
+/// the new ones are whole.
+fn copy_into_inbox(source: &Path, destination: &Path) {
+    if same_file(source, destination) {
+        return;
+    }
+    let Some(parent) = destination.parent() else {
+        return;
+    };
+    if let Err(error) = std::fs::create_dir_all(parent) {
+        warn!(target: "media", "creating the inbox failed: {error:#}");
+        return;
+    }
+
+    let staging = destination.with_extension("inbox-copy");
+    if let Err(error) = std::fs::copy(source, &staging) {
+        warn!(target: "media", "copying {} into the inbox failed: {error:#}", source.display());
+        return;
+    }
+    if let Err(error) = std::fs::rename(&staging, destination) {
+        warn!(target: "media", "moving the inbox copy into place failed: {error:#}");
+        let _ = std::fs::remove_file(&staging);
+    }
+}
+
+/// Whether two paths are the same file, so a copy between them is a no-op.
+fn same_file(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let (Ok(left), Ok(right)) = (left.metadata(), right.metadata()) else {
+        return false;
+    };
+
+    left.dev() == right.dev() && left.ino() == right.ino()
 }
 
 fn session_key_for(event: &Event, agent_id: &str) -> Result<SessionKey> {
@@ -2953,5 +2994,36 @@ mod tests {
             None,
             "a sticker with no bytes behind its handle must not stay in the library"
         );
+    }
+
+    /// The inbox entry is normally a hard link to the store file, and
+    /// `std::fs::copy` opens its destination for writing: a second copy of the
+    /// same attachment used to truncate the picture to nothing on both sides.
+    #[test]
+    fn an_inbox_copy_never_empties_the_bytes_it_copies() {
+        let root = crate::workspace::temp_base("inbox-copy");
+        let inbox = root.join("inbox").join("38");
+        std::fs::create_dir_all(&inbox).unwrap();
+
+        let source = root.join("photo.jpg");
+        std::fs::write(&source, b"picture bytes").unwrap();
+        let destination = inbox.join("photo.jpg");
+        std::fs::hard_link(&source, &destination).unwrap();
+
+        copy_into_inbox(&source, &destination);
+
+        assert_eq!(std::fs::read(&source).unwrap(), b"picture bytes");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"picture bytes");
+
+        // A destination with bytes of its own is replaced whole, not truncated
+        // in place either.
+        std::fs::remove_file(&destination).unwrap();
+        std::fs::write(&destination, b"stale").unwrap();
+
+        copy_into_inbox(&source, &destination);
+
+        assert_eq!(std::fs::read(&source).unwrap(), b"picture bytes");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"picture bytes");
+        assert!(!inbox.join("photo.inbox-copy").exists());
     }
 }

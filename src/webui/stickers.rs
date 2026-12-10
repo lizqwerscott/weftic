@@ -290,6 +290,15 @@ pub async fn bytes(
         .await
         .map_err(|_| ApiError::not_found(format!("the bytes of sticker {id} are gone")))?;
 
+    // An empty file is what a copy that emptied its own source leaves behind;
+    // answering 200 with no body shows a broken picture instead of a missing
+    // one, which is the whole reason this endpoint exists.
+    if bytes.is_empty() {
+        return Err(ApiError::not_found(format!(
+            "the bytes of sticker {id} are gone"
+        )));
+    }
+
     let mime = sticker
         .mime
         .clone()
@@ -384,6 +393,21 @@ fn is_missing(state: &AppState, sticker: &StickerRecord) -> bool {
         Some(id) => !state.media.contains(&id),
         None => true,
     }
+}
+
+/// Whether the handle names a file the store still lists but holds no bytes in.
+/// That is not a cleanup: nothing ever shrank a stored picture on purpose, so
+/// the row has to say what happened rather than blame a prune.
+fn is_empty(state: &AppState, sticker: &StickerRecord) -> bool {
+    let Some(id) = sticker_media_id(sticker) else {
+        return false;
+    };
+    let Ok(path) = state.media.path(&id) else {
+        return false;
+    };
+
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
 }
 
 /// Every row, newest first. Counting the missing ones means walking the whole
@@ -498,6 +522,7 @@ fn sticker_json(
         "media": media,
         "url": url,
         "missing": missing,
+        "empty": missing && is_empty(state, sticker),
         "pruned": missing && ledgered.contains(&sticker.handle),
         "references": references.get(&sticker.handle).copied().unwrap_or(0),
     })

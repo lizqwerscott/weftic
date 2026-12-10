@@ -100,9 +100,11 @@ impl MediaDownloads {
         }
 
         // Bytes already on disk (a row pruned earlier, a manual copy) are ready
-        // without a transfer.
+        // without a transfer. An empty file does not count: it would record a
+        // ready row whose bytes are nothing, and the fetcher still has the
+        // handle.
         if let Ok(path) = self.store.path(&request.id)
-            && path.is_file()
+            && self.store.contains(&request.id)
         {
             let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
             let digest = super::digest_of(&path).ok();

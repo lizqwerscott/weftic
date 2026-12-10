@@ -99,7 +99,10 @@ pub async fn list(
                 }))
                 .collect::<Vec<_>>(),
         },
-        "media": records.iter().map(record_json).collect::<Vec<_>>(),
+        "media": records
+            .iter()
+            .map(|record| record_json(&state, record))
+            .collect::<Vec<_>>(),
     })))
 }
 
@@ -190,6 +193,15 @@ pub async fn file(
         .map_err(|error| ApiError::internal(anyhow::Error::new(error)))?
         .map_err(|error| ApiError::internal(anyhow::Error::new(error)))?;
 
+    // A file with a name and no bytes is not a payload; answering 200 with an
+    // empty body draws a broken picture in every browser.
+    if bytes.is_empty() {
+        return Err(ApiError::not_found(format!(
+            "the bytes of `{}` are gone",
+            record.id
+        )));
+    }
+
     let mime = record
         .mime
         .unwrap_or_else(|| "application/octet-stream".to_string());
@@ -209,7 +221,7 @@ pub async fn file(
         .into_response())
 }
 
-fn record_json(record: &MediaRecord) -> Value {
+fn record_json(state: &AppState, record: &MediaRecord) -> Value {
     json!({
         "id": record.id,
         "direction": record.direction,
@@ -231,6 +243,9 @@ fn record_json(record: &MediaRecord) -> Value {
         "created_at": record.created_at,
         "ready_at": record.ready_at,
         "last_used_at": record.last_used_at,
+        // A settled row can still name bytes no longer on disk; the page says
+        // so instead of asking the browser for a picture that is not there.
+        "missing": !state.media.contains(&record.id),
         "url": format!("/media/{}", record.id),
     })
 }

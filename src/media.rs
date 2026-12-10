@@ -226,8 +226,16 @@ impl MediaStore {
         Ok(self.root.join(id))
     }
 
+    /// Whether the store holds bytes for `id`. A file that exists but is empty
+    /// counts as missing: an interrupted copy can leave one behind, and every
+    /// caller of this method wants to fetch or skip real bytes, not a name.
     pub fn contains(&self, id: &str) -> bool {
-        self.path(id).map(|path| path.is_file()).unwrap_or(false)
+        let Ok(path) = self.path(id) else {
+            return false;
+        };
+
+        path.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
     }
 
     /// Store `bytes` under `id` atomically, with the media cap.
@@ -629,6 +637,19 @@ async fn inline_media(
             }
         },
     };
+
+    // An empty file is not a payload: handing the provider an empty base64 body
+    // makes it answer about a picture it cannot see, which reads as if the
+    // media had been sent.
+    if bytes.is_empty() {
+        return Err(left_out(
+            binary,
+            uri,
+            Some(0),
+            "the store has the file but no bytes in it",
+            false,
+        ));
+    }
 
     if uploads && let Some(uploader) = uploader {
         match uploader
@@ -1456,6 +1477,20 @@ mod tests {
         store.save("abc", b"bytes").unwrap();
         assert!(store.contains("abc"));
         assert_eq!(std::fs::read(store.root().join("abc")).unwrap(), b"bytes");
+    }
+
+    /// An empty file is not a stored picture: a copy that emptied its own source
+    /// leaves exactly this, and treating it as present hands the model an empty
+    /// payload instead of a note about missing bytes.
+    #[test]
+    fn an_empty_file_is_not_bytes_the_store_has() {
+        let store = store();
+        std::fs::write(store.root().join("empty.jpg"), b"").unwrap();
+
+        assert!(!store.contains("empty.jpg"));
+
+        store.save("empty.jpg", b"x").unwrap();
+        assert!(store.contains("empty.jpg"));
     }
 
     #[test]

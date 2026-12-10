@@ -1807,6 +1807,57 @@ mod tests {
         assert_eq!(gone.status(), StatusCode::NOT_FOUND);
     }
 
+    /// A ledger row can name a file that a copy emptied. The listing has to say
+    /// so: the page would otherwise ask the browser for a picture that is not
+    /// there and show an <img> alt instead of an explanation.
+    #[tokio::test]
+    async fn a_media_row_whose_file_holds_no_bytes_reads_as_missing() {
+        use crate::database::media::SentMedia;
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let media = media_store();
+        let path = media.root().join("out-empty");
+        std::fs::write(&path, b"").expect("write an empty file");
+        let path_text = path.display().to_string();
+        db.record_media_sent(SentMedia {
+            id: "out-empty",
+            thread_id: None,
+            channel: "qq",
+            file_name: "photo.jpg",
+            mime: Some("image/jpeg"),
+            size: 0,
+            path: &path_text,
+        })
+        .await
+        .expect("record sent file");
+
+        let app = router(db, media, Arc::new(AccessStore::default()), "secret-token");
+
+        let (status, listing) = get_json(app.clone(), "/api/media").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listing["media"][0]["id"], "out-empty");
+        assert_eq!(
+            listing["media"][0]["missing"], true,
+            "a file with a name and no bytes is not bytes the store has"
+        );
+
+        // And the bytes endpoint says so rather than answering 200 with nothing.
+        let served = app
+            .oneshot(
+                Request::builder()
+                    .uri("/media/out-empty?token=secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("bytes");
+        assert_eq!(served.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            body_json(served).await["message"],
+            "the bytes of `out-empty` are gone"
+        );
+    }
+
     #[tokio::test]
     async fn unknown_thread_is_404() {
         let response = app()
@@ -2222,6 +2273,87 @@ mod tests {
                 .await
                 .expect("body"),
             b"webp-bytes".as_slice()
+        );
+    }
+
+    /// A file with a name and no bytes is what a copy that emptied its own source
+    /// leaves. The row must read as missing with the emptiness named, and the
+    /// bytes endpoint must not answer 200 with an empty body: a browser draws
+    /// that as a broken picture with an alt label, which is what the row looked
+    /// like on the live instance.
+    #[tokio::test]
+    async fn an_emptied_sticker_file_reads_as_missing_and_serves_no_bytes() {
+        use crate::channel::{Channel, DeliveryTarget};
+        use crate::event::{
+            ActorRef, Event, EventOrigin, Media, MediaForm, MediaHandle, Part, StickerOrigin,
+        };
+
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let media = media_store();
+        let mut event = Event::platform_text(
+            DeliveryTarget::group(Channel::Telegram, "default", "-100"),
+            ActorRef::new("member_c"),
+            "3".to_string(),
+            "",
+        );
+        let EventOrigin::Platform(platform) = &mut event.origin else {
+            panic!("a platform event");
+        };
+        platform.parts.clear();
+        platform.parts.push(Part::Sticker {
+            media: Media::new(
+                MediaHandle("file-emptied".to_string()),
+                MediaHandle("unique-emptied".to_string()),
+                Some("image/webp".to_string()),
+            ),
+            form: MediaForm::Still,
+            origin: StickerOrigin::Set,
+            label: None,
+            emoji: Some("😅".to_string()),
+        });
+        crate::media::tag_event(&mut event);
+        db.append_event(&event).await.expect("append");
+
+        let media_id = MediaStore::id_for(
+            &MediaHandle("unique-emptied".to_string()),
+            Some("image/webp"),
+        );
+        media.save(&media_id, b"webp-bytes").expect("save bytes");
+        // The same inode, emptied: this is what the store looked like after the
+        // inbox copy read and wrote the same file.
+        std::fs::write(media.root().join(&media_id), b"").expect("empty the file");
+
+        let app = router(db, media, Arc::new(AccessStore::default()), "secret-token");
+
+        let (_, listing) = get_json(app.clone(), "/api/stickers").await;
+        let row = listing["stickers"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|row| row["media"].as_str() == Some(media_id.as_str()))
+            .expect("the emptied row");
+        assert_eq!(row["missing"], true);
+        assert_eq!(row["empty"], true);
+        assert_eq!(
+            row["pruned"], false,
+            "nothing pruned these bytes; a copy emptied them"
+        );
+        let id = row["id"].as_i64().expect("id");
+
+        let served = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/stickers/{id}/bytes"))
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("bytes");
+        assert_eq!(served.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            body_json(served).await["message"],
+            format!("the bytes of sticker {id} are gone")
         );
     }
 }
