@@ -29,7 +29,7 @@ use crate::config::stickers::{DescribeScope, StickerConfig};
 use crate::database::Database;
 use crate::database::stickers::{TagQueue, TagTask};
 use crate::llm::{ChatMessage, ChatRequest, ChatStreamEvent, ContentPart};
-use crate::media::{MediaBudget, MediaStore, materialize_media};
+use crate::media::MediaStore;
 use crate::stickers::{Emotion, Taxonomy};
 
 /// How many times one sticker may be looked at before it is left untagged.
@@ -38,6 +38,8 @@ pub const MAX_ATTEMPTS: u32 = 3;
 pub const RETRY_AFTER_MS: i64 = 60_000;
 /// A description is one line in a prompt later, so it is cut here.
 const DESCRIPTION_CHARS: usize = 80;
+/// The most frames of a clip a single sheet carries.
+const SHEET_FRAMES: usize = 6;
 
 /// What the tagger asked for, and what a model must answer with.
 #[derive(Debug, Clone, Deserialize)]
@@ -158,8 +160,9 @@ impl StickerTagger {
         Ok(tagged)
     }
 
-    /// Looks at one claimed sticker. `Ok(false)` means "not now": the bytes are
-    /// not on disk yet, so the attempt was handed back.
+    /// Looks at one claimed sticker. A failure spends the attempt, so a sticker
+    /// whose bytes are gone stops after `MAX_ATTEMPTS` instead of being retried
+    /// forever; `Ok(false)` is left for the caller that has nothing to do.
     async fn tag(&self, task: &TagTask) -> Result<bool> {
         let Some(mime) = task.mime.as_deref() else {
             bail!("the sticker has no mime, so there is nothing to read");
@@ -169,43 +172,26 @@ impl StickerTagger {
         }
         let path = self.media.resolve(&task.handle)?;
         if tokio::fs::metadata(&path).await.is_err() {
-            self.database.defer_sticker_tag(task.id).await?;
-            return Ok(false);
+            bail!("the bytes of `{}` are not in the media store", task.handle);
         }
 
         const QUESTION: &str = "这张表情包是什么情绪？";
-        let mut messages = vec![ChatMessage::system(prompt(self.taxonomy))];
-
-        // A still webp or png rides along as it is. A webm or an animated gif is
-        // a loop of frames, which no provider reads as motion anyway, so one
-        // frame is pulled out of it and sent as a picture instead.
-        let frame = if task.form == "still" {
-            None
-        } else {
-            Some(crate::media::video_frame(&path).await.ok_or_else(|| {
-                anyhow!("could not read a frame out of `{mime}`; is ffmpeg installed?")
-            })?)
-        };
-
-        match frame {
-            Some(frame) => messages.push(ChatMessage::user(vec![
+        // Every sticker becomes a PNG here: a still is scaled down, a gif or a
+        // video becomes a strip of evenly spaced frames. No provider reads
+        // motion as motion, a single frame of a loop can miss the joke, and a
+        // 6 MiB picture no longer overwhelms the request's inline budget.
+        let sheet = crate::media::contact_sheet(&path, SHEET_FRAMES)
+            .await
+            .ok_or_else(|| {
+                anyhow!("could not read a picture out of `{mime}`; is ffmpeg installed?")
+            })?;
+        let messages = vec![
+            ChatMessage::system(prompt(self.taxonomy)),
+            ChatMessage::user(vec![
                 ContentPart::from_text(QUESTION),
-                ContentPart::from_binary_base64("image/png", BASE64.encode(frame), None),
-            ])),
-            None => {
-                let mut probe = vec![ChatMessage::user(vec![
-                    ContentPart::from_text(QUESTION),
-                    ContentPart::from_binary_media(mime, task.handle.clone(), None),
-                ])];
-                let inlined =
-                    materialize_media(&mut probe, &self.media, MediaBudget::default(), None).await;
-                if inlined == 0 {
-                    self.database.defer_sticker_tag(task.id).await?;
-                    return Ok(false);
-                }
-                messages.append(&mut probe);
-            }
-        }
+                ContentPart::from_binary_base64("image/png", BASE64.encode(sheet), None),
+            ]),
+        ];
 
         let text = self.ask(messages).await?;
         let answer =
@@ -263,7 +249,8 @@ fn readable(mime: &str) -> bool {
 /// can never drift apart.
 pub fn prompt(taxonomy: &Taxonomy) -> String {
     let mut prompt = String::from(
-        "你在给表情包归档。看这张图，从下面的桶里挑一个最接近的，再写一句画面描述。\n[buckets]\n",
+        "你在给表情包归档。看这张图，从下面的桶里挑一个最接近的，再写一句画面描述。\
+         动图或视频给出的是一张多帧拼图，按时间从左到右、从上到下排列；描述整体在表达什么。\n[buckets]\n",
     );
     for emotion in taxonomy.all() {
         prompt.push_str(&format!(
@@ -389,9 +376,18 @@ mod tests {
             .handle
             .clone();
         media
-            .save(MediaStore::uri_id(&handle).unwrap(), b"RIFF0000WEBP")
+            .save(MediaStore::uri_id(&handle).unwrap(), &one_pixel_png())
             .unwrap();
         handle
+    }
+
+    /// A real 1x1 PNG: ffmpeg has to decode it, an invented header is not enough.
+    fn one_pixel_png() -> Vec<u8> {
+        BASE64
+            .decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+            )
+            .unwrap()
     }
 
     #[tokio::test]
@@ -462,7 +458,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_file_hands_the_attempt_back() {
+    async fn a_missing_file_spends_the_attempt_and_is_reported() {
         let database = Arc::new(Database::in_memory().await.unwrap());
         let media = media_store("sticker-tag-missing");
         // The row exists, but the bytes never arrived with it.
@@ -483,8 +479,9 @@ mod tests {
             .list_stickers(StickerFilter::All, 1, 0)
             .await
             .unwrap()[0];
-        assert_eq!(sticker.tag_attempts, 0);
-        assert!(sticker.tag_error.is_none());
+        assert_eq!(sticker.tag_attempts, 1);
+        let expected = format!("the bytes of `{handle}` are not in the media store");
+        assert_eq!(sticker.tag_error.as_deref(), Some(expected.as_str()));
     }
 
     #[tokio::test]
@@ -548,7 +545,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_animated_sticker_reaches_the_model_as_one_frame() {
+    async fn an_animated_sticker_reaches_the_model_as_a_strip_of_frames() {
         if !have_ffmpeg() {
             eprintln!("ffmpeg is not installed; the frame test needs it");
             return;

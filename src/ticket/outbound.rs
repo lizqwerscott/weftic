@@ -236,19 +236,14 @@ impl ChannelRouterOutbound {
             sender.max_file_bytes()
         };
         // A Conversation gets a fresh picture every time: the one it saw last
-        // sits out a cooldown. A bucket too small to honour that falls back to
-        // the plain rotation, because a repeated sticker beats no sticker.
+        // sits out a cooldown. A bucket too small to honour that stays quiet and
+        // the reply carries the bucket's emoji in its text instead — repeating
+        // the picture is worse than saying the feeling in one character.
         let now = Timestamp::now().as_millis();
-        let mut records = self
+        let records = self
             .database
             .pick_sticker_for_reply(source, emotion, native, scope, 8, now)
             .await?;
-        if records.is_empty() {
-            records = self
-                .database
-                .pick_stickers(source, emotion, native, 8)
-                .await?;
-        }
         let mut picks = Vec::new();
         for record in records {
             let Ok(path) = self.media.resolve(&record.handle) else {

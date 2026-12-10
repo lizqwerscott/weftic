@@ -551,22 +551,43 @@ async fn inline_media(
             ));
         }
     };
-    let size = std::fs::metadata(&path)
+    let mut content_type = binary.content_type.clone();
+    let mut size = std::fs::metadata(&path)
         .ok()
         .map(|meta| meta.len() as usize);
     let picture = binary.content_type.starts_with("image/");
+    let mut shrunk: Option<Vec<u8>> = None;
 
     if picture && size.is_some_and(|size| size > budget.per_image) {
-        return Err(left_out(
-            binary,
-            uri,
-            size,
-            &format!(
-                "it is heavier than the {} per-image limit",
-                human_bytes(budget.per_image)
-            ),
-            false,
-        ));
+        // A heavy photo is still worth seeing: make it lighter instead of
+        // handing the model a note about a file it cannot open.
+        match compact_image(&path, COMPACT_MAX_SIDE, budget.per_image).await {
+            Some((mime, bytes)) => {
+                tracing::debug!(
+                    target: "media",
+                    uri,
+                    original = size,
+                    compacted = bytes.len(),
+                    %mime,
+                    "the picture is heavier than the per-image limit; sending a lighter copy"
+                );
+                size = Some(bytes.len());
+                content_type = mime;
+                shrunk = Some(bytes);
+            }
+            None => {
+                return Err(left_out(
+                    binary,
+                    uri,
+                    size,
+                    &format!(
+                        "it is heavier than the {} per-image limit and could not be made lighter",
+                        human_bytes(budget.per_image)
+                    ),
+                    false,
+                ));
+            }
+        }
     }
     if picture && *inlined >= budget.images {
         return Err(left_out(
@@ -593,22 +614,25 @@ async fn inline_media(
         ));
     }
 
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return Err(left_out(
-                binary,
-                uri,
-                size,
-                &format!("the store could not read it ({error})"),
-                false,
-            ));
-        }
+    let bytes = match shrunk {
+        Some(bytes) => bytes,
+        None => match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Err(left_out(
+                    binary,
+                    uri,
+                    size,
+                    &format!("the store could not read it ({error})"),
+                    false,
+                ));
+            }
+        },
     };
 
     if uploads && let Some(uploader) = uploader {
         match uploader
-            .upload(uri, &binary.content_type, &bytes, binary.name.as_deref())
+            .upload(uri, &content_type, &bytes, binary.name.as_deref())
             .await
         {
             Ok(file_id) => {
@@ -620,7 +644,7 @@ async fn inline_media(
                     "the request names the uploaded picture by id"
                 );
                 return Ok(Binary::from_file_id(
-                    binary.content_type.clone(),
+                    content_type,
                     file_id,
                     binary.name.clone(),
                 ));
@@ -652,7 +676,7 @@ async fn inline_media(
     }
 
     Ok(Binary::from_base64(
-        binary.content_type.clone(),
+        content_type,
         BASE64.encode(&bytes),
         binary.name.clone(),
     ))
@@ -764,6 +788,216 @@ pub async fn video_frame(path: &Path) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// Width every frame of a contact sheet is scaled to before tiling. Small
+/// enough that six of them still travel as one inline picture.
+const CONTACT_SHEET_FRAME_WIDTH: u32 = 320;
+
+/// Width a lone picture is scaled to when it becomes an image for a model.
+/// Wider than a sheet's tiles: one picture can afford the detail, and text on a
+/// screenshot is unreadable at 320.
+const SINGLE_FRAME_WIDTH: u32 = 768;
+
+/// The longest side a picture keeps when it has to be made lighter. Big enough
+/// for faces and captions, small enough that a phone photo lands under the
+/// per-request budget.
+pub const COMPACT_MAX_SIDE: u32 = 1536;
+
+/// The longest span a sheet covers. A long clip is understood from its first
+/// two minutes — where the point of a message usually is — instead of costing
+/// more frames.
+const CONTACT_SHEET_WINDOW_SECS: f64 = 120.0;
+
+/// A few frames of a clip tiled into one PNG, in reading order.
+///
+/// A model reads a picture, not a timeline: a six second gif and a one minute
+/// video both have to become images before anyone can see what happens in
+/// them. Frames are sampled evenly — one every two seconds — and capped at
+/// `max_frames` and at the sheet's six tiles, so a longer clip is understood
+/// less precisely rather than costing more calls. A still picture, a clip with
+/// no readable duration, and a decode failure all fall back to a single frame.
+pub async fn contact_sheet(path: &Path, max_frames: usize) -> Option<Vec<u8>> {
+    if max_frames == 0 {
+        return None;
+    }
+    let Some(duration) = media_duration(path).await else {
+        return best_single_frame(path).await;
+    };
+    let window = duration.clamp(0.5, CONTACT_SHEET_WINDOW_SECS);
+    let frames = sheet_frames(window, max_frames);
+    if frames == 1 {
+        return best_single_frame(path).await;
+    }
+
+    let (cols, rows) = sheet_shape(frames);
+    let filter = format!(
+        "fps={frames}/{window:.3},scale={CONTACT_SHEET_FRAME_WIDTH}:-2,tile={cols}x{rows}:padding=4:margin=4"
+    );
+    let output = tokio::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-t", &format!("{window:.3}"), "-i"])
+        .arg(path)
+        .args([
+            "-vf",
+            &filter,
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ])
+        .output()
+        .await
+        .ok()?;
+    if output.status.success() && !output.stdout.is_empty() {
+        return Some(output.stdout);
+    }
+    // A container ffmpeg can decode but cannot tile still deserves one frame.
+    best_single_frame(path).await
+}
+
+/// A scaled frame, or the old unscaled one when ffmpeg can decode but not
+/// resize. Never silent: the caller turns `None` into an explanation.
+async fn best_single_frame(path: &Path) -> Option<Vec<u8>> {
+    match scaled_frame(path).await {
+        Some(frame) => Some(frame),
+        None => video_frame(path).await,
+    }
+}
+
+/// How many pictures a clip of `window` seconds gets, within the cap.
+fn sheet_frames(window: f64, max_frames: usize) -> usize {
+    let wanted = ((window / 2.0).ceil() as usize).clamp(1, max_frames.min(6));
+    // Only 1, 2, 3, 4 and 6 tile into a full rectangle; 5 would leave a hole.
+    [6, 4, 3, 2, 1]
+        .into_iter()
+        .find(|frames| *frames <= wanted)
+        .unwrap_or(1)
+}
+
+/// The tile grid that holds `frames` pictures without an empty cell.
+fn sheet_shape(frames: usize) -> (usize, usize) {
+    match frames {
+        2 => (2, 1),
+        3 => (3, 1),
+        4 => (2, 2),
+        6 => (3, 2),
+        _ => (1, 1),
+    }
+}
+
+/// One frame scaled to the sheet width, for stills and for the fallback path.
+async fn scaled_frame(path: &Path) -> Option<Vec<u8>> {
+    let filter = format!(
+        "scale=w='min({SINGLE_FRAME_WIDTH},iw)':h='min({SINGLE_FRAME_WIDTH},ih)':force_original_aspect_ratio=decrease"
+    );
+    let output = tokio::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-vf",
+            &filter,
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ])
+        .output()
+        .await
+        .ok()?;
+    if output.status.success() && !output.stdout.is_empty() {
+        Some(output.stdout)
+    } else {
+        None
+    }
+}
+
+/// A picture made lighter, keeping its colours and — while PNG still fits —
+/// its transparency.
+///
+/// A model reads pixels, not file sizes: refusing a heavy photo leaves it
+/// explaining a handle instead of looking at the picture. The longest side is
+/// capped, PNG is tried before JPEG so a sticker keeps its transparent edges,
+/// and only when even JPEG is too heavy is the picture made smaller again.
+/// Returns `None` when ffmpeg cannot decode it or no size fits, so the caller
+/// keeps its original explanation rather than attaching nothing silently.
+pub async fn compact_image(
+    path: &Path,
+    max_side: u32,
+    max_bytes: usize,
+) -> Option<(String, Vec<u8>)> {
+    for side in [max_side, max_side / 2, 512] {
+        if side == 0 {
+            continue;
+        }
+        if let Some(png) = encode_picture(path, side, false).await
+            && png.len() <= max_bytes
+        {
+            return Some(("image/png".to_string(), png));
+        }
+        if let Some(jpeg) = encode_picture(path, side, true).await
+            && jpeg.len() <= max_bytes
+        {
+            return Some(("image/jpeg".to_string(), jpeg));
+        }
+    }
+    None
+}
+
+/// One scaled still frame, as PNG (lossless, keeps alpha) or JPEG (lighter).
+async fn encode_picture(path: &Path, max_side: u32, jpeg: bool) -> Option<Vec<u8>> {
+    let filter = format!(
+        "scale=w='min({max_side},iw)':h='min({max_side},ih)':force_original_aspect_ratio=decrease"
+    );
+    let mut command = tokio::process::Command::new("ffmpeg");
+    command.args(["-v", "error", "-i"]).arg(path).args([
+        "-vf",
+        &filter,
+        "-frames:v",
+        "1",
+        "-f",
+        "image2pipe",
+    ]);
+    if jpeg {
+        command.args(["-vcodec", "mjpeg", "-q:v", "3"]);
+    } else {
+        command.args(["-vcodec", "png"]);
+    }
+    let output = command.arg("-").output().await.ok()?;
+    if output.status.success() && !output.stdout.is_empty() {
+        Some(output.stdout)
+    } else {
+        None
+    }
+}
+
+/// Seconds of playback, or `None` when the container carries no duration
+/// (a still picture) or ffprobe is missing.
+async fn media_duration(path: &Path) -> Option<f64> {
+    let output = tokio::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=nokey=1:noprint_wrappers=1",
+        ])
+        .arg(path)
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let duration: f64 = text.trim().parse().ok()?;
+    (duration.is_finite() && duration > 0.0).then_some(duration)
 }
 
 /// How much of a file the sniffer looks at. Every signature below lives in the
@@ -1377,6 +1611,84 @@ mod tests {
         assert_eq!(sniff_media_form(b"just some text"), MediaForm::Still);
     }
 
+    #[test]
+    fn a_longer_clip_gets_more_frames_up_to_the_sheet_cap() {
+        // One frame every two seconds, rounded up, then the largest rectangle
+        // that fits: a longer clip is understood less precisely, never with
+        // more tiles than the sheet holds.
+        assert_eq!(sheet_frames(0.5, 6), 1);
+        assert_eq!(sheet_frames(2.0, 6), 1);
+        assert_eq!(sheet_frames(4.0, 6), 2);
+        assert_eq!(sheet_frames(6.0, 6), 3);
+        assert_eq!(sheet_frames(8.0, 6), 4);
+        assert_eq!(
+            sheet_frames(10.0, 6),
+            4,
+            "five frames have no full rectangle"
+        );
+        assert_eq!(sheet_frames(12.0, 6), 6);
+        assert_eq!(sheet_frames(119.0, 6), 6);
+        assert_eq!(sheet_frames(120.0, 3), 3);
+        assert_eq!(sheet_frames(120.0, 1), 1);
+    }
+
+    #[test]
+    fn every_sheet_shape_is_a_full_rectangle() {
+        for (frames, (cols, rows)) in [
+            (1, (1, 1)),
+            (2, (2, 1)),
+            (3, (3, 1)),
+            (4, (2, 2)),
+            (6, (3, 2)),
+        ] {
+            assert_eq!(sheet_shape(frames), (cols, rows));
+            assert_eq!(cols * rows, frames);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_six_second_clip_comes_back_as_three_tiles() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: ffmpeg is not installed");
+            return;
+        }
+
+        let dir = crate::workspace::temp_base("sheet");
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+        let path = dir.join("clip.mp4");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:d=6:r=10",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg runs");
+        if !made.success() {
+            eprintln!("skipping: this ffmpeg has no libx264");
+            return;
+        }
+
+        let sheet = contact_sheet(&path, 6).await.expect("a sheet");
+        assert!(sheet.starts_with(b"\x89PNG"));
+        let width = u32::from_be_bytes([sheet[16], sheet[17], sheet[18], sheet[19]]);
+        // Three 320px tiles side by side, plus padding: one tile would be 320.
+        assert!(width > 900, "expected a three-tile strip, got {width}px");
+    }
+
     fn picture(store: &MediaStore, id: &str, size: usize) -> (String, ContentPart) {
         let handle = handle(id);
         let name = MediaStore::id_for(&handle, Some("image/png"));
@@ -1457,7 +1769,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_picture_over_the_per_image_limit_is_not_sent_at_all() {
+    async fn a_picture_that_cannot_be_made_lighter_is_not_sent_at_all() {
         let store = store();
         let (uri, part) = picture(&store, "heavy", 8);
         let mut messages = vec![ChatMessage::user(crate::llm::MessageContent::from_parts(
@@ -1475,8 +1787,87 @@ mod tests {
         assert_eq!(
             messages[0].content.parts()[0].as_text().expect("a note"),
             format!(
-                "[image/png, 8 B] {uri} was left out of this request: it is heavier than the 4 B per-image limit. The bytes are still in the store, but this request cannot carry them; ask the user for a smaller copy if the picture matters."
+                "[image/png, 8 B] {uri} was left out of this request: it is heavier than the 4 B per-image limit and could not be made lighter. The bytes are still in the store, but this request cannot carry them; ask the user for a smaller copy if the picture matters."
             )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_heavy_picture_is_shrunk_instead_of_left_out() {
+        if tokio::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .await
+            .is_err()
+        {
+            eprintln!("skipping: ffmpeg is not installed");
+            return;
+        }
+
+        let store = store();
+        let handle = handle("heavy-real");
+        let name = MediaStore::id_for(&handle, Some("image/png"));
+        let path = store.path(&name).expect("store path");
+        // Compression level 0 keeps the file heavy: the point is that the
+        // picture is too big on disk, not that it is hard to decode.
+        let made = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=1600x1600:d=1",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "png",
+                "-compression_level",
+                "0",
+            ])
+            .arg("-y")
+            .arg(&path)
+            .status()
+            .await
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !made {
+            eprintln!("skipping: this ffmpeg cannot write a png");
+            return;
+        }
+        assert!(
+            std::fs::metadata(&path).expect("written picture").len() > 200_000,
+            "the fixture must be heavier than the budget"
+        );
+
+        let uri = MediaStore::uri(&handle, Some("image/png"));
+        let part = ContentPart::from_binary_media("image/png", uri, Some("big.png".to_string()));
+        let mut messages = vec![ChatMessage::user(crate::llm::MessageContent::from_parts(
+            vec![part],
+        ))];
+        let budget = MediaBudget {
+            images: REQUEST_IMAGE_COUNT,
+            bytes: REQUEST_IMAGE_BYTES,
+            per_image: 200_000,
+        };
+
+        assert_eq!(
+            materialize_media(&mut messages, &store, budget, None).await,
+            1
+        );
+        let binary = messages[0].content.parts()[0]
+            .as_binary()
+            .expect("the lighter copy rides along");
+        assert!(
+            binary.content_type == "image/png" || binary.content_type == "image/jpeg",
+            "unexpected type: {}",
+            binary.content_type
+        );
+        let bytes = bytes_of(&messages[0].content.parts()[0]);
+        assert!(
+            bytes.len() <= 200_000,
+            "the copy must fit the per-image budget, got {}",
+            bytes.len()
         );
     }
 

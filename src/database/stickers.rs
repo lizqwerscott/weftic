@@ -397,22 +397,6 @@ impl Database {
         .await
     }
 
-    /// Gives a claimed sticker its attempt back: nothing was tried because the
-    /// bytes are not there yet, so the row must not burn one of its three. The
-    /// stamp stays, so the ordinary backoff applies before the retry.
-    pub async fn defer_sticker_tag(&self, id: i64) -> Result<()> {
-        self.write(move |conn| {
-            conn.execute(
-                "UPDATE stickers
-                 SET tag_attempts = MAX(tag_attempts - 1, 0)
-                 WHERE id = ?1",
-                params![id],
-            )?;
-            Ok(())
-        })
-        .await
-    }
-
     /// The sets the importer should look at: labels the channel has shown us
     /// that the library has never imported, plus imports a crash interrupted.
     pub async fn pending_sticker_sets(&self, platform: &str, limit: u32) -> Result<Vec<String>> {
@@ -559,6 +543,43 @@ impl Database {
         .await
     }
 
+    /// The row for a sticker the platform identifies by `key`, if it is filed.
+    pub async fn sticker_by_key(&self, platform: &str, key: &str) -> Result<Option<StickerRecord>> {
+        let platform = platform.to_string();
+        let key = key.to_string();
+        self.read(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT id, platform, handle, mime, form, origin, emoji, label, emotion,
+                            description, source, sent_count, last_sent_at, created_at,
+                            tag_error, tag_attempts, tag_requested_at
+                     FROM stickers WHERE platform = ?1 AND key = ?2",
+                    params![platform, key],
+                    sticker_from_row,
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    /// How many stickers the library holds for one set. The importer reports
+    /// this, not the number it happened to download, so a retry does not shrink
+    /// the count and a set already in the library is counted in full.
+    pub async fn sticker_set_count(&self, platform: &str, set_name: &str) -> Result<i64> {
+        let platform = platform.to_string();
+        let set_name = set_name.to_string();
+        self.read(move |conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM stickers WHERE platform = ?1 AND label = ?2",
+                params![platform, set_name],
+                |row| row.get(0),
+            )?;
+            Ok(count)
+        })
+        .await
+    }
+
     /// Inserts rows the importer fetched. Returns how many were offered; a key
     /// that already exists is refreshed, not duplicated.
     pub async fn record_stickers(&self, stickers: Vec<NewSticker>) -> Result<usize> {
@@ -619,6 +640,41 @@ impl Database {
         .await
     }
 
+    /// Folds the free labels of every still-untagged row into a bucket again.
+    ///
+    /// The emoji table grows over time; rows filed before an emoji joined it
+    /// stay `NULL` forever unless someone reruns the mapping. `tagged_at` is
+    /// stamped as the free-label time, but the row is not queued for a model:
+    /// the label was already enough, this only picks it up.
+    pub async fn reclassify_free_stickers(&self) -> Result<usize> {
+        self.write(|conn| {
+            let rows: Vec<(i64, Option<String>, Option<String>)> = {
+                let mut statement = conn.prepare(
+                    "SELECT id, emoji, label FROM stickers WHERE emotion IS NULL ORDER BY id",
+                )?;
+                statement
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+
+            let taxonomy = Taxonomy::embedded();
+            let mut changed = 0usize;
+            for (id, emoji, label) in rows {
+                let Some(bucket) = taxonomy.classify(emoji.as_deref(), label.as_deref()) else {
+                    continue;
+                };
+                let updated = conn.execute(
+                    "UPDATE stickers SET emotion = ?2, tagged_at = ?3
+                     WHERE id = ?1 AND emotion IS NULL",
+                    params![id, bucket.id, Timestamp::now().as_millis()],
+                )?;
+                changed += updated;
+            }
+            Ok(changed)
+        })
+        .await
+    }
+
     /// One row by id: the bytes endpoint and the editor both start here.
     pub async fn sticker(&self, id: i64) -> Result<Option<StickerRecord>> {
         self.read(move |conn| load_sticker(conn, id)).await
@@ -652,10 +708,10 @@ impl Database {
             .await
     }
 
-    /// The picks a Router reply may use. A Conversation does not see the same
-    /// picture twice in a row, and a picture sits out `STICKER_COOLDOWN_MS`
-    /// after it went there. Both rules are dropped by `pick_stickers`, the
-    /// fallback for a bucket too small to satisfy them.
+    /// The picks a reply may use. A Conversation does not see the same picture
+    /// twice in a row, and a picture sits out `STICKER_COOLDOWN_MS` after it
+    /// went there. An empty list is a real answer: the bucket is too small to
+    /// honour the rule, so the reply falls back to the bucket's emoji.
     pub async fn pick_sticker_for_reply(
         &self,
         platform: &str,
@@ -1053,6 +1109,47 @@ mod tests {
     fn an_unknown_emoji_leaves_the_sticker_untagged() {
         let stickers = stickers_in_event(&sticker_event(Some("🍋"), "??"));
         assert_eq!(stickers[0].emotion, None);
+    }
+
+    #[tokio::test]
+    async fn an_emoji_the_table_learned_later_fills_the_bucket_on_start() {
+        let database = Database::in_memory().await.unwrap();
+        // A row filed before its emoji joined the table: the free label is
+        // there, the bucket is not, and only a re-read can find it.
+        database
+            .record_stickers(vec![NewSticker {
+                platform: "telegram".to_string(),
+                key: "unique-1".to_string(),
+                handle: MediaStore::uri(&MediaHandle("unique-1".to_string()), Some("image/webp")),
+                mime: Some("image/webp".to_string()),
+                form: "still",
+                origin: "set",
+                emoji: Some("😣".to_string()),
+                label: None,
+                emotion: None,
+                source: "import",
+            }])
+            .await
+            .unwrap();
+
+        assert_eq!(database.reclassify_free_stickers().await.unwrap(), 1);
+        let row = &database
+            .list_stickers(StickerFilter::All, 1, 0)
+            .await
+            .unwrap()[0];
+        assert_eq!(row.emotion.as_deref(), Some("tired"));
+
+        // The pass only fills empty buckets: a manual choice is never undone.
+        database
+            .set_sticker_emotion(row.id, Some("laugh".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(database.reclassify_free_stickers().await.unwrap(), 0);
+        let row = &database
+            .list_stickers(StickerFilter::All, 1, 0)
+            .await
+            .unwrap()[0];
+        assert_eq!(row.emotion.as_deref(), Some("laugh"));
     }
 
     #[tokio::test]

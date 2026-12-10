@@ -138,6 +138,14 @@ async fn main() -> Result<()> {
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "could not file the earlier stickers"),
     }
+    // The emoji table grows between releases; rows filed before their emoji
+    // joined it stay untagged forever unless the mapping is run again. This is
+    // free — it reads the labels already stored, not a model.
+    match database.reclassify_free_stickers().await {
+        Ok(found) if found > 0 => info!("classified {found} sticker(s) from their free labels"),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "could not re-read the free sticker labels"),
+    }
     match database.interrupt_orphaned_workers().await {
         Ok(0) => {}
         Ok(count) => info!("closed {count} worker(s) left running by the previous process"),

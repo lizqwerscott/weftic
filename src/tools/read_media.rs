@@ -22,10 +22,14 @@ use crate::tools::{BoxedFuture, Tool, ToolContext, ToolOutput};
 /// transfer state instead of the picture.
 const READ_MEDIA_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// A picture heavier than this never rides in a request: the request assembler
-/// enforces the same per-image limit, so answering with the path here keeps the
-/// tool and the wire telling the model the same thing.
+/// A picture heavier than this is shrunk before it rides in a request. The
+/// request assembler enforces the same per-image limit and shrinks on its own,
+/// so doing it here too keeps the tool and the wire telling the model the same
+/// thing — and lets the answer say the picture was made lighter.
 const MAX_INLINE_BYTES: u64 = crate::media::REQUEST_IMAGE_MAX_BYTES as u64;
+/// How many moments of a clip one call shows: enough to follow a six second
+/// gif, few enough that a long video stays one picture.
+const VIDEO_FRAMES: usize = 6;
 
 #[derive(Debug, Deserialize)]
 pub struct ReadMediaArgs {
@@ -59,11 +63,11 @@ impl Tool for ReadMediaTool {
     const GROUP: ToolGroup = ToolGroup::Media;
 
     fn description(&self) -> &str {
-        "Show an attachment to the model as an image: pass the `media://inbound/<id>` handle from the conversation. The picture rides on this tool result, so the next step already sees it. A video or a motion sticker arrives as one still frame pulled half a second in. Waits up to 30 seconds for a download in flight. A non-image, a picture over 4 MiB, or a model without image input answers with an explanation and the local path."
+        "Show an attachment to the model as an image: pass the `media://inbound/<id>` handle from the conversation. The picture rides on this tool result, so the next step already sees it. A video or a motion sticker arrives as a strip of evenly spaced frames tiled into one image, so a short clip can be followed and a long one is still one picture. A picture over 4 MiB is shrunk to fit instead of being refused; only one that cannot be shrunk (or a non-image, or a model without image input) answers with an explanation and the local path. Waits up to 30 seconds for a download in flight."
     }
 
     fn system_description(&self) -> &str {
-        "Use read_media when the decision depends on what an attachment shows and you hold only its `media://` handle. The image comes back with this tool result, so you can look at it in the same step; the text only names the file. A video or a motion sticker (a webm, an mp4) comes back as one still frame instead of being refused: that is enough to tell what happens in the clip, not to follow motion. Before saying an attachment cannot be read, call this tool: its answer separates a real capability limit (no image input, non-image file, over the 4 MiB per-image limit) from the content itself. A request carries at most four pictures and 8 MiB of them; older ones may arrive as a note naming the handle instead, and calling this tool again brings that one back first."
+        "Use read_media when the decision depends on what an attachment shows and you hold only its `media://` handle. The image comes back with this tool result, so you can look at it in the same step; the text only names the file. A video or a motion sticker (a webm, an mp4) comes back as a strip of frames from across the clip, left to right then top to bottom, instead of being refused: that is enough to tell what happens in the clip, not to follow motion frame by frame. A heavy picture is shrunk to fit (longest side 1536, PNG while it fits, then JPEG) rather than refused — the text says when that happened. Before saying an attachment cannot be read, call this tool: its answer separates a real capability limit (no image input, non-image file, a picture that could not be shrunk) from the content itself. A request carries at most four pictures and 8 MiB of them; older ones may arrive as a note naming the handle instead, and calling this tool again brings that one back first."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -136,9 +140,9 @@ impl Tool for ReadMediaTool {
                 .clone()
                 .unwrap_or_else(|| "application/octet-stream".to_string());
 
-            // A video holds no frame a model can look at, so ffmpeg pulls one
-            // out and it joins the media store: the transcript keeps a handle
-            // and the request assembler reads the picture from disk once.
+            // A video holds no frame a model can look at, so ffmpeg samples a
+            // strip of them and it joins the media store: the transcript keeps a
+            // handle and the request assembler reads the picture from disk once.
             if mime.starts_with("video/") {
                 if !ctx.vision {
                     return Ok(ToolOutput::text(format!(
@@ -147,9 +151,9 @@ impl Tool for ReadMediaTool {
                     )));
                 }
 
-                let Some(frame) = crate::media::video_frame(&path).await else {
+                let Some(frame) = crate::media::contact_sheet(&path, VIDEO_FRAMES).await else {
                     return Ok(ToolOutput::text(format!(
-                        "could not pull a frame out of {name} ({mime}), so it is not attached; the file is at {}\nffmpeg is missing or the container is unreadable, so tell the user where the file is",
+                        "could not pull frames out of {name} ({mime}), so it is not attached; the file is at {}\nffmpeg is missing or the container is unreadable, so tell the user where the file is",
                         path.display()
                     )));
                 };
@@ -157,7 +161,7 @@ impl Tool for ReadMediaTool {
                 let frame_size = frame.len() as u64;
                 if frame_size > MAX_INLINE_BYTES {
                     return Ok(ToolOutput::text(format!(
-                        "{name} is {mime} and its frame is {}, over the {} inline cap, so it is not attached; the file is at {}",
+                        "{name} is {mime} and its frame strip is {}, over the {} inline cap, so it is not attached; the file is at {}",
                         human_bytes(frame_size),
                         human_bytes(MAX_INLINE_BYTES),
                         path.display()
@@ -176,7 +180,7 @@ impl Tool for ReadMediaTool {
                 );
 
                 return Ok(ToolOutput::text(format!(
-                    "attached one frame of {name} ({mime}) as image/png ({}); the frame travels with this tool result",
+                    "attached a strip of frames from {name} ({mime}) as one image/png ({}); the frames travel with this tool result",
                     human_bytes(frame_size)
                 ))
                 .with_attachments(vec![part]));
@@ -196,13 +200,40 @@ impl Tool for ReadMediaTool {
                 )));
             }
 
+            // A heavy picture is worth more as a lighter copy than as an
+            // explanation: cap the longest side and re-encode it. The original
+            // bytes stay in the ledger; only this request reads the copy.
             if record.size > MAX_INLINE_BYTES {
+                let Some((small_mime, bytes)) = crate::media::compact_image(
+                    &path,
+                    crate::media::COMPACT_MAX_SIDE,
+                    MAX_INLINE_BYTES as usize,
+                )
+                .await
+                else {
+                    return Ok(ToolOutput::text(format!(
+                        "{name} is {}, over the {} inline cap, and could not be made lighter, so it is not attached; the file is at {}\nffmpeg is missing or the picture is unreadable, so tell the user where the file is",
+                        human_bytes(record.size),
+                        human_bytes(MAX_INLINE_BYTES),
+                        path.display()
+                    )));
+                };
+
+                let handle = MediaHandle(format!("compact-{}", record.id));
+                let compact_uri = MediaStore::uri(&handle, Some(&small_mime));
+                let compact_id = MediaStore::uri_id(&compact_uri)?.to_string();
+                ctx.media.save(&compact_id, &bytes)?;
+
                 return Ok(ToolOutput::text(format!(
-                    "{name} is {}, over the {} inline cap, so it is not attached; the file is at {}\ndownscale a copy first (ffmpeg, for example) and read that, or tell the user where the file is",
-                    human_bytes(record.size),
-                    human_bytes(MAX_INLINE_BYTES),
-                    path.display()
-                )));
+                    "attached {name} ({small_mime}, {} after shrinking from {}); the image travels with this tool result",
+                    human_bytes(bytes.len() as u64),
+                    human_bytes(record.size)
+                ))
+                .with_attachments(vec![ContentPart::from_binary_media(
+                    small_mime,
+                    compact_uri,
+                    Some(name),
+                )]));
             }
 
             // The handle, not the bytes: history keeps this reference and the
@@ -380,7 +411,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_image_over_the_inline_cap_is_reported_with_its_path() {
+    async fn an_image_that_cannot_be_shrunk_is_reported_with_its_path() {
         let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
         let ctx = context(db.clone()).await;
         ready(&db, &ctx, "in-4.jpg", "image/jpeg", 9_000_000).await;
@@ -399,13 +430,68 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "w1.jpg is 8.6 MiB, over the 4.0 MiB inline cap, so it is not attached; the file is at {}\ndownscale a copy first (ffmpeg, for example) and read that, or tell the user where the file is",
+                "w1.jpg is 8.6 MiB, over the 4.0 MiB inline cap, and could not be made lighter, so it is not attached; the file is at {}\nffmpeg is missing or the picture is unreadable, so tell the user where the file is",
                 path.display()
             )
         );
         assert!(
             ctx.take_attachments().is_empty(),
             "an over-cap image must not be attached"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_over_the_inline_cap_is_shrunk_and_attached() {
+        let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
+        let ctx = context(db.clone()).await;
+        ready(&db, &ctx, "in-6.png", "image/png", 9_000_000).await;
+
+        // The ledger says 9 MB, the bytes on disk are a real picture: the tool
+        // must shrink it rather than take the ledger's word for its size.
+        let Some(path) = blue_png(&ctx, "in-6.png").await else {
+            eprintln!("skipping: ffmpeg is not installed");
+            return;
+        };
+        db.mark_media_ready(
+            "in-6.png",
+            9_000_000,
+            &path.display().to_string(),
+            None,
+            None,
+        )
+        .await
+        .expect("mark ready");
+
+        let output = ReadMediaTool
+            .call_output(
+                ReadMediaArgs {
+                    media: handle("in-6.png"),
+                },
+                ctx.clone(),
+            )
+            .await
+            .expect("attach a shrunk copy");
+
+        assert!(
+            output.text.starts_with("attached w1.jpg (image/png, "),
+            "unexpected answer: {}",
+            output.text
+        );
+        assert!(
+            output.text.contains("after shrinking from 8.6 MiB"),
+            "the answer must say the picture was made lighter: {}",
+            output.text
+        );
+        assert_eq!(output.attachments.len(), 1, "one picture expected");
+
+        let compact_uri = MediaStore::uri(
+            &MediaHandle("compact-in-6.png".to_string()),
+            Some("image/png"),
+        );
+        let compact_id = MediaStore::uri_id(&compact_uri).expect("compact id");
+        assert!(
+            ctx.media.contains(compact_id),
+            "the shrunk copy must join the media store, so history keeps a handle: {compact_uri}"
         );
     }
 
@@ -432,8 +518,31 @@ mod tests {
         made.then_some(path)
     }
 
+    /// A real 800×800 PNG on disk, or None when ffmpeg is missing.
+    async fn blue_png(ctx: &ToolContext, id: &str) -> Option<std::path::PathBuf> {
+        let path = ctx.media.path(id).expect("store path");
+        let made = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=800x800:d=1",
+                "-frames:v",
+                "1",
+            ])
+            .arg("-y")
+            .arg(&path)
+            .status()
+            .await
+            .map(|status| status.success())
+            .unwrap_or(false);
+        made.then_some(path)
+    }
+
     #[tokio::test]
-    async fn a_motion_sticker_arrives_as_one_frame() {
+    async fn a_motion_sticker_arrives_as_a_frame_strip() {
         let db = Arc::new(Database::in_memory().await.expect("in-memory db"));
         let ctx = context(db.clone()).await;
         db.insert_media_pending(NewMedia {
@@ -467,9 +576,9 @@ mod tests {
             .expect("attach a frame");
 
         assert!(
-            output
-                .text
-                .starts_with("attached one frame of sticker.webm (video/webm) as image/png ("),
+            output.text.starts_with(
+                "attached a strip of frames from sticker.webm (video/webm) as one image/png ("
+            ),
             "unexpected answer: {}",
             output.text
         );

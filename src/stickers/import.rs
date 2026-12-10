@@ -15,7 +15,7 @@ use tracing::{info, warn};
 
 use crate::config::stickers::StickerConfig;
 use crate::database::Database;
-use crate::database::stickers::{NewSticker, form_name};
+use crate::database::stickers::{NewSticker, form_name, sticker_media_id};
 use crate::event::{MediaForm, MediaHandle};
 use crate::media::MediaStore;
 use crate::stickers::Taxonomy;
@@ -135,7 +135,9 @@ impl StickerImporter {
 
     /// Fetches one set and stores the stickers the library does not have yet.
     /// The library key is the sticker's platform handle, so a sticker that came
-    /// in with a message already is skipped instead of downloaded twice.
+    /// in with a message already is skipped instead of downloaded twice — unless
+    /// its bytes are gone, in which case this is the cheapest way to get them
+    /// back without asking someone to send the sticker again.
     pub async fn import(&self, set_name: &str) -> Result<usize> {
         self.database
             .begin_sticker_set(self.source.platform(), set_name)
@@ -152,14 +154,24 @@ impl StickerImporter {
         }
 
         let mut imported = 0;
+        let mut repaired = 0;
         for sticker in set.stickers.iter().take(cap) {
-            if self
+            let known = if let Some(existing) = self
                 .database
-                .sticker_exists(self.source.platform(), &sticker.key)
+                .sticker_by_key(self.source.platform(), &sticker.key)
                 .await?
             {
-                continue;
-            }
+                let present = sticker_media_id(&existing)
+                    .map(|id| self.media.contains(&id))
+                    .unwrap_or(false);
+                if present {
+                    continue;
+                }
+                repaired += 1;
+                true
+            } else {
+                false
+            };
 
             let bytes = self.source.download(&sticker.file_id).await?;
             let key = MediaHandle(sticker.key.clone());
@@ -184,18 +196,32 @@ impl StickerImporter {
                     source: "import",
                 }])
                 .await?;
-            imported += 1;
+            if !known {
+                imported += 1;
+            }
 
             tokio::time::sleep(RATE_LIMIT).await;
         }
 
         self.database
-            .finish_sticker_set(set_name, set.title.as_deref(), imported as i64)
+            .finish_sticker_set(
+                set_name,
+                set.title.as_deref(),
+                self.database
+                    .sticker_set_count(self.source.platform(), set_name)
+                    .await?,
+            )
             .await?;
         info!(
             target: "stickers",
             "imported {imported} new stickers from set `{set_name}`"
         );
+        if repaired > 0 {
+            info!(
+                target: "stickers",
+                "re-downloaded {repaired} sticker(s) of set `{set_name}` whose bytes were gone"
+            );
+        }
 
         Ok(imported)
     }
@@ -359,7 +385,10 @@ mod tests {
         assert_eq!(sets.len(), 1);
         assert_eq!(sets[0].set_name, "Cats");
         assert_eq!(sets[0].status, "imported");
-        assert_eq!(sets[0].count, 2);
+        assert_eq!(
+            sets[0].count, 3,
+            "the set counts every sticker the library holds, including one that arrived in a message"
+        );
         assert_eq!(sets[0].title.as_deref(), Some("Cats"));
         assert!(
             database
@@ -401,6 +430,47 @@ mod tests {
             3,
             "a retry must not add rows"
         );
+    }
+
+    #[tokio::test]
+    async fn a_retry_fetches_back_the_bytes_that_are_gone() {
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let media = media_store("sticker-import-repair");
+        database
+            .record_stickers(vec![a_sticker_of("Cats", "u9")])
+            .await
+            .unwrap();
+
+        let source = FakeSource::new(imported_set());
+        let importer = StickerImporter::new(
+            database.clone(),
+            media.clone(),
+            source.clone(),
+            StickerConfig::default(),
+        );
+        importer.tick().await.unwrap();
+        assert_eq!(source.downloads(), vec!["f1", "f2"]);
+
+        // The media store lost one file; a retry must restore that one only.
+        let handle = MediaStore::uri(&MediaHandle("u1".to_string()), Some("image/webp"));
+        std::fs::remove_file(media.resolve(&handle).unwrap()).unwrap();
+        database.reset_sticker_set("Cats").await.unwrap();
+
+        assert_eq!(importer.tick().await.unwrap(), 0, "no new rows");
+        assert_eq!(source.downloads(), vec!["f1", "f2", "f1"]);
+        assert!(
+            media.contains(MediaStore::uri_id(&handle).unwrap()),
+            "the missing bytes were fetched again"
+        );
+        let rows = database
+            .list_stickers(StickerFilter::All, 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            sticker_by_key(&rows, "u1").emotion.as_deref(),
+            Some("speechless")
+        );
+        assert_eq!(rows.len(), 3, "repairing must not duplicate a row");
     }
 
     #[tokio::test]

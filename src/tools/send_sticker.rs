@@ -181,10 +181,14 @@ impl Tool for SendStickerTool {
                 }
             };
 
-            // The candidates are ordered by the cooldown. Missing bytes are
-            // skipped rather than fatal: the media store may have aged out a
-            // file, and the next candidate is just as good a reaction.
-            let candidates = db.pick_stickers(&platform, &emotion.id, native, 8).await?;
+            // The candidates respect the same per-picture cooldown as a reply's
+            // sticker: this path is chosen by the model inside a turn, not by
+            // the Router, so it has to keep the same promise. Missing bytes are
+            // skipped rather than fatal: the next candidate is just as good.
+            let now = crate::event::Timestamp::now().as_millis();
+            let candidates = db
+                .pick_sticker_for_reply(&platform, &emotion.id, native, &ctx.scope, 8, now)
+                .await?;
 
             for sticker in &candidates {
                 let Ok(path) = ctx.media.resolve(&sticker.handle) else {
@@ -233,6 +237,18 @@ impl Tool for SendStickerTool {
                 };
 
                 if let Err(error) = db.mark_sticker_sent(sticker.id).await {
+                    tracing::warn!(target: "stickers", "recording a sticker send failed: {error}");
+                }
+                if let Err(error) = db
+                    .record_sticker_send(
+                        &ctx.scope,
+                        &emotion.id,
+                        Some(&sent.id),
+                        Some(sticker.id),
+                        now,
+                    )
+                    .await
+                {
                     tracing::warn!(target: "stickers", "recording a sticker send failed: {error}");
                 }
 
