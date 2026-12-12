@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::permissions::ToolGroup;
+use crate::ticket::quote::{render_reply_lines, resolve_reply_blocks};
 use crate::tools::{BoxedFuture, Tool, ToolContext};
 
 const MAX_THREAD_MESSAGES: usize = 50;
@@ -744,8 +745,11 @@ async fn read_message_body(
         trigger.human, trigger.addressed
     ));
     out.push_str(&format!("at: {}\n", trigger.at));
-    out.push_str(&format!("reply_to: {}\n", opt(&trigger.reply_to)));
-    out.push_str(&format!("quote_of: {}\n", opt(&trigger.quote_of)));
+    let replies = resolve_reply_blocks(db, &trigger.conversation_id, &trigger.replies()).await?;
+    for line in render_reply_lines(&replies) {
+        out.push_str(&line);
+        out.push('\n');
+    }
     out.push_str(&format!(
         "text:\n{}\n",
         truncate(trigger.text.as_deref().unwrap_or(""), MAX_READ_BODY)
@@ -950,9 +954,9 @@ mod handler_tests {
     use super::*;
     use crate::database::Database;
     use crate::ticket::{
-        Conversation, ConversationKind, Mandate, MandateStrength, Report, ReportState, Thread,
-        TicketDraft, TicketKind, TicketService, TicketTargetDraft, Trigger, TriggerDraft,
-        TriggerKind,
+        Conversation, ConversationKind, Mandate, MandateStrength, MessageDirection, MessageRef,
+        Report, ReportState, Thread, TicketDraft, TicketKind, TicketService, TicketTargetDraft,
+        Trigger, TriggerDraft, TriggerKind,
     };
     use crate::tools::test_context;
 
@@ -1158,6 +1162,50 @@ mod handler_tests {
             format!("{err}"),
             "thread th-1 does not exist in scope dm:other"
         );
+    }
+
+    #[tokio::test]
+    async fn read_resource_shows_reply_pointers_instead_of_bare_ids() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        seed_thread(&db).await;
+        db.save_message_ref(
+            &MessageRef::new("conv:1", "m1", MessageDirection::Inbound, 5)
+                .unwrap()
+                .in_thread("th-1")
+                .with_trigger("m1"),
+        )
+        .await
+        .unwrap();
+        let mut draft =
+            TriggerDraft::new("m3", "conv:1", "dm:owner", "telegram", TriggerKind::Work, 7);
+        draft.human = true;
+        draft.addressed = true;
+        draft.text = Some("追问".to_string());
+        draft.reply_to = Some("m1".to_string());
+        db.save_trigger(&Trigger::new(draft).unwrap())
+            .await
+            .unwrap();
+        db.set_trigger_thread("m3", "th-1").await.unwrap();
+
+        let out = ReadTool
+            .call(
+                ReadArgs {
+                    resource: "message/m3".to_string(),
+                    cursor: None,
+                    limit: None,
+                },
+                context(db, "dm:owner"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            out.contains(
+                "replies_to: ref=m1  trigger=m1  by=unknown  at=5  thread=th-1  preview=(unavailable)  read=read_resource(message/m1)"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("reply_to:"), "{out}");
+        assert!(!out.contains("quote_of:"), "{out}");
     }
 
     #[tokio::test]
