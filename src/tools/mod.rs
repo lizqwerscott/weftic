@@ -55,7 +55,7 @@ use crate::tools::{
     message::MessageTool,
     react::ReactTool,
     read_media::ReadMediaTool,
-    router_read::{ReadThreadTool, ReadTicketTool, ReadTool as RouterReadTool},
+    router_read::{ReadThreadTool, ReadTicketTool, ReadTool as RouterReadTool, SearchThreadsTool},
     send_file::SendFileTool,
     send_sticker::SendStickerTool,
 };
@@ -372,6 +372,7 @@ impl ToolRouter {
         self.register(MediaTool)?;
         self.register(ReadMediaTool)?;
         self.register(ReadThreadTool)?;
+        self.register(SearchThreadsTool)?;
         self.register(ReadTicketTool)?;
         self.register(RouterReadTool)?;
 
@@ -572,7 +573,12 @@ mod tests {
         );
         assert_eq!(
             router.names(),
-            vec!["read_thread", "read_ticket", "read_resource"]
+            vec![
+                "read_thread",
+                "search_threads",
+                "read_ticket",
+                "read_resource"
+            ]
         );
     }
 

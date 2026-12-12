@@ -10,7 +10,9 @@ use anyhow::Result;
 use tracing::warn;
 
 use crate::database::Database;
-use crate::ticket::{AmbientThread, RouterBatch, ScopeCounts, render_router_header};
+use crate::ticket::{
+    AmbientThread, HotThread, RouterBatch, ScopeCounts, render_router_header_with_threads,
+};
 
 /// How many open Tickets one scope counts for the header.
 pub const OPEN_TICKET_LIMIT: usize = 50;
@@ -30,11 +32,22 @@ pub const AMBIENT_WINDOW_MS: i64 = 3 * 24 * 60 * 60 * 1000;
 /// Renders the header one Router turn opens with.
 pub struct Assembler<'a> {
     database: &'a Database,
+    hot_threads: usize,
 }
 
 impl<'a> Assembler<'a> {
     pub fn new(database: &'a Database) -> Self {
-        Self { database }
+        Self {
+            database,
+            hot_threads: 0,
+        }
+    }
+
+    /// Add the bounded hot Thread list to the header. Zero keeps the header
+    /// counts-only, which is what tests and tools that do not need memory use.
+    pub fn with_hot_threads(mut self, limit: usize) -> Self {
+        self.hot_threads = limit;
+        self
     }
 
     /// The header for one claimed batch: the scope and counts. The batch's
@@ -57,7 +70,12 @@ impl<'a> Assembler<'a> {
             .database
             .recent_answered_questions_for_scope(scope, 10)
             .await?;
-        Ok(render_router_header(
+        let threads = if self.hot_threads > 0 {
+            self.database.hot_threads(scope, self.hot_threads).await?
+        } else {
+            Vec::<HotThread>::new()
+        };
+        Ok(render_router_header_with_threads(
             scope,
             &ScopeCounts {
                 open_tickets: open.len(),
@@ -66,6 +84,8 @@ impl<'a> Assembler<'a> {
                 answered_questions: answered.len(),
                 ambient_threads: ambient.len(),
             },
+            &threads,
+            now,
         ))
     }
 

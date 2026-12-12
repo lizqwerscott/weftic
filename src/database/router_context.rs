@@ -10,8 +10,8 @@ impl Database {
     /// Read one Thread's recent messages for the Router's on-demand
     /// `read_thread` tool. Returns the Conversation id with the messages,
     /// oldest first; `None` when the Thread is unknown or belongs to another
-    /// scope. Only inbound Triggers have bodies here; the applied Router
-    /// decisions stay in the transcript.
+    /// scope. Inbound Triggers and recorded outbound messages share the page;
+    /// applied Router decisions stay in the transcript.
     pub async fn router_thread_messages(
         &self,
         scope: &str,
@@ -58,23 +58,33 @@ impl Database {
             let fetch = limit.saturating_add(1);
             let offset = i64::try_from(offset).unwrap_or(i64::MAX);
             let mut stmt = conn.prepare(
-                "SELECT text, at, human, thread_id
-                   FROM triggers
-                  WHERE thread_id = ?1
-                    AND scope = ?2
-                    AND text IS NOT NULL
-                    AND trim(text) <> ''
-                  ORDER BY at DESC, id DESC
-                  LIMIT ?3 OFFSET ?4",
+                "SELECT text, at, role, thread_id FROM (
+                     SELECT text, at,
+                            CASE WHEN human THEN 0 ELSE 1 END AS role,
+                            thread_id, at AS sort_at, 0 AS source
+                       FROM triggers
+                      WHERE thread_id = ?1
+                        AND scope = ?2
+                        AND text IS NOT NULL
+                        AND trim(text) <> ''
+                     UNION ALL
+                     SELECT text, at, 2 AS role, thread_id, at AS sort_at, 1 AS source
+                       FROM thread_outbound
+                      WHERE thread_id = ?1
+                        AND text IS NOT NULL
+                        AND trim(text) <> ''
+                 )
+                 ORDER BY at DESC, source ASC
+                 LIMIT ?3 OFFSET ?4",
             )?;
             let rows = stmt.query_map(params![thread_id, scope, fetch, offset], |row| {
-                let human: bool = row.get(2)?;
+                let role = match row.get::<_, i64>(2)? {
+                    0 => ContextRole::User,
+                    1 => ContextRole::Service,
+                    _ => ContextRole::Assistant,
+                };
                 Ok(ContextTurn {
-                    role: if human {
-                        ContextRole::User
-                    } else {
-                        ContextRole::Service
-                    },
+                    role,
                     text: row.get(0)?,
                     at: row.get(1)?,
                     thread_id: row.get(3)?,
@@ -96,7 +106,8 @@ impl Database {
 mod tests {
     use super::*;
     use crate::ticket::{
-        Conversation, ConversationKind, Thread, Trigger, TriggerDraft, TriggerKind,
+        Conversation, ConversationKind, MessageDirection, MessageRef, Thread, Trigger,
+        TriggerDraft, TriggerKind,
     };
 
     async fn trigger(db: &Database, id: &str, conversation_id: &str, text: &str, at: i64) {
@@ -114,6 +125,54 @@ mod tests {
         db.save_trigger(&Trigger::new(draft).unwrap())
             .await
             .unwrap();
+    }
+
+    async fn outbound(db: &Database, id: &str, conversation_id: &str, text: &str, at: i64) {
+        let reference = MessageRef::new(conversation_id, id, MessageDirection::Outbound, at)
+            .unwrap()
+            .in_thread("th-1");
+        db.save_message_ref_and_thread_outbound(&reference, "message", text)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reads_outbound_messages_with_inbound_in_order() {
+        let db = Database::in_memory().await.unwrap();
+        let conversation = Conversation::new(
+            "conv:1",
+            "telegram",
+            "bot",
+            "1",
+            ConversationKind::Dm,
+            "dm:owner",
+            1,
+        )
+        .unwrap();
+        db.save_conversation(&conversation).await.unwrap();
+        let thread = Thread::reply_chain("th-1", &conversation, "telegram", "t1", 1).unwrap();
+        db.save_thread(&thread).await.unwrap();
+        trigger(&db, "t1", "conv:1", "部署日志拉出来了吗", 5).await;
+        db.set_trigger_thread("t1", "th-1").await.unwrap();
+        outbound(&db, "out:1", "conv:1", "已经让 w1 去拉了", 6).await;
+        outbound(&db, "out:2", "conv:1", "[file] 日志", 7).await;
+
+        let (_, turns) = db
+            .router_thread_messages("dm:owner", "th-1", 10)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            turns
+                .iter()
+                .map(|turn| (turn.role, turn.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (ContextRole::User, "部署日志拉出来了吗"),
+                (ContextRole::Assistant, "已经让 w1 去拉了"),
+                (ContextRole::Assistant, "[file] 日志"),
+            ]
+        );
     }
 
     #[tokio::test]

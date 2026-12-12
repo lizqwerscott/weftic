@@ -5,6 +5,9 @@
 //! that delivered it.
 
 use anyhow::{Result, bail};
+use serde_json::{Value, json};
+
+use crate::ticket::ReplyBlock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TicketInputKind {
@@ -149,6 +152,31 @@ impl TicketInput {
         self.delivered_at.is_some()
     }
 
+    /// Attach the reply pointers that came with this input. They live in the
+    /// existing meta JSON so no schema changes; an empty slice leaves meta as-is.
+    pub fn with_replies(mut self, replies: Vec<ReplyBlock>) -> Self {
+        if replies.is_empty() {
+            return self;
+        }
+        let mut meta = serde_json::from_str::<Value>(&self.meta)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        if let Ok(replies) = serde_json::to_value(replies) {
+            meta["replies"] = replies;
+            self.meta = meta.to_string();
+        }
+        self
+    }
+
+    pub fn replies(&self) -> Vec<ReplyBlock> {
+        serde_json::from_str::<Value>(&self.meta)
+            .ok()
+            .and_then(|meta| meta.get("replies").cloned())
+            .and_then(|replies| serde_json::from_value(replies).ok())
+            .unwrap_or_default()
+    }
+
     fn validate(&self) -> Result<()> {
         if self.id.is_empty() {
             bail!("ticket input id must not be empty");
@@ -199,5 +227,19 @@ mod tests {
         input.fanout_id = Some("f1".to_string());
         let error = input.validate().unwrap_err();
         assert_eq!(error.to_string(), "only trigger input i1 may name a fanout");
+    }
+
+    #[test]
+    fn replies_round_trip_through_meta() {
+        let mut quote = ReplyBlock::from_ref(&crate::ticket::QuoteRef::from_reference(
+            "m1",
+            crate::ticket::QuoteSource::Reply,
+        ));
+        quote.trigger_id = Some("tr1".to_string());
+        quote.thread_id = Some("th1".to_string());
+        let input = TicketInput::trigger("i1", "t1", "tr1", "f1", "hello", 10)
+            .unwrap()
+            .with_replies(vec![quote.clone()]);
+        assert_eq!(input.replies(), vec![quote]);
     }
 }

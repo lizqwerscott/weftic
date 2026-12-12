@@ -9,8 +9,11 @@ use anyhow::{Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
+use crate::event::Timestamp;
 use crate::permissions::ToolGroup;
+use crate::ticket::quote::{render_reply_lines, resolve_reply_blocks};
 use crate::tools::{BoxedFuture, Tool, ToolContext};
 
 const MAX_THREAD_MESSAGES: usize = 50;
@@ -41,7 +44,7 @@ impl Tool for ReadThreadTool {
     }
 
     fn system_description(&self) -> &str {
-        "read_thread is read-only: messages come oldest first, including Fast Path ones. A read result is not a batch item and never covers an event; use it only for a specific ambiguous reference."
+        "read_thread is read-only: messages come oldest first, including Fast Path ones and recorded bot replies. A read result is not a batch item and never covers an event; use it only for a specific ambiguous reference."
     }
 
     fn parameters(&self) -> Value {
@@ -76,6 +79,7 @@ impl Tool for ReadThreadTool {
                     ctx.scope
                 );
             };
+            let newest_at = turns.iter().map(|turn| turn.at).max();
 
             let mut out = String::new();
             out.push_str(&format!("thread: {}\n", args.thread_id));
@@ -92,6 +96,95 @@ impl Tool for ReadThreadTool {
                         truncate(&turn.text, MAX_BODY)
                     ));
                 }
+            }
+            request_thread_summary(db, &args.thread_id, newest_at).await;
+            Ok(out)
+        })
+    }
+}
+
+pub struct SearchThreadsTool;
+
+#[derive(Deserialize)]
+pub struct SearchThreadsArgs {
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+impl Tool for SearchThreadsTool {
+    type Args = SearchThreadsArgs;
+
+    const NAME: &'static str = "search_threads";
+    const GROUP: ToolGroup = ToolGroup::Router;
+
+    fn description(&self) -> &str {
+        "Search Thread summaries and raw messages in this scope by keyword."
+    }
+
+    fn system_description(&self) -> &str {
+        "search_threads searches Thread summaries first, then raw messages as a fallback for cold Threads without a summary. Raw hits are marked [message] and are only a pointer: call read_thread for the original conversation."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Words to look for in Thread summaries, titles and raw messages."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum hits to return, defaults to 5."}
+            },
+            "required": ["query"],
+            "additionalProperties": false
+        })
+    }
+
+    fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let db = ctx
+                .db
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("search_threads requires the ticket database"))?;
+            let query = args.query.trim();
+            if query.is_empty() {
+                bail!("search_threads needs a non-empty query");
+            }
+            let limit = args.limit.unwrap_or(5).clamp(1, 20);
+            let mut hits = db.search_thread_memory(&ctx.scope, query, limit).await?;
+            let mut seen: HashSet<String> = hits.iter().map(|hit| hit.id.clone()).collect();
+            if hits.len() < limit {
+                for hit in db.search_thread_messages(&ctx.scope, query, limit).await? {
+                    if seen.insert(hit.id.clone()) {
+                        hits.push(hit);
+                        if hits.len() == limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut out = format!("search_threads: {query}\n");
+            if hits.is_empty() {
+                out.push_str("(no matching Thread)\n");
+                return Ok(out);
+            }
+            let now = Timestamp::now().as_millis();
+            for hit in hits {
+                let title = hit
+                    .title
+                    .as_deref()
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or("(untitled)");
+                let ticket = hit.ticket_id.as_deref().unwrap_or("-");
+                let open = hit.open_loops.first().map(String::as_str).unwrap_or("-");
+                out.push_str(&format!(
+                    "- {} \"{}\" | {} | {} | ticket {} | open: {} | read_thread({})\n",
+                    hit.id,
+                    truncate(title, 60),
+                    truncate(hit.summary.trim(), 240),
+                    age(now - hit.last_at),
+                    ticket,
+                    truncate(open, 80),
+                    hit.id
+                ));
             }
             Ok(out)
         })
@@ -559,6 +652,7 @@ async fn read_thread_body(
     else {
         bail!("thread {thread_id} does not exist in scope {scope}");
     };
+    let newest_at = turns.iter().map(|turn| turn.at).max();
     let mut out = String::new();
     out.push_str(&format!("thread: {thread_id}\n"));
     out.push_str(&format!("conversation: {conversation_id}\n"));
@@ -575,7 +669,33 @@ async fn read_thread_body(
             ));
         }
     }
+    request_thread_summary(db, thread_id, newest_at).await;
     Ok((out, has_more))
+}
+
+/// A read is the discovery point for a cold Thread. Queue one summary request
+/// only when the cached summary is missing, failed, or older than what was just
+/// read; the summarizer drains the queue on its next tick.
+async fn request_thread_summary(
+    db: &crate::database::Database,
+    thread_id: &str,
+    newest_at: Option<i64>,
+) {
+    let Some(newest_at) = newest_at else {
+        return;
+    };
+    if let Ok(Some(memory)) = db.thread_memory(thread_id).await
+        && memory.status == crate::ticket::ThreadMemoryStatus::Ok
+        && newest_at <= memory.source_at
+    {
+        return;
+    }
+    if let Err(error) = db
+        .enqueue_thread_memory(thread_id, "read", Timestamp::now().as_millis())
+        .await
+    {
+        tracing::warn!(target: "ticket", "queueing a Thread summary failed: {error:#}");
+    }
 }
 
 async fn read_ticket_body(
@@ -744,8 +864,11 @@ async fn read_message_body(
         trigger.human, trigger.addressed
     ));
     out.push_str(&format!("at: {}\n", trigger.at));
-    out.push_str(&format!("reply_to: {}\n", opt(&trigger.reply_to)));
-    out.push_str(&format!("quote_of: {}\n", opt(&trigger.quote_of)));
+    let replies = resolve_reply_blocks(db, &trigger.conversation_id, &trigger.replies()).await?;
+    for line in render_reply_lines(&replies) {
+        out.push_str(&line);
+        out.push('\n');
+    }
     out.push_str(&format!(
         "text:\n{}\n",
         truncate(trigger.text.as_deref().unwrap_or(""), MAX_READ_BODY)
@@ -933,6 +1056,19 @@ fn truncate(text: &str, limit: usize) -> String {
     out
 }
 
+fn age(delta_ms: i64) -> String {
+    let seconds = delta_ms.max(0) / 1_000;
+    if seconds < 60 {
+        "now".to_string()
+    } else if seconds < 3_600 {
+        format!("-{}m", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("-{}h", seconds / 3_600)
+    } else {
+        format!("-{}d", seconds / 86_400)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -950,9 +1086,9 @@ mod handler_tests {
     use super::*;
     use crate::database::Database;
     use crate::ticket::{
-        Conversation, ConversationKind, Mandate, MandateStrength, Report, ReportState, Thread,
-        TicketDraft, TicketKind, TicketService, TicketTargetDraft, Trigger, TriggerDraft,
-        TriggerKind,
+        Conversation, ConversationKind, Mandate, MandateStrength, MessageDirection, MessageRef,
+        Report, ReportState, Thread, ThreadMemory, TicketDraft, TicketKind, TicketService,
+        TicketTargetDraft, Trigger, TriggerDraft, TriggerKind,
     };
     use crate::tools::test_context;
 
@@ -1158,6 +1294,120 @@ mod handler_tests {
             format!("{err}"),
             "thread th-1 does not exist in scope dm:other"
         );
+    }
+
+    #[tokio::test]
+    async fn search_threads_returns_a_read_handle() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        seed_thread(&db).await;
+        let mut memory = ThreadMemory::new("th-1", "部署完成，等验证");
+        memory.open_loops = vec!["等验证".to_string()];
+        memory.source_at = 6;
+        db.save_thread_memory(&memory).await.unwrap();
+
+        let out = SearchThreadsTool
+            .call(
+                SearchThreadsArgs {
+                    query: "部署".to_string(),
+                    limit: None,
+                },
+                context(db.clone(), "dm:owner"),
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("search_threads: 部署"), "{out}");
+        assert!(out.contains("- th-1"), "{out}");
+        assert!(out.contains("部署完成，等验证"), "{out}");
+        assert!(out.contains("open: 等验证"), "{out}");
+        assert!(out.contains("read_thread(th-1)"), "{out}");
+
+        let empty = SearchThreadsTool
+            .call(
+                SearchThreadsArgs {
+                    query: "不存在".to_string(),
+                    limit: None,
+                },
+                context(db, "dm:owner"),
+            )
+            .await
+            .unwrap();
+        assert!(empty.contains("(no matching Thread)"), "{empty}");
+    }
+
+    #[tokio::test]
+    async fn search_threads_falls_back_to_raw_messages_and_reading_queues_a_summary() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        seed_thread(&db).await;
+
+        let out = SearchThreadsTool
+            .call(
+                SearchThreadsArgs {
+                    query: "第二句".to_string(),
+                    limit: None,
+                },
+                context(db.clone(), "dm:owner"),
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("- th-1"), "{out}");
+        assert!(out.contains("[message] 第二句"), "{out}");
+        assert!(out.contains("read_thread(th-1)"), "{out}");
+
+        ReadThreadTool
+            .call(
+                ReadThreadArgs {
+                    thread_id: "th-1".to_string(),
+                    limit: Some(10),
+                },
+                context(db.clone(), "dm:owner"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(db.thread_memory_jobs(10).await.unwrap(), vec!["th-1"]);
+    }
+
+    #[tokio::test]
+    async fn read_resource_shows_reply_pointers_instead_of_bare_ids() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        seed_thread(&db).await;
+        db.save_message_ref(
+            &MessageRef::new("conv:1", "m1", MessageDirection::Inbound, 5)
+                .unwrap()
+                .in_thread("th-1")
+                .with_trigger("m1"),
+        )
+        .await
+        .unwrap();
+        let mut draft =
+            TriggerDraft::new("m3", "conv:1", "dm:owner", "telegram", TriggerKind::Work, 7);
+        draft.human = true;
+        draft.addressed = true;
+        draft.text = Some("追问".to_string());
+        draft.reply_to = Some("m1".to_string());
+        db.save_trigger(&Trigger::new(draft).unwrap())
+            .await
+            .unwrap();
+        db.set_trigger_thread("m3", "th-1").await.unwrap();
+
+        let out = ReadTool
+            .call(
+                ReadArgs {
+                    resource: "message/m3".to_string(),
+                    cursor: None,
+                    limit: None,
+                },
+                context(db, "dm:owner"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            out.contains(
+                "replies_to: ref=m1  trigger=m1  by=unknown  at=5  thread=th-1  preview=(unavailable)  read=read_resource(message/m1)"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("reply_to:"), "{out}");
+        assert!(!out.contains("quote_of:"), "{out}");
     }
 
     #[tokio::test]

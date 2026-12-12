@@ -8,7 +8,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ticket::{EventRelations, SubscriptionMode, Ticket, Trigger, TriggerKind};
+use crate::ticket::quote::render_reply_lines;
+use crate::ticket::thread_memory::render_threads_block;
+use crate::ticket::{
+    EventRelations, HotThread, ReplyBlock, SubscriptionMode, Ticket, Trigger, TriggerKind,
+};
 
 /// How much of one message body the Router sees. A longer body is still
 /// stored; the Router can read the Ticket or ask for the rest later.
@@ -353,9 +357,21 @@ pub fn render_event_card(
     open: &[Ticket],
     cards: &HashMap<String, EventRelations>,
 ) -> String {
+    render_event_card_with_replies(event, open, cards, &[])
+}
+
+/// Render one event card with the reply pointers already resolved from
+/// message_refs. Callers without a database pass an empty slice; the card then
+/// falls back to the raw reply_to/quote_of ids, still without the body.
+pub fn render_event_card_with_replies(
+    event: &Trigger,
+    open: &[Ticket],
+    cards: &HashMap<String, EventRelations>,
+    replies: &[ReplyBlock],
+) -> String {
     let mut out = String::new();
     render_event_conversation(&mut out, event);
-    render_event_body(&mut out, event, open, cards, &mut HashSet::new());
+    render_event_body(&mut out, event, open, cards, replies, &mut HashSet::new());
     out
 }
 
@@ -372,6 +388,7 @@ fn render_event_body(
     event: &Trigger,
     open: &[Ticket],
     cards: &HashMap<String, EventRelations>,
+    replies: &[ReplyBlock],
     seen_relations: &mut HashSet<String>,
 ) {
     out.push_str("  event_id: ");
@@ -431,14 +448,24 @@ fn render_event_body(
     } else {
         out.push_str("  thread_id: (unresolved)\n");
     }
-    if let Some(reply_to) = &event.reply_to {
-        out.push_str("  reply_to: ");
-        out.push_str(reply_to);
-        out.push('\n');
-    }
-    if let Some(quote_of) = &event.quote_of {
-        out.push_str("  quote_of: ");
-        out.push_str(quote_of);
+    let fallback;
+    let replies = if replies.is_empty() {
+        fallback = event
+            .replies()
+            .iter()
+            .map(|reply| {
+                let mut block = ReplyBlock::from_ref(reply);
+                block.thread_id = event.thread_id.clone();
+                block
+            })
+            .collect::<Vec<_>>();
+        fallback.as_slice()
+    } else {
+        replies
+    };
+    for line in render_reply_lines(replies) {
+        out.push_str("  ");
+        out.push_str(&line);
         out.push('\n');
     }
     out.push_str("  next_action: ");
@@ -514,6 +541,17 @@ pub struct ScopeCounts {
 /// a decision rests on what the Router actually opened instead of what the
 /// renderer guessed.
 pub fn render_router_header(scope: &str, state: &ScopeCounts) -> String {
+    render_router_header_with_threads(scope, state, &[], 0)
+}
+
+/// The header plus the bounded hot Thread list. Callers that do not have a
+/// Thread memory service pass an empty slice and get the counts-only header.
+pub fn render_router_header_with_threads(
+    scope: &str,
+    state: &ScopeCounts,
+    threads: &[HotThread],
+    now: i64,
+) -> String {
     let mut out = String::new();
     out.push_str("scope: ");
     out.push_str(scope);
@@ -528,7 +566,10 @@ pub fn render_router_header(scope: &str, state: &ScopeCounts) -> String {
         "- open questions: {}  answered: {}  unwatched threads: {}\n",
         state.open_questions, state.answered_questions, state.ambient_threads
     ));
-    out.push_str("(Counts only: this message carries no background. Each event and report of this turn arrives as its own message; together they are the batch you must finish. Read what a decision needs by path: read_resource(resource=\"ticket/<id>\") for a Ticket and its work, resource=\"ticket/<id>/reports\" for its reports, resource=\"thread/<id>\" for the line a message belongs to, resource=\"message/<id>\" for one event's whole body and its attachment handles, resource=\"report/<id>\" for a report's full summary, refs and answers, memory_recall for folded earlier conversation. When you need to know which ids exist, list them: read_resource(resource=\"tickets\"|\"threads\"|\"questions\"|\"reports\"). An ambient event with related tickets, or a body saying \"that one / just now / above\", is a reason to read before deciding.)\n");
+    if !threads.is_empty() {
+        out.push_str(&render_threads_block(threads, now));
+    }
+    out.push_str("(Counts only: this message carries no full background. Each event and report of this turn arrives as its own message; together they are the batch you must finish. The [threads] lines are bounded summaries of recently active Threads, not their messages. Read what a decision needs by path: read_resource(resource=\"ticket/<id>\") for a Ticket and its work, resource=\"ticket/<id>/reports\" for its reports, resource=\"thread/<id>\" for the line a message belongs to, resource=\"message/<id>\" for one event's whole body and its attachment handles, resource=\"report/<id>\" for a report's full summary, refs and answers, memory_recall for folded earlier conversation, search_threads for a Thread that is not in [threads]. When you need to know which ids exist, list them: read_resource(resource=\"tickets\"|\"threads\"|\"questions\"|\"reports\"). An ambient event with related tickets, or a body saying \"that one / just now / above\", is a reason to read before deciding.)\n");
     out
 }
 
@@ -536,8 +577,9 @@ pub fn render_router_header(scope: &str, state: &ScopeCounts) -> String {
 mod tests {
     use super::*;
     use crate::ticket::{
-        Conversation, ConversationKind, Mandate, MandateStrength, Report, ReportState,
-        Subscription, TicketDraft, TicketKind, TicketTargetDraft, Trigger, TriggerDraft,
+        Conversation, ConversationKind, HotThread, Mandate, MandateStrength, Report, ReportState,
+        Subscription, ThreadMemory, TicketDraft, TicketKind, TicketTargetDraft, Trigger,
+        TriggerDraft,
     };
 
     fn trigger(id: &str, thread: Option<&str>) -> Trigger {
@@ -688,6 +730,39 @@ mod tests {
     }
 
     #[test]
+    fn a_card_renders_a_captured_reply_as_a_read_pointer() {
+        let mut draft =
+            TriggerDraft::new("m1", "conv:1", "chat:1", "telegram", TriggerKind::Work, 10);
+        draft.human = true;
+        draft.addressed = true;
+        draft.text = Some("what does this button do?".to_string());
+        draft.reply_to = Some("42".to_string());
+        draft.meta = serde_json::json!({
+            "replies": [{
+                "ref": "42",
+                "source": "reply",
+                "actor_name": "Ada",
+                "preview": "the exact message the user quoted"
+            }]
+        });
+        let event = Trigger::new(draft).unwrap();
+
+        let mut reply = ReplyBlock::from_ref(&event.replies()[0]);
+        reply.trigger_id = Some("tr0".to_string());
+        reply.thread_id = Some("th1".to_string());
+        let text = render_event_card_with_replies(&event, &[], &HashMap::new(), &[reply]);
+
+        assert!(text.contains("replies_to: ref=42"), "{text}");
+        assert!(
+            text.contains("preview=\"the exact message the user quoted\""),
+            "{text}"
+        );
+        assert!(text.contains("read=read_resource(message/tr0)"), "{text}");
+        assert!(!text.contains("  reply_to: "), "{text}");
+        assert!(!text.contains("  quote_of: "), "{text}");
+    }
+
+    #[test]
     fn a_cron_notify_event_is_rendered_as_deliverable() {
         let mut event = trigger("m1", None);
         event.kind = TriggerKind::Notify;
@@ -800,6 +875,35 @@ mod tests {
             text.contains("read_resource(resource=\"ticket/<id>\""),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_router_header_carries_a_bounded_thread_list() {
+        let state = ScopeCounts::default();
+        let mut memory = ThreadMemory::new("t1", "部署完成，等验证");
+        memory.open_loops = vec!["验证".to_string()];
+        let thread = HotThread {
+            id: "t1".to_string(),
+            conversation_id: "conv:1".to_string(),
+            title: Some("部署".to_string()),
+            last_at: 0,
+            messages: 3,
+            new_messages: 3,
+            last_text: None,
+            ticket_id: None,
+            ticket_state: None,
+            memory: Some(memory),
+        };
+
+        let text = render_router_header_with_threads("chat:1", &state, &[thread], 1_000_000);
+        assert!(text.contains("[threads] 最近活跃的 Thread"), "{text}");
+        assert!(
+            text.contains(
+                "- t1 \"部署\" | 部署完成，等验证 | -16m | unwatched | open: 验证 | read_thread(t1)"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("last_text"), "{text}");
     }
 
     #[test]

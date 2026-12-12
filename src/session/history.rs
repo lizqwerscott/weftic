@@ -7,6 +7,7 @@ use crate::{
     session::{metric::CallMetric, trace::TurnTrace},
 };
 
+#[derive(Clone)]
 pub struct SessionStep {
     data: ChatMessage,
     source_event_id: Option<EventId>,

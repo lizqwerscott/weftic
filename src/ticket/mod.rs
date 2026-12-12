@@ -33,15 +33,18 @@ pub mod outbound;
 pub mod outbox;
 pub mod prompt;
 pub mod question;
+pub mod quote;
 pub mod recovery;
 pub mod relay;
 pub mod report;
 pub mod report_runtime;
 pub mod resolve;
 pub mod router;
+pub mod router_history;
 pub mod router_service;
 pub mod subscription;
 pub mod thread;
+pub mod thread_memory;
 pub mod ticket_model;
 pub mod trigger;
 pub mod wake;
@@ -65,20 +68,27 @@ pub use dispatch::{DispatchRequest, DispatchThread};
 pub use input::{TicketInput, TicketInputKind};
 pub use message::MessageTarget;
 pub use outbound::{ChannelRouterOutbound, RouterOutbound, outbound_ref};
-pub use prompt::{ScopeCounts, render_event_card, render_report_card, render_router_header};
+pub use prompt::{
+    ScopeCounts, render_event_card, render_report_card, render_router_header,
+    render_router_header_with_threads,
+};
 pub use question::{Question, QuestionSource, QuestionStatus};
+pub use quote::{QuoteRef, QuoteSource, ReplyBlock};
 pub use relay::RelayBatch;
 pub use report::{Report, ReportState};
 pub use resolve::{ThreadResolution, UnresolvedReason};
 pub use router::{RouteOutcome, RoutePath, SlowPathReason};
+pub use router_history::{ProjectedRouterHistory, RouterHistoryPolicy, project_router_history};
 pub use router_service::{
     AgentDecisionMaker, DecisionFuture, DecisionMaker, DecisionResult, TicketRouterService,
     clean_decision_json, ticket_router_scope, ticket_router_session_key,
 };
 pub use subscription::{InputPolicy, Subscription, SubscriptionMode};
 pub use thread::{
-    AmbientThread, ScopeThread, Thread, ThreadKind, reply_chain_id, source_thread_id,
+    AmbientThread, HotThread, ScopeThread, Thread, ThreadKind, ThreadMemory, ThreadMemoryStatus,
+    ThreadMessage, ThreadSearchHit, reply_chain_id, source_thread_id,
 };
+pub use thread_memory::{ThreadMemoryService, render_threads_block};
 pub use ticket_model::{
     Follow, FollowOutcome, Mandate, MandateStrength, Ticket, TicketDraft, TicketEnd, TicketGoal,
     TicketKind, TicketOutcome, TicketService, TicketTarget, TicketTargetDraft,

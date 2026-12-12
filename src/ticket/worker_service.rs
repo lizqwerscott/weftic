@@ -33,10 +33,12 @@ use crate::permissions::{Mode, Role, ToolGroup};
 use crate::session::history::TurnStatus;
 use crate::session::inbox::SharedInbox;
 use crate::session::{ChannelBinding, Session, SessionSpec};
+use crate::ticket::quote::render_reply_lines;
 use crate::ticket::{
     Assignment, Report, ReportState, Ticket, TicketInput, TicketInputKind, Worker,
 };
 use crate::tools::DynTool;
+use crate::tools::router_read::{ReadThreadTool, ReadTool as RouterReadTool};
 use crate::tools::worker_control::{AnswerTool, AskTool, HandbackTool};
 use crate::workspace::{Room, WorkspaceResolver};
 
@@ -650,10 +652,12 @@ fn render_steered_input(input: &TicketInput, goal_source: Option<&str>) -> Optio
         TicketInputKind::Answer => "Answer",
         TicketInputKind::Note => return None,
     };
-    Some(format!(
+    let mut text = format!(
         "\n### {} {} at {}\n{}\n",
         heading, input.id, input.at, input.body
-    ))
+    );
+    text.push_str(&render_input_replies(input));
+    Some(text)
 }
 
 fn worker_tool_view(database: &Arc<Database>) -> (Vec<ToolGroup>, Vec<Arc<dyn DynTool>>) {
@@ -676,6 +680,8 @@ fn worker_tool_view(database: &Arc<Database>) -> (Vec<ToolGroup>, Vec<Arc<dyn Dy
         Arc::new(AnswerTool::new(database.clone())),
         Arc::new(AskTool::new(database.clone())),
         Arc::new(HandbackTool::new(database.clone())),
+        Arc::new(RouterReadTool),
+        Arc::new(ReadThreadTool),
     ];
     (groups, extra)
 }
@@ -697,6 +703,12 @@ fn render_worker_inputs(ticket: &Ticket, inputs: &[TicketInput]) -> String {
         prompt.push('\n');
         if let Some(source) = goal.source_trigger_id.as_deref() {
             prompt.push_str(&format!("来源事件: {source}\n"));
+            if let Some(input) = inputs
+                .iter()
+                .find(|input| input.trigger_id.as_deref() == Some(source))
+            {
+                prompt.push_str(&render_input_replies(input));
+            }
         }
         prompt.push_str("这是本票的固定目标；下面的输入只补充它，不替换它。\n");
     } else {
@@ -730,6 +742,7 @@ fn render_worker_inputs(ticket: &Ticket, inputs: &[TicketInput]) -> String {
             "\n### {} {} at {}\n{}\n",
             heading, input.id, input.at, input.body
         ));
+        prompt.push_str(&render_input_replies(input));
         wrote = true;
     }
     if !wrote {
@@ -760,6 +773,19 @@ fn render_worker_inputs(ticket: &Ticket, inputs: &[TicketInput]) -> String {
         "\nWhen you report done, put every produced file in refs so the router can recall it. refs is optional: reporting done without a file is fine when the result is text.\n",
     );
     prompt
+}
+
+fn render_input_replies(input: &TicketInput) -> String {
+    let replies = input.replies();
+    if replies.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from("\n## 引用\n");
+    for line in render_reply_lines(&replies) {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    text
 }
 
 #[cfg(test)]
@@ -1101,8 +1127,16 @@ mod tests {
             20,
         )
         .unwrap();
+        let mut reply = crate::ticket::ReplyBlock::from_ref(
+            &crate::ticket::QuoteRef::from_reference("m0", crate::ticket::QuoteSource::Reply),
+        );
+        reply.trigger_id = Some("tr0".to_string());
+        reply.actor_name = Some("Ada".to_string());
+        reply.preview = Some("画一张机械动力娘".to_string());
         let inputs = vec![
-            TicketInput::trigger("in1", "t1", "tr1", "f1", "画一张机械动力娘", 20).unwrap(),
+            TicketInput::trigger("in1", "t1", "tr1", "f1", "画一张机械动力娘", 20)
+                .unwrap()
+                .with_replies(vec![reply]),
             TicketInput::new("in2", "t1", TicketInputKind::Text, "现在试一试", 30).unwrap(),
             TicketInput::new("note1", "t1", TicketInputKind::Note, "接着上一张", 31).unwrap(),
         ];
@@ -1113,10 +1147,14 @@ mod tests {
         let note_at = text.find("## 路由备注").unwrap();
         assert!(goal_at < inputs_at, "{text}");
         assert!(inputs_at < note_at, "{text}");
-        // The dispatch input repeats the goal; it is not shown twice.
-        assert_eq!(text.matches("画一张机械动力娘").count(), 1, "{text}");
+        // The dispatch input repeats the goal; only the goal and the reply
+        // preview mention it, never a second copy of the input.
+        assert_eq!(text.matches("画一张机械动力娘").count(), 2, "{text}");
         assert!(text.contains("现在试一试"), "{text}");
         assert!(text.contains("接着上一张"), "{text}");
+        assert!(text.contains("## 引用"), "{text}");
+        assert!(text.contains("ref=m0"), "{text}");
+        assert!(text.contains("read_resource(message/tr0)"), "{text}");
     }
 
     #[test]
@@ -1177,6 +1215,8 @@ mod tests {
         assert!(names.contains(&"answer"));
         assert!(names.contains(&"ask"));
         assert!(names.contains(&"handback"));
+        assert!(names.contains(&"read_resource"));
+        assert!(names.contains(&"read_thread"));
     }
 
     #[tokio::test]

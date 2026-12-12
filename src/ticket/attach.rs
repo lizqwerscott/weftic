@@ -13,6 +13,7 @@ use crate::database::ticket_threads::{
 };
 use crate::database::tickets::{clear_ticket_ending, load_ticket, save_ticket_graph};
 use crate::ticket::ingest::message_ref_ids;
+use crate::ticket::quote::resolve_reply_blocks_in_tx;
 use crate::ticket::{Ticket, TicketInput, TicketInputKind, TicketService};
 
 /// One Trigger resolved into a Thread by an `attach` decision.
@@ -204,6 +205,9 @@ fn attach_in_tx(
                     now,
                 )?
             };
+            let replies =
+                resolve_reply_blocks_in_tx(tx, &trigger.conversation_id, &trigger.replies())?;
+            let input = input.with_replies(replies);
             save_input(tx, &input)?;
         }
         // The message keeps the line it already belongs to: a Ticket can watch

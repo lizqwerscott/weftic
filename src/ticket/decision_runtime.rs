@@ -21,6 +21,7 @@ use crate::database::router_acks::AckDraft;
 use crate::stickers::Taxonomy;
 use crate::ticket::ingest::message_ref_ids;
 use crate::ticket::outbox::{FailureKind, failure_kind};
+use crate::ticket::quote::resolve_reply_blocks;
 use crate::ticket::router_service::ticket_router_session_key;
 use crate::ticket::{
     AttachRequest, DecisionSet, DispatchRequest, DispatchThread, Mandate, MandateIntent,
@@ -306,6 +307,12 @@ async fn answer_question(
         .last()
         .map(|event| event.id.clone())
         .expect("events_of rejects an empty batch");
+    let replies = match events.last() {
+        Some(event) => {
+            resolve_reply_blocks(database, &event.conversation_id, &event.replies()).await?
+        }
+        None => Vec::new(),
+    };
     match question.ticket_id.clone() {
         Some(ticket_id) => {
             let input = TicketInput::answer(
@@ -315,7 +322,8 @@ async fn answer_question(
                 &trigger_id,
                 texts.join("\n"),
                 now,
-            )?;
+            )?
+            .with_replies(replies);
             question.answer(&trigger_id, &input.id, now)?;
             database.answer_question(&question, &input).await?;
             database.ensure_ticket_assignment(&ticket_id, now).await?;
@@ -981,6 +989,14 @@ pub(crate) async fn plan_message_target(
     }
 }
 
+/// How a file appears in a Thread: text only, never the path or bytes.
+fn file_message_text(caption: Option<&str>) -> String {
+    match caption.map(str::trim).filter(|caption| !caption.is_empty()) {
+        Some(caption) => format!("[file] {caption}"),
+        None => "[file]".to_string(),
+    }
+}
+
 /// Send one workspace file and record the outbound ref, next to the text it
 /// accompanies. The caller resolves the path; this only delivers and logs it.
 pub(crate) async fn send_file_and_record(
@@ -995,7 +1011,9 @@ pub(crate) async fn send_file_and_record(
     let sent = outbound.send_file(conversation_id, path, caption).await?;
     let reference_id = sent.ref_key.clone().unwrap_or_else(|| sent.id.clone());
     let reference = outbound_ref(conversation_id, &reference_id, thread_id, now)?;
-    database.save_message_ref(&reference).await?;
+    database
+        .save_message_ref_and_thread_outbound(&reference, "file", &file_message_text(caption))
+        .await?;
     Ok(sent.id)
 }
 
@@ -1037,7 +1055,9 @@ pub(crate) async fn send_and_record_ref(
         .await?;
     let reference_id = sent.ref_key.clone().unwrap_or_else(|| sent.id.clone());
     let reference = outbound_ref(conversation_id, &reference_id, thread_id, now)?;
-    database.save_message_ref(&reference).await?;
+    database
+        .save_message_ref_and_thread_outbound(&reference, "message", text)
+        .await?;
     Ok((sent.id, reference_id))
 }
 

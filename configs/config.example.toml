@@ -139,6 +139,40 @@ worker_template = "worker_task"
 # expose (for example a QQ bot or a Chinese character name).
 bot_names = []
 
+[ticket.router]
+# The Router keeps an append-only transcript, but each batch sees only a
+# projection of it. The window is time-bucketed so a 24h boundary does not
+# shift once per turn and break the prompt prefix cache.
+# Soft window in seconds. Whole buckets older than this are dropped.
+short_ttl_secs = 86400
+# Hard token ceiling for the projected history.
+short_tokens = 1000000
+# Bucket width in seconds. Retention moves only when a whole bucket ends.
+short_bucket_secs = 3600
+# If the short window is empty, pin the newest turns instead of showing none.
+pinned_turns = 2
+pinned_tokens = 4096
+# Tool results older than this become a one-line stub.
+tool_result_stub_secs = 300
+
+[ticket.thread_memory]
+# Summaries of recently active Threads. The Router header lists the hot ones;
+# older Threads are found with search_threads and read with read_thread.
+enabled = true
+# How often to look for Threads that need a summary.
+tick_secs = 60
+# How many Threads the Router header lists.
+hot_threads = 8
+# Summarize after this many new messages, or after the Thread goes idle.
+summarize_after_messages = 6
+idle_secs = 600
+# Bounds on one summary and the messages fed into it.
+max_summary_chars = 1200
+max_messages = 80
+timeout_ms = 60000
+# Back off this long after a failed summary; the old summary stays readable.
+retry_secs = 300
+
 [ticket.burst]
 # A short run of messages in one conversation/topic is held briefly and
 # routed as one input. This is transport grouping, not routing; a change of

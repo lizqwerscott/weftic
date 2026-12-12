@@ -4,6 +4,7 @@ use anyhow::{Result, bail};
 use serde_json::Value;
 
 use crate::ticket::Conversation;
+use crate::ticket::context::ContextRole;
 
 /// How a Thread's identity is determined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +67,100 @@ pub struct ScopeThread {
     pub last_text: Option<String>,
     /// The Ticket that watches this line as a member, if any.
     pub ticket_id: Option<String>,
+}
+
+/// Whether a Thread's stored summary is usable. A failed attempt keeps the old
+/// summary and asks for another pass; it does not hide the Thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadMemoryStatus {
+    Ok,
+    Failed,
+}
+
+impl ThreadMemoryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "ok" => Ok(Self::Ok),
+            "failed" => Ok(Self::Failed),
+            other => bail!("unknown thread memory status {other}"),
+        }
+    }
+}
+
+/// One Thread's mid-term memory: a summary of the conversation, not the
+/// conversation itself. `source_at` is the last message folded into it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadMemory {
+    pub thread_id: String,
+    pub summary: String,
+    pub open_loops: Vec<String>,
+    pub keywords: Vec<String>,
+    pub source_at: i64,
+    pub source_ref: Option<String>,
+    pub summary_at: i64,
+    pub status: ThreadMemoryStatus,
+    pub dirty: bool,
+}
+
+impl ThreadMemory {
+    pub fn new(thread_id: impl Into<String>, summary: impl Into<String>) -> Self {
+        Self {
+            thread_id: thread_id.into(),
+            summary: summary.into(),
+            open_loops: Vec::new(),
+            keywords: Vec::new(),
+            source_at: 0,
+            source_ref: None,
+            summary_at: 0,
+            status: ThreadMemoryStatus::Ok,
+            dirty: false,
+        }
+    }
+}
+
+/// A recently active Thread plus its stored memory, if any. `last_at` and
+/// `messages` are derived from the message stream, not from `threads.last_at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotThread {
+    pub id: String,
+    pub conversation_id: String,
+    pub title: Option<String>,
+    pub last_at: i64,
+    pub messages: i64,
+    /// Messages newer than the stored summary's `source_at`; all messages when
+    /// no summary exists yet.
+    pub new_messages: i64,
+    pub last_text: Option<String>,
+    pub ticket_id: Option<String>,
+    pub ticket_state: Option<String>,
+    pub memory: Option<ThreadMemory>,
+}
+
+/// One Thread matching a `search_threads` query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadSearchHit {
+    pub id: String,
+    pub title: Option<String>,
+    pub summary: String,
+    pub open_loops: Vec<String>,
+    pub last_at: i64,
+    pub ticket_id: Option<String>,
+}
+
+/// One message folded into a Thread summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadMessage {
+    pub id: String,
+    pub role: ContextRole,
+    pub text: String,
+    pub at: i64,
 }
 
 impl Thread {

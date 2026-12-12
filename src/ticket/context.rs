@@ -21,6 +21,7 @@ pub struct ContextTurn {
 pub enum ContextRole {
     User,
     Service,
+    Assistant,
 }
 
 impl ContextRole {
@@ -28,6 +29,7 @@ impl ContextRole {
         match self {
             Self::User => "user",
             Self::Service => "service",
+            Self::Assistant => "assistant",
         }
     }
 }
