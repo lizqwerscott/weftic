@@ -113,13 +113,11 @@ impl ThreadMemoryService {
         const JOB_BATCH: usize = 16;
         let retry_ms = self.config.retry_secs as i64 * 1_000;
         let mut done = 0;
-        for thread_id in self.database.thread_memory_jobs(JOB_BATCH).await? {
-            if let Some(memory) = self.database.thread_memory(&thread_id).await?
-                && memory.status == ThreadMemoryStatus::Failed
-                && now - memory.summary_at < retry_ms
-            {
-                continue;
-            }
+        for thread_id in self
+            .database
+            .thread_memory_jobs_ready(JOB_BATCH, now - retry_ms)
+            .await?
+        {
             match self.summarize_thread(&thread_id, now).await {
                 Ok(true) => {
                     self.database.delete_thread_memory_job(&thread_id).await?;

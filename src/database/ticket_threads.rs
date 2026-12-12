@@ -1327,6 +1327,31 @@ impl Database {
         .await
     }
 
+    /// Jobs the summarizer may run now. A failed Thread stays queued but is
+    /// skipped until its retry window has passed, so the head of the queue
+    /// cannot starve the jobs behind it.
+    pub async fn thread_memory_jobs_ready(
+        &self,
+        limit: usize,
+        retry_before: i64,
+    ) -> Result<Vec<String>> {
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT j.thread_id
+                   FROM thread_memory_jobs j
+                   LEFT JOIN thread_memory m ON m.thread_id = j.thread_id
+                  WHERE m.thread_id IS NULL
+                     OR m.status <> 'failed'
+                     OR m.summary_at <= ?1
+                  ORDER BY j.requested_at, j.thread_id
+                  LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![retry_before, limit as i64], |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
     pub async fn delete_thread_memory_job(&self, thread_id: &str) -> Result<()> {
         let thread_id = thread_id.to_string();
         self.write(move |conn| {
@@ -1814,5 +1839,31 @@ mod tests {
         assert_eq!(db.thread_memory_jobs(10).await.unwrap(), vec!["t1"]);
         db.delete_thread_memory_job("t1").await.unwrap();
         assert!(db.thread_memory_jobs(10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_summary_jobs_wait_out_the_retry_window_without_blocking_the_queue() {
+        let db = Database::in_memory().await.unwrap();
+        let conversation = conversation();
+        db.save_conversation(&conversation).await.unwrap();
+        let thread = Thread::reply_chain("t1", &conversation, "telegram", "tr-1", 10).unwrap();
+        db.save_thread(&thread).await.unwrap();
+        db.enqueue_thread_memory("t1", "read", 11).await.unwrap();
+        let mut memory = crate::ticket::ThreadMemory::new("t1", "old summary");
+        memory.summary_at = 100;
+        memory.status = crate::ticket::ThreadMemoryStatus::Failed;
+        memory.dirty = true;
+        db.save_thread_memory(&memory).await.unwrap();
+
+        assert!(
+            db.thread_memory_jobs_ready(10, 50)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.thread_memory_jobs_ready(10, 100).await.unwrap(),
+            vec!["t1"]
+        );
     }
 }
