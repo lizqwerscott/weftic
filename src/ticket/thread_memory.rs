@@ -102,6 +102,41 @@ impl ThreadMemoryService {
                 }
             }
         }
+        done += self.drain_jobs(now).await?;
+        Ok(done)
+    }
+
+    /// Cold Threads are queued by read_thread instead of being scanned every
+    /// tick. A failed entry stays queued but is skipped until retry_secs has
+    /// passed, so a bad Thread cannot spin the summarizer.
+    async fn drain_jobs(&self, now: i64) -> Result<usize> {
+        const JOB_BATCH: usize = 16;
+        let retry_ms = self.config.retry_secs as i64 * 1_000;
+        let mut done = 0;
+        for thread_id in self.database.thread_memory_jobs(JOB_BATCH).await? {
+            if let Some(memory) = self.database.thread_memory(&thread_id).await?
+                && memory.status == ThreadMemoryStatus::Failed
+                && now - memory.summary_at < retry_ms
+            {
+                continue;
+            }
+            match self.summarize_thread(&thread_id, now).await {
+                Ok(true) => {
+                    self.database.delete_thread_memory_job(&thread_id).await?;
+                    done += 1;
+                }
+                Ok(false) => {
+                    self.database.delete_thread_memory_job(&thread_id).await?;
+                }
+                Err(error) => {
+                    warn!(
+                        target: "thread_memory",
+                        "summarizing queued {} failed: {error:#}",
+                        thread_id
+                    );
+                }
+            }
+        }
         Ok(done)
     }
 
@@ -484,5 +519,22 @@ mod tests {
         assert_eq!(memory.status, ThreadMemoryStatus::Failed);
         assert!(memory.dirty);
         assert_eq!(memory.summary_at, 1_000);
+    }
+
+    #[tokio::test]
+    async fn a_queued_cold_thread_is_summarized_and_the_job_is_cleared() {
+        let db = seeded_db().await;
+        db.enqueue_thread_memory("t1", "read", 40).await.unwrap();
+        let model = ScriptedModel::text_reply(
+            r#"{"summary":"部署完成","open_loops":[],"keywords":["部署"]}"#,
+        );
+        let service =
+            ThreadMemoryService::new(db.clone(), model, TicketThreadMemoryConfig::default());
+
+        assert_eq!(service.drain_jobs(1_000).await.unwrap(), 1);
+        assert!(db.thread_memory_jobs(10).await.unwrap().is_empty());
+        let memory = db.thread_memory("t1").await.unwrap().unwrap();
+        assert_eq!(memory.summary, "部署完成");
+        assert_eq!(memory.source_at, 30);
     }
 }

@@ -216,7 +216,89 @@ impl Database {
                      dirty       INTEGER NOT NULL DEFAULT 0 CHECK(dirty IN (0, 1))
                  );
                  CREATE VIRTUAL TABLE IF NOT EXISTS thread_memory_fts
-                     USING fts5(thread_id UNINDEXED, body, tokenize = 'unicode61');"
+                     USING fts5(thread_id UNINDEXED, body, tokenize = 'unicode61');
+
+                 -- Raw message search is the discovery path for a cold Thread
+                 -- that has no summary yet. It is a derived index, not a
+                 -- second copy of the conversation.
+                 CREATE TABLE IF NOT EXISTS thread_message_search (
+                     message_id TEXT PRIMARY KEY,
+                     thread_id  TEXT NOT NULL,
+                     body       TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS thread_message_search_thread
+                     ON thread_message_search(thread_id);
+                 CREATE VIRTUAL TABLE IF NOT EXISTS thread_messages_fts
+                     USING fts5(
+                         body,
+                         content = 'thread_message_search',
+                         content_rowid = 'rowid',
+                         tokenize = 'unicode61'
+                     );
+                 CREATE TRIGGER IF NOT EXISTS thread_message_search_ai
+                     AFTER INSERT ON thread_message_search BEGIN
+                     INSERT INTO thread_messages_fts(rowid, body)
+                     VALUES (new.rowid, new.body);
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS thread_message_search_ad
+                     AFTER DELETE ON thread_message_search BEGIN
+                     INSERT INTO thread_messages_fts(thread_messages_fts, rowid, body)
+                     VALUES ('delete', old.rowid, old.body);
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS thread_message_search_au
+                     AFTER UPDATE ON thread_message_search BEGIN
+                     INSERT INTO thread_messages_fts(thread_messages_fts, rowid, body)
+                     VALUES ('delete', old.rowid, old.body);
+                     INSERT INTO thread_messages_fts(rowid, body)
+                     VALUES (new.rowid, new.body);
+                 END;
+
+                 CREATE TRIGGER IF NOT EXISTS triggers_thread_search_ai
+                     AFTER INSERT ON triggers BEGIN
+                     DELETE FROM thread_message_search WHERE message_id = NEW.id;
+                     INSERT INTO thread_message_search(message_id, thread_id, body)
+                     SELECT NEW.id, NEW.thread_id, NEW.text
+                     WHERE NEW.thread_id IS NOT NULL
+                       AND NEW.text IS NOT NULL
+                       AND trim(NEW.text) <> '';
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS triggers_thread_search_au
+                     AFTER UPDATE OF thread_id, text ON triggers BEGIN
+                     DELETE FROM thread_message_search WHERE message_id = NEW.id;
+                     INSERT INTO thread_message_search(message_id, thread_id, body)
+                     SELECT NEW.id, NEW.thread_id, NEW.text
+                     WHERE NEW.thread_id IS NOT NULL
+                       AND NEW.text IS NOT NULL
+                       AND trim(NEW.text) <> '';
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS triggers_thread_search_ad
+                     AFTER DELETE ON triggers BEGIN
+                     DELETE FROM thread_message_search WHERE message_id = OLD.id;
+                 END;
+
+                 CREATE TRIGGER IF NOT EXISTS thread_outbound_search_ai
+                     AFTER INSERT ON thread_outbound BEGIN
+                     INSERT OR REPLACE INTO thread_message_search(message_id, thread_id, body)
+                     VALUES ('out:' || NEW.id, NEW.thread_id, NEW.text);
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS thread_outbound_search_au
+                     AFTER UPDATE OF thread_id, text ON thread_outbound BEGIN
+                     DELETE FROM thread_message_search WHERE message_id = 'out:' || OLD.id;
+                     INSERT OR REPLACE INTO thread_message_search(message_id, thread_id, body)
+                     VALUES ('out:' || NEW.id, NEW.thread_id, NEW.text);
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS thread_outbound_search_ad
+                     AFTER DELETE ON thread_outbound BEGIN
+                     DELETE FROM thread_message_search WHERE message_id = 'out:' || OLD.id;
+                 END;
+
+                 CREATE TABLE IF NOT EXISTS thread_memory_jobs (
+                     thread_id    TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+                     requested_at INTEGER NOT NULL,
+                     reason       TEXT NOT NULL DEFAULT 'read'
+                 );
+                 CREATE INDEX IF NOT EXISTS thread_memory_jobs_requested
+                     ON thread_memory_jobs(requested_at);"
             )?;
             let has_trigger_id: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('message_refs') WHERE name = 'trigger_id'",
@@ -225,6 +307,28 @@ impl Database {
             )?;
             if has_trigger_id == 0 {
                 conn.execute("ALTER TABLE message_refs ADD COLUMN trigger_id TEXT", [])?;
+            }
+            // Existing databases predate the raw message index. Backfill once;
+            // the triggers above keep it current afterwards.
+            let indexed: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM thread_message_search",
+                [],
+                |row| row.get(0),
+            )?;
+            if indexed == 0 {
+                conn.execute(
+                    "INSERT OR IGNORE INTO thread_message_search(message_id, thread_id, body)
+                     SELECT id, thread_id, text FROM triggers
+                      WHERE thread_id IS NOT NULL
+                        AND text IS NOT NULL
+                        AND trim(text) <> ''",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT OR IGNORE INTO thread_message_search(message_id, thread_id, body)
+                     SELECT 'out:' || id, thread_id, text FROM thread_outbound",
+                    [],
+                )?;
             }
             Ok(())
         })
@@ -1090,6 +1194,151 @@ impl Database {
         .await
     }
 
+    /// Search raw Thread messages. This is the fallback that makes a cold
+    /// Thread discoverable before it has a summary; the hit still needs a
+    /// read_thread call and a lazy summary.
+    pub async fn search_thread_messages(
+        &self,
+        scope: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<ThreadSearchHit>> {
+        let raw_query = query.trim().to_string();
+        if raw_query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(query) = fts_query(&raw_query) else {
+            return Ok(Vec::new());
+        };
+        let scope = scope.to_string();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT t.id, t.title, s.body,
+                        COALESCE(
+                            (SELECT MAX(at) FROM (
+                                SELECT at FROM triggers WHERE thread_id = t.id
+                                UNION ALL
+                                SELECT at FROM thread_outbound WHERE thread_id = t.id
+                            )),
+                            t.last_at
+                        ),
+                        (SELECT s.ticket_id FROM subscriptions s
+                          WHERE s.thread_id = t.id AND s.mode = 'member'
+                          ORDER BY s.ticket_id LIMIT 1)
+                   FROM thread_messages_fts
+                   JOIN thread_message_search s ON s.rowid = thread_messages_fts.rowid
+                   JOIN threads t ON t.id = s.thread_id
+                   JOIN conversations c ON c.id = t.conversation_id
+                  WHERE thread_messages_fts MATCH ?1
+                    AND c.scope = ?2
+                   ORDER BY bm25(thread_messages_fts)
+                   LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![query, &scope, limit as i64], |row| {
+                let body: String = row.get(2)?;
+                Ok(ThreadSearchHit {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    summary: format!("[message] {body}"),
+                    open_loops: Vec::new(),
+                    last_at: row.get(3)?,
+                    ticket_id: row.get(4)?,
+                })
+            })?;
+            let hits = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            if !hits.is_empty() {
+                return Ok(hits);
+            }
+            // unicode61 indexes a run of CJK as one token, while fts_query
+            // produces a spaced phrase. Fall back to a substring match so a
+            // cold Thread is still discoverable from a Chinese query.
+            let mut stmt = conn.prepare(
+                "SELECT t.id, t.title, s.body,
+                        COALESCE(
+                            (SELECT MAX(at) FROM (
+                                SELECT at FROM triggers WHERE thread_id = t.id
+                                UNION ALL
+                                SELECT at FROM thread_outbound WHERE thread_id = t.id
+                            )),
+                            t.last_at
+                        ),
+                        (SELECT s.ticket_id FROM subscriptions s
+                          WHERE s.thread_id = t.id AND s.mode = 'member'
+                          ORDER BY s.ticket_id LIMIT 1)
+                   FROM thread_message_search s
+                   JOIN threads t ON t.id = s.thread_id
+                   JOIN conversations c ON c.id = t.conversation_id
+                  WHERE lower(s.body) LIKE '%' || lower(?1) || '%'
+                    AND c.scope = ?2
+                  ORDER BY t.last_at DESC, s.message_id
+                  LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![raw_query, scope, limit as i64], |row| {
+                let body: String = row.get(2)?;
+                Ok(ThreadSearchHit {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    summary: format!("[message] {body}"),
+                    open_loops: Vec::new(),
+                    last_at: row.get(3)?,
+                    ticket_id: row.get(4)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// Ask the summarizer to look at this Thread even when it is not hot.
+    /// read_thread calls this after returning raw messages, so the request
+    /// never blocks the read.
+    pub async fn enqueue_thread_memory(
+        &self,
+        thread_id: &str,
+        reason: &str,
+        at: i64,
+    ) -> Result<()> {
+        let thread_id = thread_id.to_string();
+        let reason = reason.to_string();
+        self.write(move |conn| {
+            conn.execute(
+                "INSERT INTO thread_memory_jobs(thread_id, requested_at, reason)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(thread_id) DO UPDATE SET
+                     requested_at = excluded.requested_at,
+                     reason = excluded.reason",
+                params![thread_id, at, reason],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn thread_memory_jobs(&self, limit: usize) -> Result<Vec<String>> {
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT thread_id FROM thread_memory_jobs
+                  ORDER BY requested_at, thread_id
+                  LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    pub async fn delete_thread_memory_job(&self, thread_id: &str) -> Result<()> {
+        let thread_id = thread_id.to_string();
+        self.write(move |conn| {
+            conn.execute(
+                "DELETE FROM thread_memory_jobs WHERE thread_id = ?1",
+                params![thread_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Every scope that has at least one Thread. The memory service walks these
     /// scopes and only summarizes their hot Threads.
     pub async fn thread_scopes(&self) -> Result<Vec<String>> {
@@ -1518,5 +1767,52 @@ mod tests {
             vec!["tr-2b", "out:1", "tr-3"]
         );
         assert_eq!(db.thread_scopes().await.unwrap(), vec!["chat:-100"]);
+    }
+
+    #[tokio::test]
+    async fn raw_messages_are_searchable_before_a_summary_and_jobs_round_trip() {
+        let db = Database::in_memory().await.unwrap();
+        let conversation = conversation();
+        db.save_conversation(&conversation).await.unwrap();
+        let thread = Thread::reply_chain("t1", &conversation, "telegram", "tr-1", 10).unwrap();
+        db.save_thread(&thread).await.unwrap();
+        let mut trigger = crate::ticket::Trigger::new(crate::ticket::TriggerDraft::new(
+            "tr-1",
+            "c1",
+            "chat:-100",
+            "telegram",
+            TriggerKind::Work,
+            10,
+        ))
+        .unwrap();
+        trigger.thread_id = Some("t1".to_string());
+        trigger.text = Some("deploy 部署日志还没有拉出来".to_string());
+        db.save_trigger(&trigger).await.unwrap();
+
+        assert!(
+            db.search_thread_memory("chat:-100", "部署", 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let hits = db
+            .search_thread_messages("chat:-100", "部署", 5)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "t1");
+        assert_eq!(hits[0].summary, "[message] deploy 部署日志还没有拉出来");
+        assert_eq!(
+            db.search_thread_messages("chat:-100", "deploy", 5)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        db.enqueue_thread_memory("t1", "read", 11).await.unwrap();
+        assert_eq!(db.thread_memory_jobs(10).await.unwrap(), vec!["t1"]);
+        db.delete_thread_memory_job("t1").await.unwrap();
+        assert!(db.thread_memory_jobs(10).await.unwrap().is_empty());
     }
 }

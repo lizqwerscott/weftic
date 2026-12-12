@@ -9,6 +9,7 @@ use anyhow::{Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 use crate::event::Timestamp;
 use crate::permissions::ToolGroup;
@@ -78,6 +79,7 @@ impl Tool for ReadThreadTool {
                     ctx.scope
                 );
             };
+            let newest_at = turns.iter().map(|turn| turn.at).max();
 
             let mut out = String::new();
             out.push_str(&format!("thread: {}\n", args.thread_id));
@@ -95,6 +97,7 @@ impl Tool for ReadThreadTool {
                     ));
                 }
             }
+            request_thread_summary(db, &args.thread_id, newest_at).await;
             Ok(out)
         })
     }
@@ -116,18 +119,18 @@ impl Tool for SearchThreadsTool {
     const GROUP: ToolGroup = ToolGroup::Router;
 
     fn description(&self) -> &str {
-        "Search Thread summaries in this scope by keyword."
+        "Search Thread summaries and raw messages in this scope by keyword."
     }
 
     fn system_description(&self) -> &str {
-        "search_threads searches the bounded summaries of Threads in this scope, including cold ones that are not in [threads]. It returns one line per hit with the Thread id and a read_thread handle; use it when the current batch mentions a topic that is not in the hot list, then read_thread for the original messages."
+        "search_threads searches Thread summaries first, then raw messages as a fallback for cold Threads without a summary. Raw hits are marked [message] and are only a pointer: call read_thread for the original conversation."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Words to look for in Thread summaries and titles."},
+                "query": {"type": "string", "description": "Words to look for in Thread summaries, titles and raw messages."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum hits to return, defaults to 5."}
             },
             "required": ["query"],
@@ -146,7 +149,18 @@ impl Tool for SearchThreadsTool {
                 bail!("search_threads needs a non-empty query");
             }
             let limit = args.limit.unwrap_or(5).clamp(1, 20);
-            let hits = db.search_thread_memory(&ctx.scope, query, limit).await?;
+            let mut hits = db.search_thread_memory(&ctx.scope, query, limit).await?;
+            let mut seen: HashSet<String> = hits.iter().map(|hit| hit.id.clone()).collect();
+            if hits.len() < limit {
+                for hit in db.search_thread_messages(&ctx.scope, query, limit).await? {
+                    if seen.insert(hit.id.clone()) {
+                        hits.push(hit);
+                        if hits.len() == limit {
+                            break;
+                        }
+                    }
+                }
+            }
             let mut out = format!("search_threads: {query}\n");
             if hits.is_empty() {
                 out.push_str("(no matching Thread)\n");
@@ -638,6 +652,7 @@ async fn read_thread_body(
     else {
         bail!("thread {thread_id} does not exist in scope {scope}");
     };
+    let newest_at = turns.iter().map(|turn| turn.at).max();
     let mut out = String::new();
     out.push_str(&format!("thread: {thread_id}\n"));
     out.push_str(&format!("conversation: {conversation_id}\n"));
@@ -654,7 +669,33 @@ async fn read_thread_body(
             ));
         }
     }
+    request_thread_summary(db, thread_id, newest_at).await;
     Ok((out, has_more))
+}
+
+/// A read is the discovery point for a cold Thread. Queue one summary request
+/// only when the cached summary is missing, failed, or older than what was just
+/// read; the summarizer drains the queue on its next tick.
+async fn request_thread_summary(
+    db: &crate::database::Database,
+    thread_id: &str,
+    newest_at: Option<i64>,
+) {
+    let Some(newest_at) = newest_at else {
+        return;
+    };
+    if let Ok(Some(memory)) = db.thread_memory(thread_id).await
+        && memory.status == crate::ticket::ThreadMemoryStatus::Ok
+        && newest_at <= memory.source_at
+    {
+        return;
+    }
+    if let Err(error) = db
+        .enqueue_thread_memory(thread_id, "read", Timestamp::now().as_millis())
+        .await
+    {
+        tracing::warn!(target: "ticket", "queueing a Thread summary failed: {error:#}");
+    }
 }
 
 async fn read_ticket_body(
@@ -1291,6 +1332,38 @@ mod handler_tests {
             .await
             .unwrap();
         assert!(empty.contains("(no matching Thread)"), "{empty}");
+    }
+
+    #[tokio::test]
+    async fn search_threads_falls_back_to_raw_messages_and_reading_queues_a_summary() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        seed_thread(&db).await;
+
+        let out = SearchThreadsTool
+            .call(
+                SearchThreadsArgs {
+                    query: "第二句".to_string(),
+                    limit: None,
+                },
+                context(db.clone(), "dm:owner"),
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("- th-1"), "{out}");
+        assert!(out.contains("[message] 第二句"), "{out}");
+        assert!(out.contains("read_thread(th-1)"), "{out}");
+
+        ReadThreadTool
+            .call(
+                ReadThreadArgs {
+                    thread_id: "th-1".to_string(),
+                    limit: Some(10),
+                },
+                context(db.clone(), "dm:owner"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(db.thread_memory_jobs(10).await.unwrap(), vec!["th-1"]);
     }
 
     #[tokio::test]
