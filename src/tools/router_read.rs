@@ -10,6 +10,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::event::Timestamp;
 use crate::permissions::ToolGroup;
 use crate::ticket::quote::{render_reply_lines, resolve_reply_blocks};
 use crate::tools::{BoxedFuture, Tool, ToolContext};
@@ -93,6 +94,83 @@ impl Tool for ReadThreadTool {
                         truncate(&turn.text, MAX_BODY)
                     ));
                 }
+            }
+            Ok(out)
+        })
+    }
+}
+
+pub struct SearchThreadsTool;
+
+#[derive(Deserialize)]
+pub struct SearchThreadsArgs {
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+impl Tool for SearchThreadsTool {
+    type Args = SearchThreadsArgs;
+
+    const NAME: &'static str = "search_threads";
+    const GROUP: ToolGroup = ToolGroup::Router;
+
+    fn description(&self) -> &str {
+        "Search Thread summaries in this scope by keyword."
+    }
+
+    fn system_description(&self) -> &str {
+        "search_threads searches the bounded summaries of Threads in this scope, including cold ones that are not in [threads]. It returns one line per hit with the Thread id and a read_thread handle; use it when the current batch mentions a topic that is not in the hot list, then read_thread for the original messages."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Words to look for in Thread summaries and titles."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum hits to return, defaults to 5."}
+            },
+            "required": ["query"],
+            "additionalProperties": false
+        })
+    }
+
+    fn call<'a>(&'a self, args: Self::Args, ctx: ToolContext) -> BoxedFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let db = ctx
+                .db
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("search_threads requires the ticket database"))?;
+            let query = args.query.trim();
+            if query.is_empty() {
+                bail!("search_threads needs a non-empty query");
+            }
+            let limit = args.limit.unwrap_or(5).clamp(1, 20);
+            let hits = db.search_thread_memory(&ctx.scope, query, limit).await?;
+            let mut out = format!("search_threads: {query}\n");
+            if hits.is_empty() {
+                out.push_str("(no matching Thread)\n");
+                return Ok(out);
+            }
+            let now = Timestamp::now().as_millis();
+            for hit in hits {
+                let title = hit
+                    .title
+                    .as_deref()
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or("(untitled)");
+                let ticket = hit.ticket_id.as_deref().unwrap_or("-");
+                let open = hit.open_loops.first().map(String::as_str).unwrap_or("-");
+                out.push_str(&format!(
+                    "- {} \"{}\" | {} | {} | ticket {} | open: {} | read_thread({})\n",
+                    hit.id,
+                    truncate(title, 60),
+                    truncate(hit.summary.trim(), 240),
+                    age(now - hit.last_at),
+                    ticket,
+                    truncate(open, 80),
+                    hit.id
+                ));
             }
             Ok(out)
         })
@@ -937,6 +1015,19 @@ fn truncate(text: &str, limit: usize) -> String {
     out
 }
 
+fn age(delta_ms: i64) -> String {
+    let seconds = delta_ms.max(0) / 1_000;
+    if seconds < 60 {
+        "now".to_string()
+    } else if seconds < 3_600 {
+        format!("-{}m", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("-{}h", seconds / 3_600)
+    } else {
+        format!("-{}d", seconds / 86_400)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,8 +1046,8 @@ mod handler_tests {
     use crate::database::Database;
     use crate::ticket::{
         Conversation, ConversationKind, Mandate, MandateStrength, MessageDirection, MessageRef,
-        Report, ReportState, Thread, TicketDraft, TicketKind, TicketService, TicketTargetDraft,
-        Trigger, TriggerDraft, TriggerKind,
+        Report, ReportState, Thread, ThreadMemory, TicketDraft, TicketKind, TicketService,
+        TicketTargetDraft, Trigger, TriggerDraft, TriggerKind,
     };
     use crate::tools::test_context;
 
@@ -1162,6 +1253,44 @@ mod handler_tests {
             format!("{err}"),
             "thread th-1 does not exist in scope dm:other"
         );
+    }
+
+    #[tokio::test]
+    async fn search_threads_returns_a_read_handle() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        seed_thread(&db).await;
+        let mut memory = ThreadMemory::new("th-1", "部署完成，等验证");
+        memory.open_loops = vec!["等验证".to_string()];
+        memory.source_at = 6;
+        db.save_thread_memory(&memory).await.unwrap();
+
+        let out = SearchThreadsTool
+            .call(
+                SearchThreadsArgs {
+                    query: "部署".to_string(),
+                    limit: None,
+                },
+                context(db.clone(), "dm:owner"),
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("search_threads: 部署"), "{out}");
+        assert!(out.contains("- th-1"), "{out}");
+        assert!(out.contains("部署完成，等验证"), "{out}");
+        assert!(out.contains("open: 等验证"), "{out}");
+        assert!(out.contains("read_thread(th-1)"), "{out}");
+
+        let empty = SearchThreadsTool
+            .call(
+                SearchThreadsArgs {
+                    query: "不存在".to_string(),
+                    limit: None,
+                },
+                context(db, "dm:owner"),
+            )
+            .await
+            .unwrap();
+        assert!(empty.contains("(no matching Thread)"), "{empty}");
     }
 
     #[tokio::test]

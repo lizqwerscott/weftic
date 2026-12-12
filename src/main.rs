@@ -19,6 +19,7 @@ use weftic::session::manager::SessionManager;
 use weftic::session::resolver::SessionResolver;
 use weftic::skills::SkillCatalog;
 use weftic::system_prompt::SystemPromptManager;
+use weftic::ticket::ThreadMemoryService;
 use weftic::tools::ToolRouter;
 use weftic::tools::draw::{DrawImageTool, EditImageTool, ImageJobTool};
 use weftic::tools::report::ReportTool;
@@ -420,6 +421,24 @@ async fn main() -> Result<()> {
         );
     }
 
+    // One summarizer for every scope's hot Threads. It only writes bounded
+    // summaries; the messages stay the source of truth.
+    if config.ticket.thread_memory.enabled {
+        let service = ThreadMemoryService::new(
+            database.clone(),
+            engine.model(),
+            config.ticket.thread_memory.clone(),
+        );
+        tokio::spawn(service.run());
+        info!(
+            "thread memory: summarizing every {}s (hot {}, after {} messages or {}s idle)",
+            config.ticket.thread_memory.tick_secs,
+            config.ticket.thread_memory.hot_threads,
+            config.ticket.thread_memory.summarize_after_messages,
+            config.ticket.thread_memory.idle_secs
+        );
+    }
+
     info!("model-facing timestamps use {}", config.clock.label());
 
     let registry = registry_channels(&config).await?;
@@ -454,13 +473,20 @@ async fn main() -> Result<()> {
         )
         .with_router_history(config.ticket.router.policy()),
     );
-    let router = Arc::new(weftic::ticket::TicketRouterService::new(
-        database.clone(),
-        outbound,
-        maker,
-        config.ticket.batch_limit,
-        std::time::Duration::from_secs(config.ticket.router_interval_secs),
-    ));
+    let router = Arc::new(
+        weftic::ticket::TicketRouterService::new(
+            database.clone(),
+            outbound,
+            maker,
+            config.ticket.batch_limit,
+            std::time::Duration::from_secs(config.ticket.router_interval_secs),
+        )
+        .with_hot_threads(if config.ticket.thread_memory.enabled {
+            config.ticket.thread_memory.hot_threads
+        } else {
+            0
+        }),
+    );
     tokio::spawn(router.run());
 
     if config.ticket.burst.enabled {

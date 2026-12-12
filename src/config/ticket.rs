@@ -40,6 +40,9 @@ pub struct TicketConfig {
     /// How the Router projects its own persistent transcript.
     #[serde(default)]
     pub router: TicketRouterConfig,
+    /// Mid-term memory for Threads: one summary per recently active Thread.
+    #[serde(default)]
+    pub thread_memory: TicketThreadMemoryConfig,
 }
 
 /// The Router's own context window. The transcript is append-only; this only
@@ -65,6 +68,41 @@ pub struct TicketRouterConfig {
     /// Tool results older than this become a one-line stub.
     #[serde(default = "default_router_tool_result_stub_secs")]
     pub tool_result_stub_secs: u64,
+}
+
+/// Summaries of recently active Threads. This is the Router's mid-term memory:
+/// the prompt gets a bounded hot list, and anything older is searched on demand.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TicketThreadMemoryConfig {
+    /// Off means no summaries are generated and the Router gets no [threads].
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// How often the summarizer looks for due Threads.
+    #[serde(default = "default_thread_memory_tick_secs")]
+    pub tick_secs: u64,
+    /// How many recently active Threads one scope may carry in [threads].
+    #[serde(default = "default_hot_threads")]
+    pub hot_threads: usize,
+    /// Summarize after this many messages arrived since the last summary.
+    #[serde(default = "default_summarize_after_messages")]
+    pub summarize_after_messages: i64,
+    /// Summarize a Thread that has been quiet for this long, even with fewer
+    /// than summarize_after_messages new messages.
+    #[serde(default = "default_thread_memory_idle_secs")]
+    pub idle_secs: u64,
+    /// Upper bound on the generated summary text.
+    #[serde(default = "default_thread_memory_max_summary_chars")]
+    pub max_summary_chars: usize,
+    /// Upper bound on the messages folded into one summary.
+    #[serde(default = "default_thread_memory_max_messages")]
+    pub max_messages: usize,
+    /// Model call timeout for one summary.
+    #[serde(default = "default_thread_memory_timeout_ms")]
+    pub timeout_ms: u64,
+    /// After a failed summary, wait this long before trying the same Thread.
+    #[serde(default = "default_thread_memory_retry_secs")]
+    pub retry_secs: u64,
 }
 
 /// A short window of messages in one conversation/topic. A change of speaker
@@ -244,6 +282,38 @@ fn default_router_tool_result_stub_secs() -> u64 {
     5 * 60
 }
 
+fn default_thread_memory_tick_secs() -> u64 {
+    60
+}
+
+fn default_hot_threads() -> usize {
+    8
+}
+
+fn default_summarize_after_messages() -> i64 {
+    6
+}
+
+fn default_thread_memory_idle_secs() -> u64 {
+    10 * 60
+}
+
+fn default_thread_memory_max_summary_chars() -> usize {
+    1_200
+}
+
+fn default_thread_memory_max_messages() -> usize {
+    80
+}
+
+fn default_thread_memory_timeout_ms() -> u64 {
+    60_000
+}
+
+fn default_thread_memory_retry_secs() -> u64 {
+    5 * 60
+}
+
 impl Default for TicketConfig {
     fn default() -> Self {
         Self {
@@ -256,6 +326,7 @@ impl Default for TicketConfig {
             burst: TicketBurstConfig::default(),
             cron: TicketCronConfig::default(),
             router: TicketRouterConfig::default(),
+            thread_memory: TicketThreadMemoryConfig::default(),
         }
     }
 }
@@ -269,6 +340,22 @@ impl Default for TicketRouterConfig {
             pinned_turns: default_router_pinned_turns(),
             pinned_tokens: default_router_pinned_tokens(),
             tool_result_stub_secs: default_router_tool_result_stub_secs(),
+        }
+    }
+}
+
+impl Default for TicketThreadMemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tick_secs: default_thread_memory_tick_secs(),
+            hot_threads: default_hot_threads(),
+            summarize_after_messages: default_summarize_after_messages(),
+            idle_secs: default_thread_memory_idle_secs(),
+            max_summary_chars: default_thread_memory_max_summary_chars(),
+            max_messages: default_thread_memory_max_messages(),
+            timeout_ms: default_thread_memory_timeout_ms(),
+            retry_secs: default_thread_memory_retry_secs(),
         }
     }
 }
@@ -330,7 +417,8 @@ impl TicketConfig {
         }
         self.burst.validate()?;
         self.cron.validate()?;
-        self.router.validate()
+        self.router.validate()?;
+        self.thread_memory.validate()
     }
 }
 
@@ -361,6 +449,40 @@ impl TicketRouterConfig {
         }
         if self.tool_result_stub_secs == 0 {
             bail!("ticket.router.tool_result_stub_secs must be greater than zero");
+        }
+        Ok(())
+    }
+}
+
+impl TicketThreadMemoryConfig {
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.timeout_ms)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.tick_secs == 0 {
+            bail!("ticket.thread_memory.tick_secs must be greater than zero");
+        }
+        if self.hot_threads == 0 {
+            bail!("ticket.thread_memory.hot_threads must be greater than zero");
+        }
+        if self.summarize_after_messages <= 0 {
+            bail!("ticket.thread_memory.summarize_after_messages must be greater than zero");
+        }
+        if self.max_summary_chars == 0 {
+            bail!("ticket.thread_memory.max_summary_chars must be greater than zero");
+        }
+        if self.max_messages == 0 {
+            bail!("ticket.thread_memory.max_messages must be greater than zero");
+        }
+        if self.timeout_ms == 0 {
+            bail!("ticket.thread_memory.timeout_ms must be greater than zero");
+        }
+        if self.retry_secs == 0 {
+            bail!("ticket.thread_memory.retry_secs must be greater than zero");
         }
         Ok(())
     }

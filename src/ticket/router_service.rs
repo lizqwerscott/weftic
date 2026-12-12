@@ -335,6 +335,8 @@ pub struct TicketRouterService {
     retries: Mutex<HashMap<String, ScopeRetry>>,
     wake: Arc<crate::ticket::wake::TicketWake>,
     owner: String,
+    /// How many hot Threads the header lists; zero keeps it counts-only.
+    hot_threads: usize,
     /// Last dead-outbound count and alert time, so the aggregate alert is not
     /// repeated on every one-second tick.
     dead_alert: Mutex<(i64, i64)>,
@@ -365,7 +367,14 @@ impl TicketRouterService {
                 now(),
                 NEXT_OWNER.fetch_add(1, Ordering::Relaxed)
             ),
+            hot_threads: 0,
         }
+    }
+
+    /// List this many hot Threads in the Router header.
+    pub fn with_hot_threads(mut self, limit: usize) -> Self {
+        self.hot_threads = limit;
+        self
     }
 
     /// Replace the process-wide wake, for a test or an embedded scheduler.
@@ -609,6 +618,7 @@ impl TicketRouterService {
             );
         }
         let prompt = Assembler::new(&self.database)
+            .with_hot_threads(self.hot_threads)
             .prompt(scope, batch, now)
             .await?;
         let result = self
