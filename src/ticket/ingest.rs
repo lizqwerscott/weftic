@@ -122,7 +122,8 @@ impl Database {
         // the projection's renderer so a media part keeps its media:// handle
         // instead of degrading to "[photo]" before anyone can call read_media.
         trigger.text = Some(crate::projection::event_text(event)).filter(|text| !text.is_empty());
-        let mut reference = message_ref_for(platform, event_id, &conversation.id)?;
+        let mut reference = message_ref_for(platform, event_id, &conversation.id)?
+            .map(|reference| reference.with_trigger(trigger.id.clone()));
 
         // A bot/service message is context by default. It becomes Work only
         // when it resolves to a Thread with an open member Ticket whose
@@ -340,6 +341,7 @@ fn trigger_for(
         "platform_ref": platform.platform_ref,
         "chat_type": platform.target.chat_type().to_string(),
         "sender_name": platform.envelope.sender_name,
+        "replies": crate::ticket::quote::capture_replies(platform),
     });
     Trigger::new(draft)
 }
@@ -611,6 +613,49 @@ mod tests {
                 .event_ids(),
             vec!["trig:7"]
         );
+    }
+
+    #[tokio::test]
+    async fn an_ingested_reply_keeps_its_preview_and_trigger_id() {
+        let db = Database::in_memory().await.unwrap();
+        let mut event = platform_event("what does this do?", "43");
+        let EventOrigin::Platform(platform) = &mut event.origin else {
+            panic!("expected a platform event");
+        };
+        platform.envelope.reply_to = Some(crate::event::ReplyRef {
+            message_id: "42".to_string(),
+            sender: ActorRef::new("member_1"),
+            sender_name: "member".to_string(),
+            sender_platform_id: "1".to_string(),
+            snippet: Some("the button the user pointed at".to_string()),
+        });
+
+        db.record_ingested_event(&event, EventId(8), "chat:-100", true, true)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let trigger = db.load_trigger("trig:8").await.unwrap().unwrap();
+        let replies = trigger.replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].reference, "42");
+        assert_eq!(
+            replies[0].preview.as_deref(),
+            Some("the button the user pointed at")
+        );
+        assert_eq!(replies[0].text_source.as_deref(), Some("reply_snippet"));
+
+        let conversation = db
+            .find_conversation("telegram", "bot", "-100")
+            .await
+            .unwrap()
+            .unwrap();
+        let reference = db
+            .lookup_message_ref(&conversation.id, "43")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reference.trigger_id.as_deref(), Some("trig:8"));
     }
 
     #[tokio::test]

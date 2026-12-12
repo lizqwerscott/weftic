@@ -181,12 +181,21 @@ impl Database {
                      external_message_id TEXT NOT NULL,
                      thread_id           TEXT REFERENCES threads(id) ON DELETE SET NULL,
                      ticket_id           TEXT REFERENCES tickets(id) ON DELETE SET NULL,
+                     trigger_id          TEXT,
                      direction           TEXT NOT NULL CHECK(direction IN ('inbound', 'outbound')),
                      at                  INTEGER NOT NULL,
                      PRIMARY KEY(conversation_id, external_message_id)
                  );
                  CREATE INDEX IF NOT EXISTS message_refs_thread ON message_refs(thread_id, at);"
             )?;
+            let has_trigger_id: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('message_refs') WHERE name = 'trigger_id'",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_trigger_id == 0 {
+                conn.execute("ALTER TABLE message_refs ADD COLUMN trigger_id TEXT", [])?;
+            }
             Ok(())
         })
         .await
@@ -505,21 +514,27 @@ impl Database {
     ) -> Result<Option<MessageRef>> {
         let conversation_id = conversation_id.to_string();
         let external_message_id = external_message_id.to_string();
-        self.read(move |conn| {
-            let raw = conn
-                .query_row(
-                    "SELECT conversation_id, external_message_id, thread_id, ticket_id,
-                            direction, at
-                       FROM message_refs
-                      WHERE conversation_id = ?1 AND external_message_id = ?2",
-                    params![conversation_id, external_message_id],
-                    RawMessageRef::read,
-                )
-                .optional()?;
-            raw.map(message_ref_from_raw).transpose()
-        })
-        .await
+        self.read(move |conn| load_message_ref_row(conn, &conversation_id, &external_message_id))
+            .await
     }
+}
+
+pub(crate) fn load_message_ref_row(
+    conn: &rusqlite::Connection,
+    conversation_id: &str,
+    external_message_id: &str,
+) -> Result<Option<MessageRef>> {
+    let raw = conn
+        .query_row(
+            "SELECT conversation_id, external_message_id, thread_id, ticket_id,
+                    trigger_id, direction, at
+               FROM message_refs
+              WHERE conversation_id = ?1 AND external_message_id = ?2",
+            params![conversation_id, external_message_id],
+            RawMessageRef::read,
+        )
+        .optional()?;
+    raw.map(message_ref_from_raw).transpose()
 }
 
 pub(crate) fn save_conversation_row(
@@ -598,16 +613,19 @@ pub(crate) fn save_trigger_row(conn: &rusqlite::Connection, trigger: &Trigger) -
 fn save_message_ref_row(conn: &rusqlite::Connection, reference: &MessageRef) -> Result<()> {
     conn.execute(
         "INSERT INTO message_refs
-             (conversation_id, external_message_id, thread_id, ticket_id, direction, at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             (conversation_id, external_message_id, thread_id, ticket_id, trigger_id,
+              direction, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(conversation_id, external_message_id) DO UPDATE SET
              thread_id = COALESCE(excluded.thread_id, message_refs.thread_id),
-             ticket_id = COALESCE(excluded.ticket_id, message_refs.ticket_id)",
+             ticket_id = COALESCE(excluded.ticket_id, message_refs.ticket_id),
+             trigger_id = COALESCE(excluded.trigger_id, message_refs.trigger_id)",
         params![
             reference.conversation_id,
             reference.external_message_id,
             reference.thread_id,
             reference.ticket_id,
+            reference.trigger_id,
             reference.direction.as_str(),
             reference.at,
         ],
@@ -767,6 +785,7 @@ struct RawMessageRef {
     external_message_id: String,
     thread_id: Option<String>,
     ticket_id: Option<String>,
+    trigger_id: Option<String>,
     direction: String,
     at: i64,
 }
@@ -778,8 +797,9 @@ impl RawMessageRef {
             external_message_id: row.get(1)?,
             thread_id: row.get(2)?,
             ticket_id: row.get(3)?,
-            direction: row.get(4)?,
-            at: row.get(5)?,
+            trigger_id: row.get(4)?,
+            direction: row.get(5)?,
+            at: row.get(6)?,
         })
     }
 }
@@ -790,6 +810,7 @@ fn message_ref_from_raw(raw: RawMessageRef) -> Result<MessageRef> {
         external_message_id: raw.external_message_id,
         thread_id: raw.thread_id,
         ticket_id: raw.ticket_id,
+        trigger_id: raw.trigger_id,
         direction: MessageDirection::parse(&raw.direction)?,
         at: raw.at,
     })
@@ -1001,7 +1022,9 @@ mod tests {
         let db = Database::in_memory().await.unwrap();
         let conversation = conversation();
         db.save_conversation(&conversation).await.unwrap();
-        let reference = MessageRef::new("c1", "41", MessageDirection::Inbound, 20).unwrap();
+        let reference = MessageRef::new("c1", "41", MessageDirection::Inbound, 20)
+            .unwrap()
+            .with_trigger("tr-1");
         db.save_message_ref(&reference).await.unwrap();
         assert_eq!(
             db.lookup_message_ref("c1", "41").await.unwrap().unwrap(),
@@ -1016,6 +1039,7 @@ mod tests {
 
         let loaded = db.lookup_message_ref("c1", "41").await.unwrap().unwrap();
         assert_eq!(loaded.thread_id.as_deref(), Some("t1"));
+        assert_eq!(loaded.trigger_id.as_deref(), Some("tr-1"));
         assert!(
             db.lookup_message_ref("c1", "missing")
                 .await

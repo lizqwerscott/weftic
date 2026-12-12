@@ -3,6 +3,8 @@
 use anyhow::{Result, bail};
 use serde_json::Value;
 
+use crate::ticket::quote::{QuoteRef, QuoteSource};
+
 /// Why an inbound event exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerKind {
@@ -167,6 +169,31 @@ impl Trigger {
         self.thread_id = Some(thread_id);
         Ok(())
     }
+
+    /// The bounded reply pointers captured at ingest. Triggers written before
+    /// the capture existed fall back to the bare `reply_to`/`quote_of` ids.
+    pub fn replies(&self) -> Vec<QuoteRef> {
+        let mut captured: Vec<QuoteRef> = self
+            .meta
+            .get("replies")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        captured.retain(|reply| !reply.reference.is_empty());
+        if !captured.is_empty() {
+            return captured;
+        }
+
+        let mut fallback = Vec::new();
+        if let Some(reference) = self.reply_to.as_deref().filter(|id| !id.is_empty()) {
+            fallback.push(QuoteRef::from_reference(reference, QuoteSource::Reply));
+        }
+        if let Some(reference) = self.quote_of.as_deref().filter(|id| !id.is_empty())
+            && !fallback.iter().any(|reply| reply.reference == reference)
+        {
+            fallback.push(QuoteRef::from_reference(reference, QuoteSource::Quote));
+        }
+        fallback
+    }
 }
 
 /// A platform message mapped to the Thread (and optionally Ticket) it belongs to.
@@ -176,6 +203,7 @@ pub struct MessageRef {
     pub external_message_id: String,
     pub thread_id: Option<String>,
     pub ticket_id: Option<String>,
+    pub trigger_id: Option<String>,
     pub direction: MessageDirection,
     pub at: i64,
 }
@@ -200,6 +228,7 @@ impl MessageRef {
             external_message_id,
             thread_id: None,
             ticket_id: None,
+            trigger_id: None,
             direction,
             at,
         })
@@ -212,6 +241,11 @@ impl MessageRef {
 
     pub fn for_ticket(mut self, ticket_id: impl Into<String>) -> Self {
         self.ticket_id = Some(ticket_id.into());
+        self
+    }
+
+    pub fn with_trigger(mut self, trigger_id: impl Into<String>) -> Self {
+        self.trigger_id = Some(trigger_id.into());
         self
     }
 }
@@ -261,9 +295,48 @@ mod tests {
     fn a_message_ref_may_have_no_thread() {
         let reference = MessageRef::new("c1", "42", MessageDirection::Inbound, 3).unwrap();
         assert_eq!(reference.thread_id, None);
-        let reference = reference.in_thread("t1").for_ticket("tk1");
+        let reference = reference
+            .in_thread("t1")
+            .for_ticket("tk1")
+            .with_trigger("tr-1");
         assert_eq!(reference.thread_id.as_deref(), Some("t1"));
         assert_eq!(reference.ticket_id.as_deref(), Some("tk1"));
+        assert_eq!(reference.trigger_id.as_deref(), Some("tr-1"));
+    }
+
+    #[test]
+    fn a_trigger_without_captured_replies_falls_back_to_its_parent_ids() {
+        let mut draft = draft();
+        draft.reply_to = Some("42".to_string());
+        // The same parent appears in both fields; the fallback must not repeat it.
+        draft.quote_of = Some("42".to_string());
+        let trigger = Trigger::new(draft).unwrap();
+
+        let replies = trigger.replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].reference, "42");
+        assert_eq!(replies[0].source, QuoteSource::Reply);
+        assert_eq!(replies[0].preview, None);
+    }
+
+    #[test]
+    fn captured_replies_are_preferred_over_the_bare_parent_ids() {
+        let mut draft = draft();
+        draft.reply_to = Some("42".to_string());
+        draft.meta = serde_json::json!({
+            "replies": [{
+                "ref": "42",
+                "source": "reply",
+                "actor_name": "Ada",
+                "preview": "which page?"
+            }]
+        });
+        let trigger = Trigger::new(draft).unwrap();
+
+        let replies = trigger.replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].actor_name.as_deref(), Some("Ada"));
+        assert_eq!(replies[0].preview.as_deref(), Some("which page?"));
     }
 
     #[test]

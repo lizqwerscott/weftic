@@ -15,7 +15,8 @@ use anyhow::Result;
 use crate::database::Database;
 use crate::session::inbox::enqueue_keyed;
 use crate::ticket::assembler::OPEN_TICKET_LIMIT;
-use crate::ticket::prompt::{render_event_card, render_report_card};
+use crate::ticket::prompt::{render_event_card_with_replies, render_report_card};
+use crate::ticket::quote::resolve_reply_blocks;
 use crate::ticket::router_service::ticket_router_session_key;
 use crate::ticket::{Report, RouterBatch, Trigger};
 
@@ -44,9 +45,11 @@ pub async fn deliver_events(database: &Database, scope: &str, events: &[Trigger]
     let session_key = ticket_router_session_key(scope);
     let mut queued = 0;
     for event in events {
+        let replies =
+            resolve_reply_blocks(database, &event.conversation_id, &event.replies()).await?;
         let body = format!(
             "router: event in {scope}\n{}",
-            render_event_card(event, &open, &cards)
+            render_event_card_with_replies(event, &open, &cards, &replies)
         );
         if enqueue_keyed(
             database,

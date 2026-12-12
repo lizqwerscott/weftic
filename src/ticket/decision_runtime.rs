@@ -21,6 +21,7 @@ use crate::database::router_acks::AckDraft;
 use crate::stickers::Taxonomy;
 use crate::ticket::ingest::message_ref_ids;
 use crate::ticket::outbox::{FailureKind, failure_kind};
+use crate::ticket::quote::resolve_reply_blocks;
 use crate::ticket::router_service::ticket_router_session_key;
 use crate::ticket::{
     AttachRequest, DecisionSet, DispatchRequest, DispatchThread, Mandate, MandateIntent,
@@ -306,6 +307,12 @@ async fn answer_question(
         .last()
         .map(|event| event.id.clone())
         .expect("events_of rejects an empty batch");
+    let replies = match events.last() {
+        Some(event) => {
+            resolve_reply_blocks(database, &event.conversation_id, &event.replies()).await?
+        }
+        None => Vec::new(),
+    };
     match question.ticket_id.clone() {
         Some(ticket_id) => {
             let input = TicketInput::answer(
@@ -315,7 +322,8 @@ async fn answer_question(
                 &trigger_id,
                 texts.join("\n"),
                 now,
-            )?;
+            )?
+            .with_replies(replies);
             question.answer(&trigger_id, &input.id, now)?;
             database.answer_question(&question, &input).await?;
             database.ensure_ticket_assignment(&ticket_id, now).await?;

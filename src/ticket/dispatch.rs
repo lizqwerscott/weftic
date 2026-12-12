@@ -16,6 +16,7 @@ use crate::database::ticket_threads::{
 use crate::database::ticket_workers::{load_worker, save_assignment, save_worker};
 use crate::database::tickets::{save_ticket_graph, ticket_by_origin_trigger};
 use crate::ticket::ingest::message_ref_ids;
+use crate::ticket::quote::resolve_reply_blocks_in_tx;
 use crate::ticket::{
     Mandate, Thread, Ticket, TicketDraft, TicketGoal, TicketInput, TicketInputKind, TicketKind,
     TicketService, TicketTargetDraft, Worker, reply_chain_id,
@@ -245,7 +246,12 @@ fn dispatch_in_tx(
         request.fanout_id.clone(),
         request.body.clone(),
         request.now,
-    )?;
+    )?
+    .with_replies(resolve_reply_blocks_in_tx(
+        tx,
+        &trigger.conversation_id,
+        &trigger.replies(),
+    )?);
 
     save_ticket_graph(tx, &ticket)?;
     save_worker(tx, &worker)?;

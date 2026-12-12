@@ -8,7 +8,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ticket::{EventRelations, SubscriptionMode, Ticket, Trigger, TriggerKind};
+use crate::ticket::quote::render_reply_lines;
+use crate::ticket::{EventRelations, ReplyBlock, SubscriptionMode, Ticket, Trigger, TriggerKind};
 
 /// How much of one message body the Router sees. A longer body is still
 /// stored; the Router can read the Ticket or ask for the rest later.
@@ -353,9 +354,21 @@ pub fn render_event_card(
     open: &[Ticket],
     cards: &HashMap<String, EventRelations>,
 ) -> String {
+    render_event_card_with_replies(event, open, cards, &[])
+}
+
+/// Render one event card with the reply pointers already resolved from
+/// message_refs. Callers without a database pass an empty slice; the card then
+/// falls back to the raw reply_to/quote_of ids, still without the body.
+pub fn render_event_card_with_replies(
+    event: &Trigger,
+    open: &[Ticket],
+    cards: &HashMap<String, EventRelations>,
+    replies: &[ReplyBlock],
+) -> String {
     let mut out = String::new();
     render_event_conversation(&mut out, event);
-    render_event_body(&mut out, event, open, cards, &mut HashSet::new());
+    render_event_body(&mut out, event, open, cards, replies, &mut HashSet::new());
     out
 }
 
@@ -372,6 +385,7 @@ fn render_event_body(
     event: &Trigger,
     open: &[Ticket],
     cards: &HashMap<String, EventRelations>,
+    replies: &[ReplyBlock],
     seen_relations: &mut HashSet<String>,
 ) {
     out.push_str("  event_id: ");
@@ -431,14 +445,24 @@ fn render_event_body(
     } else {
         out.push_str("  thread_id: (unresolved)\n");
     }
-    if let Some(reply_to) = &event.reply_to {
-        out.push_str("  reply_to: ");
-        out.push_str(reply_to);
-        out.push('\n');
-    }
-    if let Some(quote_of) = &event.quote_of {
-        out.push_str("  quote_of: ");
-        out.push_str(quote_of);
+    let fallback;
+    let replies = if replies.is_empty() {
+        fallback = event
+            .replies()
+            .iter()
+            .map(|reply| {
+                let mut block = ReplyBlock::from_ref(reply);
+                block.thread_id = event.thread_id.clone();
+                block
+            })
+            .collect::<Vec<_>>();
+        fallback.as_slice()
+    } else {
+        replies
+    };
+    for line in render_reply_lines(replies) {
+        out.push_str("  ");
+        out.push_str(&line);
         out.push('\n');
     }
     out.push_str("  next_action: ");
@@ -685,6 +709,39 @@ mod tests {
             text.contains("  next_action: message or dispatch"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_card_renders_a_captured_reply_as_a_read_pointer() {
+        let mut draft =
+            TriggerDraft::new("m1", "conv:1", "chat:1", "telegram", TriggerKind::Work, 10);
+        draft.human = true;
+        draft.addressed = true;
+        draft.text = Some("what does this button do?".to_string());
+        draft.reply_to = Some("42".to_string());
+        draft.meta = serde_json::json!({
+            "replies": [{
+                "ref": "42",
+                "source": "reply",
+                "actor_name": "Ada",
+                "preview": "the exact message the user quoted"
+            }]
+        });
+        let event = Trigger::new(draft).unwrap();
+
+        let mut reply = ReplyBlock::from_ref(&event.replies()[0]);
+        reply.trigger_id = Some("tr0".to_string());
+        reply.thread_id = Some("th1".to_string());
+        let text = render_event_card_with_replies(&event, &[], &HashMap::new(), &[reply]);
+
+        assert!(text.contains("replies_to: ref=42"), "{text}");
+        assert!(
+            text.contains("preview=\"the exact message the user quoted\""),
+            "{text}"
+        );
+        assert!(text.contains("read=read_resource(message/tr0)"), "{text}");
+        assert!(!text.contains("  reply_to: "), "{text}");
+        assert!(!text.contains("  quote_of: "), "{text}");
     }
 
     #[test]

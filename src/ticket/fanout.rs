@@ -12,6 +12,7 @@
 use anyhow::{Result, bail};
 
 use crate::database::Database;
+use crate::ticket::quote::resolve_reply_blocks;
 use crate::ticket::{TicketInput, TicketService};
 
 /// Why a member subscription did not receive the fanout.
@@ -101,6 +102,12 @@ impl Database {
 
         let subscriptions = self.member_subscriptions_in_scope(thread_id, scope).await?;
         let mut outcome = FanoutOutcome::default();
+        let replies = match self.load_trigger(trigger_id).await? {
+            Some(trigger) => {
+                resolve_reply_blocks(self, &trigger.conversation_id, &trigger.replies()).await?
+            }
+            None => Vec::new(),
+        };
 
         for subscription in subscriptions {
             let ticket_id = subscription.ticket_id.clone();
@@ -160,7 +167,8 @@ impl Database {
                     trigger_id,
                     body,
                     now,
-                )?;
+                )?
+                .with_replies(replies.clone());
                 match self.save_ticket_input(&input).await {
                     Ok(()) => outcome.delivered.push(FanoutDelivery {
                         ticket_id,
@@ -203,7 +211,8 @@ impl Database {
                 fanout_id,
                 body,
                 now,
-            )?;
+            )?
+            .with_replies(replies.clone());
             match self.save_ticket_input(&input).await {
                 Ok(()) => outcome.delivered.push(FanoutDelivery {
                     ticket_id,
