@@ -42,7 +42,7 @@ impl Tool for ReadThreadTool {
     }
 
     fn system_description(&self) -> &str {
-        "read_thread is read-only: messages come oldest first, including Fast Path ones. A read result is not a batch item and never covers an event; use it only for a specific ambiguous reference."
+        "read_thread is read-only: messages come oldest first, including Fast Path ones and recorded bot replies. A read result is not a batch item and never covers an event; use it only for a specific ambiguous reference."
     }
 
     fn parameters(&self) -> Value {

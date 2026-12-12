@@ -186,7 +186,21 @@ impl Database {
                      at                  INTEGER NOT NULL,
                      PRIMARY KEY(conversation_id, external_message_id)
                  );
-                 CREATE INDEX IF NOT EXISTS message_refs_thread ON message_refs(thread_id, at);"
+                 CREATE INDEX IF NOT EXISTS message_refs_thread ON message_refs(thread_id, at);
+
+                 CREATE TABLE IF NOT EXISTS thread_outbound (
+                     id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                     thread_id       TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                     kind            TEXT NOT NULL CHECK(kind IN ('message', 'file')),
+                     text            TEXT NOT NULL,
+                     at              INTEGER NOT NULL,
+                     ref             TEXT
+                 );
+                 CREATE INDEX IF NOT EXISTS thread_outbound_thread_at
+                     ON thread_outbound(thread_id, at);
+                 CREATE UNIQUE INDEX IF NOT EXISTS thread_outbound_ref
+                     ON thread_outbound(conversation_id, ref) WHERE ref IS NOT NULL;"
             )?;
             let has_trigger_id: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('message_refs') WHERE name = 'trigger_id'",
@@ -505,6 +519,42 @@ impl Database {
         let reference = reference.clone();
         self.write(move |conn| save_message_ref_row(conn, &reference))
             .await
+    }
+
+    /// Record an outbound message ref and, when it belongs to a Thread, the
+    /// message itself. Both writes share one transaction: a delivered reply
+    /// must not be visible in `message_refs` while missing from the Thread.
+    pub async fn save_message_ref_and_thread_outbound(
+        &self,
+        reference: &MessageRef,
+        kind: &str,
+        text: &str,
+    ) -> Result<()> {
+        let reference = reference.clone();
+        let kind = kind.to_string();
+        let text = text.to_string();
+        self.write(move |conn| {
+            let tx = conn.transaction()?;
+            save_message_ref_row(&tx, &reference)?;
+            if let Some(thread_id) = reference.thread_id.as_deref() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO thread_outbound
+                         (thread_id, conversation_id, kind, text, at, ref)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        thread_id,
+                        reference.conversation_id,
+                        kind,
+                        text,
+                        reference.at,
+                        reference.external_message_id,
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn lookup_message_ref(

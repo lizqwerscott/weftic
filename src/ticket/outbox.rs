@@ -189,6 +189,13 @@ pub async fn flush(
     Ok(delivered)
 }
 
+fn file_message_text(caption: Option<&str>) -> String {
+    match caption.map(str::trim).filter(|caption| !caption.is_empty()) {
+        Some(caption) => format!("[file] {caption}"),
+        None => "[file]".to_string(),
+    }
+}
+
 async fn attempt(
     database: &Database,
     outbound: &dyn RouterOutbound,
@@ -226,7 +233,16 @@ async fn attempt(
         row.thread_id.as_deref(),
         now,
     )?;
-    database.save_message_ref(&reference).await?;
+    let (kind, text) = match row.kind {
+        DeliveryKind::Text => (
+            "message",
+            row.text.as_deref().unwrap_or_default().to_string(),
+        ),
+        DeliveryKind::File => ("file", file_message_text(row.caption.as_deref())),
+    };
+    database
+        .save_message_ref_and_thread_outbound(&reference, kind, &text)
+        .await?;
     for report_id in &row.report_ids {
         database
             .mark_report_relayed(report_id, &sent.id, now)

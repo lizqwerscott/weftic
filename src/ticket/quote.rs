@@ -119,9 +119,9 @@ impl ReplyBlock {
         self.thread_id = reference.thread_id.clone();
         self.ticket_id = reference.ticket_id.clone();
         self.at = Some(reference.at);
-        if reference.direction == MessageDirection::Outbound {
-            // P0 does not record the bot's own text. The Thread is still a
-            // useful pointer, but the exact quoted message cannot be read.
+        if reference.direction == MessageDirection::Outbound && self.thread_id.is_none() {
+            // The bot's text is recorded in `thread_outbound` when the
+            // message belongs to a Thread; without one there is no pointer.
             self.unavailable_reason
                 .get_or_insert_with(|| "outbound_not_recorded".to_string());
         }
@@ -505,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn an_outbound_reply_marks_the_bot_text_as_missing() {
+    fn an_outbound_reply_with_a_thread_points_at_read_thread() {
         let quote = QuoteRef::from_reference("m1", QuoteSource::Reply);
         let reference = MessageRef::new("c1", "m1", MessageDirection::Outbound, 20)
             .unwrap()
@@ -515,12 +515,19 @@ mod tests {
         let line = render_reply_lines(&[block]).remove(0);
 
         assert!(line.contains("thread=th-1"), "{line}");
+        assert!(line.contains("read=read_thread(th-1)"), "{line}");
+    }
+
+    #[test]
+    fn an_outbound_reply_without_a_thread_is_unavailable() {
+        let quote = QuoteRef::from_reference("m1", QuoteSource::Reply);
+        let reference = MessageRef::new("c1", "m1", MessageDirection::Outbound, 20).unwrap();
+
+        let block = block_for(&quote, Some(&reference));
+        let line = render_reply_lines(&[block]).remove(0);
+
         assert!(
             line.contains("read=unavailable(outbound_not_recorded)"),
-            "{line}"
-        );
-        assert!(
-            !line.contains("unavailable=outbound_not_recorded"),
             "{line}"
         );
     }
