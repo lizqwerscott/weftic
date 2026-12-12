@@ -1,6 +1,8 @@
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
+use crate::ticket::router_history::RouterHistoryPolicy;
+
 /// The Ticket runtime: platform events become Conversations and Triggers, the
 /// Router consumes slow-path batches, and Workers execute Assignments. This is
 /// the only runtime; there is no legacy switch.
@@ -35,6 +37,34 @@ pub struct TicketConfig {
     /// The Ticket runtime's own scheduler.
     #[serde(default)]
     pub cron: TicketCronConfig,
+    /// How the Router projects its own persistent transcript.
+    #[serde(default)]
+    pub router: TicketRouterConfig,
+}
+
+/// The Router's own context window. The transcript is append-only; this only
+/// decides how much of it the next batch sees.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TicketRouterConfig {
+    /// Soft window, in seconds. Whole buckets before this point are dropped.
+    #[serde(default = "default_router_short_ttl_secs")]
+    pub short_ttl_secs: u64,
+    /// Hard token ceiling for the projected history.
+    #[serde(default = "default_router_short_tokens")]
+    pub short_tokens: usize,
+    /// Bucket width, in seconds. Retention moves only at bucket boundaries.
+    #[serde(default = "default_router_short_bucket_secs")]
+    pub short_bucket_secs: u64,
+    /// How many newest turns may be pinned when the short window is empty.
+    #[serde(default = "default_router_pinned_turns")]
+    pub pinned_turns: usize,
+    /// Token ceiling for those pinned turns.
+    #[serde(default = "default_router_pinned_tokens")]
+    pub pinned_tokens: usize,
+    /// Tool results older than this become a one-line stub.
+    #[serde(default = "default_router_tool_result_stub_secs")]
+    pub tool_result_stub_secs: u64,
 }
 
 /// A short window of messages in one conversation/topic. A change of speaker
@@ -190,6 +220,30 @@ fn default_max_concurrent_shells() -> usize {
     2
 }
 
+fn default_router_short_ttl_secs() -> u64 {
+    24 * 60 * 60
+}
+
+fn default_router_short_tokens() -> usize {
+    1_000_000
+}
+
+fn default_router_short_bucket_secs() -> u64 {
+    60 * 60
+}
+
+fn default_router_pinned_turns() -> usize {
+    2
+}
+
+fn default_router_pinned_tokens() -> usize {
+    4_096
+}
+
+fn default_router_tool_result_stub_secs() -> u64 {
+    5 * 60
+}
+
 impl Default for TicketConfig {
     fn default() -> Self {
         Self {
@@ -201,6 +255,20 @@ impl Default for TicketConfig {
             bot_names: Vec::new(),
             burst: TicketBurstConfig::default(),
             cron: TicketCronConfig::default(),
+            router: TicketRouterConfig::default(),
+        }
+    }
+}
+
+impl Default for TicketRouterConfig {
+    fn default() -> Self {
+        Self {
+            short_ttl_secs: default_router_short_ttl_secs(),
+            short_tokens: default_router_short_tokens(),
+            short_bucket_secs: default_router_short_bucket_secs(),
+            pinned_turns: default_router_pinned_turns(),
+            pinned_tokens: default_router_pinned_tokens(),
+            tool_result_stub_secs: default_router_tool_result_stub_secs(),
         }
     }
 }
@@ -261,8 +329,47 @@ impl TicketConfig {
             bail!("ticket.bot_names entries must not be empty");
         }
         self.burst.validate()?;
-        self.cron.validate()
+        self.cron.validate()?;
+        self.router.validate()
     }
+}
+
+impl TicketRouterConfig {
+    pub fn policy(&self) -> RouterHistoryPolicy {
+        RouterHistoryPolicy {
+            ttl_ms: secs_to_ms(self.short_ttl_secs),
+            token_cap: self.short_tokens,
+            bucket_ms: secs_to_ms(self.short_bucket_secs),
+            pinned_turns: self.pinned_turns,
+            pinned_tokens: self.pinned_tokens,
+            tool_result_stub_ms: secs_to_ms(self.tool_result_stub_secs),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.short_ttl_secs == 0 {
+            bail!("ticket.router.short_ttl_secs must be greater than zero");
+        }
+        if self.short_tokens == 0 {
+            bail!("ticket.router.short_tokens must be greater than zero");
+        }
+        if self.short_bucket_secs == 0 {
+            bail!("ticket.router.short_bucket_secs must be greater than zero");
+        }
+        if self.pinned_turns > 0 && self.pinned_tokens == 0 {
+            bail!("ticket.router.pinned_tokens must be greater than zero when pinned_turns is set");
+        }
+        if self.tool_result_stub_secs == 0 {
+            bail!("ticket.router.tool_result_stub_secs must be greater than zero");
+        }
+        Ok(())
+    }
+}
+
+fn secs_to_ms(secs: u64) -> i64 {
+    i64::try_from(secs)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1_000)
 }
 
 impl TicketBurstConfig {
@@ -337,7 +444,7 @@ impl TicketCronConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{TicketBurstConfig, TicketConfig, TicketCronConfig};
+    use super::{TicketBurstConfig, TicketConfig, TicketCronConfig, TicketRouterConfig};
 
     #[test]
     fn ticket_runtime_is_on_without_a_flag() {
@@ -355,7 +462,36 @@ mod tests {
         assert_eq!(config.burst.dm_settle_ms, 6_000);
         assert_eq!(config.burst.batch_limit, 20);
         assert!(config.cron.enabled);
+        assert_eq!(config.router.short_ttl_secs, 86_400);
+        assert_eq!(config.router.short_tokens, 1_000_000);
+        assert_eq!(config.router.short_bucket_secs, 3_600);
+        assert_eq!(config.router.pinned_turns, 2);
+        assert_eq!(config.router.pinned_tokens, 4_096);
+        assert_eq!(config.router.tool_result_stub_secs, 300);
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn router_policy_converts_seconds_to_milliseconds() {
+        let policy = TicketConfig::default().router.policy();
+        assert_eq!(policy.ttl_ms, 86_400_000);
+        assert_eq!(policy.bucket_ms, 3_600_000);
+        assert_eq!(policy.tool_result_stub_ms, 300_000);
+        assert_eq!(policy.token_cap, 1_000_000);
+        assert_eq!(policy.pinned_turns, 2);
+        assert_eq!(policy.pinned_tokens, 4_096);
+    }
+
+    #[test]
+    fn a_zero_router_bucket_is_refused() {
+        let config = TicketRouterConfig {
+            short_bucket_secs: 0,
+            ..TicketRouterConfig::default()
+        };
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "ticket.router.short_bucket_secs must be greater than zero"
+        );
     }
 
     #[test]

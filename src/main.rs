@@ -446,11 +446,14 @@ async fn main() -> Result<()> {
         database.clone(),
         media.clone(),
     ));
-    let maker = Arc::new(weftic::ticket::AgentDecisionMaker::new(
-        engine.clone(),
-        config.workspace.base.clone(),
-        database.clone(),
-    ));
+    let maker = Arc::new(
+        weftic::ticket::AgentDecisionMaker::new(
+            engine.clone(),
+            config.workspace.base.clone(),
+            database.clone(),
+        )
+        .with_router_history(config.ticket.router.policy()),
+    );
     let router = Arc::new(weftic::ticket::TicketRouterService::new(
         database.clone(),
         outbound,

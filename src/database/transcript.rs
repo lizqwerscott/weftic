@@ -19,11 +19,24 @@ use crate::tools::message::MessageTool;
 
 const TRANSCRIPT_SCHEMA_VERSION: i64 = 2;
 
-/// One step read back from the table, before it is deserialized.
-struct StoredStep {
+/// One row read back from the table, before it is deserialized.
+struct TranscriptRow {
     turn_idx: i64,
+    event_at: i64,
     content: String,
     source_event_id: Option<i64>,
+}
+
+/// A turn read back from the table, grouped and still carrying its event time.
+///
+/// `event_at` is the batch's event time, not the append time: retention
+/// projects by when the input arrived, so a delayed Router turn does not look
+/// newer than it is.
+#[derive(Clone)]
+pub struct StoredTurn {
+    pub turn_idx: usize,
+    pub event_at: i64,
+    pub steps: Vec<SessionStep>,
 }
 
 /// A step prepared for insertion.
@@ -47,11 +60,21 @@ impl Database {
                      content          TEXT NOT NULL,
                      source_event_id  INTEGER,
                      sent_message_id  TEXT,
+                     event_at         INTEGER,
                      created_at       INTEGER NOT NULL
                  );
                  CREATE INDEX IF NOT EXISTS messages_session
                      ON messages(session_key, turn_idx, step_idx);",
             )?;
+
+            let has_event_at: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'event_at'",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_event_at == 0 {
+                conn.execute("ALTER TABLE messages ADD COLUMN event_at INTEGER", [])?;
+            }
 
             let existing: Option<String> = conn
                 .query_row(
@@ -114,9 +137,25 @@ impl Database {
     /// turn and interleave its steps. Returns the index the turn was stored
     /// under.
     pub async fn append_turn(&self, session_key: &SessionKey, turn: &SessionTurn) -> Result<usize> {
+        self.append_turn_at(session_key, turn, Timestamp::now().as_millis())
+            .await
+    }
+
+    /// Persist a turn with the event time that caused it.
+    ///
+    /// The Router passes its batch time; chat and Workers use `append_turn`,
+    /// which stamps the append time. The two stay separate: `created_at` is
+    /// still the write time (useful for repairs), while `event_at` is what
+    /// retention projects.
+    pub async fn append_turn_at(
+        &self,
+        session_key: &SessionKey,
+        turn: &SessionTurn,
+        event_at: i64,
+    ) -> Result<usize> {
         let key = session_key.as_str().to_string();
         let steps = serialize_steps(turn)?;
-        let now = Timestamp::now().as_millis();
+        let created_at = Timestamp::now().as_millis();
 
         self.write(move |conn| {
             let tx = conn.transaction()?;
@@ -129,8 +168,8 @@ impl Database {
                 tx.execute(
                     "INSERT INTO messages
                          (session_key, turn_idx, step_idx, role, content,
-                          source_event_id, sent_message_id, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                          source_event_id, sent_message_id, event_at, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     params![
                         key,
                         turn_idx,
@@ -139,7 +178,8 @@ impl Database {
                         step.content,
                         step.source_event_id,
                         step.sent_message_id,
-                        now,
+                        event_at,
+                        created_at,
                     ],
                 )?;
             }
@@ -174,20 +214,62 @@ impl Database {
     /// would be worse than starting fresh.
     pub async fn load_history(&self, session_key: &SessionKey) -> Result<SessionHistory> {
         let key = session_key.as_str().to_string();
+        let turns = match self.load_transcript_turns(session_key).await {
+            Ok(turns) => turns,
+            Err(error) => {
+                tracing::warn!(
+                    target: "transcript",
+                    "dropping history for '{0}': a step no longer deserializes ({error:#})",
+                    key
+                );
+                return Ok(SessionHistory::default());
+            }
+        };
+
+        // Replay only turns that end on a finished assistant message. A turn
+        // left mid-tool-loop (a crash, or the old double-append corruption)
+        // would be sent back as an assistant tool call without its result,
+        // which providers reject with "No tool output found for tool call".
+        let loaded = turns.len();
+        let mut turns: Vec<SessionTurn> = turns
+            .into_iter()
+            .map(|turn| SessionTurn::from_steps(turn.steps))
+            .collect();
+        turns.retain(turn_is_complete);
+        if turns.len() != loaded {
+            tracing::warn!(
+                target: "transcript",
+                "skipping {} incomplete turn(s) while loading '{key}'",
+                loaded - turns.len()
+            );
+        }
+
+        Ok(SessionHistory { turns })
+    }
+
+    /// Read the transcript grouped into turns with their event time.
+    ///
+    /// Unlike [Self::load_history], this keeps incomplete turns: the Router
+    /// projector decides what is replayable after applying its time window.
+    pub async fn load_transcript_turns(&self, session_key: &SessionKey) -> Result<Vec<StoredTurn>> {
+        let key = session_key.as_str().to_string();
         let query_key = key.clone();
         let rows = self
             .read(move |conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT turn_idx, content, source_event_id
+                    "SELECT turn_idx, event_at, created_at, content, source_event_id
                      FROM messages
                      WHERE session_key = ?1
                      ORDER BY turn_idx, step_idx, id",
                 )?;
                 let rows = stmt.query_map(params![query_key], |row| {
-                    Ok(StoredStep {
+                    let event_at: Option<i64> = row.get(1)?;
+                    let created_at: i64 = row.get(2)?;
+                    Ok(TranscriptRow {
                         turn_idx: row.get(0)?,
-                        content: row.get(1)?,
-                        source_event_id: row.get(2)?,
+                        event_at: event_at.unwrap_or(created_at),
+                        content: row.get(3)?,
+                        source_event_id: row.get(4)?,
                     })
                 })?;
 
@@ -196,20 +278,12 @@ impl Database {
             })
             .await?;
 
-        let mut turns: Vec<SessionTurn> = Vec::new();
-        let mut current: Option<(i64, Vec<SessionStep>)> = None;
+        let mut turns: Vec<StoredTurn> = Vec::new();
+        let mut current: Option<StoredTurn> = None;
 
         for row in rows {
-            let message: ChatMessage = match serde_json::from_str(&row.content) {
-                Ok(message) => message,
-                Err(error) => {
-                    tracing::warn!(
-                        target: "transcript",
-                        "dropping history for `{key}`: a step no longer deserializes ({error:#})"
-                    );
-                    return Ok(SessionHistory::default());
-                }
-            };
+            let message: ChatMessage = serde_json::from_str(&row.content)
+                .with_context(|| format!("deserializing a transcript step for '{key}'"))?;
 
             let source_event_id = row
                 .source_event_id
@@ -218,41 +292,31 @@ impl Database {
             let step = SessionStep::new(message, source_event_id);
 
             match &mut current {
-                Some((turn_idx, steps)) if *turn_idx == row.turn_idx => steps.push(step),
+                Some(turn) if turn.turn_idx == row.turn_idx as usize => turn.steps.push(step),
                 _ => {
-                    if let Some((_, steps)) = current.take() {
-                        turns.push(SessionTurn::from_steps(steps));
+                    if let Some(turn) = current.take() {
+                        turns.push(turn);
                     }
-                    current = Some((row.turn_idx, vec![step]));
+                    current = Some(StoredTurn {
+                        turn_idx: row.turn_idx as usize,
+                        event_at: row.event_at,
+                        steps: vec![step],
+                    });
                 }
             }
         }
 
-        if let Some((_, steps)) = current.take() {
-            turns.push(SessionTurn::from_steps(steps));
+        if let Some(turn) = current.take() {
+            turns.push(turn);
         }
 
-        // Replay only turns that end on a finished assistant message. A turn
-        // left mid-tool-loop (a crash, or the old double-append corruption)
-        // would be sent back as an assistant tool call without its result,
-        // which providers reject with `No tool output found for tool call`.
-        let loaded = turns.len();
-        turns.retain(turn_is_complete);
-        if turns.len() != loaded {
-            tracing::warn!(
-                target: "transcript",
-                "skipping {} incomplete turn(s) while loading `{key}`",
-                loaded - turns.len()
-            );
-        }
-
-        Ok(SessionHistory { turns })
+        Ok(turns)
     }
 }
 
 /// A stored turn is replayable only when it ends on an assistant message with
 /// no pending tool call: that is where a completed turn always stops.
-fn turn_is_complete(turn: &SessionTurn) -> bool {
+pub(crate) fn turn_is_complete(turn: &SessionTurn) -> bool {
     turn.steps().last().is_some_and(|step| {
         step.data().role == ChatRole::Assistant && step.data().content.tool_calls().is_empty()
     })
@@ -419,6 +483,21 @@ mod tests {
         assert_eq!(loaded.steps()[1].data().role.to_string(), "Assistant");
         assert_eq!(loaded.steps()[2].data().role.to_string(), "Tool");
         assert_eq!(loaded.steps()[3].data().role.to_string(), "Assistant");
+    }
+
+    #[tokio::test]
+    async fn append_turn_at_keeps_the_event_time_separate_from_created_at() {
+        let db = database().await;
+        let k = key("event-at");
+
+        db.append_turn_at(&k, &turn_with_steps(None), 1_234)
+            .await
+            .unwrap();
+
+        let turns = db.load_transcript_turns(&k).await.unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].event_at, 1_234);
+        assert_eq!(turns[0].steps.len(), 4);
     }
 
     #[tokio::test]

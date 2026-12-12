@@ -40,6 +40,7 @@ pub mod report;
 pub mod report_runtime;
 pub mod resolve;
 pub mod router;
+pub mod router_history;
 pub mod router_service;
 pub mod subscription;
 pub mod thread;
@@ -73,6 +74,7 @@ pub use relay::RelayBatch;
 pub use report::{Report, ReportState};
 pub use resolve::{ThreadResolution, UnresolvedReason};
 pub use router::{RouteOutcome, RoutePath, SlowPathReason};
+pub use router_history::{ProjectedRouterHistory, RouterHistoryPolicy, project_router_history};
 pub use router_service::{
     AgentDecisionMaker, DecisionFuture, DecisionMaker, DecisionResult, TicketRouterService,
     clean_decision_json, ticket_router_scope, ticket_router_session_key,

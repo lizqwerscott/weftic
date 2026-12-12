@@ -29,6 +29,7 @@ use crate::permissions::{Mode, Role, ToolGroup};
 use crate::session::history::{SessionStep, SessionTurn, TurnStatus};
 use crate::session::inbox::SharedInbox;
 use crate::session::{ChannelBinding, Session, SessionSpec};
+use crate::ticket::router_history::{RouterHistoryPolicy, project_router_history};
 use crate::ticket::{
     AppliedBatch, Assembler, DecisionSet, RouterBatch, RouterOutbound, RouterTurn, action_tools,
     apply_decisions, flush_pending_acks,
@@ -76,9 +77,10 @@ pub trait DecisionMaker: Send + Sync {
     ) -> DecisionFuture<'a>;
 }
 
-/// The persistent Router session for one scope. Every batch loads this key's
-/// transcript, so the Router keeps one history per scope as the design
-/// requires; traces remain the per-batch audit of how a prompt was assembled.
+/// The persistent Router session for one scope. Every batch loads a bounded,
+/// time-bucketed projection of this key's transcript, so the Router keeps one
+/// history per scope without replaying all of it; traces remain the per-batch
+/// audit of how a prompt was assembled.
 pub fn ticket_router_session_key(scope: &str) -> SessionKey {
     SessionKey::from(format!("agent:main:ticket_router:{scope}"))
 }
@@ -96,6 +98,7 @@ pub struct AgentDecisionMaker {
     workspaces: WorkspaceResolver,
     database: Arc<Database>,
     template: String,
+    history_policy: RouterHistoryPolicy,
 }
 
 impl AgentDecisionMaker {
@@ -109,11 +112,17 @@ impl AgentDecisionMaker {
             workspaces: WorkspaceResolver::new(base, database.clone()),
             database,
             template: "ticket_router".to_string(),
+            history_policy: RouterHistoryPolicy::default(),
         }
     }
 
     pub fn with_template(mut self, template: impl Into<String>) -> Self {
         self.template = template.into();
+        self
+    }
+
+    pub fn with_router_history(mut self, policy: RouterHistoryPolicy) -> Self {
+        self.history_policy = policy;
         self
     }
 }
@@ -171,8 +180,8 @@ impl DecisionMaker for AgentDecisionMaker {
                 outbound: None,
                 extra_tools,
             };
-            let history = match self.database.load_history(&key).await {
-                Ok(history) => history,
+            let history = match self.database.load_transcript_turns(&key).await {
+                Ok(turns) => project_router_history(&turns, now, self.history_policy).history,
                 Err(error) => {
                     warn!(target: "ticket_router", "loading router history for scope {scope} failed: {error:#}");
                     Default::default()
@@ -190,7 +199,7 @@ impl DecisionMaker for AgentDecisionMaker {
                     None,
                     None,
                     &sink,
-                    Timestamp::now(),
+                    Timestamp::from_millis(now),
                     Some(inbox.as_ref()),
                 )
                 .await
@@ -225,7 +234,7 @@ impl DecisionMaker for AgentDecisionMaker {
                 // batch stays queued and is retried.
                 self.database.next_turn_idx(&key).await.unwrap_or(0)
             } else {
-                match self.database.append_turn(&key, &stored).await {
+                match self.database.append_turn_at(&key, &stored, now).await {
                     Ok(turn_idx) => turn_idx,
                     Err(error) => {
                         warn!(target: "ticket_router", "persisting router turn for scope {scope} failed: {error:#}");
@@ -984,6 +993,77 @@ mod tests {
             2,
             "both turns must be persisted"
         );
+    }
+
+    #[tokio::test]
+    async fn turns_older_than_the_window_are_not_replayed() {
+        let model = ScriptedModel::new(vec![
+            text_events("one"),
+            text_events("two"),
+            text_events("three"),
+        ]);
+        let database = Arc::new(Database::in_memory().await.unwrap());
+        let media =
+            Arc::new(MediaStore::new(crate::workspace::temp_base("router-window")).unwrap());
+        let prompts = SystemPromptManager::new(
+            &SystemPromptConfig {
+                character_path: PathBuf::from("./characters/default.md"),
+            },
+            ["ticket_router".to_string()],
+        )
+        .unwrap();
+        let mut tools = ToolRouter::new();
+        tools.register_builtin_tools().unwrap();
+        let engine = Arc::new(AgentEngine::new(
+            model.clone(),
+            media,
+            tools,
+            prompts,
+            10,
+            BudgetConfig::default(),
+        ));
+        let maker = AgentDecisionMaker::new(
+            engine,
+            crate::workspace::temp_base("router-window-workspace"),
+            database.clone(),
+        )
+        .with_router_history(RouterHistoryPolicy {
+            pinned_turns: 0,
+            ..RouterHistoryPolicy::default()
+        });
+        let batch = RouterBatch {
+            scope: "owner".to_string(),
+            events: Vec::new(),
+            reports: Vec::new(),
+        };
+
+        maker
+            .decide(&batch, "first prompt", Arc::new(FakeOutbound), 0)
+            .await
+            .unwrap();
+        maker
+            .decide(&batch, "second prompt", Arc::new(FakeOutbound), 0)
+            .await
+            .unwrap();
+        maker
+            .decide(
+                &batch,
+                "third prompt",
+                Arc::new(FakeOutbound),
+                48 * 60 * 60 * 1_000,
+            )
+            .await
+            .unwrap();
+
+        let third = model.requests().last().expect("third request").clone();
+        let carried: Vec<String> = third
+            .messages
+            .iter()
+            .map(|message| message.content.texts().join(""))
+            .collect();
+        assert!(!carried.iter().any(|text| text.contains("first prompt")));
+        assert!(!carried.iter().any(|text| text.contains("second prompt")));
+        assert!(carried.iter().any(|text| text.contains("third prompt")));
     }
 
     #[tokio::test]
