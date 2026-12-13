@@ -235,8 +235,14 @@ fn quoted_snippet(data: &Value, quote_ref: Option<&str>) -> Option<String> {
     let content = element
         .get("content")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim();
+        .unwrap_or_default();
+    // The quoted body arrives in the same wire form as a body, so it gets the
+    // same two rewrites: a 表情 panel sticker carries only its
+    // `<faceType=6,...>` token in `content`, and verbatim that token is base64
+    // noise that reads like an empty message; a mention stays a raw openid
+    // placeholder unless it is turned back into text.
+    let content = clean_group_content(&render_faces(content, false), data);
+    let content = content.trim();
     if !content.is_empty() {
         return Some(truncate_chars(content, QUOTE_SNIPPET_MAX_CHARS));
     }
@@ -1287,6 +1293,51 @@ mod tests {
     }
 
     #[test]
+    fn a_quoted_panel_sticker_becomes_a_face_marker() {
+        let mut payload = quote_payload();
+        payload["message_type"] = json!(103);
+        payload["msg_elements"] = json!([{
+            "msg_idx": "REFIDX_quoted==",
+            "message_type": 103,
+            "content": "<faceType=6,faceId=\"0\",ext=\"eyJ0ZXh0IjoiIn0=\">"
+        }]);
+
+        let events = adapter()
+            .normalize(&raw(C2C_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        // Left verbatim the token reads as base64 noise, and the model takes
+        // the quote for an empty message.
+        assert_eq!(quoted(platform).snippet.as_deref(), Some("[表情]"));
+    }
+
+    #[test]
+    fn a_quoted_face_stays_named_next_to_its_text() {
+        let mut payload = quote_payload();
+        payload["message_type"] = json!(103);
+        payload["msg_elements"] = json!([{
+            "msg_idx": "REFIDX_quoted==",
+            "message_type": 0,
+            "content": "<faceType=1,faceId=\"174\",ext=\"eyJ0ZXh0Ijoi5peg55WPIn0=\">看这个"
+        }]);
+
+        let events = adapter()
+            .normalize(&raw(C2C_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        assert_eq!(
+            quoted(platform).snippet.as_deref(),
+            Some("[表情:无畏]看这个")
+        );
+    }
+
+    #[test]
     fn a_quote_snippet_is_bounded_by_character_count() {
         let mut payload = quote_payload();
         payload["message_type"] = json!(103);
@@ -1306,6 +1357,35 @@ mod tests {
         assert_eq!(
             quoted(platform).snippet.as_deref(),
             Some(format!("{}…", "a".repeat(QUOTE_SNIPPET_MAX_CHARS)).as_str())
+        );
+    }
+
+    #[test]
+    fn a_quoted_mention_never_leaks_an_openid() {
+        let mut payload = full_group_payload("<@member-2> 你好");
+        payload["message_type"] = json!(103);
+        payload["message_scene"] = json!({
+            "source": "chat",
+            "ext": ["msg_idx=REFIDX_self==", "ref_msg_idx=REFIDX_quoted=="]
+        });
+        payload["msg_elements"] = json!([{
+            "msg_idx": "REFIDX_quoted==",
+            "message_type": 0,
+            "content": "<@member-2> 你好 <@ghost> 在吗"
+        }]);
+
+        let events = adapter()
+            .normalize(&raw(GROUP_MESSAGE_CREATE, payload))
+            .unwrap();
+        let EventOrigin::Platform(platform) = &events[0].origin else {
+            panic!("expected a platform event");
+        };
+
+        // The named mention is readable; the one without an entry is dropped
+        // rather than shown as an openid.
+        assert_eq!(
+            quoted(platform).snippet.as_deref(),
+            Some("@小红 你好  在吗")
         );
     }
 
