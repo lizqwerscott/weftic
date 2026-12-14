@@ -11,9 +11,10 @@ use serde_json::Value;
 use crate::database::Database;
 use crate::database::memory::{fts_query, spaced};
 use crate::ticket::{
-    ContextRole, Conversation, ConversationKind, HotThread, MessageDirection, MessageRef, Thread,
-    ThreadKind, ThreadMemory, ThreadMemoryStatus, ThreadMessage, ThreadSearchHit, Trigger,
-    TriggerKind,
+    ContextRole, Conversation, ConversationKind, HotThread, LedgerHuman, LedgerOutbound,
+    MessageDirection, MessageRef, PARTICIPATION_WINDOW_MS, Thread, ThreadKind, ThreadMemory,
+    ThreadMemoryStatus, ThreadMessage, ThreadParticipation, ThreadSearchHit, Trigger, TriggerKind,
+    thread_participation,
 };
 
 pub(crate) fn load_conversation(
@@ -993,91 +994,133 @@ fn parse_meta(kind: &str, raw: &str) -> Result<Value> {
 impl Database {
     /// Recently active Threads in one scope, with their stored mid-term memory.
     /// Activity and message counts come from the message stream, not from
-    /// threads.last_at, which only moves when a Thread is touched.
-    pub async fn hot_threads(&self, scope: &str, limit: usize) -> Result<Vec<HotThread>> {
+    /// threads.last_at, which only moves when a Thread is touched. Each row also
+    /// carries its [ThreadParticipation]: how many messages the bot sent into it
+    /// over the last day, how many of those a human explicitly answered, and how
+    /// long its current unanswered streak is. Counted from `message_refs`
+    /// (outbound) and `triggers` (human), so the ledger follows every send the
+    /// outbox records rather than a separate counter.
+    pub async fn hot_threads(&self, scope: &str, limit: usize, now: i64) -> Result<Vec<HotThread>> {
         let scope = scope.to_string();
+        let since = now - PARTICIPATION_WINDOW_MS;
         self.read(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT t.id, t.conversation_id, t.title,
-                        COALESCE(
-                            (SELECT MAX(at) FROM (
+            let mut hot: Vec<HotThread> = {
+                let mut stmt = conn.prepare(
+                    "SELECT t.id, t.conversation_id, t.title,
+                            COALESCE(
+                                (SELECT MAX(at) FROM (
+                                    SELECT at FROM triggers WHERE thread_id = t.id
+                                    UNION ALL
+                                    SELECT at FROM thread_outbound WHERE thread_id = t.id
+                                )),
+                                t.last_at
+                            ) AS last_at,
+                            (SELECT COUNT(*) FROM (
+                                SELECT 1 FROM triggers WHERE thread_id = t.id
+                                UNION ALL
+                                SELECT 1 FROM thread_outbound WHERE thread_id = t.id
+                            )),
+                            (SELECT COUNT(*) FROM (
                                 SELECT at FROM triggers WHERE thread_id = t.id
                                 UNION ALL
                                 SELECT at FROM thread_outbound WHERE thread_id = t.id
-                            )),
-                            t.last_at
-                        ) AS last_at,
-                        (SELECT COUNT(*) FROM (
-                            SELECT 1 FROM triggers WHERE thread_id = t.id
-                            UNION ALL
-                            SELECT 1 FROM thread_outbound WHERE thread_id = t.id
-                        )),
-                        (SELECT COUNT(*) FROM (
-                            SELECT at FROM triggers WHERE thread_id = t.id
-                            UNION ALL
-                            SELECT at FROM thread_outbound WHERE thread_id = t.id
-                        ) WHERE at > COALESCE(m.source_at, 0)),
-                        (SELECT text FROM (
-                            SELECT text, at FROM triggers
-                             WHERE thread_id = t.id AND text IS NOT NULL
-                               AND trim(text) <> ''
-                               AND ltrim(text, char(10) || char(13) || char(9) || ' ')
-                                   NOT LIKE '[media:%'
-                            UNION ALL
-                            SELECT text, at FROM thread_outbound
-                             WHERE thread_id = t.id AND trim(text) <> ''
-                        ) ORDER BY at DESC LIMIT 1),
-                        (SELECT s.ticket_id FROM subscriptions s
-                          WHERE s.thread_id = t.id AND s.mode = 'member'
-                          ORDER BY s.ticket_id LIMIT 1),
-                        (SELECT CASE WHEN tk.ended_at IS NULL THEN 'open' ELSE 'ended' END
-                           FROM tickets tk
-                          WHERE tk.id = (SELECT s.ticket_id FROM subscriptions s
-                                          WHERE s.thread_id = t.id AND s.mode = 'member'
-                                          ORDER BY s.ticket_id LIMIT 1)),
-                        m.summary, m.open_loops, m.keywords, m.source_at, m.source_ref,
-                        m.summary_at, m.status, m.dirty
-                   FROM threads t
-                   JOIN conversations c ON c.id = t.conversation_id
-                   LEFT JOIN thread_memory m ON m.thread_id = t.id
-                  WHERE c.scope = ?1
-                    AND (EXISTS (SELECT 1 FROM triggers tr WHERE tr.thread_id = t.id)
-                         OR EXISTS (SELECT 1 FROM thread_outbound o WHERE o.thread_id = t.id))
-                  ORDER BY last_at DESC
-                  LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![scope, limit as i64], |row| {
-                let memory = match row.get::<_, Option<String>>(9)? {
-                    Some(summary) => Some(ThreadMemory {
-                        thread_id: row.get(0)?,
-                        summary,
-                        open_loops: json_strings(row.get(10)?),
-                        keywords: json_strings(row.get(11)?),
-                        source_at: row.get(12)?,
-                        source_ref: row.get(13)?,
-                        summary_at: row.get(14)?,
-                        status: match row.get::<_, Option<String>>(15)?.as_deref() {
-                            Some("ok") => ThreadMemoryStatus::Ok,
-                            _ => ThreadMemoryStatus::Failed,
-                        },
-                        dirty: row.get::<_, Option<i64>>(16)?.unwrap_or(0) != 0,
-                    }),
-                    None => None,
-                };
-                Ok(HotThread {
-                    id: row.get(0)?,
-                    conversation_id: row.get(1)?,
-                    title: row.get(2)?,
-                    last_at: row.get(3)?,
-                    messages: row.get(4)?,
-                    new_messages: row.get(5)?,
-                    last_text: row.get(6)?,
-                    ticket_id: row.get(7)?,
-                    ticket_state: row.get(8)?,
-                    memory,
-                })
-            })?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                            ) WHERE at > COALESCE(m.source_at, 0)),
+                            (SELECT text FROM (
+                                SELECT text, at FROM triggers
+                                 WHERE thread_id = t.id AND text IS NOT NULL
+                                   AND trim(text) <> ''
+                                   AND ltrim(text, char(10) || char(13) || char(9) || ' ')
+                                       NOT LIKE '[media:%'
+                                UNION ALL
+                                SELECT text, at FROM thread_outbound
+                                 WHERE thread_id = t.id AND trim(text) <> ''
+                            ) ORDER BY at DESC LIMIT 1),
+                            (SELECT s.ticket_id FROM subscriptions s
+                              WHERE s.thread_id = t.id AND s.mode = 'member'
+                              ORDER BY s.ticket_id LIMIT 1),
+                            (SELECT CASE WHEN tk.ended_at IS NULL THEN 'open' ELSE 'ended' END
+                               FROM tickets tk
+                              WHERE tk.id = (SELECT s.ticket_id FROM subscriptions s
+                                              WHERE s.thread_id = t.id AND s.mode = 'member'
+                                              ORDER BY s.ticket_id LIMIT 1)),
+                            m.summary, m.open_loops, m.keywords, m.source_at, m.source_ref,
+                            m.summary_at, m.status, m.dirty
+                       FROM threads t
+                       JOIN conversations c ON c.id = t.conversation_id
+                       LEFT JOIN thread_memory m ON m.thread_id = t.id
+                      WHERE c.scope = ?1
+                        AND (EXISTS (SELECT 1 FROM triggers tr WHERE tr.thread_id = t.id)
+                             OR EXISTS (SELECT 1 FROM thread_outbound o WHERE o.thread_id = t.id))
+                      ORDER BY last_at DESC
+                      LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![scope, limit as i64], |row| {
+                    let memory = match row.get::<_, Option<String>>(9)? {
+                        Some(summary) => Some(ThreadMemory {
+                            thread_id: row.get(0)?,
+                            summary,
+                            open_loops: json_strings(row.get(10)?),
+                            keywords: json_strings(row.get(11)?),
+                            source_at: row.get(12)?,
+                            source_ref: row.get(13)?,
+                            summary_at: row.get(14)?,
+                            status: match row.get::<_, Option<String>>(15)?.as_deref() {
+                                Some("ok") => ThreadMemoryStatus::Ok,
+                                _ => ThreadMemoryStatus::Failed,
+                            },
+                            dirty: row.get::<_, Option<i64>>(16)?.unwrap_or(0) != 0,
+                        }),
+                        None => None,
+                    };
+                    Ok(HotThread {
+                        id: row.get(0)?,
+                        conversation_id: row.get(1)?,
+                        title: row.get(2)?,
+                        last_at: row.get(3)?,
+                        messages: row.get(4)?,
+                        new_messages: row.get(5)?,
+                        last_text: row.get(6)?,
+                        ticket_id: row.get(7)?,
+                        ticket_state: row.get(8)?,
+                        memory,
+                        participation: ThreadParticipation::default(),
+                    })
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for thread in &mut hot {
+                let thread_id = thread.id.clone();
+                let mut outbound_stmt = conn.prepare(
+                    "SELECT external_message_id, at FROM message_refs
+                      WHERE thread_id = ?1 AND direction = 'outbound' AND at >= ?2
+                      ORDER BY at, external_message_id",
+                )?;
+                let outbounds = outbound_stmt
+                    .query_map(params![&thread_id, since], |row| {
+                        Ok(LedgerOutbound {
+                            external_id: row.get(0)?,
+                            at: row.get(1)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut human_stmt = conn.prepare(
+                    "SELECT at, addressed, reply_to, quote_of FROM triggers
+                      WHERE thread_id = ?1 AND human = 1 AND at >= ?2
+                      ORDER BY at",
+                )?;
+                let humans = human_stmt
+                    .query_map(params![&thread_id, since], |row| {
+                        Ok(LedgerHuman {
+                            at: row.get(0)?,
+                            addressed: row.get::<_, i64>(1)? != 0,
+                            reply_to: row.get(2)?,
+                            quote_of: row.get(3)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                thread.participation = thread_participation(&outbounds, &humans);
+            }
+            Ok(hot)
         })
         .await
     }
@@ -1750,9 +1793,11 @@ mod tests {
             .await
             .unwrap();
 
-        let hot = db.hot_threads("chat:-100", 8).await.unwrap();
+        let hot = db.hot_threads("chat:-100", 8, 30).await.unwrap();
         assert_eq!(hot.len(), 1);
         assert_eq!(hot[0].messages, 5);
+        assert_eq!(hot[0].participation.talked, 1);
+        assert_eq!(hot[0].participation.last_out_at, Some(25));
         assert_eq!(hot[0].new_messages, 5);
         assert_eq!(hot[0].last_at, 30);
         assert_eq!(hot[0].last_text.as_deref(), Some("可以了"));
@@ -1762,7 +1807,7 @@ mod tests {
         memory.open_loops = vec!["等验证".to_string()];
         db.save_thread_memory(&memory).await.unwrap();
 
-        let hot = db.hot_threads("chat:-100", 8).await.unwrap();
+        let hot = db.hot_threads("chat:-100", 8, 30).await.unwrap();
         assert_eq!(hot[0].new_messages, 2);
         assert_eq!(
             hot[0].memory.as_ref().map(|memory| memory.summary.as_str()),
@@ -1792,6 +1837,61 @@ mod tests {
             vec!["tr-2b", "out:1", "tr-3"]
         );
         assert_eq!(db.thread_scopes().await.unwrap(), vec!["chat:-100"]);
+    }
+
+    #[tokio::test]
+    async fn hot_threads_say_how_much_the_bot_said_and_how_much_came_back() {
+        let db = Database::in_memory().await.unwrap();
+        let conversation = conversation();
+        db.save_conversation(&conversation).await.unwrap();
+        let thread = Thread::reply_chain("t1", &conversation, "telegram", "tr-1", 10).unwrap();
+        db.save_thread(&thread).await.unwrap();
+
+        for (index, (text, at)) in [("先这样", 100), ("再看看", 400)].into_iter().enumerate()
+        {
+            let reference = MessageRef::new(
+                "c1",
+                format!("out-{}", index + 1),
+                MessageDirection::Outbound,
+                at,
+            )
+            .unwrap()
+            .in_thread("t1");
+            db.save_message_ref_and_thread_outbound(&reference, "message", text)
+                .await
+                .unwrap();
+        }
+
+        for (id, text, at, addressed, reply_to) in [
+            ("tr-1", "好", 200, false, Some("out-1")),
+            ("tr-2", "接着聊别的", 300, false, None),
+            ("tr-3", "嗯", 500, false, None),
+            ("tr-4", "@bot 你说呢", 600, true, None),
+        ] {
+            let mut draft = crate::ticket::TriggerDraft::new(
+                id,
+                "c1",
+                "chat:-100",
+                "telegram",
+                TriggerKind::Work,
+                at,
+            );
+            draft.human = true;
+            draft.addressed = addressed;
+            draft.reply_to = reply_to.map(str::to_string);
+            draft.text = Some(text.to_string());
+            let mut trigger = crate::ticket::Trigger::new(draft).unwrap();
+            trigger.thread_id = Some("t1".to_string());
+            db.save_trigger(&trigger).await.unwrap();
+        }
+
+        let hot = db.hot_threads("chat:-100", 8, 700).await.unwrap();
+        assert_eq!(hot.len(), 1);
+        let participation = hot[0].participation;
+        assert_eq!(participation.talked, 2);
+        assert_eq!(participation.answered, 2);
+        assert_eq!(participation.streak, 0);
+        assert_eq!(participation.last_out_at, Some(400));
     }
 
     #[tokio::test]

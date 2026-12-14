@@ -6,9 +6,11 @@
 //! host: a gateway may run anywhere, and a stable zone is what §11.2 asks for —
 //! DST transitions inside one conversation are more confusing than useful.
 
+use std::sync::OnceLock;
+
 use anyhow::{Result, anyhow};
 use time::macros::format_description;
-use time::{OffsetDateTime, UtcOffset};
+use time::{OffsetDateTime, UtcOffset, Weekday};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Clock {
@@ -19,6 +21,24 @@ impl Default for Clock {
     fn default() -> Self {
         Self::utc()
     }
+}
+
+/// The process-wide clock, installed once at startup from `[clock]`.
+///
+/// Renderers that carry no service of their own (batch cards, worker input
+/// headers) read it from here, so every model-facing timestamp agrees on one
+/// zone. Unset means UTC, which is what tests get.
+static PROCESS_CLOCK: OnceLock<Clock> = OnceLock::new();
+
+/// Install the configured clock. A later call is ignored: one process renders
+/// in one zone.
+pub fn install(clock: Clock) {
+    let _ = PROCESS_CLOCK.set(clock);
+}
+
+/// The installed clock, or UTC when startup installed none.
+pub fn process() -> Clock {
+    PROCESS_CLOCK.get().copied().unwrap_or_else(Clock::utc)
 }
 
 impl Clock {
@@ -107,32 +127,97 @@ impl Clock {
 
     /// A block header's short stamp, in this clock's zone.
     pub fn format_time(&self, millis: i64) -> String {
-        let Ok(datetime) =
-            OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
-        else {
+        let Some(datetime) = self.datetime(millis) else {
             return "--:--:--".to_string();
         };
 
         datetime
-            .to_offset(self.offset)
             .format(format_description!("[hour]:[minute]:[second]"))
             .unwrap_or_else(|_| "--:--:--".to_string())
     }
 
     /// A worker-facing stamp: date and time in this clock's zone.
     pub fn format_stamp(&self, millis: i64) -> String {
-        let Ok(datetime) =
-            OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
-        else {
+        self.day_line(millis)
+    }
+
+    /// `14:08` — a batch card's same-day stamp.
+    pub fn format_hm(&self, millis: i64) -> String {
+        let Some(datetime) = self.datetime(millis) else {
+            return "--:--".to_string();
+        };
+
+        datetime
+            .format(format_description!("[hour]:[minute]"))
+            .unwrap_or_else(|_| "--:--".to_string())
+    }
+
+    /// `12-13 21:04` — a card stamp from another day, without the year.
+    pub fn format_day_hm(&self, millis: i64) -> String {
+        let Some(datetime) = self.datetime(millis) else {
+            return "--:--".to_string();
+        };
+
+        datetime
+            .format(format_description!("[month]-[day] [hour]:[minute]"))
+            .unwrap_or_else(|_| "--:--".to_string())
+    }
+
+    /// Whether two instants fall on the same calendar day in this zone.
+    pub fn same_day(&self, left: i64, right: i64) -> bool {
+        match (self.datetime(left), self.datetime(right)) {
+            (Some(left), Some(right)) => left.date() == right.date(),
+            _ => false,
+        }
+    }
+
+    /// One instant, as every model-facing surface prints it: `14:07 (49s ago)`
+    /// on the same day, `12-13 21:04 (17h ago)` across days, and the wall clock
+    /// alone when the gap is under a second or the instant is still ahead.
+    pub fn at_stamp(&self, at: i64, now: i64) -> String {
+        let absolute = if self.same_day(at, now) {
+            self.format_hm(at)
+        } else {
+            self.format_day_hm(at)
+        };
+        let ago = now.saturating_sub(at);
+        if ago < 1_000 {
+            absolute
+        } else {
+            format!("{absolute} ({})", ago_label(ago))
+        }
+    }
+
+    /// The batch header's `now:` line: `2026-12-14 14:08:02 (周日, UTC+08:00)`.
+    pub fn stamp_line(&self, millis: i64) -> String {
+        let Some(datetime) = self.datetime(millis) else {
+            return "unknown time".to_string();
+        };
+
+        format!(
+            "{} ({}, {})",
+            self.day_line(millis),
+            weekday_label(datetime.weekday()),
+            self.label()
+        )
+    }
+
+    fn day_line(&self, millis: i64) -> String {
+        let Some(datetime) = self.datetime(millis) else {
             return "unknown time".to_string();
         };
 
         datetime
-            .to_offset(self.offset)
             .format(format_description!(
                 "[year]-[month]-[day] [hour]:[minute]:[second]"
             ))
             .unwrap_or_else(|_| "unknown time".to_string())
+    }
+
+    fn datetime(&self, millis: i64) -> Option<OffsetDateTime> {
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
+            .ok()
+            .map(|datetime| datetime.to_offset(self.offset))
     }
 
     /// `UTC`, `UTC+08:00`, `UTC-05:30`.
@@ -146,6 +231,33 @@ impl Clock {
             let absolute = minutes.abs();
             format!("UTC{sign}{:02}:{:02}", absolute / 60, absolute % 60)
         }
+    }
+}
+
+/// The weekday label a batch header prints beside the date.
+fn weekday_label(weekday: Weekday) -> &'static str {
+    match weekday {
+        Weekday::Monday => "周一",
+        Weekday::Tuesday => "周二",
+        Weekday::Wednesday => "周三",
+        Weekday::Thursday => "周四",
+        Weekday::Friday => "周五",
+        Weekday::Saturday => "周六",
+        Weekday::Sunday => "周日",
+    }
+}
+
+/// `49s ago` / `5m ago` / `3h ago` / `2d ago`.
+fn ago_label(delta_ms: i64) -> String {
+    let seconds = delta_ms / 1_000;
+    if seconds < 60 {
+        format!("{seconds}s ago")
+    } else if seconds < 3_600 {
+        format!("{}m ago", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h ago", seconds / 3_600)
+    } else {
+        format!("{}d ago", seconds / 86_400)
     }
 }
 
@@ -198,5 +310,60 @@ mod tests {
     #[test]
     fn an_out_of_range_timestamp_degrades_to_dashes() {
         assert_eq!(Clock::utc().format_time(i64::MIN), "--:--:--");
+    }
+
+    #[test]
+    fn short_stamps_are_time_of_day_and_month_day() {
+        // 2026-01-01T00:00:00Z
+        let millis = 1_767_225_600_000;
+        assert_eq!(Clock::utc().format_hm(millis), "00:00");
+        assert_eq!(Clock::utc().format_day_hm(millis), "01-01 00:00");
+        assert_eq!(Clock::parse("+08:00").unwrap().format_hm(millis), "08:00");
+    }
+
+    #[test]
+    fn same_day_compares_calendar_days_in_the_clock_zone() {
+        // 1970-01-01T00:00:00Z, and 16h later.
+        assert!(Clock::utc().same_day(0, 16 * 3_600_000));
+        assert!(!Clock::parse("+08:00").unwrap().same_day(0, 16 * 3_600_000));
+    }
+
+    #[test]
+    fn the_header_line_names_the_weekday_and_the_zone() {
+        // 2026-01-01T00:00:00Z, a Thursday.
+        assert_eq!(
+            Clock::parse("+08:00")
+                .unwrap()
+                .stamp_line(1_767_225_600_000),
+            "2026-01-01 08:00:00 (周四, UTC+08:00)"
+        );
+    }
+
+    #[test]
+    fn the_process_clock_falls_back_to_utc() {
+        assert_eq!(process().label(), "UTC");
+    }
+
+    #[test]
+    fn a_stamp_names_the_wall_clock_and_the_gap() {
+        // 2026-01-01T00:00:00Z
+        let millis = 1_767_225_600_000;
+        let clock = Clock::utc();
+        assert_eq!(clock.at_stamp(millis, millis + 30_000), "00:00 (30s ago)");
+        assert_eq!(
+            clock.at_stamp(millis, millis + 5 * 60_000 + 4_000),
+            "00:00 (5m ago)"
+        );
+        assert_eq!(
+            clock.at_stamp(millis, millis + 3 * 3_600_000),
+            "00:00 (3h ago)"
+        );
+        assert_eq!(
+            clock.at_stamp(millis, millis + 26 * 3_600_000),
+            "01-01 00:00 (1d ago)"
+        );
+        // Under a second, or still ahead: the wall clock alone.
+        assert_eq!(clock.at_stamp(millis, millis), "00:00");
+        assert_eq!(clock.at_stamp(millis + 5_000, millis), "00:00");
     }
 }

@@ -92,7 +92,7 @@ impl Tool for ReadThreadTool {
                     out.push_str(&format!(
                         "- [{}] at {}: {}\n",
                         turn.role.as_str(),
-                        turn.at,
+                        stamp(turn.at),
                         truncate(&turn.text, MAX_BODY)
                     ));
                 }
@@ -166,7 +166,6 @@ impl Tool for SearchThreadsTool {
                 out.push_str("(no matching Thread)\n");
                 return Ok(out);
             }
-            let now = Timestamp::now().as_millis();
             for hit in hits {
                 let title = hit
                     .title
@@ -180,7 +179,7 @@ impl Tool for SearchThreadsTool {
                     hit.id,
                     truncate(title, 60),
                     truncate(hit.summary.trim(), 240),
-                    age(now - hit.last_at),
+                    stamp(hit.last_at),
                     ticket,
                     truncate(open, 80),
                     hit.id
@@ -263,7 +262,7 @@ impl Tool for ReadTicketTool {
                 Some(end) => out.push_str(&format!(
                     "ended: {} at {} reason={}\n",
                     end.outcome.as_str(),
-                    end.at,
+                    stamp(end.at),
                     end.reason.as_deref().unwrap_or("—")
                 )),
             }
@@ -284,7 +283,7 @@ impl Tool for ReadTicketTool {
                     "- {} [{}] at {} delivered={} read={}: {}\n",
                     input.id,
                     input.kind,
-                    input.at,
+                    stamp(input.at),
                     input.delivered_at.is_some(),
                     input.read_at.is_some(),
                     truncate(&input.body, MAX_BODY)
@@ -300,7 +299,7 @@ impl Tool for ReadTicketTool {
                     "- {} [{}] at {} worker={} relayed={}: {}\n",
                     report.id,
                     report.state,
-                    report.at,
+                    stamp(report.at),
                     report.worker_name.as_deref().unwrap_or("—"),
                     report.relayed_at.is_some(),
                     truncate(&report.summary, MAX_BODY)
@@ -532,7 +531,11 @@ fn ticket_line(ticket: &crate::ticket::Ticket) -> String {
         line.push_str(&format!("  member_threads: {}", threads.join(", ")));
     }
     if let Some(end) = &ticket.ended {
-        line.push_str(&format!("  ended: {} at {}", end.outcome.as_str(), end.at));
+        line.push_str(&format!(
+            "  ended: {} at {}",
+            end.outcome.as_str(),
+            stamp(end.at)
+        ));
     }
     line.push('\n');
     line
@@ -577,10 +580,7 @@ async fn list_threads(db: &crate::database::Database, scope: &str, limit: usize)
             "  - {}  messages: {}  last_at: {}",
             thread.id,
             thread.messages,
-            thread
-                .last_at
-                .map(|at| at.to_string())
-                .unwrap_or_else(|| "—".to_string())
+            thread.last_at.map(stamp).unwrap_or_else(|| "—".to_string())
         ));
         match &thread.ticket_id {
             Some(ticket) => out.push_str(&format!("  watched_by: {ticket}")),
@@ -664,7 +664,7 @@ async fn read_thread_body(
             out.push_str(&format!(
                 "- [{}] at {}: {}\n",
                 turn.role.as_str(),
-                turn.at,
+                stamp(turn.at),
                 truncate(&turn.text, MAX_READ_BODY)
             ));
         }
@@ -738,7 +738,7 @@ async fn read_ticket_body(
         Some(end) => out.push_str(&format!(
             "ended: {} at {} reason={}\n",
             end.outcome.as_str(),
-            end.at,
+            stamp(end.at),
             end.reason.as_deref().unwrap_or("—")
         )),
     }
@@ -765,7 +765,7 @@ async fn read_ticket_body(
         out.push_str(&format!(
             "- {id} [{}] at {} delivered={} read={}: {}\n",
             input.kind,
-            input.at,
+            stamp(input.at),
             input.delivered_at.is_some(),
             input.read_at.is_some(),
             truncate(&input.body, MAX_READ_BODY)
@@ -863,7 +863,7 @@ async fn read_message_body(
         "human: {}\naddressed: {}\n",
         trigger.human, trigger.addressed
     ));
-    out.push_str(&format!("at: {}\n", trigger.at));
+    out.push_str(&format!("at: {}\n", stamp(trigger.at)));
     let replies = resolve_reply_blocks(db, &trigger.conversation_id, &trigger.replies()).await?;
     for line in render_reply_lines(&replies) {
         out.push_str(&line);
@@ -904,7 +904,7 @@ async fn read_report_body(
     out.push_str(&format!("ticket: {} ({})\n", ticket.id, ticket.title));
     out.push_str(&format!("assignment: {}\n", report.assignment_id));
     out.push_str(&format!("state: {}\n", report.state.as_str()));
-    out.push_str(&format!("at: {}\n", report.at));
+    out.push_str(&format!("at: {}\n", stamp(report.at)));
     out.push_str(&format!("relayed: {}\n", report.relayed_at.is_some()));
     out.push_str(&format!(
         "worker_reply: {}\n",
@@ -951,7 +951,7 @@ fn report_line(report: &crate::ticket::Report) -> String {
         report.id,
         report.ticket_id,
         report.state.as_str(),
-        report.at
+        stamp(report.at)
     );
     if let Some(worker_reply) = report.worker_reply() {
         line.push_str(&format!("  worker_reply: {worker_reply}"));
@@ -996,7 +996,7 @@ async fn ticket_report_line(
         row.id,
         row.ticket_id,
         row.state,
-        row.at,
+        stamp(row.at),
         row.worker_name.as_deref().unwrap_or("—"),
         row.relayed_at.is_some()
     );
@@ -1056,17 +1056,11 @@ fn truncate(text: &str, limit: usize) -> String {
     out
 }
 
-fn age(delta_ms: i64) -> String {
-    let seconds = delta_ms.max(0) / 1_000;
-    if seconds < 60 {
-        "now".to_string()
-    } else if seconds < 3_600 {
-        format!("-{}m", seconds / 60)
-    } else if seconds < 86_400 {
-        format!("-{}h", seconds / 3_600)
-    } else {
-        format!("-{}d", seconds / 86_400)
-    }
+/// The one way this module prints an instant: "14:07 (2m ago)", from the same
+/// formatter the Router's batch cards use, so a message reads the same whether it
+/// arrived in a card or was pulled by path.
+fn stamp(at: i64) -> String {
+    crate::clock::process().at_stamp(at, crate::database::inbox::now_ms())
 }
 
 #[cfg(test)]
@@ -1221,8 +1215,10 @@ mod handler_tests {
             .await
             .unwrap();
         assert!(list.contains("resource: reports"), "{list}");
+        // The list prints the same stamp the batch cards use, never a raw millis.
+        let at = super::stamp(40);
         assert!(
-            list.contains("- r1  ticket: t1  state: ready  at: 40"),
+            list.contains(&format!("- r1  ticket: t1  state: ready  at: {at}")),
             "{list}"
         );
         assert!(list.contains("  refs: /workspace/out.png"), "{list}");

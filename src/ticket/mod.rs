@@ -85,10 +85,12 @@ pub use router_service::{
 };
 pub use subscription::{InputPolicy, Subscription, SubscriptionMode};
 pub use thread::{
-    AmbientThread, HotThread, ScopeThread, Thread, ThreadKind, ThreadMemory, ThreadMemoryStatus,
-    ThreadMessage, ThreadSearchHit, reply_chain_id, source_thread_id,
+    AmbientThread, BREATH_WINDOW_MS, HotThread, LedgerHuman, LedgerOutbound,
+    PARTICIPATION_WINDOW_MS, ScopeBreath, ScopeThread, Thread, ThreadKind, ThreadMemory,
+    ThreadMemoryStatus, ThreadMessage, ThreadParticipation, ThreadSearchHit, reply_chain_id,
+    source_thread_id, thread_participation,
 };
-pub use thread_memory::{ThreadMemoryService, render_threads_block};
+pub use thread_memory::{ThreadMemoryService, render_scope_breath, render_threads_block};
 pub use ticket_model::{
     Follow, FollowOutcome, Mandate, MandateStrength, Ticket, TicketDraft, TicketEnd, TicketGoal,
     TicketKind, TicketOutcome, TicketService, TicketTarget, TicketTargetDraft,

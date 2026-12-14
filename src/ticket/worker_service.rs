@@ -303,7 +303,11 @@ impl WorkerRunner for AgentWorkerRunner {
                 .engine
                 .run_turn_with_inbox(
                     &session,
-                    ChatMessage::user(render_worker_inputs(ticket, inputs)),
+                    ChatMessage::user(render_worker_inputs(
+                        ticket,
+                        inputs,
+                        crate::database::inbox::now_ms(),
+                    )),
                     None,
                     None,
                     &sink,
@@ -654,7 +658,10 @@ fn render_steered_input(input: &TicketInput, goal_source: Option<&str>) -> Optio
     };
     let mut text = format!(
         "\n### {} {} at {}\n{}\n",
-        heading, input.id, input.at, input.body
+        heading,
+        input.id,
+        crate::clock::process().at_stamp(input.at, crate::database::inbox::now_ms()),
+        input.body
     );
     text.push_str(&render_input_replies(input));
     Some(text)
@@ -686,13 +693,14 @@ fn worker_tool_view(database: &Arc<Database>) -> (Vec<ToolGroup>, Vec<Arc<dyn Dy
     (groups, extra)
 }
 
-fn render_worker_inputs(ticket: &Ticket, inputs: &[TicketInput]) -> String {
+fn render_worker_inputs(ticket: &Ticket, inputs: &[TicketInput], now: i64) -> String {
     let mut prompt = format!(
-        "Ticket {} — {}\nScope: {}\nKind: {}\n\nYou are the worker assigned to this Ticket.\n",
+        "Ticket {} — {}\nScope: {}\nKind: {}\n现在: {}\n\nYou are the worker assigned to this Ticket.\n",
         ticket.id,
         ticket.title,
         ticket.scope,
         ticket.kind.as_str(),
+        crate::clock::process().stamp_line(now),
     );
     prompt.push_str(
         "Do the work the goal and inputs ask for. You cannot message the person directly; when the work is done or blocked, call report with the outcome. When a follow-up asks about progress on this Ticket, answer with the facts while the same turn keeps working, so a question does not stop the job. If the input needs information only the person has, use ask. If it turns out not to belong to this Ticket, use handback.\n",
@@ -740,7 +748,10 @@ fn render_worker_inputs(ticket: &Ticket, inputs: &[TicketInput]) -> String {
         };
         prompt.push_str(&format!(
             "\n### {} {} at {}\n{}\n",
-            heading, input.id, input.at, input.body
+            heading,
+            input.id,
+            crate::clock::process().at_stamp(input.at, now),
+            input.body
         ));
         prompt.push_str(&render_input_replies(input));
         wrote = true;
@@ -761,7 +772,9 @@ fn render_worker_inputs(ticket: &Ticket, inputs: &[TicketInput]) -> String {
         for note in notes {
             prompt.push_str(&format!(
                 "\n### Route note {} at {}\n{}\n",
-                note.id, note.at, note.body
+                note.id,
+                crate::clock::process().at_stamp(note.at, now),
+                note.body
             ));
         }
     }
@@ -1141,7 +1154,7 @@ mod tests {
             TicketInput::new("note1", "t1", TicketInputKind::Note, "接着上一张", 31).unwrap(),
         ];
 
-        let text = render_worker_inputs(&ticket, &inputs);
+        let text = render_worker_inputs(&ticket, &inputs, 1_767_225_600_000);
         let goal_at = text.find("## 工单目标（不可变）").unwrap();
         let inputs_at = text.find("## 本次输入").unwrap();
         let note_at = text.find("## 路由备注").unwrap();
@@ -1195,7 +1208,7 @@ mod tests {
             .unwrap(),
         ];
 
-        let text = render_worker_inputs(&ticket, &inputs);
+        let text = render_worker_inputs(&ticket, &inputs, 1_767_225_600_000);
         assert!(text.contains("这张票没有记录固定的工单目标"), "{text}");
         assert!(text.contains("继续画机械动力娘"), "{text}");
         assert!(text.contains("Do not invent a subject"), "{text}");

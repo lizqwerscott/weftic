@@ -8,10 +8,12 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::clock;
 use crate::ticket::quote::render_reply_lines;
-use crate::ticket::thread_memory::render_threads_block;
+use crate::ticket::thread_memory::{render_scope_breath, render_threads_block};
 use crate::ticket::{
-    EventRelations, HotThread, ReplyBlock, SubscriptionMode, Ticket, Trigger, TriggerKind,
+    EventRelations, HotThread, ReplyBlock, ScopeBreath, SubscriptionMode, Ticket, Trigger,
+    TriggerKind,
 };
 
 /// How much of one message body the Router sees. A longer body is still
@@ -357,7 +359,7 @@ pub fn render_event_card(
     open: &[Ticket],
     cards: &HashMap<String, EventRelations>,
 ) -> String {
-    render_event_card_with_replies(event, open, cards, &[])
+    render_event_card_with_replies(event, open, cards, &[], event.at)
 }
 
 /// Render one event card with the reply pointers already resolved from
@@ -368,10 +370,19 @@ pub fn render_event_card_with_replies(
     open: &[Ticket],
     cards: &HashMap<String, EventRelations>,
     replies: &[ReplyBlock],
+    now: i64,
 ) -> String {
     let mut out = String::new();
     render_event_conversation(&mut out, event);
-    render_event_body(&mut out, event, open, cards, replies, &mut HashSet::new());
+    render_event_body(
+        &mut out,
+        event,
+        open,
+        cards,
+        replies,
+        now,
+        &mut HashSet::new(),
+    );
     out
 }
 
@@ -389,6 +400,7 @@ fn render_event_body(
     open: &[Ticket],
     cards: &HashMap<String, EventRelations>,
     replies: &[ReplyBlock],
+    now: i64,
     seen_relations: &mut HashSet<String>,
 ) {
     out.push_str("  event_id: ");
@@ -414,7 +426,7 @@ fn render_event_body(
         None => out.push_str(actor),
     }
     out.push_str("  at: ");
-    out.push_str(&event.at.to_string());
+    out.push_str(&clock::process().at_stamp(event.at, now));
     out.push('\n');
     if let Some(burst) = burst_label(event) {
         out.push_str("  burst: ");
@@ -485,7 +497,7 @@ fn render_event_body(
 /// One Report as its own message: identity, summary, the files the Worker
 /// produced, and the path that reads the rest. A Report is a batch item the
 /// Router must decide on, so its card stands on its own.
-pub fn render_report_card(report: &crate::ticket::Report) -> String {
+pub fn render_report_card(report: &crate::ticket::Report, now: i64) -> String {
     let mut out = String::new();
     out.push_str("- report_id: ");
     out.push_str(&report.id);
@@ -494,7 +506,7 @@ pub fn render_report_card(report: &crate::ticket::Report) -> String {
     out.push_str("  state: ");
     out.push_str(report.state.as_str());
     out.push_str("  at: ");
-    out.push_str(&report.at.to_string());
+    out.push_str(&clock::process().at_stamp(report.at, now));
     if let Some(worker_reply) = report.worker_reply() {
         out.push_str("  worker_reply: ");
         out.push_str(&worker_reply);
@@ -540,8 +552,8 @@ pub struct ScopeCounts {
 /// own message, so the header stays the same size however busy the batch is, and
 /// a decision rests on what the Router actually opened instead of what the
 /// renderer guessed.
-pub fn render_router_header(scope: &str, state: &ScopeCounts) -> String {
-    render_router_header_with_threads(scope, state, &[], 0)
+pub fn render_router_header(scope: &str, state: &ScopeCounts, now: i64) -> String {
+    render_router_header_with_threads(scope, state, &[], None, now)
 }
 
 /// The header plus the bounded hot Thread list. Callers that do not have a
@@ -550,11 +562,15 @@ pub fn render_router_header_with_threads(
     scope: &str,
     state: &ScopeCounts,
     threads: &[HotThread],
+    scope_breath: Option<&ScopeBreath>,
     now: i64,
 ) -> String {
     let mut out = String::new();
     out.push_str("scope: ");
     out.push_str(scope);
+    out.push('\n');
+    out.push_str("now: ");
+    out.push_str(&clock::process().stamp_line(now));
     out.push('\n');
 
     out.push_str("\n[state]\n");
@@ -566,10 +582,13 @@ pub fn render_router_header_with_threads(
         "- open questions: {}  answered: {}  unwatched threads: {}\n",
         state.open_questions, state.answered_questions, state.ambient_threads
     ));
+    if let Some(line) = render_scope_breath(scope_breath, now) {
+        out.push_str(&line);
+    }
     if !threads.is_empty() {
         out.push_str(&render_threads_block(threads, now));
     }
-    out.push_str("(Counts only: this message carries no full background. Each event and report of this turn arrives as its own message; together they are the batch you must finish. The [threads] lines are bounded summaries of recently active Threads, not their messages. Read what a decision needs by path: read_resource(resource=\"ticket/<id>\") for a Ticket and its work, resource=\"ticket/<id>/reports\" for its reports, resource=\"thread/<id>\" for the line a message belongs to, resource=\"message/<id>\" for one event's whole body and its attachment handles, resource=\"report/<id>\" for a report's full summary, refs and answers, memory_recall for folded earlier conversation, search_threads for a Thread that is not in [threads]. When you need to know which ids exist, list them: read_resource(resource=\"tickets\"|\"threads\"|\"questions\"|\"reports\"). An ambient event with related tickets, or a body saying \"that one / just now / above\", is a reason to read before deciding.)\n");
+    out.push_str("(Counts only: this message carries no full background. Each event and report of this turn arrives as its own message; together they are the batch you must finish. The [threads] lines are bounded summaries of recently active Threads, not their messages. Read what a decision needs by path: read_resource(resource=\"ticket/<id>\") for a Ticket and its work, resource=\"ticket/<id>/reports\" for its reports, resource=\"thread/<id>\" for the line a message belongs to, resource=\"message/<id>\" for one event's whole body and its attachment handles, resource=\"report/<id>\" for a report's full summary, refs and answers, memory_recall for folded earlier conversation, search_threads for a Thread that is not in [threads]. When you need to know which ids exist, list them: read_resource(resource=\"tickets\"|\"threads\"|\"questions\"|\"reports\"). An ambient event with related tickets, or a body saying \"that one / just now / above\", is a reason to read before deciding. The last [state] line, when present, counts who said how much across the whole scope over the last ten minutes. Each [threads] entry may carry a second line starting with 参与(24h): how many messages you sent in that Thread, how many were answered, and your unanswered streak. Both are facts about participation, not instructions.)\n");
     out
 }
 
@@ -578,8 +597,8 @@ mod tests {
     use super::*;
     use crate::ticket::{
         Conversation, ConversationKind, HotThread, Mandate, MandateStrength, Report, ReportState,
-        Subscription, ThreadMemory, TicketDraft, TicketKind, TicketTargetDraft, Trigger,
-        TriggerDraft,
+        Subscription, ThreadMemory, ThreadParticipation, TicketDraft, TicketKind,
+        TicketTargetDraft, Trigger, TriggerDraft,
     };
 
     fn trigger(id: &str, thread: Option<&str>) -> Trigger {
@@ -653,7 +672,39 @@ mod tests {
             .lines()
             .find(|line| line.starts_with("  actor: "))
             .expect("actor line");
-        assert_eq!(actor_line, "  actor: 阿伟 (telegram:acct:7)  at: 10");
+        assert_eq!(actor_line, "  actor: 阿伟 (telegram:acct:7)  at: 00:00");
+    }
+
+    #[test]
+    fn a_card_stamps_the_time_it_arrived_and_how_long_ago() {
+        // 2026-01-01T00:00:00Z, decided 30s into the batch.
+        let mut event = trigger("m1", None);
+        event.at = 1_767_225_600_000;
+        let card =
+            render_event_card_with_replies(&event, &[], &HashMap::new(), &[], event.at + 30_000);
+        assert!(card.contains("  at: 00:00 (30s ago)\n"), "{card}");
+    }
+
+    #[test]
+    fn a_card_from_another_day_carries_the_date() {
+        let mut event = trigger("m1", None);
+        event.at = 1_767_225_600_000;
+        let card = render_event_card_with_replies(
+            &event,
+            &[],
+            &HashMap::new(),
+            &[],
+            event.at + 26 * 3_600_000,
+        );
+        assert!(card.contains("  at: 01-01 00:00 (1d ago)\n"), "{card}");
+    }
+
+    #[test]
+    fn a_card_without_a_caller_clock_prints_only_the_time() {
+        let mut event = trigger("m1", None);
+        event.at = 1_767_225_600_000;
+        let card = render_event_card(&event, &[], &HashMap::new());
+        assert!(card.contains("  at: 00:00\n"), "{card}");
     }
 
     #[test]
@@ -668,7 +719,7 @@ mod tests {
             .lines()
             .find(|line| line.starts_with("  actor: "))
             .expect("actor line");
-        assert_eq!(actor_line, "  actor: telegram:acct:7  at: 10");
+        assert_eq!(actor_line, "  actor: telegram:acct:7  at: 00:00");
     }
 
     #[test]
@@ -750,7 +801,7 @@ mod tests {
         let mut reply = ReplyBlock::from_ref(&event.replies()[0]);
         reply.trigger_id = Some("tr0".to_string());
         reply.thread_id = Some("th1".to_string());
-        let text = render_event_card_with_replies(&event, &[], &HashMap::new(), &[reply]);
+        let text = render_event_card_with_replies(&event, &[], &HashMap::new(), &[reply], event.at);
 
         assert!(text.contains("replies_to: ref=42"), "{text}");
         assert!(
@@ -855,8 +906,11 @@ mod tests {
             answered_questions: 4,
             ambient_threads: 5,
         };
-        let text = render_router_header("chat:1", &state);
-        assert!(text.starts_with("scope: chat:1\n\n[state]\n"), "{text}");
+        let text = render_router_header("chat:1", &state, 1_767_225_600_000);
+        assert!(
+            text.starts_with("scope: chat:1\nnow: 2026-01-01 00:00:00 (周四, UTC)\n\n[state]\n"),
+            "{text}"
+        );
         assert!(
             text.contains(
                 "- open tickets: 1  recently ended: 2\n- open questions: 3  answered: 4  unwatched threads: 5\n"
@@ -893,16 +947,42 @@ mod tests {
             ticket_id: None,
             ticket_state: None,
             memory: Some(memory),
+            participation: ThreadParticipation {
+                talked: 4,
+                answered: 0,
+                streak: 4,
+                last_out_at: Some(400_000),
+            },
+        };
+        let scope = ScopeBreath {
+            you: 2,
+            humans: 5,
+            last_out_at: Some(500_000),
+            humans_since_last: Some(3),
         };
 
-        let text = render_router_header_with_threads("chat:1", &state, &[thread], 1_000_000);
+        let text =
+            render_router_header_with_threads("chat:1", &state, &[thread], Some(&scope), 1_000_000);
         assert!(text.contains("[threads] 最近活跃的 Thread"), "{text}");
+        assert!(
+            text.contains(
+                "- 最近 10 分钟: 你 2 条 / 人类 5 条；你最后一条 00:08 (8m ago)，之后人类 3 条\n"
+            ),
+            "{text}"
+        );
         assert!(
             text.contains(
                 "- t1 \"部署\" | 部署完成，等验证 | -16m | unwatched | open: 验证 | read_thread(t1)"
             ),
             "{text}"
         );
+        assert!(
+            text.contains(
+                "  参与(24h): 你 4 条 / 被回 0 条 / 连续 4 条没人接 → 先别开口（除非被点名）\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("[breath]"), "{text}");
         assert!(!text.contains("last_text"), "{text}");
     }
 
@@ -923,10 +1003,10 @@ mod tests {
     fn a_report_card_carries_its_refs_and_its_read_handle() {
         let mut report = Report::new("r1", "t1", "a1", ReportState::Ready, "画好了", 40);
         report.meta = r#"{"refs":["/workspace/out.png"],"worker_reply":"answer"}"#.to_string();
-        let text = render_report_card(&report);
+        let text = render_report_card(&report, report.at);
         assert!(
             text.starts_with(
-                "- report_id: r1  ticket_id: t1  state: ready  at: 40  worker_reply: answer\n"
+                "- report_id: r1  ticket_id: t1  state: ready  at: 00:00  worker_reply: answer\n"
             ),
             "{text}"
         );
@@ -941,7 +1021,7 @@ mod tests {
     fn a_report_card_asks_its_question() {
         let mut report = Report::new("r1", "t1", "a1", ReportState::Waiting, "need a choice", 10);
         report.question = Some("which one?".to_string());
-        let text = render_report_card(&report);
+        let text = render_report_card(&report, report.at);
         assert!(
             text.contains("  question_id: q:r1  question: \"which one?\"\n"),
             "{text}"

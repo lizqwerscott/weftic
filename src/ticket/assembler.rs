@@ -71,10 +71,13 @@ impl<'a> Assembler<'a> {
             .recent_answered_questions_for_scope(scope, 10)
             .await?;
         let threads = if self.hot_threads > 0 {
-            self.database.hot_threads(scope, self.hot_threads).await?
+            self.database
+                .hot_threads(scope, self.hot_threads, now)
+                .await?
         } else {
             Vec::<HotThread>::new()
         };
+        let breath = self.database.scope_breath(scope, now).await.ok();
         Ok(render_router_header_with_threads(
             scope,
             &ScopeCounts {
@@ -85,6 +88,7 @@ impl<'a> Assembler<'a> {
                 ambient_threads: ambient.len(),
             },
             &threads,
+            breath.as_ref(),
             now,
         ))
     }

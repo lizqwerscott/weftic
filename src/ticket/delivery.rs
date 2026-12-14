@@ -43,13 +43,14 @@ pub async fn deliver_events(database: &Database, scope: &str, events: &[Trigger]
         .await?;
     let cards = database.router_event_cards(events).await?;
     let session_key = ticket_router_session_key(scope);
+    let now = crate::database::inbox::now_ms();
     let mut queued = 0;
     for event in events {
         let replies =
             resolve_reply_blocks(database, &event.conversation_id, &event.replies()).await?;
         let body = format!(
             "router: event in {scope}\n{}",
-            render_event_card_with_replies(event, &open, &cards, &replies)
+            render_event_card_with_replies(event, &open, &cards, &replies, now)
         );
         if enqueue_keyed(
             database,
@@ -104,9 +105,13 @@ pub async fn deliver_reports(
         return Ok(0);
     }
     let session_key = ticket_router_session_key(scope);
+    let now = crate::database::inbox::now_ms();
     let mut queued = 0;
     for report in reports {
-        let body = format!("router: report in {scope}\n{}", render_report_card(report));
+        let body = format!(
+            "router: report in {scope}\n{}",
+            render_report_card(report, now)
+        );
         if enqueue_keyed(
             database,
             session_key.as_str(),
@@ -214,9 +219,16 @@ mod tests {
             .claim_messages(key.as_str(), STEP, 10, 99, true)
             .await
             .unwrap();
+        // The card stamps the wall clock the event was queued at; this test is
+        // about the card's content, so the stamp itself is masked out. The at
+        // sits at the end of the actor line, so the mask is a substring cut.
+        let raw = queued[0].body.as_str();
+        let at_start = raw.find("  at: ").expect("actor line carries the stamp");
+        let at_end = at_start + raw[at_start..].find('\n').expect("stamped line ends");
+        let body = format!("{}  at: <stamp>{}", &raw[..at_start], &raw[at_end..]);
         assert_eq!(
-            queued[0].body,
-            "router: event in chat:1\n- conversation_id: conv:1  source: telegram\n  event_id: m1  kind: work  human: true  addressed: true  mode: explicit\n  actor: (unknown)  at: 10\n  thread_id: (unresolved)\n  next_action: message or dispatch; attach if an open Ticket already owns this Thread\n  text: \"hello\"\n"
+            body,
+            "router: event in chat:1\n- conversation_id: conv:1  source: telegram\n  event_id: m1  kind: work  human: true  addressed: true  mode: explicit\n  actor: (unknown)  at: <stamp>\n  thread_id: (unresolved)\n  next_action: message or dispatch; attach if an open Ticket already owns this Thread\n  text: \"hello\"\n"
         );
         assert_eq!(queued[0].source_key.as_deref(), Some("event:m1"));
     }

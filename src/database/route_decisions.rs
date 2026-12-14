@@ -9,7 +9,7 @@ use rusqlite::{Connection, params};
 use serde_json::json;
 
 use crate::database::Database;
-use crate::ticket::{RouterDecision, ThreadChoice};
+use crate::ticket::{BREATH_WINDOW_MS, RouterDecision, ScopeBreath, ThreadChoice};
 
 /// One decision to audit. The caller owns the batch identity; the decision
 /// itself is borrowed so the executor can keep using it after the write.
@@ -159,6 +159,45 @@ impl Database {
                 &[scope],
                 Some(limit),
             )
+        })
+        .await
+    }
+
+    /// Participation in one scope over the window ending at `now`: messages the
+    /// bot sent (applied `message` decisions), human messages, and how many
+    /// humans wrote after the bot's last message. Counted from tables that are
+    /// already written, so it needs no bookkeeping of its own and still works
+    /// in chats where messages never join a Thread.
+    pub async fn scope_breath(&self, scope: &str, now: i64) -> Result<ScopeBreath> {
+        let scope = scope.to_string();
+        let since = now - BREATH_WINDOW_MS;
+        self.read(move |conn| {
+            let (you, last_out_at): (i64, Option<i64>) = conn.query_row(
+                "SELECT COUNT(*), MAX(created_at) FROM route_decisions \
+                 WHERE scope = ?1 AND action = 'message' AND status = 'applied' \
+                 AND created_at >= ?2",
+                params![&scope, since],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let humans: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM triggers WHERE scope = ?1 AND human = 1 AND at >= ?2",
+                params![&scope, since],
+                |row| row.get(0),
+            )?;
+            let humans_since_last = match last_out_at {
+                Some(at) => Some(conn.query_row(
+                    "SELECT COUNT(*) FROM triggers WHERE scope = ?1 AND human = 1 AND at > ?2",
+                    params![&scope, at],
+                    |row| row.get::<_, i64>(0),
+                )?),
+                None => None,
+            };
+            Ok(ScopeBreath {
+                you,
+                humans,
+                last_out_at,
+                humans_since_last,
+            })
         })
         .await
     }
@@ -370,6 +409,41 @@ mod tests {
                 .unwrap()
                 .events
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn scope_breath_counts_sent_messages_and_humans_after_them() {
+        let db = db_with_event().await;
+        for (id, at, human) in [("m2", 500, true), ("m3", 2_000, true), ("m4", 3_000, true)] {
+            let mut draft =
+                TriggerDraft::new(id, "conv:1", "chat:-100", "telegram", TriggerKind::Work, at);
+            draft.human = human;
+            let trigger = Trigger::new(draft).unwrap();
+            db.save_trigger(&trigger).await.unwrap();
+        }
+        let mut sent = decision();
+        sent.action = RouterAction::Message;
+        sent.text = Some("在".to_string());
+        let mut applied = write("route:3", &sent, true, None);
+        applied.now = 2_500;
+        db.record_route_decision(applied).await.unwrap();
+        let ignored_decision = decision();
+        let ignored = write("route:4", &ignored_decision, true, None);
+        db.record_route_decision(ignored).await.unwrap();
+
+        let breath = db
+            .scope_breath("chat:-100", BREATH_WINDOW_MS + 1_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            breath,
+            ScopeBreath {
+                you: 1,
+                humans: 2,
+                last_out_at: Some(2_500),
+                humans_since_last: Some(1),
+            }
         );
     }
 

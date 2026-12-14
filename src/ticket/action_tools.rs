@@ -597,7 +597,9 @@ struct MessageArgs {
     #[serde(default)]
     files: Vec<String>,
     /// Thread this message belongs to. Pass existing when the message continues
-    /// a line of chatter, new when it opens one; omit it when there is no line.
+    /// a line of chatter, new when it opens one; omit it only for a one-off
+    /// reply with no topic. Omitting it leaves this reply off every Thread, so
+    /// a later reply to it cannot resolve the line.
     #[serde(default)]
     thread: Option<ThreadArgs>,
     /// An event to quote in this reply: one of `event_ids`, or an earlier

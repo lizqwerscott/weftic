@@ -78,6 +78,7 @@ async fn main() -> Result<()> {
     info!("loading config");
 
     let config = Config::load()?;
+    weftic::clock::install(config.clock);
 
     let probe = config.model_register.probe().await?;
     config.model_register.print_info(&probe);

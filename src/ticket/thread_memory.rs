@@ -19,7 +19,7 @@ use crate::config::ticket::TicketThreadMemoryConfig;
 use crate::database::Database;
 use crate::event::Timestamp;
 use crate::llm::{ChatMessage, ChatRequest, ChatStreamEvent};
-use crate::ticket::{HotThread, ThreadMemory, ThreadMemoryStatus, ThreadMessage};
+use crate::ticket::{HotThread, ScopeBreath, ThreadMemory, ThreadMemoryStatus, ThreadMessage};
 
 const SYSTEM_PROMPT: &str = "你是 Thread 记忆整理器。输入是一个 Thread 的标题、上一版摘要和新增消息。\n把新增消息压成一段中期记忆：只写消息支持的事实，不推测、不评价。\n只输出一个 JSON 对象，不要代码块、不要额外文字。字段：\n{\n  \"summary\": \"不超过 240 字，第三人称，保留结论、决定、当前状态\",\n  \"open_loops\": [\"未完成、待办、悬而未决，每条一句\"],\n  \"keywords\": [\"以后搜索这个 Thread 会用到的词：项目、错误码、人名\"]\n}\n没有内容就给空数组，summary 不能为空。中文输出。";
 
@@ -83,7 +83,7 @@ impl ThreadMemoryService {
         for scope in self.database.thread_scopes().await? {
             let threads = self
                 .database
-                .hot_threads(&scope, self.config.hot_threads)
+                .hot_threads(&scope, self.config.hot_threads, now)
                 .await?;
             for thread in threads {
                 if !self.due(&thread, now) {
@@ -332,8 +332,56 @@ pub fn render_threads_block(threads: &[HotThread], now: i64) -> String {
             open,
             thread.id
         ));
+        if let Some(line) = participation_line(thread) {
+            out.push_str(&line);
+        }
     }
     out
+}
+
+/// The recent-participation fact line inside [state]: what the whole scope
+/// looked like over the last ten minutes, including messages that never joined
+/// a Thread. Facts only; what to do about them is in the Router prompt.
+pub fn render_scope_breath(scope: Option<&ScopeBreath>, now: i64) -> Option<String> {
+    let scope = scope.filter(|scope| !scope.is_empty())?;
+    let mut line = format!(
+        "- 最近 10 分钟: 你 {} 条 / 人类 {} 条",
+        scope.you, scope.humans
+    );
+    if let Some(last) = scope.last_out_at {
+        let stamp = crate::clock::process().at_stamp(last, now);
+        line.push_str(&format!("；你最后一条 {stamp}"));
+        match scope.humans_since_last {
+            Some(0) => line.push_str("，之后没人说话"),
+            Some(humans) => line.push_str(&format!("，之后人类 {humans} 条")),
+            None => {}
+        }
+    }
+    line.push('\n');
+    Some(line)
+}
+
+/// The participation ledger line printed under a Thread's summary line: how
+/// many messages the bot sent there over the last day, how many were answered,
+/// and how many of its latest still have no answer. Facts only; the Router
+/// prompt says what to do about them.
+fn participation_line(thread: &HotThread) -> Option<String> {
+    let participation = thread.participation;
+    if participation.is_empty() {
+        return None;
+    }
+    let mut line = format!(
+        "  参与(24h): 你 {} 条 / 被回 {} 条",
+        participation.talked, participation.answered
+    );
+    if participation.streak > 0 {
+        line.push_str(&format!(" / 连续 {} 条没人接", participation.streak));
+    }
+    if participation.hold_off() {
+        line.push_str(" → 先别开口（除非被点名）");
+    }
+    line.push('\n');
+    Some(line)
 }
 
 fn parse_digest(text: &str) -> Option<ThreadDigest> {
@@ -403,8 +451,8 @@ mod tests {
     use crate::database::Database;
     use crate::llm::{ApiFailure, Error as LlmError};
     use crate::ticket::{
-        Conversation, ConversationKind, HotThread, Thread, ThreadMemory, Trigger, TriggerDraft,
-        TriggerKind,
+        Conversation, ConversationKind, HotThread, Thread, ThreadMemory, ThreadParticipation,
+        Trigger, TriggerDraft, TriggerKind,
     };
 
     #[test]
@@ -422,6 +470,7 @@ mod tests {
             ticket_id: Some("tk-1".to_string()),
             ticket_state: Some("open".to_string()),
             memory: Some(memory),
+            participation: ThreadParticipation::default(),
         };
 
         let text = render_threads_block(&[thread], 1_000_000);
@@ -429,6 +478,88 @@ mod tests {
             text,
             "[threads] 最近活跃的 Thread（摘要，不是原文）；要原话用 read_thread(<id>)，要搜索用 search_threads\n\
              - t1 \"部署\" | 部署完成，等验证 | -16m | open tk-1 | open: 验证 | read_thread(t1)\n"
+        );
+    }
+
+    #[test]
+    fn participation_line_follows_a_thread_and_calls_out_an_unanswered_streak() {
+        let mut thread = HotThread {
+            id: "t1".to_string(),
+            conversation_id: "c1".to_string(),
+            title: Some("部署".to_string()),
+            last_at: 700,
+            messages: 6,
+            new_messages: 0,
+            last_text: None,
+            ticket_id: None,
+            ticket_state: None,
+            memory: None,
+            participation: ThreadParticipation {
+                talked: 17,
+                answered: 2,
+                streak: 10,
+                last_out_at: Some(400),
+            },
+        };
+        assert_eq!(
+            render_threads_block(std::slice::from_ref(&thread), 700),
+            [
+                "[threads] 最近活跃的 Thread（摘要，不是原文）；要原话用 read_thread(<id>)，要搜索用 search_threads",
+                "- t1 \"部署\" | (no summary yet) | now | unwatched | open: - | read_thread(t1)",
+                "  参与(24h): 你 17 条 / 被回 2 条 / 连续 10 条没人接 → 先别开口（除非被点名）",
+                "",
+            ]
+            .join("\n")
+        );
+
+        thread.participation = ThreadParticipation {
+            talked: 2,
+            answered: 1,
+            streak: 1,
+            last_out_at: Some(400),
+        };
+        assert_eq!(
+            render_threads_block(std::slice::from_ref(&thread), 700),
+            [
+                "[threads] 最近活跃的 Thread（摘要，不是原文）；要原话用 read_thread(<id>)，要搜索用 search_threads",
+                "- t1 \"部署\" | (no summary yet) | now | unwatched | open: - | read_thread(t1)",
+                "  参与(24h): 你 2 条 / 被回 1 条 / 连续 1 条没人接",
+                "",
+            ]
+            .join("\n")
+        );
+
+        thread.participation = ThreadParticipation::default();
+        assert_eq!(
+            render_threads_block(std::slice::from_ref(&thread), 700),
+            [
+                "[threads] 最近活跃的 Thread（摘要，不是原文）；要原话用 read_thread(<id>)，要搜索用 search_threads",
+                "- t1 \"部署\" | (no summary yet) | now | unwatched | open: - | read_thread(t1)",
+                "",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn scope_breath_line_prints_whole_scope_recent_counts() {
+        let scope = ScopeBreath {
+            you: 3,
+            humans: 9,
+            last_out_at: Some(500),
+            humans_since_last: Some(4),
+        };
+        assert_eq!(
+            render_scope_breath(Some(&scope), 700),
+            Some(
+                "- 最近 10 分钟: 你 3 条 / 人类 9 条；你最后一条 00:00，之后人类 4 条\n"
+                    .to_string()
+            )
+        );
+        assert_eq!(render_scope_breath(None, 700), None);
+        assert_eq!(
+            render_scope_breath(Some(&ScopeBreath::default()), 700),
+            None
         );
     }
 
@@ -487,7 +618,7 @@ mod tests {
         assert_eq!(memory.status, ThreadMemoryStatus::Ok);
         assert!(!memory.dirty);
 
-        let hot = db.hot_threads("chat:-100", 8).await.unwrap();
+        let hot = db.hot_threads("chat:-100", 8, 1_000_000).await.unwrap();
         assert_eq!(hot[0].new_messages, 0);
         assert!(!service.due(&hot[0], 1_000));
     }

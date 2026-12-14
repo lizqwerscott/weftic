@@ -125,6 +125,126 @@ impl ThreadMemory {
     }
 }
 
+/// The window the scope's recent-participation line covers. Long enough to see
+/// a burst, short enough that a lull reads as a lull.
+pub const BREATH_WINDOW_MS: i64 = 10 * 60 * 1_000;
+
+/// The window a Thread's participation ledger covers: long enough that one
+/// unanswered streak cannot hide behind a quiet hour.
+pub const PARTICIPATION_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
+
+/// How the bot's own talking in one Thread went over the participation window:
+/// how many messages it sent there, how many of those got an explicit human
+/// reply, and how many of its latest messages still have none. Derived from
+/// the message stream at read time, so it can never disagree with the history.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadParticipation {
+    /// Bot messages in this Thread inside the window.
+    pub talked: i64,
+    /// Bot messages inside the window that a human explicitly answered (a
+    /// platform reply/quote of it, or a direct address inside the Thread).
+    pub answered: i64,
+    /// Bot messages after the latest answered one, or all of them when none
+    /// was answered.
+    pub streak: i64,
+    /// When the bot last spoke here; None when it has not.
+    pub last_out_at: Option<i64>,
+}
+
+impl ThreadParticipation {
+    /// True when the Thread has nothing to say about participation yet.
+    pub fn is_empty(&self) -> bool {
+        self.talked == 0 && self.answered == 0 && self.streak == 0
+    }
+
+    /// True when the Router should hold off here unless someone names it:
+    /// either two of its messages in a row went unanswered, or it has said
+    /// three or more things in the window and none of them was answered.
+    pub fn hold_off(&self) -> bool {
+        self.streak >= 2 || (self.talked >= 3 && self.answered == 0)
+    }
+}
+
+/// One bot message as the participation ledger sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerOutbound {
+    pub external_id: String,
+    pub at: i64,
+}
+
+/// One human message as the participation ledger sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerHuman {
+    pub at: i64,
+    pub addressed: bool,
+    pub reply_to: Option<String>,
+    pub quote_of: Option<String>,
+}
+
+/// Fold one Thread's bot and human messages (each already limited to the
+/// window and ordered by time) into its participation picture.
+pub fn thread_participation(
+    outbounds: &[LedgerOutbound],
+    humans: &[LedgerHuman],
+) -> ThreadParticipation {
+    if outbounds.is_empty() {
+        return ThreadParticipation::default();
+    }
+    let mut answered = vec![false; outbounds.len()];
+    for human in humans {
+        let mut referenced = false;
+        for (index, outbound) in outbounds.iter().enumerate() {
+            if human.reply_to.as_deref() == Some(outbound.external_id.as_str())
+                || human.quote_of.as_deref() == Some(outbound.external_id.as_str())
+            {
+                answered[index] = true;
+                referenced = true;
+            }
+        }
+        if !referenced
+            && human.addressed
+            && let Some(index) = outbounds
+                .iter()
+                .rposition(|outbound| outbound.at <= human.at)
+        {
+            answered[index] = true;
+        }
+    }
+    let answered_count = answered.iter().filter(|&&flag| flag).count() as i64;
+    let streak = match answered.iter().rposition(|&flag| flag) {
+        Some(index) => (outbounds.len() - 1 - index) as i64,
+        None => outbounds.len() as i64,
+    };
+    ThreadParticipation {
+        talked: outbounds.len() as i64,
+        answered: answered_count,
+        streak,
+        last_out_at: outbounds.iter().map(|outbound| outbound.at).max(),
+    }
+}
+
+/// The same participation picture over the whole scope, including messages that
+/// never joined a Thread. Counted from route decisions and triggers, so it needs
+/// no extra bookkeeping: every sent message is already a decision.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ScopeBreath {
+    /// Messages the bot sent anywhere in this scope inside the window.
+    pub you: i64,
+    /// Human messages in this scope inside the window.
+    pub humans: i64,
+    /// When the bot last spoke in this scope; None when it has not.
+    pub last_out_at: Option<i64>,
+    /// Human messages after that last message.
+    pub humans_since_last: Option<i64>,
+}
+
+impl ScopeBreath {
+    /// True when the scope has nothing to say about participation yet.
+    pub fn is_empty(&self) -> bool {
+        self.you == 0 && self.humans == 0 && self.last_out_at.is_none()
+    }
+}
+
 /// A recently active Thread plus its stored memory, if any. `last_at` and
 /// `messages` are derived from the message stream, not from `threads.last_at`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +261,8 @@ pub struct HotThread {
     pub ticket_id: Option<String>,
     pub ticket_state: Option<String>,
     pub memory: Option<ThreadMemory>,
+    /// Participation over the last day; see [ThreadParticipation].
+    pub participation: ThreadParticipation,
 }
 
 /// One Thread matching a `search_threads` query.
@@ -311,6 +433,78 @@ mod tests {
         assert_eq!(
             source_thread_id("c1", "owner/repo#12"),
             "thread:source:c1:owner/repo#12"
+        );
+    }
+
+    #[test]
+    fn thread_participation_counts_answers_and_unanswered_streaks() {
+        let outbounds = vec![
+            LedgerOutbound {
+                external_id: "out-1".to_string(),
+                at: 100,
+            },
+            LedgerOutbound {
+                external_id: "out-2".to_string(),
+                at: 400,
+            },
+        ];
+        let humans = vec![
+            LedgerHuman {
+                at: 200,
+                addressed: false,
+                reply_to: Some("out-1".to_string()),
+                quote_of: None,
+            },
+            LedgerHuman {
+                at: 600,
+                addressed: true,
+                reply_to: None,
+                quote_of: None,
+            },
+        ];
+        let ledger = thread_participation(&outbounds, &humans);
+        assert_eq!(
+            ledger,
+            ThreadParticipation {
+                talked: 2,
+                answered: 2,
+                streak: 0,
+                last_out_at: Some(400),
+            }
+        );
+        assert!(!ledger.hold_off());
+    }
+
+    #[test]
+    fn thread_participation_holds_off_after_an_unanswered_streak() {
+        let outbounds = vec![
+            LedgerOutbound {
+                external_id: "out-1".to_string(),
+                at: 100,
+            },
+            LedgerOutbound {
+                external_id: "out-2".to_string(),
+                at: 200,
+            },
+            LedgerOutbound {
+                external_id: "out-3".to_string(),
+                at: 300,
+            },
+        ];
+        let ledger = thread_participation(&outbounds, &[]);
+        assert_eq!(
+            ledger,
+            ThreadParticipation {
+                talked: 3,
+                answered: 0,
+                streak: 3,
+                last_out_at: Some(300),
+            }
+        );
+        assert!(ledger.hold_off());
+        assert_eq!(
+            thread_participation(&[], &[]),
+            ThreadParticipation::default()
         );
     }
 }
