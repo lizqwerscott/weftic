@@ -9,8 +9,8 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::database::Database;
-use crate::database::ticket_threads::load_conversation;
-use crate::ticket::Conversation;
+use crate::database::ticket_threads::{load_conversation, load_participations};
+use crate::ticket::{Conversation, ThreadParticipation};
 
 #[derive(Debug, Clone)]
 pub struct TicketConversationRow {
@@ -63,6 +63,8 @@ pub struct TicketThreadListRow {
     pub open_ticket_count: i64,
     pub pending_count: i64,
     pub last_text: Option<String>,
+    /// How much the bot has said here in the last day, and how much came back.
+    pub participation: ThreadParticipation,
 }
 
 #[derive(Debug, Clone)]
@@ -349,8 +351,19 @@ impl Database {
         .await
     }
 
-    pub async fn ticket_threads(&self, limit: usize) -> Result<Vec<TicketThreadListRow>> {
+    /// Threads for the console, newest activity first. `kind` and `scope` are
+    /// filtered in SQL: they used to be applied after the newest 500 rows were
+    /// loaded, so a scope whose Threads had fallen past that window looked empty.
+    pub async fn ticket_threads(
+        &self,
+        limit: usize,
+        kind: Option<&str>,
+        scope: Option<&str>,
+        now: i64,
+    ) -> Result<Vec<TicketThreadListRow>> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let kind = kind.map(str::to_string);
+        let scope = scope.map(str::to_string);
         self.read(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT th.id, th.conversation_id, c.source, c.external_id, c.kind, c.scope,
@@ -370,9 +383,11 @@ impl Database {
                           WHERE tr.thread_id = th.id ORDER BY tr.at DESC, tr.id DESC LIMIT 1)
                    FROM threads th
                    JOIN conversations c ON c.id = th.conversation_id
+                  WHERE (?2 IS NULL OR th.kind = ?2)
+                    AND (?3 IS NULL OR c.scope = ?3)
                   ORDER BY COALESCE((SELECT MAX(at) FROM triggers tr WHERE tr.thread_id = th.id), th.last_at) DESC, th.id LIMIT ?1",
             )?;
-            let rows = stmt.query_map([limit], |row| {
+            let rows = stmt.query_map(params![limit, kind, scope], |row| {
                 Ok(TicketThreadListRow {
                     id: row.get(0)?,
                     conversation_id: row.get(1)?,
@@ -390,9 +405,16 @@ impl Database {
                     open_ticket_count: row.get(13)?,
                     pending_count: row.get(14)?,
                     last_text: row.get(15)?,
+                    participation: ThreadParticipation::default(),
                 })
             })?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            let ids = rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
+            let mut participation = load_participations(conn, &ids, now)?;
+            for row in &mut rows {
+                row.participation = participation.remove(&row.id).unwrap_or_default();
+            }
+            Ok(rows)
         })
         .await
     }
@@ -927,12 +949,21 @@ mod tests {
                  VALUES ('chat:dev', 'event', 'tr1', 20)",
                 [],
             )?;
+            conn.execute(
+                "INSERT INTO message_refs
+                   (conversation_id, external_message_id, thread_id, direction, at)
+                 VALUES ('c1', 'out1', 'th1', 'outbound', 30)",
+                [],
+            )?;
             Ok(())
         })
         .await
         .expect("seed");
 
-        let rows = db.ticket_threads(10).await.expect("threads");
+        let rows = db
+            .ticket_threads(10, None, None, 100)
+            .await
+            .expect("threads");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "th1");
         assert_eq!(rows[0].source, "telegram");
@@ -942,6 +973,65 @@ mod tests {
         assert_eq!(rows[0].trigger_count, 1);
         assert_eq!(rows[0].pending_count, 1);
         assert_eq!(rows[0].last_text.as_deref(), Some("hello"));
+        assert_eq!(rows[0].participation.talked, 1);
+        assert_eq!(rows[0].participation.answered, 0);
+        assert_eq!(rows[0].participation.streak, 1);
+    }
+
+    #[tokio::test]
+    async fn thread_rows_keep_their_own_participation() {
+        let db = Database::in_memory().await.expect("in-memory db");
+        db.write(|conn| {
+            conn.execute(
+                "INSERT INTO conversations
+                   (id, source, account, external_id, kind, scope, created_at)
+                 VALUES ('c1', 'telegram', 'bot', 'dev', 'group', 'chat:dev', 10)",
+                [],
+            )?;
+            for (id, root, last_at) in [("th1", "tr1", 20), ("th2", "tr2", 30)] {
+                conn.execute(
+                    "INSERT INTO threads
+                       (id, conversation_id, source, kind, root_trigger_id, created_at, last_at)
+                     VALUES (?1, 'c1', 'telegram', 'reply_chain', ?2, 10, ?3)",
+                    params![id, root, last_at],
+                )?;
+            }
+            for (ref_id, thread_id, at) in [("out1", "th1", 25), ("out2", "th2", 35)] {
+                conn.execute(
+                    "INSERT INTO message_refs
+                       (conversation_id, external_message_id, thread_id, direction, at)
+                     VALUES ('c1', ?1, ?2, 'outbound', ?3)",
+                    params![ref_id, thread_id, at],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed");
+
+        let rows = db
+            .ticket_threads(10, None, None, 100)
+            .await
+            .expect("threads");
+        let th1 = rows.iter().find(|row| row.id == "th1").expect("th1");
+        let th2 = rows.iter().find(|row| row.id == "th2").expect("th2");
+        assert_eq!(th1.participation.talked, 1);
+        assert_eq!(th1.participation.last_out_at, Some(25));
+        assert_eq!(th2.participation.talked, 1);
+        assert_eq!(th2.participation.last_out_at, Some(35));
+        assert_eq!(
+            db.ticket_threads(10, Some("reply_chain"), Some("chat:dev"), 100)
+                .await
+                .expect("filtered threads")
+                .len(),
+            2
+        );
+        assert!(
+            db.ticket_threads(10, None, Some("chat:elsewhere"), 100)
+                .await
+                .expect("empty scope")
+                .is_empty()
+        );
     }
 
     fn trigger_ids(page: &TriggerPage) -> Vec<&str> {

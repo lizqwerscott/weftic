@@ -7,6 +7,7 @@
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
+use std::collections::HashMap;
 
 use crate::database::Database;
 use crate::database::memory::{fts_query, spaced};
@@ -538,8 +539,13 @@ impl Database {
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            let ids = threads
+                .iter()
+                .map(|thread| thread.id.clone())
+                .collect::<Vec<_>>();
+            let mut participation = load_participations(conn, &ids, now)?;
             for thread in &mut threads {
-                thread.participation = load_thread_participation(conn, &thread.id, now)?;
+                thread.participation = participation.remove(&thread.id).unwrap_or_default();
             }
             Ok(threads)
         })
@@ -1014,7 +1020,7 @@ fn parse_meta(kind: &str, raw: &str) -> Result<Value> {
 /// One Thread's participation ledger over the window ending at `now`. Text
 /// messages only: a file send is recorded in `message_refs` too, but it is not
 /// the bot talking, so rows whose `thread_outbound` kind is `file` are left out.
-fn load_thread_participation(
+pub(crate) fn load_thread_participation(
     conn: &rusqlite::Connection,
     thread_id: &str,
     now: i64,
@@ -1024,12 +1030,12 @@ fn load_thread_participation(
         "SELECT r.external_message_id, r.at FROM message_refs r
           LEFT JOIN thread_outbound o
             ON o.conversation_id = r.conversation_id AND o.ref = r.external_message_id
-         WHERE r.thread_id = ?1 AND r.direction = 'outbound' AND r.at >= ?2
+         WHERE r.thread_id = ?1 AND r.direction = 'outbound' AND r.at >= ?2 AND r.at <= ?3
            AND COALESCE(o.kind, 'message') = 'message'
          ORDER BY r.at, r.external_message_id",
     )?;
     let outbounds = outbound_stmt
-        .query_map(params![thread_id, since], |row| {
+        .query_map(params![thread_id, since, now], |row| {
             Ok(LedgerOutbound {
                 external_id: row.get(0)?,
                 at: row.get(1)?,
@@ -1052,6 +1058,77 @@ fn load_thread_participation(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(thread_participation(&outbounds, &humans))
+}
+
+/// Participation for a whole page of Threads in two queries. The WebUI lists up
+/// to 500 Threads; asking [load_thread_participation] once per row made that one
+/// page load prepare a thousand statements.
+pub(crate) fn load_participations(
+    conn: &rusqlite::Connection,
+    thread_ids: &[String],
+    now: i64,
+) -> Result<HashMap<String, ThreadParticipation>> {
+    if thread_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let since = now - PARTICIPATION_WINDOW_MS;
+    let placeholders = vec!["?"; thread_ids.len()].join(",");
+    let since_index = thread_ids.len() + 1;
+    let now_index = thread_ids.len() + 2;
+    let outbound_sql = format!(
+        "SELECT r.thread_id, r.external_message_id, r.at FROM message_refs r
+          LEFT JOIN thread_outbound o
+            ON o.conversation_id = r.conversation_id AND o.ref = r.external_message_id
+         WHERE r.thread_id IN ({placeholders}) AND r.direction = 'outbound'
+           AND r.at >= ?{since_index} AND r.at <= ?{now_index}
+           AND COALESCE(o.kind, 'message') = 'message'
+         ORDER BY r.at, r.external_message_id"
+    );
+    let mut params: Vec<&dyn rusqlite::ToSql> = thread_ids
+        .iter()
+        .map(|id| id as &dyn rusqlite::ToSql)
+        .collect();
+    params.push(&since);
+    params.push(&now);
+    let mut outbound_stmt = conn.prepare(&outbound_sql)?;
+    let mut outbound_rows = outbound_stmt.query(params.as_slice())?;
+    let mut outbounds: HashMap<String, Vec<LedgerOutbound>> = HashMap::new();
+    while let Some(row) = outbound_rows.next()? {
+        outbounds
+            .entry(row.get(0)?)
+            .or_default()
+            .push(LedgerOutbound {
+                external_id: row.get(1)?,
+                at: row.get(2)?,
+            });
+    }
+    let human_sql = format!(
+        "SELECT thread_id, at, addressed, reply_to, quote_of FROM triggers
+          WHERE thread_id IN ({placeholders}) AND human = 1
+            AND at >= ?{since_index} AND at <= ?{now_index}
+          ORDER BY at"
+    );
+    let mut human_stmt = conn.prepare(&human_sql)?;
+    let mut human_rows = human_stmt.query(params.as_slice())?;
+    let mut humans: HashMap<String, Vec<LedgerHuman>> = HashMap::new();
+    while let Some(row) = human_rows.next()? {
+        humans.entry(row.get(0)?).or_default().push(LedgerHuman {
+            at: row.get(1)?,
+            addressed: row.get::<_, i64>(2)? != 0,
+            reply_to: row.get(3)?,
+            quote_of: row.get(4)?,
+        });
+    }
+    let no_outbounds = Vec::new();
+    let no_humans = Vec::new();
+    Ok(thread_ids
+        .iter()
+        .map(|id| {
+            let outbounds = outbounds.get(id).unwrap_or(&no_outbounds);
+            let humans = humans.get(id).unwrap_or(&no_humans);
+            (id.clone(), thread_participation(outbounds, humans))
+        })
+        .collect())
 }
 
 impl Database {
@@ -1151,8 +1228,13 @@ impl Database {
                 })?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
+            let ids = hot
+                .iter()
+                .map(|thread| thread.id.clone())
+                .collect::<Vec<_>>();
+            let mut participation = load_participations(conn, &ids, now)?;
             for thread in &mut hot {
-                thread.participation = load_thread_participation(conn, &thread.id, now)?;
+                thread.participation = participation.remove(&thread.id).unwrap_or_default();
             }
             Ok(hot)
         })

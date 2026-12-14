@@ -300,23 +300,13 @@ pub async fn threads(
             "kind must be one of all, reply_chain, source_thread",
         ));
     }
+    let kind = (kind != "all").then_some(kind);
+    let now = crate::database::inbox::now_ms();
     let rows = state
         .db
-        .ticket_threads(500)
+        .ticket_threads(limit, kind, params.scope.as_deref(), now)
         .await
         .map_err(ApiError::internal)?;
-    let mut rows: Vec<TicketThreadListRow> = rows
-        .into_iter()
-        .filter(|thread| kind == "all" || thread.kind == kind)
-        .filter(|thread| {
-            params
-                .scope
-                .as_deref()
-                .map(|scope| thread.scope == scope)
-                .unwrap_or(true)
-        })
-        .collect();
-    rows.truncate(limit);
     Ok(Json(json!({
         "threads": rows.iter().map(thread_list_view).collect::<Vec<_>>(),
     })))
@@ -592,6 +582,12 @@ fn thread_list_view(row: &TicketThreadListRow) -> Value {
         "open_ticket_count": row.open_ticket_count,
         "pending_count": row.pending_count,
         "last_text": row.last_text,
+        "participation": {
+            "talked": row.participation.talked,
+            "answered": row.participation.answered,
+            "streak": row.participation.streak,
+            "last_out_at": row.participation.last_out_at.map(iso),
+        },
     })
 }
 
