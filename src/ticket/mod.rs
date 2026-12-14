@@ -90,7 +90,9 @@ pub use thread::{
     ThreadMemoryStatus, ThreadMessage, ThreadParticipation, ThreadSearchHit, reply_chain_id,
     source_thread_id, thread_participation,
 };
-pub use thread_memory::{ThreadMemoryService, render_scope_breath, render_threads_block};
+pub use thread_memory::{
+    ThreadMemoryService, participation_text, render_scope_breath, render_threads_block,
+};
 pub use ticket_model::{
     Follow, FollowOutcome, Mandate, MandateStrength, Ticket, TicketDraft, TicketEnd, TicketGoal,
     TicketKind, TicketOutcome, TicketService, TicketTarget, TicketTargetDraft,

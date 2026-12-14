@@ -67,6 +67,8 @@ pub struct ScopeThread {
     pub last_text: Option<String>,
     /// The Ticket that watches this line as a member, if any.
     pub ticket_id: Option<String>,
+    /// Bot talking vs humans answering in this line over the last day.
+    pub participation: ThreadParticipation,
 }
 
 /// Whether a Thread's stored summary is usable. A failed attempt keeps the old

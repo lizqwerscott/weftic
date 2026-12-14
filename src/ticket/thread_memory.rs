@@ -19,7 +19,9 @@ use crate::config::ticket::TicketThreadMemoryConfig;
 use crate::database::Database;
 use crate::event::Timestamp;
 use crate::llm::{ChatMessage, ChatRequest, ChatStreamEvent};
-use crate::ticket::{HotThread, ScopeBreath, ThreadMemory, ThreadMemoryStatus, ThreadMessage};
+use crate::ticket::{
+    HotThread, ScopeBreath, ThreadMemory, ThreadMemoryStatus, ThreadMessage, ThreadParticipation,
+};
 
 const SYSTEM_PROMPT: &str = "你是 Thread 记忆整理器。输入是一个 Thread 的标题、上一版摘要和新增消息。\n把新增消息压成一段中期记忆：只写消息支持的事实，不推测、不评价。\n只输出一个 JSON 对象，不要代码块、不要额外文字。字段：\n{\n  \"summary\": \"不超过 240 字，第三人称，保留结论、决定、当前状态\",\n  \"open_loops\": [\"未完成、待办、悬而未决，每条一句\"],\n  \"keywords\": [\"以后搜索这个 Thread 会用到的词：项目、错误码、人名\"]\n}\n没有内容就给空数组，summary 不能为空。中文输出。";
 
@@ -366,18 +368,22 @@ pub fn render_scope_breath(scope: Option<&ScopeBreath>, now: i64) -> Option<Stri
 /// and how many of its latest still have no answer. Facts only; the Router
 /// prompt says what to do about them.
 fn participation_line(thread: &HotThread) -> Option<String> {
-    let participation = thread.participation;
+    participation_text(thread.participation).map(|line| format!("  {line}\n"))
+}
+
+/// One Thread's participation fact line without indentation, shared by the
+/// [threads] block and every read path that opens a Thread by id.
+pub fn participation_text(participation: ThreadParticipation) -> Option<String> {
     if participation.is_empty() {
         return None;
     }
     let mut line = format!(
-        "  参与(24h): 你 {} 条 / 被回 {} 条",
+        "参与(24h): 你 {} 条 / 被回 {} 条",
         participation.talked, participation.answered
     );
     if participation.streak > 0 {
         line.push_str(&format!(" / 连续 {} 条没人接", participation.streak));
     }
-    line.push('\n');
     Some(line)
 }
 

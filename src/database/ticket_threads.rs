@@ -178,6 +178,7 @@ impl Database {
                  CREATE INDEX IF NOT EXISTS triggers_conversation_at ON triggers(conversation_id, at);
                  CREATE INDEX IF NOT EXISTS triggers_unresolved
                      ON triggers(conversation_id, at) WHERE thread_id IS NULL;
+                 CREATE INDEX IF NOT EXISTS triggers_scope_at ON triggers(scope, at);
 
                  CREATE TABLE IF NOT EXISTS message_refs (
                      conversation_id     TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -501,6 +502,7 @@ impl Database {
         &self,
         scope: &str,
         limit: usize,
+        now: i64,
     ) -> Result<Vec<crate::ticket::ScopeThread>> {
         let scope = scope.to_string();
         self.read(move |conn| {
@@ -523,19 +525,37 @@ impl Database {
                   ORDER BY 4 DESC
                   LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![scope, limit as i64], |row| {
-                Ok(crate::ticket::ScopeThread {
-                    id: row.get(0)?,
-                    conversation_id: row.get(1)?,
-                    messages: row.get(2)?,
-                    last_at: row.get(3)?,
-                    last_text: row.get(4)?,
-                    ticket_id: row.get(5)?,
-                })
-            })?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            let mut threads = stmt
+                .query_map(params![scope, limit as i64], |row| {
+                    Ok(crate::ticket::ScopeThread {
+                        id: row.get(0)?,
+                        conversation_id: row.get(1)?,
+                        messages: row.get(2)?,
+                        last_at: row.get(3)?,
+                        last_text: row.get(4)?,
+                        ticket_id: row.get(5)?,
+                        participation: ThreadParticipation::default(),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for thread in &mut threads {
+                thread.participation = load_thread_participation(conn, &thread.id, now)?;
+            }
+            Ok(threads)
         })
         .await
+    }
+
+    /// One Thread's participation over the last day, for a Router that opened
+    /// it by id instead of seeing it in the bounded [threads] list.
+    pub async fn participation_of_thread(
+        &self,
+        thread_id: &str,
+        now: i64,
+    ) -> Result<ThreadParticipation> {
+        let thread_id = thread_id.to_string();
+        self.read(move |conn| load_thread_participation(conn, &thread_id, now))
+            .await
     }
 
     pub async fn load_thread(&self, id: &str) -> Result<Option<Thread>> {
@@ -991,6 +1011,49 @@ fn parse_meta(kind: &str, raw: &str) -> Result<Value> {
     serde_json::from_str(raw).with_context(|| format!("invalid {kind} meta: {raw}"))
 }
 
+/// One Thread's participation ledger over the window ending at `now`. Text
+/// messages only: a file send is recorded in `message_refs` too, but it is not
+/// the bot talking, so rows whose `thread_outbound` kind is `file` are left out.
+fn load_thread_participation(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    now: i64,
+) -> Result<ThreadParticipation> {
+    let since = now - PARTICIPATION_WINDOW_MS;
+    let mut outbound_stmt = conn.prepare(
+        "SELECT r.external_message_id, r.at FROM message_refs r
+          LEFT JOIN thread_outbound o
+            ON o.conversation_id = r.conversation_id AND o.ref = r.external_message_id
+         WHERE r.thread_id = ?1 AND r.direction = 'outbound' AND r.at >= ?2
+           AND COALESCE(o.kind, 'message') = 'message'
+         ORDER BY r.at, r.external_message_id",
+    )?;
+    let outbounds = outbound_stmt
+        .query_map(params![thread_id, since], |row| {
+            Ok(LedgerOutbound {
+                external_id: row.get(0)?,
+                at: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut human_stmt = conn.prepare(
+        "SELECT at, addressed, reply_to, quote_of FROM triggers
+          WHERE thread_id = ?1 AND human = 1 AND at >= ?2 AND at <= ?3
+          ORDER BY at",
+    )?;
+    let humans = human_stmt
+        .query_map(params![thread_id, since, now], |row| {
+            Ok(LedgerHuman {
+                at: row.get(0)?,
+                addressed: row.get::<_, i64>(1)? != 0,
+                reply_to: row.get(2)?,
+                quote_of: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(thread_participation(&outbounds, &humans))
+}
+
 impl Database {
     /// Recently active Threads in one scope, with their stored mid-term memory.
     /// Activity and message counts come from the message stream, not from
@@ -998,11 +1061,11 @@ impl Database {
     /// carries its [ThreadParticipation]: how many messages the bot sent into it
     /// over the last day, how many of those a human explicitly answered, and how
     /// long its current unanswered streak is. Counted from `message_refs`
-    /// (outbound) and `triggers` (human), so the ledger follows every send the
-    /// outbox records rather than a separate counter.
+    /// (outbound text messages; file sends are excluded by `thread_outbound`
+    /// kind) and `triggers` (human), so the ledger follows the message stream
+    /// rather than a separate counter.
     pub async fn hot_threads(&self, scope: &str, limit: usize, now: i64) -> Result<Vec<HotThread>> {
         let scope = scope.to_string();
-        let since = now - PARTICIPATION_WINDOW_MS;
         self.read(move |conn| {
             let mut hot: Vec<HotThread> = {
                 let mut stmt = conn.prepare(
@@ -1089,36 +1152,7 @@ impl Database {
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
             for thread in &mut hot {
-                let thread_id = thread.id.clone();
-                let mut outbound_stmt = conn.prepare(
-                    "SELECT external_message_id, at FROM message_refs
-                      WHERE thread_id = ?1 AND direction = 'outbound' AND at >= ?2
-                      ORDER BY at, external_message_id",
-                )?;
-                let outbounds = outbound_stmt
-                    .query_map(params![&thread_id, since], |row| {
-                        Ok(LedgerOutbound {
-                            external_id: row.get(0)?,
-                            at: row.get(1)?,
-                        })
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                let mut human_stmt = conn.prepare(
-                    "SELECT at, addressed, reply_to, quote_of FROM triggers
-                      WHERE thread_id = ?1 AND human = 1 AND at >= ?2
-                      ORDER BY at",
-                )?;
-                let humans = human_stmt
-                    .query_map(params![&thread_id, since], |row| {
-                        Ok(LedgerHuman {
-                            at: row.get(0)?,
-                            addressed: row.get::<_, i64>(1)? != 0,
-                            reply_to: row.get(2)?,
-                            quote_of: row.get(3)?,
-                        })
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                thread.participation = thread_participation(&outbounds, &humans);
+                thread.participation = load_thread_participation(conn, &thread.id, now)?;
             }
             Ok(hot)
         })
@@ -1861,6 +1895,14 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // A file send is recorded in message_refs too, but it is not the bot
+        // talking and must not inflate the participation ledger.
+        let attachment = MessageRef::new("c1", "out-file", MessageDirection::Outbound, 450)
+            .unwrap()
+            .in_thread("t1");
+        db.save_message_ref_and_thread_outbound(&attachment, "file", "/tmp/out.png")
+            .await
+            .unwrap();
 
         for (id, text, at, addressed, reply_to) in [
             ("tr-1", "好", 200, false, Some("out-1")),
@@ -1892,6 +1934,14 @@ mod tests {
         assert_eq!(participation.answered, 2);
         assert_eq!(participation.streak, 0);
         assert_eq!(participation.last_out_at, Some(400));
+        assert_eq!(
+            db.participation_of_thread("t1", 700).await.unwrap(),
+            participation
+        );
+
+        let scoped = db.threads_for_scope("chat:-100", 8, 700).await.unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].participation, participation);
     }
 
     #[tokio::test]

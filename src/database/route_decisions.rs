@@ -175,19 +175,21 @@ impl Database {
             let (you, last_out_at): (i64, Option<i64>) = conn.query_row(
                 "SELECT COUNT(*), MAX(created_at) FROM route_decisions \
                  WHERE scope = ?1 AND action = 'message' AND status = 'applied' \
-                 AND created_at >= ?2",
-                params![&scope, since],
+                 AND created_at >= ?2 AND created_at <= ?3",
+                params![&scope, since, now],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             let humans: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM triggers WHERE scope = ?1 AND human = 1 AND at >= ?2",
-                params![&scope, since],
+                "SELECT COUNT(*) FROM triggers WHERE scope = ?1 AND human = 1 \
+                 AND at >= ?2 AND at <= ?3",
+                params![&scope, since, now],
                 |row| row.get(0),
             )?;
             let humans_since_last = match last_out_at {
                 Some(at) => Some(conn.query_row(
-                    "SELECT COUNT(*) FROM triggers WHERE scope = ?1 AND human = 1 AND at > ?2",
-                    params![&scope, at],
+                    "SELECT COUNT(*) FROM triggers WHERE scope = ?1 AND human = 1 \
+                     AND at > ?2 AND at <= ?3",
+                    params![&scope, at, now],
                     |row| row.get::<_, i64>(0),
                 )?),
                 None => None,
@@ -431,6 +433,25 @@ mod tests {
         let ignored_decision = decision();
         let ignored = write("route:4", &ignored_decision, true, None);
         db.record_route_decision(ignored).await.unwrap();
+        // A clock that ran ahead must not leak future rows into the window.
+        let mut future = TriggerDraft::new(
+            "m5",
+            "conv:1",
+            "chat:-100",
+            "telegram",
+            TriggerKind::Work,
+            700_000,
+        );
+        future.human = true;
+        db.save_trigger(&Trigger::new(future).unwrap())
+            .await
+            .unwrap();
+        let mut future_sent = decision();
+        future_sent.action = RouterAction::Message;
+        future_sent.text = Some("以后".to_string());
+        let mut future_applied = write("route:5", &future_sent, true, None);
+        future_applied.now = 700_000;
+        db.record_route_decision(future_applied).await.unwrap();
 
         let breath = db
             .scope_breath("chat:-100", BREATH_WINDOW_MS + 1_000)

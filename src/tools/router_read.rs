@@ -85,6 +85,7 @@ impl Tool for ReadThreadTool {
             out.push_str(&format!("thread: {}\n", args.thread_id));
             out.push_str(&format!("conversation: {conversation_id}\n"));
             out.push_str(&format!("scope: {}\n", ctx.scope));
+            append_thread_participation(db, &args.thread_id, &mut out).await;
             if turns.is_empty() {
                 out.push_str("(no text messages)\n");
             } else {
@@ -166,6 +167,7 @@ impl Tool for SearchThreadsTool {
                 out.push_str("(no matching Thread)\n");
                 return Ok(out);
             }
+            let now = crate::database::inbox::now_ms();
             for hit in hits {
                 let title = hit
                     .title
@@ -184,6 +186,11 @@ impl Tool for SearchThreadsTool {
                     truncate(open, 80),
                     hit.id
                 ));
+                if let Ok(participation) = db.participation_of_thread(&hit.id, now).await
+                    && let Some(line) = crate::ticket::participation_text(participation)
+                {
+                    out.push_str(&format!("  {line}\n"));
+                }
             }
             Ok(out)
         })
@@ -565,7 +572,9 @@ async fn list_tickets(db: &crate::database::Database, scope: &str, limit: usize)
 }
 
 async fn list_threads(db: &crate::database::Database, scope: &str, limit: usize) -> Result<String> {
-    let threads = db.threads_for_scope(scope, limit).await?;
+    let threads = db
+        .threads_for_scope(scope, limit, crate::database::inbox::now_ms())
+        .await?;
     let mut out = format!("threads: {}\n", threads.len());
     if threads.is_empty() {
         out.push_str("(none)\n");
@@ -590,6 +599,9 @@ async fn list_threads(db: &crate::database::Database, scope: &str, limit: usize)
             out.push_str(&format!("  last: \"{}\"", truncate(text, 80)));
         }
         out.push('\n');
+        if let Some(line) = crate::ticket::participation_text(thread.participation) {
+            out.push_str(&format!("    {line}\n"));
+        }
     }
     out.push_str("(read_resource(resource=\"thread/<id>\") returns one Thread's messages; resource=\"ticket/<id>\" returns a Ticket.)\n");
     Ok(out)
@@ -639,6 +651,24 @@ async fn list_reports(
     Ok((out, has_more))
 }
 
+/// Add one Thread's ledger line to a header. The Router reads a Thread from
+/// several paths (read_thread, read_resource(thread/<id>), search_threads,
+/// threads); they all print the same fact so a Thread does not look quieter
+/// depending on how it was opened.
+async fn append_thread_participation(
+    db: &crate::database::Database,
+    thread_id: &str,
+    out: &mut String,
+) {
+    if let Ok(participation) = db
+        .participation_of_thread(thread_id, crate::database::inbox::now_ms())
+        .await
+        && let Some(line) = crate::ticket::participation_text(participation)
+    {
+        out.push_str(&format!("{line}\n"));
+    }
+}
+
 async fn read_thread_body(
     db: &crate::database::Database,
     scope: &str,
@@ -657,6 +687,7 @@ async fn read_thread_body(
     out.push_str(&format!("thread: {thread_id}\n"));
     out.push_str(&format!("conversation: {conversation_id}\n"));
     out.push_str(&format!("scope: {scope}\n"));
+    append_thread_participation(db, thread_id, &mut out).await;
     if turns.is_empty() {
         out.push_str("(no text messages)\n");
     } else {
@@ -1290,6 +1321,75 @@ mod handler_tests {
             format!("{err}"),
             "thread th-1 does not exist in scope dm:other"
         );
+    }
+
+    #[tokio::test]
+    async fn a_thread_ledger_is_visible_in_every_read_path() {
+        let db = Arc::new(Database::in_memory().await.unwrap());
+        let now = crate::database::inbox::now_ms();
+        let conversation = Conversation::new(
+            "conv:1",
+            "telegram",
+            "bot",
+            "1",
+            ConversationKind::Dm,
+            "dm:owner",
+            now - 10_000,
+        )
+        .unwrap();
+        db.save_conversation(&conversation).await.unwrap();
+        let thread =
+            Thread::reply_chain("th-1", &conversation, "telegram", "m1", now - 10_000).unwrap();
+        db.save_thread(&thread).await.unwrap();
+        let outbound = MessageRef::new("conv:1", "out-1", MessageDirection::Outbound, now - 2_000)
+            .unwrap()
+            .in_thread("th-1");
+        db.save_message_ref_and_thread_outbound(&outbound, "message", "好的")
+            .await
+            .unwrap();
+        let mut memory = ThreadMemory::new("th-1", "一个话题");
+        memory.source_at = now - 2_000;
+        db.save_thread_memory(&memory).await.unwrap();
+        let expected = "参与(24h): 你 1 条 / 被回 0 条 / 连续 1 条没人接";
+        let ledger = db.participation_of_thread("th-1", now).await.unwrap();
+        assert_eq!(ledger.talked, 1, "{ledger:?}");
+
+        let one = ReadThreadTool
+            .call(
+                ReadThreadArgs {
+                    thread_id: "th-1".to_string(),
+                    limit: None,
+                },
+                context(db.clone(), "dm:owner"),
+            )
+            .await
+            .unwrap();
+        assert!(one.contains(expected), "{one}");
+
+        let search = SearchThreadsTool
+            .call(
+                SearchThreadsArgs {
+                    query: "话题".to_string(),
+                    limit: None,
+                },
+                context(db.clone(), "dm:owner"),
+            )
+            .await
+            .unwrap();
+        assert!(search.contains(expected), "{search}");
+
+        let listing = ReadTool
+            .call(
+                ReadArgs {
+                    resource: "threads".to_string(),
+                    cursor: None,
+                    limit: None,
+                },
+                context(db, "dm:owner"),
+            )
+            .await
+            .unwrap();
+        assert!(listing.contains(expected), "{listing}");
     }
 
     #[tokio::test]
