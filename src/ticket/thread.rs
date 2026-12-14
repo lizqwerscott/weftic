@@ -156,13 +156,6 @@ impl ThreadParticipation {
     pub fn is_empty(&self) -> bool {
         self.talked == 0 && self.answered == 0 && self.streak == 0
     }
-
-    /// True when the Router should hold off here unless someone names it:
-    /// either two of its messages in a row went unanswered, or it has said
-    /// three or more things in the window and none of them was answered.
-    pub fn hold_off(&self) -> bool {
-        self.streak >= 2 || (self.talked >= 3 && self.answered == 0)
-    }
 }
 
 /// One bot message as the participation ledger sees it.
@@ -472,11 +465,10 @@ mod tests {
                 last_out_at: Some(400),
             }
         );
-        assert!(!ledger.hold_off());
     }
 
     #[test]
-    fn thread_participation_holds_off_after_an_unanswered_streak() {
+    fn thread_participation_counts_an_unanswered_streak() {
         let outbounds = vec![
             LedgerOutbound {
                 external_id: "out-1".to_string(),
@@ -501,7 +493,6 @@ mod tests {
                 last_out_at: Some(300),
             }
         );
-        assert!(ledger.hold_off());
         assert_eq!(
             thread_participation(&[], &[]),
             ThreadParticipation::default()

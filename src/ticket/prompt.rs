@@ -977,9 +977,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains(
-                "  参与(24h): 你 4 条 / 被回 0 条 / 连续 4 条没人接 → 先别开口（除非被点名）\n"
-            ),
+            text.contains("  参与(24h): 你 4 条 / 被回 0 条 / 连续 4 条没人接\n"),
             "{text}"
         );
         assert!(!text.contains("[breath]"), "{text}");

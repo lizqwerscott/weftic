@@ -377,9 +377,6 @@ fn participation_line(thread: &HotThread) -> Option<String> {
     if participation.streak > 0 {
         line.push_str(&format!(" / 连续 {} 条没人接", participation.streak));
     }
-    if participation.hold_off() {
-        line.push_str(" → 先别开口（除非被点名）");
-    }
     line.push('\n');
     Some(line)
 }
@@ -506,7 +503,7 @@ mod tests {
             [
                 "[threads] 最近活跃的 Thread（摘要，不是原文）；要原话用 read_thread(<id>)，要搜索用 search_threads",
                 "- t1 \"部署\" | (no summary yet) | now | unwatched | open: - | read_thread(t1)",
-                "  参与(24h): 你 17 条 / 被回 2 条 / 连续 10 条没人接 → 先别开口（除非被点名）",
+                "  参与(24h): 你 17 条 / 被回 2 条 / 连续 10 条没人接",
                 "",
             ]
             .join("\n")
